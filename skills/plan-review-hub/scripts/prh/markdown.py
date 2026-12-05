@@ -1,4 +1,5 @@
 """Markdown to HTML, the SVG sanitiser, and the contained file lookups they rely on."""
+import functools
 import hashlib
 import html
 import os
@@ -384,3 +385,24 @@ def md_to_html(text):
         out.append(f"<p>{inline(' '.join(parts))}</p>")
 
     return "\n".join(out)
+
+
+# ─── render cache ──────────────────────────────────────────────────────────────
+
+@functools.lru_cache(maxsize=256)
+def _render_version(path, mtime_ns, size, encoding):
+    """HTML of one version of a markdown file, or None when it uses hub assets:
+    an inline SVG pulls in a file this key cannot see, so it renders every time."""
+    with open(path, encoding=encoding) as f:
+        text = f.read()
+    return None if "/hub-assets/" in text else md_to_html(text)
+
+
+def md_file_to_html(path, encoding=None):
+    """md_to_html of a file, rendered once per (path, mtime, size)."""
+    st = os.stat(path)
+    cached = _render_version(path, st.st_mtime_ns, st.st_size, encoding)
+    if cached is not None:
+        return cached
+    with open(path, encoding=encoding) as f:
+        return md_to_html(f.read())

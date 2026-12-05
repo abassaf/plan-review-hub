@@ -7,7 +7,9 @@ touched besides functions is serve.CFG, which is only ever mutated in place.
 Requests only go to 127.0.0.1. Two start-up tests have a token-protected hub
 listen on all interfaces for a moment, to check the bind default.
 """
+import concurrent.futures
 import contextlib
+import gzip
 import hashlib
 import html
 import http.client
@@ -22,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -30,6 +33,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVE = os.path.join(HERE, "serve.py")
 TOKEN = "s3cret"
+GONE = "it is gone, perhaps removed in another tab"
 
 
 def load_serve():
@@ -196,6 +200,29 @@ class MarkdownGoldens(ProjectCase):
                 src = f"/hub-assets/{name}?inline"
                 self.check(f"![d]({src})",
                            f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
+
+
+# ─── render cache ────────────────────────────────────────────────────────────
+
+class RenderCache(ProjectCase):
+    def page(self):
+        plans = serve.load_plans()
+        return serve.render_plan(plans[0], plans, "")
+
+    def test_an_edited_document_renders_again(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "first words")
+        self.assertIn("<p>first words</p>", self.page())
+        write(self.plans, "x/a.md", "second, longer words")
+        self.assertIn("<p>second, longer words</p>", self.page())
+
+    def test_an_inline_svg_is_never_stale(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "![d](/hub-assets/diagram.svg?inline)")
+        write(self.root, "assets/diagram.svg", SVG)
+        self.assertIn('width="10"', self.page())
+        write(self.root, "assets/diagram.svg", SVG.replace('width="10"', 'width="7"'))
+        self.assertIn('width="7"', self.page())
 
 
 # ─── SVG sanitiser ───────────────────────────────────────────────────────────
@@ -424,12 +451,108 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual([n["text"] for n in serve.load_annotations("a/leaf")], ["nested"])
 
 
+class Receipts(ProjectCase):
+    """What a copied hub or a retried save finds in the state directory."""
+
+    def test_a_copied_state_dir_gets_its_own_hub_id(self):
+        state = sys.modules["prh.state"]
+        first = state.hub_id()
+        self.assertEqual(state.hub_id(), first)
+        link = os.path.join(self.root, "link")  # the same directory by another path
+        os.symlink(self.state, link)
+        serve.CFG["stateDir"] = link
+        self.assertEqual(state.hub_id(), first)
+        copy = os.path.join(self.root, "copy")
+        shutil.copytree(self.state, copy)
+        serve.CFG["stateDir"] = copy
+        second = state.hub_id()
+        self.assertNotEqual(second, first)
+        self.assertEqual(state.hub_id(), second)
+        serve.CFG["stateDir"] = self.state
+        self.assertEqual(state.hub_id(), first)
+        # an id with no record of its directory may be a copy too: replaced
+        os.remove(os.path.join(self.state, "hub-id.for"))
+        self.assertNotIn(state.hub_id(), (first, second))
+
+    def test_a_state_dir_ending_in_a_space_keeps_its_hub_id(self):
+        state = sys.modules["prh.state"]
+        serve.CFG["stateDir"] = self.state + " "
+        first = state.hub_id()
+        self.assertEqual(state.hub_id(), first)
+
+
 # ─── HTTP ────────────────────────────────────────────────────────────────────
+
+class InProcess(ProjectCase):
+    """What needs a server or a writer paused in a set place."""
+
+    def test_a_stalled_body_gets_408(self):
+        server = serve.HubServer(("127.0.0.1", 0), type("Quick", (serve.HubHandler,), {
+            "timeout": 0.3, "log_message": lambda *args: None}))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        sock = socket.create_connection(server.server_address, timeout=3)
+        self.addCleanup(sock.close)
+        sock.sendall(b"POST /anno-feedback-add HTTP/1.1\r\nHost: x\r\nContent-Length: 90\r\n\r\npage=alpha")
+        reply = sock.makefile("rb").read()  # ends because the server closes
+        self.assertRegex(reply, rb"^HTTP/1\.1 408 ")
+        self.assertIn(b"Connection: close", reply)
+        self.assertEqual(serve.load_annotations("alpha"), [])
+
+    def test_a_reader_never_sees_half_an_append(self):
+        state = sys.modules["prh.state"]
+        halfway, resume = threading.Event(), threading.Event()
+
+        class SlowFile(io.StringIO):
+            def __init__(self, real):
+                super().__init__()
+                self.real = real
+
+            def __exit__(self, *exc):
+                text = self.getvalue()
+                self.real.write(text[:len(text) // 2])
+                self.real.flush()
+                halfway.set()
+                resume.wait(2)
+                self.real.write(text[len(text) // 2:])
+                self.real.close()
+
+        def slow_open(path, mode="r", **kw):
+            real = open(path, mode, **kw)
+            return SlowFile(real) if mode in ("a", "w") else real
+
+        for write_one, read_all in (
+                (lambda: state.append_annotation("a/b", {"id": "n2", "text": "two"}), serve.load_annotations),
+                (lambda: state._append_removed_event("a/b", {"op": "add", "id": "c2", "text": "two"}),
+                 serve.load_removed)):
+            with self.subTest(log=read_all.__name__):
+                halfway.clear()
+                resume.clear()
+                # the first write under a nested key also copies its legacy flattened log
+                legacy = "annotations/a_b.jsonl" if read_all is serve.load_annotations else "annotations-removed/a_b.jsonl"
+                self.state_file(legacy, jsonl({"op": "add", "id": "1", "srckey": "a/b", "text": "one"}))
+                state.open = slow_open
+                self.addCleanup(vars(state).pop, "open", None)
+                writer = threading.Thread(target=write_one)
+                writer.start()
+                self.assertTrue(halfway.wait(2))
+                del state.open
+                seen = []
+                reader = threading.Thread(target=lambda: seen.append(len(read_all("a/b"))))
+                reader.start()
+                reader.join(0.2)
+                resume.set()
+                writer.join()
+                reader.join()
+                self.assertEqual(seen, [2])
+
 
 def spawn(root, *flags, env_extra=None):
     """Start serve.py on a free port; (process, log path)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"  # the log holds every line written before a kill
     env.update(env_extra or {})
     log = os.path.join(root, "server.log")
     with open(log, "wb") as out:
@@ -490,6 +613,26 @@ class HttpSmoke(unittest.TestCase):
 
     def get(self, path, **kw):
         return self.request("GET", path, **kw)
+
+    def fetch(self, path, headers=None, auth=True):
+        """Like get, with the body as the bytes that came over the wire."""
+        headers = dict(headers or {})
+        if auth:
+            headers.setdefault("Cookie", f"prh_token={TOKEN}")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        with contextlib.closing(conn):
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+
+    def connect(self, data=b""):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(sock.close)
+        sock.sendall(data)
+        return sock
+
+    def cookie(self):
+        return b"Cookie: prh_token=" + TOKEN.encode() + b"\r\n"
 
     def page(self, path):
         status, _, body = self.get(path)
@@ -601,6 +744,7 @@ class HttpSmoke(unittest.TestCase):
         long_line = f"GET {target}".ljust(65537, "a")
         # each sends only what the server reads before refusing, so no reset loses the reply
         for sent, code in ((f"GET {target} x HTTP/1.1\r\n", 400),        # bad syntax
+                           (f"GET /plan/alpha?note=a {TOKEN} HTTP/1.1\r\n", 400),  # unescaped space
                            (f"GET /x token={TOKEN} HTTP/1.1\r\n", 400),  # no "?" to strip
                            (f"GET {target} HTTP/{target}\r\n", 400),     # bad version
                            (f"token={TOKEN} /\r\n", 400),                # bad HTTP/0.9 method
@@ -687,7 +831,8 @@ class HttpSmoke(unittest.TestCase):
         review = {"planId": "alpha", "verdict": "approve", "decisions": {"d1": "b"},
                   "decisionNotes": {"d1": "B reads better"}}
         status, body = self.submit(review)
-        self.assertEqual((status, json.loads(body)), (200, {"ok": True, "planId": "alpha"}))
+        self.assertEqual((status, json.loads(body)),
+                         (200, {"ok": True, "planId": "alpha", "rev": serve.review_rev(review)}))
         self.assertEqual(self.get_json("/feedback")["alpha"], review)
         self.assertIn("B reads better</textarea>", self.page("/plan/alpha"))
         self.assertIn("chip chip-approve", self.page("/"))
@@ -767,12 +912,12 @@ class HttpSmoke(unittest.TestCase):
         digest = "f_" + hashlib.sha1(b"t||nested, no id||a/b/c").hexdigest()[:12]
         for rid in ("n", digest):
             self.assertEqual(self.form("/anno-feedback-edit", page="a_b_c", id=rid, text="x")[1],
-                             {"ok": False, "edited": 0})
+                             {"ok": False, "edited": 0, "error": GONE})
             self.assertEqual(self.form("/anno-feedback-remove", page="a_b_c", id=rid)[1],
-                             {"ok": False, "removed": 0})
+                             {"ok": False, "removed": 0, "error": GONE})
         self.assertEqual(self.form("/anno-removed-edit", page="a_b_c", id="nested-cut", reason="x")[1],
-                         {"ok": False})
-        self.assertEqual(self.form("/anno-removed-undo", page="a_b_c", id="nested-cut")[1], {"ok": False})
+                         {"ok": False, "error": GONE})
+        self.assertEqual(self.form("/anno-removed-undo", page="a_b_c", id="nested-cut")[1], {"ok": False, "error": GONE})
         self.assertEqual((read(notes), read(cuts)), (before_notes, before_cuts))
 
         # its own and unowned records still change, and the other lines stay as they were
@@ -870,6 +1015,7 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual((status, body, headers["Content-Type"]), (200, SVG, "image/svg+xml"))
         self.assertTrue(headers["Content-Security-Policy"].startswith("sandbox;"))
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Cache-Control"], "private, no-cache")  # behind the token
         self.assert_404(
             "/hub-assets/page.html", "/hub-assets/missing.svg", "/hub-assets/escape.svg",
             "/hub-assets/../outside/secret.svg", "/hub-assets/%2e%2e/outside/secret.svg",
@@ -902,6 +1048,387 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("Research notes", doc)
         self.assertIn("<li>finding one</li>", doc)
         self.assert_404("/docs/missing", "/docs/../research/notes")
+
+    # ── connections ──
+
+    def test_stalled_connections_block_nobody(self):
+        self.connect()                                             # says nothing
+        self.connect(b"GET / HTTP/1.1\r\nHost: x\r\n")             # half the headers
+        self.connect(b"POST /submit HTTP/1.1\r\nHost: x\r\n" + self.cookie()
+                     + b"Content-Length: 500\r\n\r\n{")                # half the body
+        for path in ("/healthz", "/", "/plan/alpha"):
+            with self.subTest(path=path):
+                started = time.perf_counter()
+                self.assertEqual(self.get(path)[0], 200)
+                self.assertLess(time.perf_counter() - started, 0.1)
+
+    def test_a_burst_of_connections_is_queued_not_reset(self):
+        # several tabs and devices at once; Python 3.9's own backlog of 5 reset them
+        socks = [self.connect() for _ in range(40)]
+        for sock in socks:
+            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + self.cookie() + b"\r\n")
+        for sock in socks:
+            self.assertRegex(sock.makefile("rb").readline(), rb"^HTTP/1\.1 200 ")
+
+    def test_a_connection_is_reused(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        with contextlib.closing(conn):
+            headers = {"Cookie": f"prh_token={TOKEN}",
+                       "Content-Type": "application/x-www-form-urlencoded"}
+            sockets = []
+            for method, path, body in (("GET", "/plan/alpha", None),
+                                       ("POST", "/anno-feedback-add", "page=alpha&comment=hi"),
+                                       ("GET", "/plan/team", None),  # a redirect
+                                       ("GET", "/healthz", None)):
+                conn.request(method, path, body=body, headers=headers)
+                sockets.append(conn.sock)
+                resp = conn.getresponse()
+                self.assertEqual(resp.version, 11)
+                resp.read()
+            self.assertEqual(len(set(map(id, sockets))), 1)
+
+    def test_an_unread_body_is_never_taken_for_a_request(self):
+        body = b"notes=pasted-private-words"
+        for line, auth in ((b"POST /submit", b""), (b"POST /nope", self.cookie()),
+                           (b"GET /healthz", self.cookie())):
+            with self.subTest(line=line):
+                sock = self.connect(line + b" HTTP/1.1\r\nHost: x\r\n" + auth
+                                    + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                reply = sock.makefile("rb").read()  # ends because the server closes
+                self.assertEqual(reply.count(b"HTTP/1.1 "), 1)
+                self.assertIn(b"Connection: close", reply)
+        self.assertNotIn("pasted-private-words", read(self.log))
+
+    def test_half_a_note_is_not_saved(self):
+        sock = self.connect(b"POST /anno-feedback-add HTTP/1.1\r\nHost: x\r\n" + self.cookie()
+                            + b"Content-Length: 900\r\n\r\npage=alpha&comment=cut+off")
+        sock.shutdown(socket.SHUT_WR)
+        self.assertRegex(sock.makefile("rb").readline(), rb"^HTTP/1\.1 408 ")
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+
+    # ── bytes ──
+
+    def test_gzip(self):
+        with open(os.path.join(self.root, "assets", "dot.png"), "wb") as fh:
+            fh.write(b"\x89PNG" + bytes(400))
+        for path in ("/", "/plan/alpha", "/feedback", "/healthz", "/assets/hub.js",
+                     "/mock/alpha/-/mockups/a.html", "/hub-assets/diagram.svg", "/plan/missing"):
+            with self.subTest(path=path):
+                status, headers, plain = self.fetch(path)
+                self.assertNotIn("Content-Encoding", headers)
+                self.assertEqual(headers["Vary"], "Accept-Encoding")
+                packed = self.fetch(path, {"Accept-Encoding": "br, gzip;q=0.8"})
+                self.assertEqual((packed[0], packed[1]["Content-Encoding"], packed[1]["Vary"]),
+                                 (status, "gzip", "Accept-Encoding"))
+                self.assertEqual(int(packed[1]["Content-Length"]), len(packed[2]))
+                self.assertEqual(gzip.decompress(packed[2]), plain)
+        for path, accept in (("/plan/alpha", "gzip;q=0"), ("/hub-assets/dot.png", "gzip")):
+            self.assertNotIn("Content-Encoding", self.fetch(path, {"Accept-Encoding": accept})[1], path)
+
+    def test_pages_revalidate_with_an_etag(self):
+        status, headers, _ = self.fetch("/plan/alpha")
+        tag = headers["ETag"]
+        self.assertEqual((status, headers["Cache-Control"]), (200, "private, no-cache"))
+        for accept in ("identity", "gzip"):
+            status, headers, body = self.fetch("/plan/alpha", {"If-None-Match": tag, "Accept-Encoding": accept})
+            self.assertEqual((status, body, headers["ETag"], headers["Vary"]),
+                             (304, b"", tag, "Accept-Encoding"))
+        # never without auth, not even for the right tag
+        status, headers, _ = self.fetch("/plan/alpha", {"If-None-Match": tag}, auth=False)
+        self.assertEqual(status, 401)
+        self.assertNotIn("ETag", headers)
+        write(self.root, "plans/alpha/proposal.md", "# Proposal\n\nRewritten body.\n")
+        status, headers, body = self.fetch("/plan/alpha", {"If-None-Match": tag})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(headers["ETag"], tag)
+        self.assertIn(b"Rewritten body.", body)
+        for path in ("/", "/hub/team", "/hub/team/plan/leaf", "/docs/notes"):
+            tag = self.fetch(path)[1]["ETag"]
+            self.assertEqual(self.fetch(path, {"If-None-Match": tag})[0], 304, path)
+        # live data is never stored
+        for path in ("/feedback", "/anno-feedback?page=alpha", "/healthz"):
+            headers = self.fetch(path)[1]
+            self.assertEqual((headers["Cache-Control"], "ETag" in headers), ("no-store", False), path)
+
+    def test_assets_are_immutable_only_under_their_own_hash(self):
+        urls = re.findall(r'(?:href|src)="(/assets/[a-z]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
+        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js"])
+        for url in urls:
+            self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
+        for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):
+            status, headers, _ = self.fetch(url)
+            self.assertEqual((status, headers["Cache-Control"]), (200, "private, no-cache"), url)
+            self.assertEqual(self.fetch(url, {"If-None-Match": headers["ETag"]})[0], 304, url)
+        # mockups and hub assets keep their sandbox headers, also on a 304
+        mock = self.fetch("/mock/alpha/-/mockups/a.html")[1]
+        self.assertEqual((mock["Cache-Control"], mock["Content-Security-Policy"].split()[0]), ("no-store", "sandbox"))
+        svg = self.fetch("/hub-assets/diagram.svg")[1]
+        status, headers, _ = self.fetch("/hub-assets/diagram.svg", {"If-None-Match": svg["ETag"]})
+        self.assertEqual((status, headers["Content-Security-Policy"]), (304, svg["Content-Security-Policy"]))
+
+    # ── live updates ──
+
+    def test_version(self):
+        self.assertEqual(self.get("/version?plan=alpha", auth=False)[0], 401)
+        version = self.get_json("/version?plan=alpha")["version"]
+        self.assertRegex(version, r"^[0-9a-f]{12}$")
+        self.assertIn(f"id='plan-version' value='{version}'", self.page("/plan/alpha"))
+        write(self.root, "plans/alpha/.DS_Store", "noise")
+        self.assertEqual(self.get_json("/version?plan=alpha")["version"], version)
+        leaf = self.get_json("/version?plan=team%2Fleaf")["version"]
+        write(self.root, "plans/alpha/mockups/c.html", "<p>new</p>")
+        self.assertNotEqual(self.get_json("/version?plan=alpha")["version"], version)
+        self.assertEqual(self.get_json("/version?plan=team%2Fleaf")["version"], leaf)
+        self.assert_404("/version", "/version?plan=team", "/version?plan=nope",
+                        "/version?plan=..%2Falpha", "/version?plan=plan%2Fhidden")
+        self.assertNotIn("/version", read(self.log))
+
+    # ── retried and concurrent saves ──
+
+    def test_a_retried_save_is_applied_once(self):
+        cid = "0123456789abcdef01234567"
+        add = dict(page="alpha", srckey="alpha", text="quote", comment="first", cid=cid)
+        first = self.form("/anno-feedback-add", **add)
+        self.assertEqual(first, (200, {"ok": True, "id": "fb_" + cid}))
+        self.assertEqual(self.form("/anno-feedback-add", **add), first)
+        self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 1)
+        # a retried edit does not undo a later one
+        edit = dict(page="alpha", id="fb_" + cid, text="second", cid="e1")
+        self.form("/anno-feedback-edit", **edit)
+        self.form("/anno-feedback-edit", **dict(edit, text="third", cid="e2"))
+        self.assertEqual(self.form("/anno-feedback-edit", **edit)[1], {"ok": True, "edited": 1})
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha")["items"][0]["text"], "third")
+        # a retried removal finds the note gone, which is what it asked for
+        for _ in range(2):
+            self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid, cid="r1")[1]["ok"], True)
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+
+        cut = dict(page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        first = self.form("/anno-removed-add", **cut)
+        self.assertEqual(self.form("/anno-removed-add", **cut), first)
+        self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")
+        self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")
+        self.form("/anno-removed-add", **cut)
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+        with open(os.path.join(self.state, "annotations-removed", "alpha.jsonl")) as fh:
+            self.assertEqual(len(fh.readlines()), 2)
+
+    def test_a_save_is_known_by_its_own_record(self):
+        # a crash right after a save leaves only the saved record: a retry still applies once
+        add = dict(page="alpha", srckey="alpha", text="quote", comment="hi", cid="0123456789abcdef01234567")
+        cut = dict(page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        replies = [self.form("/anno-feedback-add", **add), self.form("/anno-removed-add", **cut)]
+        for name in os.listdir(self.state):
+            if os.path.isfile(os.path.join(self.state, name)) and not name.startswith("hub-id"):
+                os.remove(os.path.join(self.state, name))
+        self.assertEqual(self.form("/anno-feedback-add", **add), replies[0])
+        self.assertEqual(self.form("/anno-removed-add", **cut), replies[1])
+        self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 1)
+        self.assertEqual(len(self.get_json("/anno-removed?page=alpha")["items"]), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "client-ids.jsonl")))
+
+    def test_a_retried_add_cannot_bring_back_a_deleted_note(self):
+        cid = "0123456789abcdef01234567"
+        add = dict(page="alpha", srckey="alpha", text="quote", comment="hi", cid=cid)
+        first = self.form("/anno-feedback-add", **add)  # saved, but its reply is lost
+        self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="edited", cid="e1")
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[1],
+                         {"ok": True, "removed": 1})  # another reviewer
+        self.assertEqual(self.form("/anno-feedback-add", **add), (200, dict(first[1], deleted=True)))  # the browser retries
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+        self.assertEqual(self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="x", cid="e1")[1],
+                         {"ok": False, "edited": 0, "error": GONE})
+        # removing it again is still acknowledged, and a live note keeps its client ids
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[1],
+                         {"ok": True, "removed": 0})
+        self.form("/anno-feedback-add", **dict(add, cid="1" * 24))
+        live = [json.loads(line) for line in read(os.path.join(self.state, "annotations", "alpha.jsonl")).splitlines()]
+        self.assertEqual([(n["id"], n["cids"]) for n in live if not n.get("deleted")], [("fb_" + "1" * 24, ["1" * 24])])
+
+    def test_a_retried_add_of_a_deleted_record_says_so(self):
+        # the first try was saved but its reply lost; another tab deleted the record
+        add = dict(page="alpha", srckey="alpha", text="quote", comment="hi", cid="0123456789abcdef01234567")
+        self.assertNotIn("deleted", self.form("/anno-feedback-add", **add)[1])
+        self.assertNotIn("deleted", self.form("/anno-feedback-add", **add)[1])  # a retry of a live note
+        self.form("/anno-feedback-remove", page="alpha", id="fb_" + add["cid"])
+        status, reply = self.form("/anno-feedback-add", **add)
+        self.assertEqual((status, reply.get("ok"), reply.get("deleted")), (200, True, True))
+        cut = dict(page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        self.assertNotIn("deleted", self.form("/anno-removed-add", **cut)[1])
+        self.assertNotIn("deleted", self.form("/anno-removed-add", **cut)[1])
+        self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")
+        status, reply = self.form("/anno-removed-add", **cut)
+        self.assertEqual((status, reply.get("deleted")), (200, True))
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+
+    def test_an_edit_of_a_removed_cut_is_refused(self):
+        self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        edit = dict(page="alpha", id="r_1", reason="first reason", cid="e1")
+        self.assertEqual(self.form("/anno-removed-edit", **edit)[1], {"ok": True})
+        self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")  # another tab
+        self.assertEqual(self.form("/anno-removed-edit", **dict(edit, cid="e2"))[1], {"ok": False, "error": GONE})
+        self.assertEqual(self.form("/anno-removed-edit", **edit)[1], {"ok": True})  # a retry of the saved edit
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+
+    def test_304_408_and_409_carry_referrer_policy(self):
+        tag = self.fetch("/plan/alpha")[1]["ETag"]
+        status, headers, _ = self.fetch("/plan/alpha", {"If-None-Match": tag})
+        replies = {"304": (status, headers)}
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        replies["hub 409"] = self.request("POST", "/anno-feedback-add", "page=alpha&comment=x&hub=" + "0" * 16, form)[:2]
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold"})[0], 200)
+        stale = json.dumps({"planId": "alpha", "verdict": "approve", "rev": serve.review_rev(None)})
+        replies["rev 409"] = self.request("POST", "/submit", stale, {"Content-Type": "application/json"})[:2]
+        for name, (status, headers) in replies.items():
+            with self.subTest(reply=name):
+                self.assertEqual((status, headers.get("Referrer-Policy")), (int(name[-3:]), "no-referrer"))
+        # a body that ends early
+        sock = self.connect(b"POST /anno-feedback-add HTTP/1.1\r\nHost: x\r\n" + self.cookie()
+                            + b"Content-Length: 90\r\n\r\npage=alpha")
+        sock.shutdown(socket.SHUT_WR)
+        reply = sock.makefile("rb").read()
+        self.assertRegex(reply, rb"^HTTP/1\.1 408 ")
+        self.assertIn(b"\r\nConnection: close\r\n", reply)
+        self.assertIn(b"\r\nReferrer-Policy: no-referrer\r\n", reply)
+
+    def test_a_stale_review_is_refused(self):
+        def rev(path):
+            return re.search(r"name='rev' value='([0-9a-f]{16})'", self.page(path)).group(1)
+
+        def send(key, verdict, base):
+            status, body = self.submit({"planId": key, "verdict": verdict, "rev": base})
+            return status, json.loads(body)
+
+        base = rev("/plan/alpha")
+        status, reply = send("alpha", "approve", base)
+        self.assertEqual(status, 200)
+        self.assertEqual(rev("/plan/alpha"), reply["rev"])
+        # a second tab built on the old one is told which review is stored now
+        self.assertEqual(send("alpha", "reject", base), (409, {
+            "ok": False, "rev": reply["rev"],
+            "error": "a newer review of this plan has been saved since this page loaded"}))
+        self.assertEqual(self.get_json("/feedback")["alpha"]["verdict"], "approve")
+        # and replaces it only by sending that rev back
+        status, replaced = send("alpha", "hold", reply["rev"])
+        self.assertEqual(status, 200)
+        self.assertEqual(self.get_json("/feedback")["alpha"]["verdict"], "hold")
+        self.assertEqual(send("alpha", "reject", reply["rev"])[1]["rev"], replaced["rev"])
+        # a nested plan whose review is still in the legacy flattened file
+        write(self.state, "feedback/team_leaf.json", {"planId": "team/leaf", "verdict": "hold"})
+        legacy = rev("/hub/team/plan/leaf")
+        self.assertEqual(legacy, serve.review_rev({"planId": "team/leaf", "verdict": "hold"}))
+        self.assertEqual(send("team/leaf", "approve", serve.review_rev(None))[0], 409)
+        self.assertEqual(send("team/leaf", "approve", legacy)[0], 200)
+
+    def test_writes_for_another_hub_are_refused(self):
+        hub = re.search(r'data-hub="([0-9a-f]{16})"', self.page("/")).group(1)
+        self.assertIn(f'data-hub="{hub}"', self.page("/plan/alpha"))
+        self.assertEqual(read(os.path.join(self.state, "hub-id")), hub)
+        other = "0" * 16
+        for path, fields in (("/anno-feedback-add", dict(comment="x")),
+                             ("/anno-feedback-edit", dict(id="n", text="x")),
+                             ("/anno-feedback-remove", dict(id="n")),
+                             ("/anno-removed-add", dict(id="c", text="x")),
+                             ("/anno-removed-edit", dict(id="c", reason="x")),
+                             ("/anno-removed-undo", dict(id="c"))):
+            with self.subTest(path=path):
+                status, reply = self.form(path, page="alpha", hub=other, **fields)
+                self.assertEqual((status, reply["ok"]), (409, False))
+        status, body = self.submit({"planId": "alpha", "verdict": "approve", "hub": other})
+        self.assertEqual((status, json.loads(body)),
+                         (409, {"ok": False, "error": "this page is from a different hub"}))
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+        self.assertIsNone(self.get_json("/feedback")["alpha"])
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="x", hub=hub)[0], 200)
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold", "hub": hub})[0], 200)
+
+    def test_a_review_that_cannot_be_written_is_not_saved(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write to a read-only folder")
+        feedback = os.path.join(self.state, "feedback")
+        os.makedirs(feedback, exist_ok=True)
+        os.chmod(feedback, 0o500)  # the review write fails
+        self.addCleanup(os.chmod, feedback, 0o700)
+        review = {"planId": "team/deep/core", "verdict": "hold", "notes": "marker note"}
+        self.assertEqual(self.submit(review), (500, '{"ok": false, "error": "could not save"}'))
+        os.chmod(feedback, 0o700)
+        self.assertIsNone(self.get_json("/feedback")["team/deep/core"])
+        os.makedirs(os.path.join(self.state, "progress.json.tmp"))  # now the progress write fails
+        self.assertEqual(self.submit(review)[0], 500)
+        self.assertEqual(self.get_json("/feedback")["team/deep/core"], review)  # see Known limits
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold"})[0], 500)
+        os.rmdir(os.path.join(self.state, "progress.json.tmp"))
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"})[0], 200)
+        log = read(self.log)  # the start-up lines name the state folder; nothing else may
+        self.assertEqual(log.count("\n  [feedback] could not save\n"), 3)
+        for private in ("Traceback", "Error", "feedback/", ".json", "deep", "marker"):
+            self.assertNotIn(private, log)
+
+    def test_the_log_keeps_no_submitted_field(self):
+        status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",
+                                 "title": "Marker title", "notes": "marker note"})
+        self.assertEqual(status, 200)
+        self.form("/anno-feedback-add", page="team/deep/core", comment="marker comment")
+        log = read(self.log)
+        self.assertIn("[feedback] saved", log)
+        for word in ("deep/core", "deep%2Fcore", "arker"):
+            self.assertNotIn(word, log)
+
+    def test_head_is_get_without_the_body(self):
+        for path in ("/plan/alpha", "/", "/version?plan=alpha", "/assets/hub.js", "/healthz"):
+            with self.subTest(path=path):
+                # unauthenticated: the same 401 as GET, with nothing protected and no 304,
+                # except /healthz, which is public and minimal
+                anon = self.request("HEAD", path, auth=False, headers={"If-None-Match": "*"})
+                self.assertEqual(anon[0], 200 if path == "/healthz" else 401)
+                # ?token= is turned into a cookie and dropped from the URL, as for GET
+                sep = "&" if "?" in path else "?"
+                status, headers, body = self.request("HEAD", f"{path}{sep}token={TOKEN}", auth=False)
+                self.assertEqual((status, body, headers["Location"]), (302, "", path))
+                self.assertIn("SameSite=Strict", headers["Set-Cookie"])
+                got = self.fetch(path, {"Accept-Encoding": "gzip"})
+                status, headers, body = self.request("HEAD", path, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual((status, body), (200, ""))
+                self.assertEqual(headers["Content-Length"], got[1]["Content-Length"])
+                self.assertEqual(headers.get("ETag"), got[1].get("ETag"))
+        self.assertEqual(self.request("HEAD", "/plan/nope")[0], 404)
+        # the public /healthz gives details only to a valid token, HEAD or GET
+        self.assertEqual(json.loads(self.get("/healthz", auth=False)[2]), {"status": "ok"})
+        self.assertIn("uptime", json.loads(self.get("/healthz")[2]))
+
+    def test_any_tag_matches_an_existing_page(self):
+        self.assertEqual(self.fetch("/plan/alpha", {"If-None-Match": "*"})[0], 304)
+        self.assertEqual(self.fetch("/plan/nope", {"If-None-Match": "*"})[0], 404)
+        self.assertEqual(self.fetch("/plan/alpha", {"If-None-Match": "*"}, auth=False)[0], 401)
+
+    def test_concurrent_writes(self):
+        keys = ("alpha", "team/leaf", "team/deep/core")
+        for key in keys:
+            self.assertEqual(self.submit({"planId": key, "verdict": "hold"})[0], 200)
+
+        def submit(i):
+            return self.submit({"planId": keys[i % 3], "verdict": "approve", "notes": "n" * 20000})[0]
+
+        def read_back(_):
+            data = self.get_json("/feedback")
+            return 200 if all(data[k] for k in keys) else "half-written review"
+
+        def note(i):
+            # every third add repeats the same client id
+            cid = "same" if i % 3 == 0 else f"c{i}"
+            return self.form("/anno-feedback-add", page="alpha", comment=f"n{i}", cid=cid)[0]
+
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            jobs = [pool.submit(fn, i) for i in range(30) for fn in (submit, read_back, note)]
+            self.assertEqual({job.result() for job in jobs}, {200})
+        self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 21)
+        progress = json.loads(read(os.path.join(self.state, "progress.json")))
+        self.assertEqual({progress[k]["verdict"] for k in keys}, {"approve"})
+        with mock.patch.dict(serve.CFG, stateDir=self.state):  # names only: nothing is made elsewhere
+            names = sorted(os.path.basename(serve.feedback_file_path(k)) for k in keys)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, "feedback"))), names)
 
 
 def headers_with(cookie=None):
