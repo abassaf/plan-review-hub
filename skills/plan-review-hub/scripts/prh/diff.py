@@ -764,6 +764,15 @@ def _unified(a, b, opcodes, context):
     return "".join(l if l.endswith("\n") else l + "\n\\ No newline at end of file\n" for l in out)
 
 
+def _lines(text):
+    """Lines with their "\\n", split on "\\n" only. str.splitlines also
+    splits on "\\r", U+2028 and other separators, which a unified diff does
+    not treat as line ends. Only an unterminated last line lacks "\\n"."""
+    lines = [l + "\n" for l in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
+    return lines if lines[-1] else lines[:-1]
+
+
 def _too_large(a, b, opcodes, context):
     """The fallback: a plain unified diff and its line counts."""
     return {"too_large": True, "unified": _unified(a, b, opcodes, context), "hunks": [],
@@ -830,8 +839,7 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
       hidden_after  unchanged lines collapsed after the last hunk (the whole
                     file when nothing changed)
     """
-    a = before.splitlines(True)
-    b = after.splitlines(True)
+    a, b = _lines(before), _lines(after)
     opcodes, too_large = _line_opcodes(a, b, max_changed)
     if too_large:
         return _too_large(a, b, opcodes, context)
@@ -894,10 +902,14 @@ def diff_markdown(before, after, max_changed=MAX_CHANGED_LINES):
     and every edited move (score < 1) also carries:
       words  word_diff(a.content, b.content), for text blocks
       code   code_diff(a.content, b.content), for fence and frontmatter blocks
-    When more than max_changed lines changed, too_large is True, blocks and
-    ops are empty, and "unified" holds a plain unified diff instead.
+    When more than max_changed lines changed, or matching would cost too
+    much, the result is instead
+      {"too_large": True, "before": [], "after": [], "ops": [], "unified": str}
+    where unified is a plain unified diff with 3 lines of context, laid out
+    as in code_diff's fallback. Unlike code_diff's, it has no added or
+    removed counts: the plan.json entry already carries them.
     """
-    la, lb = before.splitlines(True), after.splitlines(True)
+    la, lb = _lines(before), _lines(after)
     opcodes, too_large = _line_opcodes(la, lb, max_changed)
     if too_large:
         return {"too_large": True, "before": [], "after": [], "ops": [],

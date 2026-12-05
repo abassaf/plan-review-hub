@@ -44,11 +44,17 @@ python3 scripts/review_branch.py --repo ~/code/site --base origin/main --head t3
 
 ```
 <plans>/<id>/
-├── plan.json
-├── summary.md          commits and per-file line counts
-├── before/<path>       each changed text file at the merge-base
-└── after/<path>        each changed text file at the head
+├── plan.json                 shared: see Re-running for who owns what
+├── summary.md                commits and per-file line counts
+├── snapshots/<run>/          one complete snapshot per run, all the generator's
+│   ├── .prh-snapshot         manifest: every file this run wrote in the folder
+│   ├── before/<path>         each changed text file at the merge-base
+│   └── after/<path>          each changed text file at the head
+└── <anything else>           yours: never read, moved or deleted
 ```
+
+`<run>` is a new, unique name for every run, such as
+`20261206T093000Z-3f9a1c2e` (the time in UTC and 8 random hex digits).
 
 Only text files get snapshots. A file counts as binary when git reports it as
 binary (its contents are then never read), when it holds a NUL byte, or when
@@ -76,29 +82,32 @@ refused (see [Path safety](#path-safety)).
     "headSha": "…40 hex…",
     "mergeBase": "…40 hex…",            // the diff runs mergeBase → headSha
     "pr": "https://github.com/o/site/pull/17",  // or null
-    "written": ["summary.md", "after/content/about.md", "…"]  // every file the generator wrote
+    "snapshot": "snapshots/20261206T093000Z-3f9a1c2e"  // this run's folder
   },
   "docs": [
     "summary.md",
     // a modified file
     {"path": "content/about.md", "status": "M",
-     "before": "before/content/about.md", "after": "after/content/about.md",
+     "before": "snapshots/<run>/before/content/about.md",
+     "after": "snapshots/<run>/after/content/about.md",
      "added": 12, "removed": 4, "oldMode": "100644", "newMode": "100644", "generated": true},
     // an added file: no before
     {"path": "content/new.md", "status": "A",
-     "before": null, "after": "after/content/new.md", "added": 30, "removed": 0,
+     "before": null, "after": "snapshots/<run>/after/content/new.md", "added": 30, "removed": 0,
      "oldMode": null, "newMode": "100644", "generated": true},
     // a deleted file: no after
     {"path": "content/old.md", "status": "D",
-     "before": "before/content/old.md", "after": null, "added": 0, "removed": 9,
+     "before": "snapshots/<run>/before/content/old.md", "after": null, "added": 0, "removed": 9,
      "oldMode": "100644", "newMode": null, "generated": true},
     // a rename (git diff -M): before uses the old path, after the new one
     {"path": "notes/name.md", "status": "R", "old": "docs/name.md",
-     "before": "before/docs/name.md", "after": "after/notes/name.md",
+     "before": "snapshots/<run>/before/docs/name.md",
+     "after": "snapshots/<run>/after/notes/name.md",
      "added": 1, "removed": 1, "oldMode": "100644", "newMode": "100644", "generated": true},
     // a script made executable: only the mode changed, the snapshots match
     {"path": "bin/run.sh", "status": "M",
-     "before": "before/bin/run.sh", "after": "after/bin/run.sh", "added": 0, "removed": 0,
+     "before": "snapshots/<run>/before/bin/run.sh",
+     "after": "snapshots/<run>/after/bin/run.sh", "added": 0, "removed": 0,
      "oldMode": "100644", "newMode": "100755", "generated": true},
     // a binary file or submodule: listed, never snapshotted; change is A, M, D or R
     {"path": "public/resume.pdf", "status": "binary", "change": "M",
@@ -110,6 +119,8 @@ refused (see [Path safety](#path-safety)).
 
 - `status` is one of `A`, `M`, `D`, `R` or `binary`. Type changes (for example
   a file that became a symbolic link) are reported as `M`.
+- `path` is the file's path in the repository. It stays the same from run to
+  run, while `before` and `after` move to each run's snapshot folder.
 - `before` and `after` are paths relative to the plan folder, or `null`.
 - `added` and `removed` are line counts from `git diff --numstat`. Binary
   entries leave them out.
@@ -126,55 +137,81 @@ refused (see [Path safety](#path-safety)).
 
 ### Re-running
 
-Re-running for the same head (or the same `--id`) refreshes the plan in place.
-The rule is ownership: **the generator changes only what it wrote itself.**
+Re-running for the same head (or the same `--id`) refreshes the plan. Each
+run writes a complete new snapshot folder, switches `plan.json` to it, then
+removes the snapshot folders `plan.json` no longer uses. No file the run did
+not create is ever opened for writing.
 
-- It owns `summary.md`, the snapshot files listed in `review.written`, the
-  `docs` entries marked `"generated": true` and the `"summary.md"` entry, and
-  the fields `tagline`, `branch`, `generatedAt` and `review`'s own keys
-  (`repo`, `base`, `baseSha`, `head`, `headSha`, `mergeBase`, `pr` and
-  `written`).
-- A refresh rewrites what it owns and deletes the snapshots it wrote before
-  that are no longer needed. It only ever unlinks a **regular file** listed
-  in `review.written` (or in an unfinished run's `.review-pending.json`)
-  under `before/` or `after/`, reached through real folders inside the plan
-  folder (checked by real path, so never through a symbolic link). A listed
-  path that is a folder, a link or anything else is left alone. Folders are
-  never deleted with their contents: only empty folders are removed, after
-  the stale files in them.
-- A file may replace a folder (a branch that turns `flip/child.md` into
-  `flip`) only when everything in the folder is a stale snapshot about to be
-  removed. A folder may replace a stale snapshot file.
-- Everything else is kept: the folder, `id`, `title`, `decisions`, any field
-  you added (at the top level or inside `review`), your own `docs` entries
-  (strings such as `"notes.md"` or objects such as a hand-written
-  `before`/`after` entry), and any file you added, including files under
-  `before/` and `after/`. Verdicts and annotations stay attached to the plan.
-- If a new snapshot would land on a file the generator did not write, the run
-  stops with an error before writing anything. Move or rename your file, or
-  give the review another `--id`.
-- A plan belongs to one repository and one head. When `review.repo` or
-  `review.head` in the existing `plan.json` differs (for example `notes/new`
-  and `notes-new`, which both slug to `notes-new`), the run refuses and asks
-  for `--id` to make a distinct plan. The comparison is exact: only git's
-  trailing newline is dropped, so `repo` and `repo ` (with a trailing space)
-  are different repositories. A plan whose `review.repo` or `review.head` is
-  missing or not a string is refused.
-- `plan.json` is checked before anything is read from git: it must be valid
-  JSON with `kind: "review"`, `docs` and `decisions` lists, a `review` object
-  and a `review.written` list that names only `summary.md` and paths under
-  `before/` and `after/`. Otherwise the run stops and changes nothing.
-- **Interrupted runs roll forward.** Every new file is staged in
-  `.review-staging/` inside the plan folder. Before anything is moved or
-  removed, the run atomically writes `.review-pending.json` (repository,
-  head and every path it will write or remove). It then removes the stale
-  snapshots, moves the new files into place and writes `plan.json` last
-  with an atomic rename, so `plan.json` is never missing. On success the
-  pending file and the staging folder go. If the run stops part way (a
-  crash, a full disk, a kill), the error says to run the same command again.
-  The next run owns everything in `review.written` plus everything in the
-  pending file, clears the staging folder and finishes the refresh. Nothing
-  is rolled back, and nothing written by hand is touched.
+**Who owns what.**
+
+- `snapshots/` holds only the generator's run folders. Don't put your own
+  files there.
+- `summary.md` is the generator's.
+- `plan.json` is shared. The generator owns `tagline`, `branch`,
+  `generatedAt`, the `"summary.md"` entry, the `docs` entries marked
+  `"generated": true`, and `review`'s own keys (`repo`, `base`, `baseSha`,
+  `head`, `headSha`, `mergeBase`, `pr` and `snapshot`). Everything else is
+  yours and is kept: `id`, `title`, `decisions`, any field you added (at the
+  top level or inside `review`), and your own `docs` entries (strings such as
+  `"notes.md"`, or objects such as a hand-written `before`/`after` entry).
+  Verdicts and annotations stay attached to the plan.
+- Every other file and folder in the plan folder is yours, including
+  `before/` and `after/` at the top level. The generator never reads, moves
+  or deletes them, whatever names the branch adds.
+
+**A run, in order.**
+
+1. **Lock.** The run creates `.review-lock` (holding its process id and
+   start time) and fails if the file already exists. The lock is removed at
+   the end, even when the run fails. A run that is killed leaves it behind;
+   the next run then refuses with the holder's process id. If no run is
+   active, delete `.review-lock` and run again. The generator never decides
+   by itself that a lock is stale.
+2. **Check.** `plan.json` must be valid JSON with `kind: "review"`, `docs`
+   and `decisions` lists, and a `review` object with string `repo`, `head`
+   and `snapshot` fields. Otherwise the run stops and changes nothing. A
+   folder without a `plan.json` is used only when it is empty apart from
+   `snapshots/`.
+3. **Write the snapshot.** The run makes a new folder `snapshots/<run>/` and
+   writes its manifest `.prh-snapshot` first, then every snapshot file,
+   creating each one new. The new `plan.json` and `summary.md` are written
+   there too, as temporary files.
+4. **Switch.** `summary.md`, then `plan.json`, are moved into place with an
+   atomic rename. Until `plan.json` is renamed, it still points at the old
+   snapshot, which is untouched.
+5. **Clean up.** Every folder in `snapshots/` that the new `plan.json` does
+   not reference is removed if it has a manifest. Only the regular files its
+   manifest lists are unlinked, and only through real folders inside it (by
+   real path, so never through a symbolic link). Its folders are then
+   removed when empty, and the manifest goes last. Anything else in
+   `snapshots/` (a folder without a manifest, a loose file, a link, or a
+   file a manifest does not list) is left alone and named in a warning. An
+   empty folder is removed: it holds nothing.
+
+A snapshot folder counts as referenced when `review.snapshot` names it, or
+when any `docs` entry's `before` or `after` points inside it. So a
+hand-written entry that points at an old snapshot keeps that snapshot.
+
+**Crashes.** At every point `plan.json` points at a complete snapshot, old
+or new. If a run stops part way (a crash, a full disk, a kill), the error
+says to run the same command again. The next run writes a fresh snapshot
+and removes the leftover run folders. There is no journal, no staging
+folder and no rollback. A killed run leaves `.review-lock`, which you
+delete as above.
+
+**Identity.** A plan belongs to one repository and one head. When
+`review.repo` or `review.head` in the existing `plan.json` differs (for
+example `notes/new` and `notes-new`, which both slug to `notes-new`), the run
+refuses and asks for `--id` to make a distinct plan. The comparison is
+exact: only git's trailing newline is dropped, so `repo` and `repo ` (with a
+trailing space) are different repositories. A repository path that is not
+valid UTF-8 is refused, since two such paths could read as the same text.
+A plan whose `review.repo` or `review.head` is missing is refused.
+
+**Earlier layouts.** Plan folders from earlier versions of this
+(unreleased) generator kept snapshots in `before/` and `after/` at the top
+level and have no `review.snapshot`. The run refuses them: delete the
+folder or use a new `--id`.
 
 The generator refuses to write into a folder whose `plan.json` is not a review
 plan, or into a non-empty folder with no `plan.json`.
@@ -236,8 +273,15 @@ Rules:
   machine. When either gives up, the lines between the shared prefix and
   suffix become one coarse replace hunk in `unified`: no unmetered difflib
   call ever runs. A 12,000-line repetitive file falls back in about 0.4 s on
-  Python 3.9, where it took 30 s. `too_large` results still report `added`
-  and `removed`.
+  Python 3.9, where it took 30 s. `code_diff`'s fallback is
+  `{too_large, unified, added, removed, hunks: [], hidden_after: 0}`.
+  `diff_markdown`'s is `{too_large, unified, before: [], after: [], ops: []}`,
+  with no line counts: the `plan.json` entry already has them.
+- **Lines.** Text is split into lines on `\n` only, as git and a unified
+  diff do. `\r`, form feeds, U+2028 and the other characters that Python's
+  `splitlines` treats as line ends stay inside their line, and only an
+  unterminated last line gets the `\ No newline at end of file` marker
+  (`noeol` in hunks).
 - **Anchoring.** The shared prefix and suffix are matched before anything
   else. Next to repeated lines this can place a change differently from
   `difflib`: with no context, `x` → `y x x` is one hunk adding `y x` at the
