@@ -1111,7 +1111,8 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual(serve.remove_annotation("x", "n2"), 1)
         state.append_annotation("x", {"id": "n3", "srckey": "x", "text": "n3"}, "c" * 24)
         self.assertEqual([n["text"] for n in serve.load_annotations("x")], ["changed", "n3"])
-        self.assertIn(b"\n" + BAD_LINE + b"\n", self.raw(path))
+        nl = os.linesep.encode()  # a rewrite writes the platform's line end, as at 6a9f9af
+        self.assertIn(nl + BAD_LINE + nl, self.raw(path))
 
         path = self.write_lines(serve.removed_path("x"), cut("c1"), BAD_LINE)
         serve._append_removed_event("x", {"op": "add", "id": "c2", "srckey": "x", "text": "c2", "cid": "k"})
@@ -1149,13 +1150,14 @@ class StateRoundTrips(ProjectCase):
 
     def test_a_rewrite_ends_every_line_with_a_newline(self):
         # A rewrite keeps the content of a line it cannot read byte for byte. Line
-        # ends become "\n", as at 6a9f9af, and a last line without one gets one.
+        # ends become the platform's ("\n", or "\r\n" on Windows), as at 6a9f9af,
+        # and a last line without one gets one.
         note = lambda i: json.dumps({"id": i, "srckey": "x", "text": i}).encode()
         path = serve.annotation_path("x")
         with open(path, "wb") as fh:
             fh.write(note("n1") + b"\r\n" + note("n2") + b"\r" + BAD_LINE)
         self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
-        self.assertEqual(self.raw(path).split(b"\n")[1:], [note("n2"), BAD_LINE, b""])
+        self.assertEqual(self.raw(path).split(os.linesep.encode())[1:], [note("n2"), BAD_LINE, b""])
 
     def test_the_depth_cut_off_counts_containers_only(self):
         # 99 arrays and objects in all, the record itself included, are a record to
