@@ -737,6 +737,12 @@ class InlineHtml(ProjectCase):
         ("/s?a&copy-x", "/s?a\u00a9-x"), ("/s?&#65;", "/s?A"), ("/s?&#65", "/s?A"),
         ("/s?&#x41;", "/s?A"), ("/s?&#x41", "/s?A"), ("/s?&#128;x", "/s?\u20acx"),
         ("/s?&#0;", "/s?\ufffd"),
+        # only an ASCII letter or digit keeps a legacy name as written
+        ("/?&copy\u00e9", "/?\u00a9\u00e9"), ("/?&copy\u0662", "/?\u00a9\u0662"),
+        # a browser keeps the controls and noncharacters html.unescape drops
+        ("/a&#1;b", "/a\x01b"), ("/a&#x7F;b", "/a\x7fb"), ("/a&#xFDD0;b", "/a\ufdd0b"),
+        ("/a&#x81;b", "/a\x81b"), ("/a&#x9F;b", "/a\u0178b"), ("/a&#xD800;b", "/a\ufffdb"),
+        ("/a&#x110000;b", "/a\ufffdb"), ("/a&#x0000000041;b", "/aAb"),
     ]
 
     def test_link_destinations_decode_as_a_browser_reads_them(self):
@@ -748,6 +754,25 @@ class InlineHtml(ProjectCase):
             for source, decoded in cases:
                 with self.subTest(field=render.__name__, source=source):
                     self.assertEqual(render(source), f'<a href="{html.escape(decoded)}">x</a>')
+
+    def test_a_numeric_reference_in_a_link_decodes_by_the_html_table(self):
+        # html.unescape holds the HTML standard's table and gives "" only where a
+        # browser keeps the number as it is
+        decode = lambda ref: sys.modules["prh.markdown"]._CHARREF.sub(sys.modules["prh.markdown"]._attr_charref, ref)
+        planes = [p * 0x10000 + low for p in range(17) for low in (0xFFFE, 0xFFFF)]
+        for n in list(range(0x10000)) + planes + [0x10FFFF, 0x110000, 10 ** 12]:
+            want = html.unescape(f"&#{n};") or chr(n)
+            for ref in (f"&#{n};", f"&#x{n:X}", f"&#x000{n:x};"):
+                if decode(ref) != want:
+                    self.fail(f"{ref}: {decode(ref)!r}, not {want!r}")
+
+    def test_a_link_without_the_parser_patterns_keeps_only_its_text(self):
+        # the href is read with two undocumented html.parser names; a Python without
+        # them still renders the page, each link as its text alone
+        for name in ("_TAGFIND", "_ATTRFIND"):
+            with self.subTest(name=name), mock.patch.object(sys.modules["prh.markdown"], name, None):
+                for render in (self.headline, self.why):
+                    self.assertEqual(render('<b>ok</b> <a href="/one">x</a>'), "<b>ok</b> <a>x</a>")
 
     def test_an_overlong_character_reference_renders_safely(self):
         # Python 3.11 and later refuse to convert an integer this long

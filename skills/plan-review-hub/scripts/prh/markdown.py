@@ -98,19 +98,44 @@ _HTML_DROP = frozenset("script style template iframe object noscript textarea ti
 _HTML_CLOSES_P = frozenset("p ul ol li".split())
 # a character reference, as html.unescape finds one
 _CHARREF = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+# the parser's own start-tag patterns, to read an href as it read the tag. They are
+# not documented, so a Python without them leaves each link its text and no href
+_TAGFIND, _ATTRFIND = (getattr(html.parser, n, None) for n in ("tagfind_tolerant", "attrfind_tolerant"))
 
 
 def _attr_charref(m):
     """A reference in an attribute value decoded as a browser decodes it. A legacy
     name with no ";" (the longest that fits, as in &copy) decodes only when no "=",
-    letter or digit follows it, so &copy=1 in a link stays as written."""
+    ASCII letter or digit follows it, so &copy=1 in a link stays as written."""
     name = m.group(1)
-    if name[0] == "#" or name in html.entities.html5:
+    if name[0] == "#":
+        return _charref_number(name)
+    if name in html.entities.html5:
         return html.unescape(m.group(0))
     for n in range(len(name) - 1, 1, -1):
         if name[:n] in html.entities.html5:
-            return m.group(0) if name[n] == "=" or name[n].isalnum() else html.entities.html5[name[:n]] + name[n:]
+            after = name[n]
+            return (m.group(0) if after == "=" or (after.isascii() and after.isalnum())
+                    else html.entities.html5[name[:n]] + name[n:])
     return m.group(0)
+
+
+def _charref_number(ref):
+    """A numeric reference ("#65;", "#x41") as a browser decodes it: 0, a surrogate
+    or past U+10FFFF is U+FFFD, the C1 range maps as windows-1252 where that has a
+    character, and any other number is kept, the controls and noncharacters
+    html.unescape drops too."""
+    hexa = ref[1] in "xX"
+    digits = ref[1 + hexa:].rstrip(";").lstrip("0")
+    n = int(digits or "0", 16 if hexa else 10) if len(digits) < 9 else 0x110000  # never int()'s digit limit
+    if n == 0 or n > 0x10FFFF or 0xD800 <= n <= 0xDFFF:
+        return "�"
+    if 0x80 <= n <= 0x9F:
+        try:
+            return bytes([n]).decode("cp1252")
+        except UnicodeDecodeError:
+            pass  # 81, 8D, 8F, 90 and 9D stay as they are
+    return chr(n)
 
 
 class _InlineHtml(html.parser.HTMLParser):
@@ -135,10 +160,12 @@ class _InlineHtml(html.parser.HTMLParser):
         """The first href in this start tag as written, found with the running
         parser's own patterns, or None. The parser's decoded value is not used:
         before Python 3.14 it decodes &copy=1 in an attribute, where a browser does not."""
+        if _TAGFIND is None or _ATTRFIND is None:
+            return None
         text = self.get_starttag_text()
-        k = html.parser.tagfind_tolerant.match(text, 1).end()
+        k = _TAGFIND.match(text, 1).end()
         while k < len(text):
-            m = html.parser.attrfind_tolerant.match(text, k)
+            m = _ATTRFIND.match(text, k)
             if not m:
                 return None
             name, rest, value = m.group(1, 2, 3)
