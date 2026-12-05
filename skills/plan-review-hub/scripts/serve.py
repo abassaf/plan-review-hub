@@ -2926,12 +2926,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if "/-/" not in rest:
                 return self._404("Malformed mockup URL (expected /mock/<plan>/-/<file>)")
             key_raw, rel = rest.split("/-/", 1)
-            segs, leaf = split_scoped_key(key_raw)
-            if leaf is None or (segs and parse_hub_segments("/".join(segs)) is None):
+            hub_raw, sep, leaf = key_raw.rpartition("/")
+            segs = resolve_hub(hub_raw) if sep else ()
+            if segs is None or not leaf:
                 return self._404(f"Unknown plan '{key_raw}'")
-            here = plans if not segs else (load_plans(segs) if hub_exists(segs) else [])
-            plan = {p["id"]: p for p in here}.get(leaf)
-            if not plan:
+            plan = {p["id"]: p for p in (load_plans(segs) if segs else plans)}.get(leaf)
+            if not plan or plan.get("_is_hub"):
                 return self._404(f"Unknown plan '{key_raw}'")
             full = resolve_mock_path(plan.get("_dir"), rel)
             if not full:
