@@ -697,6 +697,27 @@ class HttpSmoke(unittest.TestCase):
             "/hub-assets/../outside/secret.svg", "/hub-assets/%2e%2e/outside/secret.svg",
             "/hub-assets/..%2Foutside%2Fsecret.svg")
 
+    def test_assets(self):
+        for name, ctype in (("hub.css", "text/css; charset=utf-8"), ("hub.js", "text/javascript; charset=utf-8")):
+            status, headers, _ = self.get(f"/assets/{name}?v=1")
+            self.assertEqual((status, headers["Content-Type"]), (200, ctype), name)
+        plan = self.page("/plan/alpha")
+        linked = re.findall(r'(?:href|src)="(/assets/hub\.[a-z]+\?v=[0-9a-f]{8})"', plan)
+        self.assertEqual(len(linked), 2)
+        # until hub.js attaches its handler, a native submit must not put feedback in a URL
+        self.assertIn("<form id='fbform' method='post'>", plan)
+        self.assertIn("<button class='btn' type='submit' disabled>", plan)
+        self.assert_404("/assets/....//SKILL.md", "/assets/themes/....//....//SKILL.md",
+                        "/assets/..././scripts/serve.py", "/assets/themes\\default.css",
+                        "/assets/C:/x.css")
+        # a raw NUL in the path still gets a 404, not a dropped connection
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        with contextlib.closing(conn):
+            conn.connect()
+            conn.sock.sendall(b"GET /assets/hub.css\x00x HTTP/1.1\r\nHost: x\r\n"
+                              b"Cookie: prh_token=" + TOKEN.encode() + b"\r\n\r\n")
+            self.assertRegex(conn.sock.makefile("rb").readline(), rb"^HTTP/1\.[01] 404 ")
+
     def test_research_docs(self):
         self.assertIn("href='/docs/notes'", self.page("/"))
         doc = self.page("/docs/notes")

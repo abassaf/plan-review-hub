@@ -140,7 +140,7 @@ To stop: `lsof -nP -iTCP:8770 -sTCP:LISTEN | awk 'NR>1{print $2}'` then `kill <P
 (`pkill` is not available in the Copilot CLI environment).
 
 See `references/provider-notes.md` for the full Copilot CLI section, including plan
-ordering, LAN IP retrieval, and the GFM table patch for `serve.py`.
+ordering, LAN IP retrieval, and the GFM table patch for the Markdown renderer.
 
 **Optional: token-protected access**
 

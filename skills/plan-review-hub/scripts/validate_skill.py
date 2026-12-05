@@ -171,8 +171,16 @@ def run_checked(cmd: list[str]) -> None:
         raise CheckError(f"Command failed: {' '.join(cmd)}\n{detail}")
 
 
+def check_hub_assets() -> None:
+    for name in ("hub.css", "hub.js", "fallback-theme.css"):
+        read_text(ROOT / "assets" / name)
+
+
 def check_server_syntax() -> None:
-    run_checked([sys.executable, "-m", "py_compile", "scripts/serve.py"])
+    files = sorted(rel(p) for d in ("scripts", "scripts/prh") for p in (ROOT / d).glob("*.py"))
+    if "scripts/prh/handler.py" not in files:
+        raise CheckError("Missing required package: scripts/prh/")
+    run_checked([sys.executable, "-m", "py_compile", *files])
 
 
 def run_test_suite() -> None:
@@ -265,6 +273,7 @@ def main() -> int:
         ("skill frontmatter", check_skill_frontmatter),
         ("Codex UI metadata", check_openai_yaml),
         ("JSON and plan docs", check_json_files),
+        ("hub assets", check_hub_assets),
         ("server syntax", check_server_syntax),
         ("provider wording", check_provider_wording),
     ]
