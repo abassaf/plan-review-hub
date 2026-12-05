@@ -282,8 +282,6 @@ def _load_generic(plans_dir):
                 if not is_hub:
                     continue
                 p = {}
-        if is_hub:
-            p["id"] = name  # sub-hub routes and nested keys use the directory name
         p.setdefault("id", name)
         p.setdefault("num", f"{len(plans)+1:02d}")
         p.setdefault("title", name.replace("-", " ").title())
