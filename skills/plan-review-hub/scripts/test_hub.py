@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Stdlib test suite for the plan review hub server (Python 3.9 or newer).
+
+Run directly, or through `validate_skill.py --smoke`. The server is loaded from
+serve.py by file path, and only its top-level names are used. The one object
+touched besides functions is serve.CFG, which is only ever mutated in place.
+No network apart from 127.0.0.1.
+"""
+import contextlib
+import hashlib
+import html
+import http.client
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVE = os.path.join(HERE, "serve.py")
+TOKEN = "s3cret"
+
+
+def load_serve():
+    spec = importlib.util.spec_from_file_location("plan_review_hub_serve", SERVE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+serve = load_serve()
+
+
+def write(root, rel, content):
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not isinstance(content, str):
+        content = json.dumps(content)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return path
+
+
+def read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def jsonl(*records):
+    return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
+
+
+SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+
+
+def build_project(root):
+    """A small project: a leaf plan, a two-level sub-hub, a reserved sub-hub name,
+    hub assets (with a symlink escape) and one research doc."""
+    write(root, "plans/alpha/plan.json", {
+        "title": "Alpha plan", "docs": ["proposal.md"], "mockups": ["mockups/a.html"],
+        "decisions": [{"id": "d1", "q": "Which layout?", "options": [
+            {"v": "a", "label": "Layout A", "preview": "mockups/a.html"},
+            {"v": "b", "label": "Layout B", "preview": "mockups/b.html"}]}],
+    })
+    write(root, "plans/alpha/proposal.md", "# Proposal\n\nAlpha body.\n")
+    write(root, "plans/alpha/mockups/a.html", "<!doctype html><p>A</p>")
+    write(root, "plans/alpha/mockups/b.html", "<!doctype html><p>B</p>")
+    write(root, "plans/alpha/mockups/notes.txt", "not a mockup type")
+    write(root, "plans/team/plan.json", {"title": "Team hub"})
+    write(root, "plans/team/plans/leaf/plan.json",
+          {"title": "Leaf plan", "mockups": ["leaf.html"]})
+    write(root, "plans/team/plans/leaf/leaf.html", "<p>leaf</p>")
+    write(root, "plans/team/plans/deep/plans/core/plan.json", {"title": "Core plan"})
+    write(root, "plans/plan/plans/hidden/plan.json", {"title": "Hidden plan"})
+    write(root, "assets/diagram.svg", SVG)
+    write(root, "assets/page.html", "<p>no documents here</p>")
+    write(root, "research/notes.md", "# Research notes\n\nA tagline.\n\n- finding one\n")
+    outside = write(root, "outside/secret.svg", SVG)
+    os.symlink(outside, os.path.join(root, "assets", "escape.svg"))
+
+
+class ProjectCase(unittest.TestCase):
+    """A fresh temp project and state dir, with serve.CFG pointed at it."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="prh-test-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.plans = os.path.join(self.root, "plans")
+        self.state = os.path.join(self.root, "state")
+        os.makedirs(self.plans)
+        saved = dict(serve.CFG)
+
+        def restore():
+            serve.CFG.clear()
+            serve.CFG.update(saved)
+
+        self.addCleanup(restore)
+        serve.CFG.update(plansDir=self.plans, stateDir=self.state, auditsDir=None,
+                         source="generic", token=None, title=None)
+
+    def state_file(self, rel, content):
+        return write(self.state, rel, content)
+
+
+# ─── markdown ────────────────────────────────────────────────────────────────
+
+class MarkdownGoldens(ProjectCase):
+    def check(self, source, expected):
+        self.assertEqual(serve.md_to_html(source), expected)
+
+    def test_headings(self):
+        self.check("# One\n## Two\n### Three\n#### Four\n##### Five", "\n".join([
+            "<h3 class='md-h'>One</h3>", "<h4 class='md-h'>Two</h4>",
+            "<h5 class='md-h'>Three</h5>", "<h6 class='md-h'>Four</h6>",
+            "<p>##### Five</p>"]))
+
+    def test_paragraphs_reflow_and_rules(self):
+        self.check("soft\nwrapped **bold** *italic* `code`\n\n---\nnext",
+                   "<p>soft wrapped <strong>bold</strong> <em>italic</em> <code>code</code></p>\n"
+                   "<hr class='md-hr'>\n<p>next</p>")
+
+    def test_nested_and_wrapped_lists(self):
+        # indented bullets are flattened into the surrounding list
+        self.check("- first item\n  wraps here\n  - nested\n- last\n\n1. one\n   wraps\n2. two", "\n".join([
+            "<ul class='md-ul'>", "<li>first item wraps here</li>", "<li>nested</li>",
+            "<li>last</li>", "</ul>",
+            "<ol class='md-ol'>", "<li>one wraps</li>", "<li>two</li>", "</ol>"]))
+
+    def test_checkboxes(self):
+        self.check("- [ ] open\n- [x] done\n- [X] also", "\n".join([
+            "<ul class='md-ul'>",
+            "<li><span class='chk'>&#9744;</span> open</li>",
+            "<li><span class='chk chk-done'>&#9745;</span> done</li>",
+            "<li><span class='chk chk-done'>&#9745;</span> also</li>",
+            "</ul>"]))
+
+    def test_table(self):
+        self.check("| A | B |\n|---|:--|\n| 1 | **2** |\n| <x> | |",
+                   "<table class='md-table'><thead><tr><th>A</th><th>B</th></tr></thead><tbody>"
+                   "<tr><td>1</td><td><strong>2</strong></td></tr>"
+                   "<tr><td>&lt;x&gt;</td><td></td></tr></tbody></table>")
+
+    def test_blockquote_nests_blocks(self):
+        self.check("> quoted\n> prose\n>\n> - item",
+                   "<blockquote class='md-quote'><p>quoted prose</p>\n"
+                   "<ul class='md-ul'>\n<li>item</li>\n</ul></blockquote>")
+
+    def test_fenced_code_is_verbatim_and_escaped(self):
+        self.check("```py\n<b> **x**\n  - y\n```\nafter",
+                   "<pre class='code-block'><code>&lt;b&gt; **x**\n  - y</code></pre>\n<p>after</p>")
+
+    def test_links(self):
+        self.check("[rel](docs/a.md) [file](file:///tmp/a.md) [ext](https://example.com/a)",
+                   '<p><a href="docs/a.md">rel</a> <a href="file:///tmp/a.md">file</a> '
+                   '<a href="https://example.com/a" target="_blank" rel="noopener">ext</a></p>')
+        self.assertEqual(serve.inline_md("[text](https://example.com)", links=False), "text")
+
+    def test_accepted_images(self):
+        for src in ("/hub-assets/a.png", "https://example.com/a.png", "data:image/png;base64,AAAA"):
+            with self.subTest(src=src):
+                self.check(f"see ![a *b*]({src})",
+                           f'<p>see <img class="md-img" src="{src}" alt="a *b*" loading="lazy"></p>')
+
+    def test_rejected_images_stay_text(self):
+        for src in ("javascript:alert(1)", "data:text/html,hi", "relative.png"):
+            with self.subTest(src=src):
+                self.check(f"![alt]({src})", f"<p>![alt]({src})</p>")
+
+    def test_html_is_escaped(self):
+        self.check("# <i>\n\n<script>alert('x')</script> & \"q\"",
+                   "<h3 class='md-h'>&lt;i&gt;</h3>\n"
+                   "<p>&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt; &amp; &quot;q&quot;</p>")
+
+    def test_inline_svg_from_hub_assets(self):
+        write(self.root, "assets/diagram.svg", SVG)
+        self.check("![d](/hub-assets/diagram.svg?inline)",
+                   "<figure class='md-svg'><svg viewBox=\"0 0 10 10\" "
+                   "xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\" /></svg></figure>")
+
+    def test_inline_svg_missing_or_styled_falls_back_to_img(self):
+        write(self.root, "assets/styled.svg",
+              '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:red}</style><rect/></svg>')
+        for name in ("styled.svg", "missing.svg"):
+            with self.subTest(name=name):
+                src = f"/hub-assets/{name}?inline"
+                self.check(f"![d]({src})",
+                           f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
+
+
+# ─── SVG sanitiser ───────────────────────────────────────────────────────────
+
+class SvgSanitiser(unittest.TestCase):
+    NS = 'xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+
+    def wrap(self, inner):
+        return f"<svg {self.NS}>{inner}</svg>"
+
+    def clean(self, inner):
+        source = self.wrap(inner)
+        prefix = "svg" + hashlib.sha1(source.encode("utf-8")).hexdigest()[:8] + "-"
+        out = serve.sanitise_svg(source)
+        head = '<svg xmlns="http://www.w3.org/2000/svg"'
+        self.assertTrue(out.startswith(head), out)
+        body = "" if out == head + " />" else out[len(head) + 1:-len("</svg>")]
+        return body.replace(prefix, "P-")
+
+    def test_allowlist_round_trip(self):
+        self.assertEqual(
+            self.clean('<title>T</title><g transform="scale(2)" onclick="x()" data-k="v">'
+                       '<rect width="1" height="2" fill="red"/><script>bad()</script>kept'
+                       '<foreignObject><p>no</p></foreignObject>'
+                       '<a href="https://example.com"><circle r="1"/></a></g>'),
+            '<title>T</title><g transform="scale(2)"><rect width="1" height="2" fill="red" />kept</g>')
+
+    def test_ids_are_prefixed_and_references_rewritten(self):
+        self.assertEqual(
+            self.clean('<linearGradient id="g"/><title id="t">n</title>'
+                       '<rect fill="url(#g)" style="stroke: url(\'#g\')" aria-labelledby="t gone"/>'
+                       '<use href="#g"/><use xlink:href="#g"/>'),
+            '<linearGradient id="P-g" /><title id="P-t">n</title>'
+            '<rect fill="url(#P-g)" style="stroke: url(#P-g)" aria-labelledby="P-t" />'
+            '<use href="#P-g" /><use href="#P-g" />')
+
+    def test_external_references_are_dropped(self):
+        self.assertEqual(
+            self.clean('<use href="https://evil.example/x.svg#a"/><use xlink:href="#missing"/>'
+                       '<rect fill="url(https://evil.example/#a)" stroke="url(#missing)" r="1"/>'
+                       '<image href="https://evil.example/x.png"/>'),
+            '<use /><use /><rect r="1" />')
+
+    def test_styling_the_allowlist_would_strip_is_refused(self):
+        for inner in ("<style>rect{fill:red}</style><rect/>",
+                      '<rect class="a"/>',
+                      '<rect style="position:fixed"/>',
+                      '<rect style="fill:red; width:100%"/>',
+                      '<svg:style xmlns:svg="http://www.w3.org/2000/svg">rect{}</svg:style>',
+                      '<h:style xmlns:h="http://www.w3.org/1999/xhtml">rect{}</h:style>'):
+            with self.subTest(inner=inner):
+                self.assertEqual(serve.sanitise_svg(self.wrap(inner)), "")
+
+    def test_namespaced_prefix_root_is_rebuilt_without_prefix(self):
+        out = serve.sanitise_svg('<s:svg xmlns:s="http://www.w3.org/2000/svg">'
+                                 '<s:rect style="fill:red"/></s:svg>')
+        self.assertEqual(out, '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:red" /></svg>')
+
+    def test_doctype_entity_and_non_svg_are_refused(self):
+        for source in ('<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>',
+                       '<!doctype svg [<!ENTITY a "b">]><svg>&a;</svg>',
+                       '<!ENTITY a "b"><svg/>',
+                       "<html/>", "<svg><unclosed></svg>"):
+            with self.subTest(source=source):
+                self.assertEqual(serve.sanitise_svg(source), "")
+
+
+# ─── state ───────────────────────────────────────────────────────────────────
+
+class StateRoundTrips(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        write(self.plans, "x/plan.json", {"title": "X", "decisions": [
+            {"id": "d1", "q": "Which?", "options": [{"v": "a", "label": "A"}]}]})
+
+    def index(self):
+        return serve.render_index(serve.load_plans(), "")
+
+    def test_feedback_with_decision_notes(self):
+        review = {"planId": "x", "verdict": "hold", "decisions": {"d1": "a"},
+                  "decisionNotes": {"d1": "because <reasons>"}}
+        write(serve.feedback_dir(), "x.json", review)
+        self.assertEqual(serve.get_feedback("x"), review)
+        plans = serve.load_plans()
+        self.assertIn("because &lt;reasons&gt;</textarea>", serve.render_plan(plans[0], plans, ""))
+
+    def test_seeded_not_started_does_not_hide_a_verdict(self):
+        self.state_file("progress.json", {"x": {"state": "not_started"}})
+        write(serve.feedback_dir(), "x.json", {"planId": "x", "verdict": "approve"})
+        self.assertIn("chip chip-approve", self.index())
+        serve.apply_verdict_to_progress("x", "approve")
+        self.assertEqual(serve.get_progress()["x"], {
+            "state": "approve", "verdict": "approve", "label": "Approve", "done": [], "remaining": []})
+        self.assertIn("chip chip-approve", self.index())
+
+    def test_implementation_states_win_over_a_verdict(self):
+        for state in ("in_progress", "done", "done_merged"):
+            with self.subTest(state=state):
+                self.state_file("progress.json", {"x": {"state": state, "done": ["one"]}})
+                write(serve.feedback_dir(), "x.json", {"planId": "x", "verdict": "reject"})
+                serve.apply_verdict_to_progress("x", "reject")
+                self.assertEqual(serve.get_progress()["x"],
+                                 {"state": state, "done": ["one"], "verdict": "reject"})
+                self.assertNotIn("chip chip-reject", self.index())
+
+    def test_annotations_edit_and_remove(self):
+        path = serve.annotation_path("x")
+        write(self.root, path, jsonl({"id": "fb_1", "srckey": "x", "text": "one"}, "not json",
+                                     {"id": "fb_2", "srckey": "x", "text": "two"}))
+        self.assertEqual(serve.edit_annotation("x", "fb_1", "changed"), 1)
+        self.assertEqual([n["text"] for n in serve.load_annotations("x")], ["changed", "two"])
+        self.assertIn("edited_ts", serve.load_annotations("x")[0])
+        self.assertEqual(serve.remove_annotation("x", "fb_2"), 1)
+        self.assertEqual(serve.remove_annotation("x", "fb_2"), 0)
+        self.assertEqual([n["id"] for n in serve.load_annotations("x")], ["fb_1"])
+        self.assertIn("not json\n", read(path))
+
+    def test_cuts_add_edit_undo_and_replay(self):
+        for key in ("x", "team/leaf"):
+            with self.subTest(key=key):
+                for cut in ("c1", "c2"):
+                    serve._append_removed_event(key, {"op": "add", "id": cut, "srckey": key, "text": cut})
+                serve._append_removed_event(key, {"op": "edit", "id": "c2", "reason": "why"})
+                self.assertEqual([(c["id"], c["reason"]) for c in serve.load_removed(key)],
+                                 [("c1", ""), ("c2", "why")])
+                serve._append_removed_event(key, {"op": "remove", "id": "c1"})
+                self.assertEqual([c["id"] for c in serve.load_removed(key)], ["c2"])
+                serve._append_removed_event(key, {"op": "add", "id": "c1", "srckey": key, "text": "again"})
+                self.assertEqual([c["text"] for c in serve.load_removed(key)], ["c2", "again"])
+                with open(serve.removed_path(key), encoding="utf-8") as fh:
+                    self.assertEqual(len(fh.readlines()), 5)
+
+    def test_legacy_bare_id_state_loads_unchanged(self):
+        review = {"verdict": "approve", "notes": "old"}  # no planId, no decisionNotes
+        self.state_file("feedback/x.json", review)
+        note = {"ts": "2026-01-01 00:00:00", "kind": "selection", "text": "n", "selection": "s"}
+        self.state_file("annotations/x.jsonl", jsonl(note))
+        self.state_file("annotations-removed/x.jsonl",
+                        jsonl({"op": "add", "id": "c1", "text": "cut"}, {"op": "edit", "id": "c1", "reason": "r"}))
+        self.state_file("progress.json", {"x": {"state": "done"}})
+        self.assertEqual(serve.get_feedback("x"), review)
+        digest = hashlib.sha1("2026-01-01 00:00:00|selection|n|s|".encode()).hexdigest()[:12]
+        self.assertEqual(serve.load_annotations("x"), [dict(note, id="f_" + digest)])
+        self.assertEqual([(c["text"], c["reason"]) for c in serve.load_removed("x")], [("cut", "r")])
+        self.assertEqual(serve.get_progress(), {"x": {"state": "done"}})
+        self.assertEqual(serve.remove_annotation("x", "f_" + digest), 1)
+
+    def test_legacy_flattened_feedback_is_a_filtered_fallback(self):
+        review = {"planId": "a/leaf", "verdict": "approve"}
+        self.state_file("feedback/a_leaf.json", review)
+        self.assertEqual(serve.get_feedback("a/leaf"), review)
+        self.assertIsNone(serve.get_feedback("a_leaf"))
+        self.assertIsNone(serve.get_feedback("a_leaf/x"))
+        self.state_file("feedback/b_leaf.json", {"planId": "b_leaf", "verdict": "hold"})
+        self.assertIsNone(serve.get_feedback("b/leaf"))
+        # the bare plan taking over the shared filename first moves the nested review
+        serve.preserve_shared_feedback("a_leaf")
+        write(serve.feedback_dir(), "a_leaf.json", {"planId": "a_leaf", "verdict": "reject"})
+        self.assertEqual(serve.get_feedback("a/leaf"), review)
+
+    def test_legacy_flattened_logs_are_filtered_by_owner(self):
+        self.state_file("annotations/a_leaf.jsonl", jsonl(
+            {"id": "n", "srckey": "a/leaf"}, {"id": "b", "srckey": "a_leaf"}, {"id": "u"}))
+        self.state_file("annotations-removed/a_leaf.jsonl", jsonl(
+            {"op": "add", "id": "c1", "srckey": "a/leaf", "text": "nested"},
+            {"op": "add", "id": "c2", "srckey": "a_leaf", "text": "bare"},
+            {"op": "edit", "id": "c1", "reason": "nested reason"},
+            {"op": "remove", "id": "c2"}))
+        self.assertEqual([n["id"] for n in serve.load_annotations("a/leaf")], ["n"])
+        self.assertEqual([n["id"] for n in serve.load_annotations("a_leaf")], ["b", "u"])
+        self.assertEqual([(c["id"], c["reason"]) for c in serve.load_removed("a/leaf")],
+                         [("c1", "nested reason")])
+        self.assertEqual(serve.load_removed("a_leaf"), [])
+        # the first write under the new name carries only this plan's records across
+        serve._append_removed_event("a/leaf", {"op": "add", "id": "c3", "srckey": "a/leaf", "text": "new"})
+        self.assertEqual([c["id"] for c in serve.load_removed("a/leaf")], ["c1", "c3"])
+        self.assertNotIn('"bare"', read(serve.removed_path("a/leaf")))
+        self.assertEqual(serve.remove_annotation("a/leaf", "b"), 0)
+        self.assertEqual(serve.remove_annotation("a/leaf", "n"), 1)
+        self.assertEqual(serve.load_annotations("a/leaf"), [])
+        self.assertEqual([n["id"] for n in serve.load_annotations("a_leaf")], ["b", "u"])
+
+
+# ─── HTTP ────────────────────────────────────────────────────────────────────
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class HttpSmoke(unittest.TestCase):
+    def setUp(self):
+        self.proc = None
+        self.root = tempfile.mkdtemp(prefix="prh-http-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        build_project(self.root)
+        self.state = os.path.join(self.root, "state")
+        self.port = free_port()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+        self.log = os.path.join(self.root, "server.log")
+        with open(self.log, "wb") as log:
+            self.proc = subprocess.Popen(
+                [sys.executable, SERVE, "--host", "127.0.0.1", "--port", str(self.port),
+                 "--plans", os.path.join(self.root, "plans"), "--state", self.state,
+                 "--source", "generic", "--token", TOKEN],
+                env=env, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.time() + 5
+        while True:
+            try:
+                if self.get("/healthz")[0] == 200:
+                    break
+            except OSError:
+                pass
+            if self.proc.poll() is not None or time.time() > deadline:
+                output = read(self.log)
+                self.tearDown()
+                self.fail("server did not start:\n" + output)
+            time.sleep(0.02)
+
+    def tearDown(self):
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait(timeout=3)
+            self.proc = None
+
+    def request(self, method, path, body=None, headers=None, auth=True):
+        headers = dict(headers or {})
+        if auth:
+            headers.setdefault("Cookie", f"prh_token={TOKEN}")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        with contextlib.closing(conn):
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read().decode("utf-8")
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def page(self, path):
+        status, _, body = self.get(path)
+        self.assertEqual(status, 200, path)
+        return body
+
+    def get_json(self, path):
+        return json.loads(self.page(path))
+
+    def submit(self, data, **kw):
+        status, _, body = self.request("POST", "/submit", json.dumps(data),
+                                       {"Content-Type": "application/json"}, **kw)
+        return status, body
+
+    def form(self, path, **fields):
+        status, _, body = self.request("POST", path, urllib.parse.urlencode(fields),
+                                       {"Content-Type": "application/x-www-form-urlencoded"})
+        return status, json.loads(body)
+
+    def assert_404(self, *paths):
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path)[0], 404)
+
+    def test_token(self):
+        for path in ("/", "/healthz", "/feedback", "/?token=wrong"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path, auth=False)[0], 401)
+        self.assertEqual(self.submit({"planId": "alpha"}, auth=False)[0], 401)
+        self.assertEqual(self.request("POST", "/anno-removed-undo", "page=alpha&id=c", auth=False)[0], 401)
+        status, headers, _ = self.get(f"/?token={TOKEN}", auth=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Set-Cookie"], f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict")
+        cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertEqual(self.get("/plan/alpha", auth=False, headers={"Cookie": cookie})[0], 200)
+
+    def test_submit(self):
+        review = {"planId": "alpha", "verdict": "approve", "decisions": {"d1": "b"},
+                  "decisionNotes": {"d1": "B reads better"}}
+        status, body = self.submit(review)
+        self.assertEqual((status, json.loads(body)), (200, {"ok": True, "planId": "alpha"}))
+        self.assertEqual(self.get_json("/feedback")["alpha"], review)
+        self.assertIn("B reads better</textarea>", self.page("/plan/alpha"))
+        self.assertIn("chip chip-approve", self.page("/"))
+        self.assertEqual(self.submit({"planId": "team/deep/core", "verdict": "hold"})[0], 200)
+
+    def test_submit_rejects(self):
+        cases = [({"planId": "nope"}, 400), ({}, 400), ({"planId": ".."}, 400),
+                 ({"planId": "../alpha"}, 404), ({"planId": "team/../alpha"}, 404),
+                 ({"planId": "team/.."}, 400), ({"planId": "Team/leaf"}, 404),
+                 ({"planId": "team/Leaf"}, 400), ({"planId": "plan/hidden"}, 404),
+                 ({"planId": "team"}, 400),
+                 ({"planId": "alpha", "decisionNotes": {"d1": 3}}, 400),
+                 ({"planId": "alpha", "decisionNotes": ["d1"]}, 400)]
+        for data, expected in cases:
+            with self.subTest(data=data):
+                status, body = self.submit(data)
+                self.assertEqual((status, json.loads(body)["ok"]), (expected, False))
+        self.assertEqual(os.listdir(os.path.join(self.state, "feedback")), [])
+
+    def test_annotation_endpoints(self):
+        for page in ("alpha", "team/leaf"):
+            with self.subTest(page=page):
+                query = "?page=" + urllib.parse.quote(page, safe="")
+                self.assertEqual(self.form("/anno-feedback-add", page=page)[0], 400)
+                status, added = self.form("/anno-feedback-add", page=page, srckey=page,
+                                          text="quote", comment="note", gstart="1", gend="6")
+                self.assertEqual((status, added["ok"]), (200, True))
+                self.assertEqual(self.form("/anno-feedback-edit", page=page, id=added["id"], text="new")[1],
+                                 {"ok": True, "edited": 1})
+                item, = self.get_json("/anno-feedback" + query)["items"]
+                self.assertEqual((item["text"], item["selection"], item["gstart"], item["gend"]),
+                                 ("new", "quote", 1, 6))
+                self.assertEqual(self.form("/anno-feedback-remove", page=page, id=added["id"])[1],
+                                 {"ok": True, "removed": 1})
+                self.assertEqual(self.get_json("/anno-feedback" + query), {"items": []})
+
+                self.assertEqual(self.form("/anno-removed-add", page=page, id="c1")[0], 400)
+                self.assertEqual(self.form("/anno-removed-add", page=page, id="c1", srckey=page,
+                                           text="cut me")[0], 200)
+                self.assertEqual(self.form("/anno-removed-edit", page=page, id="c1", reason="dup")[1],
+                                 {"ok": True})
+                item, = self.get_json("/anno-removed" + query)["items"]
+                self.assertEqual((item["text"], item["reason"]), ("cut me", "dup"))
+                self.assertEqual(self.form("/anno-removed-undo", page=page, id="c1")[1], {"ok": True})
+                self.assertEqual(self.get_json("/anno-removed" + query), {"items": []})
+                for path in ("/anno-feedback-remove", "/anno-feedback-edit",
+                             "/anno-removed-undo", "/anno-removed-edit"):
+                    self.assertEqual(self.form(path, page=page)[0], 400, path)
+
+    def test_nested_routes(self):
+        index = self.page("/")
+        self.assertIn("href='/hub/team'", index)
+        self.assertNotIn("/hub/plan'", index)
+        level = self.page("/hub/team")
+        self.assertIn("href='/hub/team/plan/leaf'", level)
+        self.assertIn("href='/hub/team/deep'", level)
+        self.assertIn("Leaf plan", self.page("/hub/team/plan/leaf"))
+        self.assertIn("Core plan", self.page("/hub/team/deep/plan/core"))
+        for path, location in (("/plan/team", "/hub/team"), ("/hub/team/plan/deep", "/hub/team/deep")):
+            status, headers, _ = self.get(path)
+            self.assertEqual((status, headers.get("Location")), (302, location))
+        self.assert_404("/hub/plan", "/hub/plan/plan/hidden", "/plan/plan", "/hub/Team",
+                        "/hub/team/plan/Leaf", "/hub/team/..", "/hub/alpha", "/plan/leaf", "/plan/Alpha")
+
+    def test_feedback_export(self):
+        self.submit({"planId": "team/leaf", "verdict": "approve"})
+        data = self.get_json("/feedback")
+        self.assertEqual(sorted(data), ["alpha", "team/deep/core", "team/leaf"])
+        self.assertIsNone(data["alpha"])
+        self.assertEqual(data["team/leaf"]["verdict"], "approve")
+
+    def test_mockups(self):
+        for path in ("/mock/alpha/-/mockups/a.html", "/mock/team/leaf/-/leaf.html"):
+            status, headers, _ = self.get(path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["Content-Security-Policy"].startswith("sandbox allow-scripts;"))
+            self.assertNotIn("allow-same-origin", headers["Content-Security-Policy"])
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        frames = re.findall(r"<iframe\b[^>]*>", self.page("/plan/alpha"))
+        self.assertEqual(len(frames), 3)
+        for frame in frames:
+            self.assertEqual(re.findall(r"\bsandbox\b(?:='([^']*)')?", html.unescape(frame)),
+                             ["allow-scripts"], frame)
+        self.assert_404(
+            "/mock/alpha/-/../plan.json", "/mock/alpha/-/mockups/../proposal.md",
+            "/mock/alpha/-/%2e%2e/team/plans/leaf/leaf.html", "/mock/alpha/-/%2Fetc%2Fhosts",
+            "/mock/alpha/-/mockups/notes.txt", "/mock/alpha/-/proposal.md", "/mock/alpha/mockups/a.html",
+            "/mock/../-/plans/alpha/mockups/a.html", "/mock/Alpha/-/mockups/a.html",
+            "/mock/Team/leaf/-/leaf.html", "/mock/team/Leaf/-/leaf.html", "/mock/team/-/plan.json")
+
+    def test_hub_assets(self):
+        status, headers, body = self.get("/hub-assets/diagram.svg")
+        self.assertEqual((status, body, headers["Content-Type"]), (200, SVG, "image/svg+xml"))
+        self.assertTrue(headers["Content-Security-Policy"].startswith("sandbox;"))
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assert_404(
+            "/hub-assets/page.html", "/hub-assets/missing.svg", "/hub-assets/escape.svg",
+            "/hub-assets/../outside/secret.svg", "/hub-assets/%2e%2e/outside/secret.svg",
+            "/hub-assets/..%2Foutside%2Fsecret.svg")
+
+    def test_research_docs(self):
+        self.assertIn("href='/docs/notes'", self.page("/"))
+        doc = self.page("/docs/notes")
+        self.assertIn("Research notes", doc)
+        self.assertIn("<li>finding one</li>", doc)
+        self.assert_404("/docs/missing", "/docs/../research/notes")
+
+
+if __name__ == "__main__":
+    unittest.main()
