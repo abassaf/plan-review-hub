@@ -567,6 +567,47 @@ class HttpSmoke(unittest.TestCase):
         self.assert_404("/hub/plan", "/hub/plan/plan/hidden", "/plan/plan", "/hub/Team",
                         "/hub/team/plan/Leaf", "/hub/team/..", "/hub/alpha", "/plan/leaf", "/plan/Alpha")
 
+    def test_sub_hub_with_a_custom_id_is_routed_by_folder_name(self):
+        plans = os.path.join(self.root, "plans")
+        write(plans, "named/plan.json", {"id": "custom-id", "title": "Named hub"})
+        write(plans, "named/plans/kid/plan.json", {"title": "Kid plan"})
+        for path in ("/", "/plan/alpha"):
+            page = self.page(path)
+            self.assertIn("href='/hub/named'", page)
+            self.assertNotIn("/hub/custom-id", page)
+        self.assertIn("Kid plan", self.page("/hub/named/plan/kid"))
+        self.assertEqual(self.submit({"planId": "named/kid", "verdict": "approve"})[0], 200)
+        self.assertEqual(self.get_json("/feedback")["named/kid"]["verdict"], "approve")
+        status, headers, _ = self.get("/plan/named")
+        self.assertEqual((status, headers.get("Location")), (302, "/hub/named"))
+
+    def test_sub_hub_never_shadows_a_leaf_whose_id_is_its_folder_name(self):
+        plans = os.path.join(self.root, "plans")
+        # each leaf sorts before its sub-hub; one sub-hub has plan.json with another id
+        for hub, meta in (("squad", None), ("unit", {"id": "other"})):
+            write(plans, f"a-{hub}/plan.json", {"id": hub, "title": f"Leaf {hub}", "mockups": ["m.html"]})
+            write(plans, f"a-{hub}/m.html", "<p>m</p>")
+            write(plans, f"{hub}/plans/kid/plan.json", {"title": "Kid plan"})
+            if meta:
+                write(plans, f"{hub}/plan.json", meta)
+            # and the same one level down
+            write(plans, f"team/plans/a-{hub}/plan.json", {"id": hub, "title": f"Inner {hub}"})
+            write(plans, f"team/plans/{hub}/plans/kid/plan.json", {})
+        for hub in ("squad", "unit"):
+            with self.subTest(hub=hub):
+                self.assertIn(f"Leaf {hub}", self.page(f"/plan/{hub}"))
+                self.assertIn(f"Inner {hub}", self.page(f"/hub/team/plan/{hub}"))
+                self.assertEqual(self.get(f"/mock/{hub}/-/m.html")[0], 200)
+                self.assertEqual(self.submit({"planId": hub, "verdict": "approve"})[0], 200)
+                self.assertEqual(self.submit({"planId": f"team/{hub}", "verdict": "hold"})[0], 200)
+                self.assertIn("Kid plan", self.page(f"/hub/{hub}"))
+                data = self.get_json("/feedback")
+                self.assertEqual((data[hub]["verdict"], data[f"team/{hub}"]["verdict"]), ("approve", "hold"))
+                self.assertIn(f"{hub}/kid", data)
+                self.assertIn(f"team/{hub}/kid", data)
+        nav = self.page("/plan/squad")
+        self.assertEqual(len(re.findall(r"<a class=' active'", nav)), 1)
+
     def test_feedback_export(self):
         self.submit({"planId": "team/leaf", "verdict": "approve"})
         data = self.get_json("/feedback")

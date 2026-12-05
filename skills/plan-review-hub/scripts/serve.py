@@ -121,6 +121,8 @@ def _infer_title_tagline(text):
 #   plans/<sub>/plans/<leaf>/...      -> sub-hub containing its own plans
 #   plans/<sub>/plan.json             -> optional metadata (title/tagline) for the sub-hub
 #
+# A sub-hub is routed and keyed by its directory name (an `id` in its plan.json is
+# ignored) and never takes part in leaf lookups, so it cannot shadow a leaf plan.
 # This recurses to arbitrary depth. A hub level is addressed by its tuple of
 # directory segments: () is the root hub, ("a","b") is plans/a/plans/b/plans.
 # Routing: /hub/<a>/<b> for a nested index, /hub/<a>/<b>/plan/<leaf> for a leaf.
@@ -228,6 +230,16 @@ def hub_crumbs(segments, leaf_label=None):
     return " &rsaquo; ".join(parts)
 
 
+def leaf_plans(plans):
+    """{id: plan} of a level's reviewable plans, leaving out its sub-hubs."""
+    return {p["id"]: p for p in plans if not p.get("_is_hub")}
+
+
+def is_sub_hub_name(plans, name):
+    """True when this level has a sub-hub in the directory called name."""
+    return any(p.get("_is_hub") and p["id"] == name for p in plans)
+
+
 def load_plans(segments=()):
     """Return ordered list of plan dicts for a hub level.
 
@@ -284,6 +296,8 @@ def _load_generic(plans_dir):
                 if not is_hub:
                     continue
                 p = {}
+        if is_hub:
+            p["id"] = name
         p.setdefault("id", name)
         p.setdefault("num", f"{len(plans)+1:02d}")
         p.setdefault("title", name.replace("-", " ").title())
@@ -2413,7 +2427,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     # side nav (siblings within this hub level only; sub-hubs link to their level)
     nav_items = []
     for p in plans:
-        active = " active" if p["id"] == pid else ""
+        active = " active" if p["id"] == pid and not p.get("_is_hub") else ""
         href = hub_url(segments + (p["id"],)) if p.get("_is_hub") else plan_url(segments, p["id"])
         label = p["title"] + (" /" if p.get("_is_hub") else "")
         nav_items.append(
@@ -2847,7 +2861,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         # reload plans on every request so file changes are picked up without restart
         plans = load_plans()
-        plan_by_id = {p["id"]: p for p in plans}
         theme_css = load_theme_css()
 
         parsed = urllib.parse.urlparse(self.path)
@@ -2912,12 +2925,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         if path.startswith("/plan/"):
             pid = path[len("/plan/"):].strip("/")
-            plan = plan_by_id.get(pid)
+            plan = leaf_plans(plans).get(pid)
             if not plan:
+                # a root entry that is really a sub-hub belongs at its own level
+                if is_sub_hub_name(plans, pid):
+                    return self._redirect(hub_url((pid,)), extra_headers)
                 return self._404(f"Unknown plan '{pid}'")
-            # a root entry that is really a sub-hub belongs at its own level
-            if plan.get("_is_hub"):
-                return self._redirect(hub_url((pid,)), extra_headers)
             return self._send(200, render_plan(plan, plans, theme_css), extra_headers=extra_headers)
 
         # ── nested hubs: /hub/<a>/<b> (level index) and /hub/<a>/<b>/plan/<leaf> ──
@@ -2931,11 +2944,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if segs is None:
                     return self._404(f"Unknown hub '{hub_raw}'")
                 sub_plans = load_plans(segs)
-                sub_plan = {p["id"]: p for p in sub_plans}.get(leaf)
+                sub_plan = leaf_plans(sub_plans).get(leaf)
                 if not sub_plan:
+                    if is_sub_hub_name(sub_plans, leaf):
+                        return self._redirect(hub_url(segs + (leaf,)), extra_headers)
                     return self._404(f"Unknown plan '{leaf}' in hub '{hub_raw}'")
-                if sub_plan.get("_is_hub"):
-                    return self._redirect(hub_url(segs + (leaf,)), extra_headers)
                 return self._send(200, render_plan(sub_plan, sub_plans, theme_css, segments=segs),
                                   extra_headers=extra_headers)
             segs = resolve_hub(rest)
@@ -2954,8 +2967,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             segs = resolve_hub(hub_raw) if sep else ()
             if segs is None or not leaf:
                 return self._404(f"Unknown plan '{key_raw}'")
-            plan = {p["id"]: p for p in (load_plans(segs) if segs else plans)}.get(leaf)
-            if not plan or plan.get("_is_hub"):
+            plan = leaf_plans(load_plans(segs) if segs else plans).get(leaf)
+            if not plan:
                 return self._404(f"Unknown plan '{key_raw}'")
             full = resolve_mock_path(plan.get("_dir"), rel)
             if not full:
@@ -3132,9 +3145,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if segs is None:
                 status = 404
                 raise ValueError(f"unknown hub for planId '{pid}'")
-            plan_by_id = {p["id"]: p for p in load_plans(segs)}
-            target = plan_by_id.get(leaf)
-            if not target or target.get("_is_hub"):
+            if leaf not in leaf_plans(load_plans(segs)):
                 raise ValueError(f"unknown planId '{pid}'")
             notes = data.get("decisionNotes")
             if notes is not None and not (isinstance(notes, dict)
@@ -3208,7 +3219,8 @@ def main():
         for ip in ips:
             print(f"  HUB    http://{ip}:{port}/")
             for p in plans:
-                print(f"    {p['num']}  http://{ip}:{port}/plan/{urllib.parse.quote(p['id'])}")
+                url = hub_url((p["id"],)) if p.get("_is_hub") else plan_url((), p["id"])
+                print(f"    {p['num']}  http://{ip}:{port}{urllib.parse.quote(url)}")
             for a in audits:
                 print(f"    audit  http://{ip}:{port}/audit/{urllib.parse.quote(a['id'])}")
         if not plans:
