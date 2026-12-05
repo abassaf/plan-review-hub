@@ -123,6 +123,9 @@ IMMUTABLE = "private, max-age=31536000, immutable"
 
 
 OTHER_HUB = {"ok": False, "error": "it belongs to another hub; it stays in this browser"}
+# a retried add whose first try was saved, and whose note or cut was deleted since:
+# the browser drops it, rather than showing it as saved
+GONE_ADD = {"deleted": True}
 
 
 def _accepts_gzip(header):
@@ -448,7 +451,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 }
                 saved = append_annotation(page, rec, cid)
                 print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
-                return self._json(200, {"ok": True, "id": saved["id"]})
+                # a retried add whose note was deleted since: settled, but not saved
+                return self._json(200, dict({"ok": True, "id": saved["id"]}, **(GONE_ADD if saved.get("deleted") else {})))
 
             if path == "/anno-feedback-remove":
                 page = f("page").strip()
@@ -485,7 +489,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 }
                 ev = _append_removed_event(page, {"op": "add", **item, "cid": cid})
                 print(f"  [removed] {len(text)} chars")
-                return self._json(200, dict(item, ts=ev["ts"]))
+                live = any(c["id"] == i for c in load_removed(page))  # not when undone since
+                return self._json(200, dict(item, ts=ev["ts"], **({} if live else GONE_ADD)))
 
             if path == "/anno-removed-undo":
                 page = f("page").strip()
@@ -529,13 +534,13 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
-            # sent by the browser's outbox, and not part of the saved review
-            hub, cid, rev = data.pop("hub", ""), data.pop("clientId", None), data.pop("rev", None)
+            # sent by the plan page, and not part of the saved review
+            hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
             return self._send(status, json.dumps({"ok": False, "error": str(e)}), "application/json")
         if hub not in ("", hub_id()):
             return self._json(409, OTHER_HUB)
-        saved = save_feedback(pid, data, cid, rev)
+        saved = save_feedback(pid, data, rev)
         if saved is None:
             return self._json(409, {"ok": False, "error": "a newer review of this plan has been "
                                     "saved; reload to see it, then submit again"})

@@ -511,6 +511,17 @@ class LifecycleTests(Case):
         self.assertEqual(self.token(), token)
         self.assertNotEqual(before, token)
 
+    def test_a_state_dir_ending_in_a_space_keeps_its_token(self):
+        self.state = os.path.join(self.root, "state ")
+        host, runner = self.host()
+        self.assertEqual(self.start(host)[0], 0)
+        token = self.token()
+        self.cli(host, "stop")
+        code, out, err = self.start(host)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("new token", out)
+        self.assertEqual(self.token(), token)
+
     def test_a_foreign_label_is_refused(self):
         host, runner = self.host()
         self.start(host)

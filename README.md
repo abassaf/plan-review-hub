@@ -183,7 +183,7 @@ Feedback and progress are written to `.planning-hub/` (gitignored by default):
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
-├── hub-id              # random, made once: the browser keeps queued saves and drafts under it
+├── hub-id              # random, made once: the browser keeps waiting changes and drafts under it
 └── progress.json
 ```
 
@@ -206,9 +206,13 @@ Update `progress.json` manually or have the implementing agent update it as plan
 
 Highlights, edits and cuts show straight away and are saved in the background. If the hub
 cannot be reached, a banner says how many changes are waiting; they are kept in the browser
-and sent when it is back, even after a reload. Unsent feedback forms and half-written notes
-are kept too. The queue belongs to the hub's address (origin), so changes waiting for one
-address are not sent from another.
+and sent when it is back, even after a reload. The queue belongs to the hub, so changes
+waiting for one hub are not sent to another at the same address.
+
+The feedback form is not queued. Its draft is kept in the browser as you type, and Submit
+sends it straight away: if the hub cannot be reached, or a newer review of the plan has
+been saved in the meantime, the form says so and keeps your draft for you to submit again.
+Half-written notes are kept too.
 
 An open plan checks for changes every five seconds while its tab is visible, and offers a
 reload that keeps your place and your drafts.

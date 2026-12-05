@@ -474,17 +474,11 @@ class Receipts(ProjectCase):
         os.remove(os.path.join(self.state, "hub-id.for"))
         self.assertNotIn(state.hub_id(), (first, second))
 
-    def test_a_retried_review_brings_progress_up_to_date(self):
+    def test_a_state_dir_ending_in_a_space_keeps_its_hub_id(self):
         state = sys.modules["prh.state"]
-        state.write_progress({"alpha": {"state": "not_started"}})
-        review = {"planId": "alpha", "verdict": "approve"}
-        # the review is written, then the progress update fails
-        with mock.patch.object(state, "apply_verdict_to_progress", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
-                state.save_feedback("alpha", review, "s1")
-        self.assertEqual(state.get_progress()["alpha"]["state"], "not_started")
-        self.assertEqual(state.save_feedback("alpha", review, "s1"), state.review_rev(dict(review, cid="s1")))
-        self.assertEqual(state.get_progress()["alpha"]["state"], "approve")
+        serve.CFG["stateDir"] = self.state + " "
+        first = state.hub_id()
+        self.assertEqual(state.hub_id(), first)
 
 
 # ─── HTTP ────────────────────────────────────────────────────────────────────
@@ -1219,25 +1213,16 @@ class HttpSmoke(unittest.TestCase):
         with open(os.path.join(self.state, "annotations-removed", "alpha.jsonl")) as fh:
             self.assertEqual(len(fh.readlines()), 2)
 
-        held = {"planId": "alpha", "verdict": "hold", "clientId": "s1"}
-        self.assertEqual(self.submit(held)[0], 200)
-        self.assertEqual(self.submit({"planId": "alpha", "verdict": "reject"})[0], 200)
-        self.assertEqual(self.submit(dict(held, clientId="s2", rev=serve.review_rev(None)))[0], 409)
-        self.assertEqual(self.get_json("/feedback")["alpha"], {"planId": "alpha", "verdict": "reject"})
-
     def test_a_save_is_known_by_its_own_record(self):
         # a crash right after a save leaves only the saved record: a retry still applies once
         add = dict(page="alpha", srckey="alpha", text="quote", comment="hi", cid="0123456789abcdef01234567")
         cut = dict(page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
-        review = {"planId": "alpha", "verdict": "hold", "clientId": "s1", "rev": serve.review_rev(None)}
-        replies = [self.form("/anno-feedback-add", **add), self.form("/anno-removed-add", **cut),
-                   self.submit(review)]
+        replies = [self.form("/anno-feedback-add", **add), self.form("/anno-removed-add", **cut)]
         for name in os.listdir(self.state):
             if os.path.isfile(os.path.join(self.state, name)) and not name.startswith("hub-id"):
                 os.remove(os.path.join(self.state, name))
         self.assertEqual(self.form("/anno-feedback-add", **add), replies[0])
         self.assertEqual(self.form("/anno-removed-add", **cut), replies[1])
-        self.assertEqual(self.submit(review), replies[2])
         self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 1)
         self.assertEqual(len(self.get_json("/anno-removed?page=alpha")["items"]), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "client-ids.jsonl")))
@@ -1249,7 +1234,7 @@ class HttpSmoke(unittest.TestCase):
         self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="edited", cid="e1")
         self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[1],
                          {"ok": True, "removed": 1})  # another reviewer
-        self.assertEqual(self.form("/anno-feedback-add", **add), first)  # the browser retries
+        self.assertEqual(self.form("/anno-feedback-add", **add), (200, dict(first[1], deleted=True)))  # the browser retries
         self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
         self.assertEqual(self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="x", cid="e1")[1],
                          {"ok": False, "edited": 0, "error": GONE})
@@ -1259,6 +1244,23 @@ class HttpSmoke(unittest.TestCase):
         self.form("/anno-feedback-add", **dict(add, cid="1" * 24))
         live = [json.loads(line) for line in read(os.path.join(self.state, "annotations", "alpha.jsonl")).splitlines()]
         self.assertEqual([(n["id"], n["cids"]) for n in live if not n.get("deleted")], [("fb_" + "1" * 24, ["1" * 24])])
+
+    def test_a_retried_add_of_a_deleted_record_says_so(self):
+        # the first try was saved but its reply lost; another tab deleted the record
+        add = dict(page="alpha", srckey="alpha", text="quote", comment="hi", cid="0123456789abcdef01234567")
+        self.assertNotIn("deleted", self.form("/anno-feedback-add", **add)[1])
+        self.assertNotIn("deleted", self.form("/anno-feedback-add", **add)[1])  # a retry of a live note
+        self.form("/anno-feedback-remove", page="alpha", id="fb_" + add["cid"])
+        status, reply = self.form("/anno-feedback-add", **add)
+        self.assertEqual((status, reply.get("ok"), reply.get("deleted")), (200, True, True))
+        cut = dict(page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        self.assertNotIn("deleted", self.form("/anno-removed-add", **cut)[1])
+        self.assertNotIn("deleted", self.form("/anno-removed-add", **cut)[1])
+        self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")
+        status, reply = self.form("/anno-removed-add", **cut)
+        self.assertEqual((status, reply.get("deleted")), (200, True))
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
 
     def test_an_edit_of_a_removed_cut_is_refused(self):
         self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
@@ -1294,27 +1296,26 @@ class HttpSmoke(unittest.TestCase):
         def rev(path):
             return re.search(r"name='rev' value='([0-9a-f]{16})'", self.page(path)).group(1)
 
-        def send(key, verdict, base, cid):
-            status, body = self.submit({"planId": key, "verdict": verdict, "clientId": cid, "rev": base})
+        def send(key, verdict, base):
+            status, body = self.submit({"planId": key, "verdict": verdict, "rev": base})
             return status, json.loads(body)
 
         base = rev("/plan/alpha")
-        status, reply = send("alpha", "approve", base, "a")
+        status, reply = send("alpha", "approve", base)
         self.assertEqual(status, 200)
         self.assertEqual(rev("/plan/alpha"), reply["rev"])
-        # a second tab, or a review that waited in a browser, built on the old one
-        self.assertEqual(send("alpha", "reject", base, "b"), (409, {
+        # a second tab built on the old one
+        self.assertEqual(send("alpha", "reject", base), (409, {
             "ok": False, "error": "a newer review of this plan has been saved; "
                                   "reload to see it, then submit again"}))
-        self.assertEqual(send("alpha", "approve", base, "a")[0], 200)  # a retry of the saved one
-        self.assertEqual(send("alpha", "hold", reply["rev"], "c")[0], 200)
+        self.assertEqual(send("alpha", "hold", reply["rev"])[0], 200)
         self.assertEqual(self.get_json("/feedback")["alpha"]["verdict"], "hold")
         # a nested plan whose review is still in the legacy flattened file
         write(self.state, "feedback/team_leaf.json", {"planId": "team/leaf", "verdict": "hold"})
         legacy = rev("/hub/team/plan/leaf")
         self.assertEqual(legacy, serve.review_rev({"planId": "team/leaf", "verdict": "hold"}))
-        self.assertEqual(send("team/leaf", "approve", serve.review_rev(None), "d")[0], 409)
-        self.assertEqual(send("team/leaf", "approve", legacy, "e")[0], 200)
+        self.assertEqual(send("team/leaf", "approve", serve.review_rev(None))[0], 409)
+        self.assertEqual(send("team/leaf", "approve", legacy)[0], 200)
 
     def test_writes_for_another_hub_are_refused(self):
         hub = re.search(r'data-hub="([0-9a-f]{16})"', self.page("/")).group(1)

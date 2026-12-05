@@ -25,8 +25,10 @@ The hub has one server, `scripts/serve.py`. It needs Python 3.9 or newer and not
 - Annotation POST endpoints (`/anno-feedback-add`, etc.) take **form-encoded** bodies, not
   JSON (`400 {"error": "empty feedback"}` on JSON is a body-format miss, not a dead server).
   The smoke test, with the token, is in SKILL.md §2.
-- If the reviewer reports an "Offline" banner or "could not save", run `hubctl status`
-  first, then `hubctl restart`. Their changes wait in the browser until the hub is back.
+- If the reviewer reports an "Offline" banner, "Hub unreachable" or "could not save", run
+  `hubctl status` first, then `hubctl restart`. Highlights, edits and cuts wait in the
+  browser until the hub is back; a review form keeps its draft, and the reviewer submits
+  it again.
 - When background agent tools are available and explicitly permitted, assign one approved
   plan per worktree. If not, implement manually in the approved worktree and keep
   `.planning-hub/progress.json` current.

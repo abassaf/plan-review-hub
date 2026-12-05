@@ -153,7 +153,8 @@ def made_for(state, name):
     keeps the original's record, so its files show up as another directory's."""
     try:
         with open(state_file(state, name + ".for"), encoding="utf-8") as f:
-            return f.read().strip()
+            # only the newline mark_made_for wrote: a path can end in a space
+            return f.read().removesuffix("\n")
     except FileNotFoundError:
         return None
 

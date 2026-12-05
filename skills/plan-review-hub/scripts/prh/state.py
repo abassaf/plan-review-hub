@@ -91,22 +91,13 @@ def review_rev(review):
     return hashlib.sha1(json.dumps(review, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
-def save_feedback(key, data, cid=None, rev=None):
+def save_feedback(key, data, rev=None):
     """Write a submitted review and mirror its verdict into progress.json. Returns
     the saved review's rev, or None, changing nothing, when rev is given and the
-    stored review is no longer the one it names. cid is the browser's id for the
-    submit and is kept in the review, so a retry of a saved submit changes nothing."""
+    stored review is no longer the one it names."""
     with _feedback_lock:
-        current = get_feedback(key)
-        if cid and current and current.get("cid") == cid:
-            # a retry: the first try may have stopped before progress.json was updated
-            if (get_progress().get(key) or {}).get("verdict") != current.get("verdict"):
-                apply_verdict_to_progress(key, current.get("verdict"))
-            return review_rev(current)
-        if rev is not None and rev != review_rev(current):
+        if rev is not None and rev != review_rev(get_feedback(key)):
             return None
-        if cid:
-            data = dict(data, cid=cid)
         preserve_shared_feedback(key)
         _replace_file(feedback_file_path(key), json.dumps(data, indent=2))
         # Keep hub index badge in sync: progress.json is what the badge prefers
