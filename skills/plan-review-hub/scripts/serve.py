@@ -22,6 +22,7 @@ Environment variables override config file; CLI flags override env vars.
 """
 import http.server
 import socketserver
+import io
 import json
 import os
 import re
@@ -120,8 +121,10 @@ def _infer_title_tagline(text):
 # This recurses to arbitrary depth. A hub level is addressed by its tuple of
 # directory segments: () is the root hub, ("a","b") is plans/a/plans/b/plans.
 # Routing: /hub/<a>/<b> for a nested index, /hub/<a>/<b>/plan/<leaf> for a leaf.
+# `plan` is reserved by that routing: a sub-hub directory named `plan` is skipped.
+# Hub and plan directories that resolve (via symlinks) outside plansDir are too.
 # State keys: root-level keys stay bare ids (backward compatible with existing
-# state files); nested keys are "a/b/leaf", flattened by _safe_key when written.
+# state files); nested keys are "a/b/leaf", stored under _state_name(key).
 
 _SEG_RE = re.compile(r"[A-Za-z0-9._-]+")
 
@@ -129,15 +132,6 @@ _SEG_RE = re.compile(r"[A-Za-z0-9._-]+")
 def is_sub_hub_dir(pdir):
     """True when this plan directory is itself a hub (contains a plans/ subtree)."""
     return os.path.isdir(os.path.join(pdir, "plans"))
-
-
-def parse_hub_segments(raw):
-    """'/a/b' -> ('a','b'). Returns None if any segment is unsafe (no traversal)."""
-    segs = tuple(s for s in str(raw).strip("/").split("/") if s)
-    for s in segs:
-        if s in (".", "..") or not _SEG_RE.fullmatch(s):
-            return None
-    return segs
 
 
 def hub_plans_dir(segments):
@@ -148,21 +142,42 @@ def hub_plans_dir(segments):
     return d
 
 
-def hub_exists(segments):
-    return os.path.isdir(hub_plans_dir(segments))
+def _within_plans_dir(path):
+    """True when path, with symlinks resolved, is still under plansDir."""
+    root = os.path.realpath(_abs(CFG["plansDir"]))
+    return os.path.commonpath([root, os.path.realpath(path)]) == root
+
+
+def _is_listable(pdir, is_hub):
+    """Discovery filter for one plan or sub-hub directory; warns when skipping."""
+    if is_hub and os.path.basename(pdir) == "plan":
+        reason = "'plan' is a reserved sub-hub name"
+    elif not _within_plans_dir(pdir) or (is_hub and not _within_plans_dir(os.path.join(pdir, "plans"))):
+        reason = "resolves outside the plans directory"
+    else:
+        return True
+    print(f"  [warning] skipping {pdir}: {reason}", file=sys.stderr)
+    return False
+
+
+def resolve_hub(raw):
+    """'a/b' -> ('a','b') for an addressable nested hub, else None. The one check
+    shared by GET routing and /submit: canonical safe segments (no empty, dot or
+    reserved ones), and every level is a directory that stays under plansDir."""
+    segs = tuple(str(raw).split("/"))
+    if any(s in (".", "..", "plan") or not _SEG_RE.fullmatch(s) for s in segs):
+        return None
+    for i in range(1, len(segs) + 1):
+        plans_dir = hub_plans_dir(segs[:i])
+        if not (os.path.isdir(plans_dir) and _within_plans_dir(os.path.dirname(plans_dir))
+                and _within_plans_dir(plans_dir)):
+            return None
+    return segs
 
 
 def scoped_key(segments, pid):
     """Annotation/feedback key for a plan. Root-level -> bare id (unchanged)."""
     return "/".join(tuple(segments) + (pid,)) if segments else pid
-
-
-def split_scoped_key(key):
-    """'a/b/leaf' -> (('a','b'),'leaf'); 'leaf' -> ((),'leaf')."""
-    parts = [s for s in str(key or "").split("/") if s]
-    if not parts:
-        return None, None
-    return tuple(parts[:-1]), parts[-1]
 
 
 def hub_url(segments):
@@ -249,6 +264,8 @@ def _load_generic(plans_dir):
         has_json = os.path.isfile(pjson)
         if not has_json and not is_hub:
             continue
+        if not _is_listable(pdir, is_hub):
+            continue
         p = {}
         if has_json:
             try:
@@ -286,7 +303,8 @@ def _count_children(pdir):
     n = 0
     for name in sorted(os.listdir(sub)):
         d = os.path.join(sub, name)
-        if os.path.isdir(d) and (os.path.isfile(os.path.join(d, "plan.json")) or is_sub_hub_dir(d)):
+        is_hub = is_sub_hub_dir(d)
+        if os.path.isdir(d) and (os.path.isfile(os.path.join(d, "plan.json")) or is_hub) and _is_listable(d, is_hub):
             n += 1
     return n
 
@@ -554,19 +572,26 @@ def feedback_dir():
 
 def feedback_file_path(key):
     """Feedback file for a plan key. A bare root-level id keeps its exact original
-    filename (backward compatible); a nested 'a/b/leaf' key is flattened safely."""
+    filename (backward compatible); a nested 'a/b/leaf' key uses _state_name."""
     k = str(key or "")
-    name = k if "/" not in k else _safe_key(k)
+    name = k if "/" not in k else _state_name(k)
     return os.path.join(feedback_dir(), f"{name}.json")
 
 
 def get_feedback(plan_id):
     path = feedback_file_path(plan_id)
+    legacy = "/" in str(plan_id) and not os.path.isfile(path)
+    if legacy:
+        path = os.path.join(feedback_dir(), f"{_safe_key(plan_id)}.json")
     if not os.path.isfile(path):
         return None
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
+        # a legacy flattened name can be shared: only accept this plan's own review
+        if legacy and data.get("planId") != plan_id:
+            return None
+        return data
     except Exception:
         return None
 
@@ -877,6 +902,46 @@ def _safe_key(key):
     return re.sub(r"[^A-Za-z0-9._-]", "_", (key or "general"))[:120]
 
 
+def _state_name(key):
+    """State filename stem. Bare keys keep their original name; nested keys add a
+    hash of the full key so flattening or truncation cannot merge two plans."""
+    k = str(key or "")
+    if "/" not in k:
+        return _safe_key(k)
+    return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _legacy_line_matches(line, key):
+    try:
+        return json.loads(line).get("srckey") in (None, "", key)
+    except (ValueError, AttributeError):
+        return True
+
+
+def _open_jsonl(path, key):
+    """A page's jsonl log as a file object (empty if none). A nested key with no
+    file yet falls back to the legacy flattened one, minus other keys' records."""
+    legacy = "/" in str(key) and not os.path.isfile(path)
+    if legacy:
+        path = os.path.join(os.path.dirname(path), f"{_safe_key(key)}.jsonl")
+    if not os.path.isfile(path):
+        return io.StringIO()
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    if legacy:
+        lines = [line for line in lines if _legacy_line_matches(line, key)]
+    return io.StringIO("\n".join(lines))
+
+
+def _carry_legacy_log(path, key):
+    """Before the first append under the new name, copy any legacy records across."""
+    if "/" in str(key) and not os.path.isfile(path):
+        text = _open_jsonl(path, key).read().strip()
+        if text:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+
+
 def annotations_dir():
     d = os.path.join(state_dir(), "annotations")
     os.makedirs(d, exist_ok=True)
@@ -884,7 +949,7 @@ def annotations_dir():
 
 
 def annotation_path(key):
-    return os.path.join(annotations_dir(), f"{_safe_key(key)}.jsonl")
+    return os.path.join(annotations_dir(), f"{_state_name(key)}.jsonl")
 
 
 def removed_dir():
@@ -895,7 +960,7 @@ def removed_dir():
 
 def removed_path(key):
     """Per-page removed/cut event log (decision: removed_scope = per_page)."""
-    return os.path.join(removed_dir(), f"{_safe_key(key)}.jsonl")
+    return os.path.join(removed_dir(), f"{_state_name(key)}.jsonl")
 
 
 def _anno_id(rec):
@@ -917,10 +982,8 @@ def new_anno_id():
 def load_annotations(key):
     """Selection-anchored feedback notes for one page key (plan id / audit id)."""
     p = annotation_path(key)
-    if not os.path.isfile(p):
-        return []
     notes = []
-    with open(p, encoding="utf-8") as fh:
+    with _open_jsonl(p, key) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -938,11 +1001,9 @@ def remove_annotation(key, rid):
     """Delete the note whose effective id == rid by rewriting the jsonl without it.
     Returns how many lines were removed; unparseable lines are preserved as-is."""
     p = annotation_path(key)
-    if not os.path.isfile(p):
-        return 0
     with _anno_lock:
         kept, removed = [], 0
-        with open(p, encoding="utf-8") as fh:
+        with _open_jsonl(p, key) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -966,11 +1027,9 @@ def edit_annotation(key, rid, new_text):
     """Edit a feedback note in place: rewrite the jsonl with the matching record's text
     updated (mirrors remove_annotation's rewrite pattern). Returns how many were edited."""
     p = annotation_path(key)
-    if not os.path.isfile(p):
-        return 0
     with _anno_lock:
         out, edited = [], 0
-        with open(p, encoding="utf-8") as fh:
+        with _open_jsonl(p, key) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -998,7 +1057,9 @@ def _append_removed_event(key, ev):
     ev = dict(ev)
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     with _removed_lock:
-        with open(removed_path(key), "a", encoding="utf-8") as fh:
+        path = removed_path(key)
+        _carry_legacy_log(path, key)
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev) + "\n")
     return ev
 
@@ -1006,10 +1067,8 @@ def _append_removed_event(key, ev):
 def load_removed(key):
     """Replay one page's removed-cut event log into its current ordered set."""
     p = removed_path(key)
-    if not os.path.isfile(p):
-        return []
     items, order = {}, []
-    with open(p, encoding="utf-8") as fh:
+    with _open_jsonl(p, key) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -1808,7 +1867,8 @@ def render_index(plans, theme_css, segments=()):
     subhubs = [p for p in plans if p.get("_is_hub")]
     total = len(leaves)
     decided = sum(1 for p in leaves if get_feedback(scoped_key(segments, p["id"])))
-    done_count = sum(1 for pid, pr in progress.items() if pr.get("state") in ("done", "done_merged"))
+    done_count = sum(1 for p in leaves
+                     if (progress.get(scoped_key(segments, p["id"])) or {}).get("state") in ("done", "done_merged"))
     this_title = hub_title(segments)
 
     if not plans:
@@ -2034,7 +2094,9 @@ def render_plan(plan, plans, theme_css, segments=()):
             )
         d_question = d.get("q") or d.get("question", "")
         # optional per-decision note, scoped to this plan's feedback under decisionNotes
-        saved_dnote = html.escape(((fb.get("decisionNotes") or {}).get(d["id"]) or ""))
+        dnotes = fb.get("decisionNotes")
+        dnote = dnotes.get(d["id"]) if isinstance(dnotes, dict) else None
+        saved_dnote = html.escape(dnote if isinstance(dnote, str) else "")
         dnote_ph = html.escape(d.get("notePlaceholder") or "Why this choice / notes on this decision (optional)")
         dec_blocks.append(
             f"<label class='q'>{html.escape(d_question)}</label>"
@@ -2382,6 +2444,25 @@ def _set_token_cookie(handler, tok):
     """Return a Set-Cookie header value for the token."""
     return f"{COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Strict"
 
+
+def nested_feedback(plans, segments=(), seen=()):
+    """{scoped key: feedback} for every leaf below this level's sub-hubs."""
+    data = {}
+    for p in plans:
+        if not p.get("_is_hub"):
+            if segments:
+                key = scoped_key(segments, p["id"])
+                data[key] = get_feedback(key)
+            continue
+        segs = resolve_hub(scoped_key(segments, p["id"]))
+        if segs is None:
+            continue
+        real = os.path.realpath(hub_plans_dir(segs))
+        if real not in seen:  # a symlink back to an ancestor would never end
+            data.update(nested_feedback(load_plans(segs), segs, seen + (real,)))
+    return data
+
+
 # ─── HTTP handler ──────────────────────────────────────────────────────────────
 
 class HubHandler(http.server.BaseHTTPRequestHandler):
@@ -2433,6 +2514,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/feedback":
             data = {p["id"]: get_feedback(p["id"]) for p in plans}
+            data.update(nested_feedback(plans))
             return self._send(200, json.dumps(data, indent=2), "application/json", extra_headers=extra_headers)
 
         if path == "/audits":
@@ -2481,12 +2563,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         # ── nested hubs: /hub/<a>/<b> (level index) and /hub/<a>/<b>/plan/<leaf> ──
         if path.startswith("/hub/"):
             rest = path[len("/hub/"):]
-            # split on the LAST '/plan/' so a sub-hub may itself be named 'plan'
+            # split on the LAST '/plan/' so a leaf may itself be named 'plan'
             if "/plan/" in rest:
                 hub_raw, leaf = rest.rsplit("/plan/", 1)
-                segs = parse_hub_segments(hub_raw)
+                segs = resolve_hub(hub_raw)
                 leaf = leaf.strip("/")
-                if segs is None or not segs or not hub_exists(segs):
+                if segs is None:
                     return self._404(f"Unknown hub '{hub_raw}'")
                 sub_plans = load_plans(segs)
                 sub_plan = {p["id"]: p for p in sub_plans}.get(leaf)
@@ -2496,8 +2578,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     return self._redirect(hub_url(segs + (leaf,)), extra_headers)
                 return self._send(200, render_plan(sub_plan, sub_plans, theme_css, segments=segs),
                                   extra_headers=extra_headers)
-            segs = parse_hub_segments(rest)
-            if segs is None or not segs or not hub_exists(segs):
+            segs = resolve_hub(rest)
+            if segs is None:
                 return self._404(f"Unknown hub '{rest}'")
             return self._send(200, render_index(load_plans(segs), theme_css, segments=segs),
                               extra_headers=extra_headers)
@@ -2567,6 +2649,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
                 }
+                _carry_legacy_log(annotation_path(page), page)
                 with _anno_lock, open(annotation_path(page), "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(rec) + "\n")
                 print(f"  [annotation] {page}/{rec['srclabel']}: {comment[:60]!r}")
@@ -2639,15 +2722,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("missing planId")
             # validate plan exists. planId may be a scoped key ('sub/leaf') for a
             # plan inside a nested hub; a bare id resolves against the root hub.
-            segs, leaf = split_scoped_key(pid)
-            if leaf is None:
-                raise ValueError(f"unknown planId '{pid}'")
-            if segs and not hub_exists(segs):
+            hub_raw, sep, leaf = str(pid).rpartition("/")
+            segs = resolve_hub(hub_raw) if sep else ()
+            if segs is None:
                 raise ValueError(f"unknown hub for planId '{pid}'")
             plan_by_id = {p["id"]: p for p in load_plans(segs)}
             target = plan_by_id.get(leaf)
             if not target or target.get("_is_hub"):
                 raise ValueError(f"unknown planId '{pid}'")
+            notes = data.get("decisionNotes")
+            if notes is not None and not (isinstance(notes, dict)
+                                          and all(isinstance(v, str) for v in notes.values())):
+                raise ValueError("decisionNotes must map strings to strings")
         except Exception as e:
             return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
 
