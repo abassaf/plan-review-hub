@@ -485,8 +485,10 @@ def _clean_svg_element(el, name):
 
 def sanitise_svg(source):
     """Rebuild SVG markup from an allowlist. Returns '' if it cannot be trusted:
-    declares a DTD or entities, does not parse, or its root is not <svg>."""
-    if re.search(r"<!(DOCTYPE|ENTITY)", source, re.I):
+    declares a DTD or entities, does not parse, or its root is not <svg>. Also
+    returns '' for SVG styled with <style> or class, which the allowlist would
+    strip; the caller then shows it as an <img>, which keeps its look."""
+    if re.search(r"<!(DOCTYPE|ENTITY)|<(?:\w+:)?style[\s>/]|\sclass\s*=", source, re.I):
         return ""
     try:
         root = ET.fromstring(source)
