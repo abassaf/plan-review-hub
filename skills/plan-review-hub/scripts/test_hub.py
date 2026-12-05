@@ -9,6 +9,7 @@ listen on all interfaces for a moment, to check the bind default.
 """
 import concurrent.futures
 import contextlib
+import glob
 import gzip
 import hashlib
 import html
@@ -1202,6 +1203,81 @@ class StateRoundTrips(ProjectCase):
                 self.assertEqual([r["text"] for r in load("a/leaf")], ["c1", "c2"])
                 self.assertEqual([r["text"] for r in load("a_leaf")], ["b1"])
                 self.assertEqual(self.raw(legacy), before)
+
+    def test_a_write_cut_short_leaves_the_old_state_whole(self):
+        # a full disk part way through a carry-over or a rewrite: the legacy log or the
+        # old file still serves its records, and no partial or temporary file is left
+        state = sys.modules["prh.state"]
+        real_open = open
+
+        class HalfWritten:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+
+            def write(self, text):
+                self.fh.write(text[:len(text) // 2])
+                self.fh.flush()
+                raise OSError(28, "No space left on device")
+
+        def half_open(file, mode="r", *args, **kwargs):
+            fh = real_open(file, mode, *args, **kwargs)
+            return HalfWritten(fh) if "w" in mode else fh
+
+        own = {"op": "add", "id": "c1", "srckey": "a/leaf", "text": "c1"}
+        for folder, name, call, load in (
+                ("annotations-removed", "cut carry-over", lambda: serve._append_removed_event(
+                    "a/leaf", {"op": "add", "id": "c2", "srckey": "a/leaf", "text": "c2"}), serve.load_removed),
+                ("annotations", "note carry-over", lambda: state.append_annotation(
+                    "a/leaf", {"id": "c2", "srckey": "a/leaf", "text": "c2"}), serve.load_annotations),
+                ("annotations", "rewrite", lambda: serve.remove_annotation("a/leaf", "c1"), serve.load_annotations)):
+            with self.subTest(name=name):
+                shutil.rmtree(os.path.join(self.state, folder), True)
+                self.write_lines(os.path.join(self.state, folder, "a_leaf.jsonl"), json.dumps(own))
+                with mock.patch.object(state, "open", half_open, create=True), self.assertRaises(OSError):
+                    call()
+                self.assertEqual([r["text"] for r in load("a/leaf")], ["c1"])
+                self.assertEqual(os.listdir(os.path.join(self.state, folder)), ["a_leaf.jsonl"])
+
+    def test_an_add_is_saved_exactly_when_its_page_shows_it(self):
+        # over page keys plain, unsafe, cut short and nested, each with a legacy log
+        # under its safe name, and srckeys of every owner: an add that is not refused
+        # shows on its page, and a refused one writes nothing
+        state = sys.modules["prh.state"]
+        keys = ["x", "p_q", "p+q", "", "general", "y" * 121, "team/leaf", "team_leaf"]
+        for key in keys:
+            for srckey in [key, "", "other", "team/leaf", "p_q"]:
+                with self.subTest(key=key, srckey=srckey):
+                    shutil.rmtree(self.state, True)
+                    for folder in ("annotations", "annotations-removed"):
+                        self.write_lines(os.path.join(self.state, folder, state._safe_key(key) + ".jsonl"),
+                                         json.dumps({"op": "add", "id": "old", "srckey": "", "text": "old"}))
+                    before = {p: read(p) for p in glob.glob(os.path.join(self.state, "*", "*"))}
+                    note = state.append_annotation(key, {"id": "n", "srckey": srckey, "text": "t"}, "c" * 24)
+                    cut = serve._append_removed_event(key, {"op": "add", "id": "n", "srckey": srckey, "text": "t"})
+                    shown = lambda load: "n" in [r["id"] for r in load(key)]
+                    self.assertEqual(note is not None, shown(serve.load_annotations))
+                    self.assertEqual(cut is not None, shown(serve.load_removed))
+                    self.assertEqual(note is None, cut is None)
+                    if note is None:
+                        self.assertEqual({p: read(p) for p in glob.glob(os.path.join(self.state, "*", "*"))}, before)
+
+    def test_a_folder_at_the_old_temporary_name_does_not_block_a_rewrite(self):
+        state = sys.modules["prh.state"]
+        path = serve.annotation_path("x")
+        self.write_lines(path, json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        for blocked in (path, serve.feedback_file_path("x"), os.path.join(self.state, "hub-id")):
+            os.makedirs(blocked + ".tmp")
+        self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
+        self.assertEqual([n["text"] for n in serve.load_annotations("x")], ["changed"])
+        self.assertEqual(state.save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+        self.assertEqual(serve.get_feedback("x")["verdict"], "hold")
+        self.assertRegex(state.hub_id(), "^[0-9a-f]{16}$")
 
     def test_a_line_nested_too_deep_is_skipped(self):
         # Python 3.9 parses neither line; 3.15 parses the second but cannot write it out again.
@@ -2666,6 +2742,80 @@ class HttpSmoke(unittest.TestCase):
         status, reply = self.form("/anno-feedback-add", page="team/leaf", srckey="team/leaf", comment="new")
         self.assertEqual((status, reply["ok"]), (200, True))
         self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=team/leaf")["items"]], ["old", "new"])
+
+    def test_every_route_reads_the_page_key_the_same_way(self):
+        # a save strips the page key, so the page's GET with the same spelling shows it
+        self.assertEqual(self.form("/anno-feedback-add", page=" alpha ", srckey="alpha", comment="note")[0], 200)
+        self.assertEqual(self.form("/anno-removed-add", page=" alpha ", srckey="alpha", id="r_1", text="cut")[0], 200)
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=%20alpha%20")["items"]], ["note"])
+        self.assertEqual([c["text"] for c in self.get_json("/anno-removed?page=%20alpha%20")["items"]], ["cut"])
+
+    def test_an_add_its_page_would_not_show_is_refused_unwritten(self):
+        # a bare page shows only its own records and unowned ones: a note or cut
+        # under another owner is refused before anything is written
+        for path, fields in (("/anno-feedback-add", dict(comment="note", cid="d" * 24)),
+                             ("/anno-removed-add", dict(id="r_1", text="cut", cid="c1"))):
+            with self.subTest(path=path):
+                self.assertEqual(self.form(path, page="alpha", srckey="team/leaf", **fields),
+                                 (500, {"ok": False, "error": "could not save"}))
+        for folder in ("annotations", "annotations-removed"):
+            self.assertFalse(os.path.exists(os.path.join(self.state, folder, "alpha.jsonl")))
+        for route in ("/anno-feedback?page=alpha", "/anno-removed?page=alpha"):
+            self.assertEqual(self.get_json(route), {"items": []})
+
+    def test_every_page_type_saves_under_the_key_it_reads(self):
+        # each page's one annotated container names the key its body sends, so a
+        # save from the real page is never refused, and its page reads it back
+        write(self.state, "audits/a1.json", {"title": "Audit", "findings": []})
+        write(self.root, "plans/p+q/plan.json", {"title": "Unsafe id"})
+        for url in ("/plan/alpha", "/hub/team/plan/leaf", "/audit/a1", "/docs/notes", "/plan/p+q"):
+            with self.subTest(url=url):
+                body = self.page(url)
+                page = html.unescape(re.search(r'<body data-page="([^"]*)"', body).group(1))
+                srckey, = map(html.unescape, re.findall(r"data-srckey='([^']*)'", body))
+                self.assertEqual(srckey, page)
+                status, reply = self.form("/anno-feedback-add", page=page, srckey=srckey, comment="note")
+                self.assertEqual((status, reply["ok"]), (200, True))
+                status, reply = self.form("/anno-removed-add", page=page, srckey=srckey, id="r_1", text="cut")
+                self.assertEqual((status, reply.get("deleted")), (200, None))
+                query = "?page=" + urllib.parse.quote(page)
+                self.assertEqual([n["text"] for n in self.get_json("/anno-feedback" + query)["items"]], ["note"])
+                self.assertEqual([c["text"] for c in self.get_json("/anno-removed" + query)["items"]], ["cut"])
+
+    def test_page_keys_sharing_a_safe_name_keep_their_own_records(self):
+        # p+q and p_q were both stored in p_q.jsonl, each seeing the other's unowned records
+        first = dict(page="p_q", srckey="p_q", id="a", cid="c", text="first")
+        self.assertEqual(self.form("/anno-removed-add", **first)[0], 200)
+        self.assertEqual(self.form("/anno-removed-add", page="p+q", srckey="", id="b", cid="c", text="second")[0], 200)
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=p_q")["items"]], ["a"])
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=p%2Bq")["items"]], ["b"])
+        status, reply = self.form("/anno-removed-add", **first)  # a retry answers its own cut
+        self.assertEqual((status, reply["text"], reply.get("deleted")), (200, "first", None))
+        self.assertEqual(self.form("/anno-feedback-add", page="p+q", srckey="", comment="theirs")[0], 200)
+        self.assertEqual(self.form("/anno-feedback-add", page="p_q", srckey="", comment="mine")[0], 200)
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=p_q")["items"]], ["mine"])
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=p%2Bq")["items"]], ["theirs"])
+        # a key cut short to the same 120 characters is kept apart too
+        long_a, long_b = "x" * 120 + "a", "x" * 120 + "b"
+        for key in (long_a, long_b):
+            self.assertEqual(self.form("/anno-feedback-add", page=key, srckey=key, comment=key[-1])[0], 200)
+        for key in (long_a, long_b):
+            self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=" + key)["items"]], [key[-1]])
+
+    def test_a_shared_legacy_log_stays_whole_and_is_carried_over(self):
+        # p_q.jsonl from before keeps its name and bytes; p+q reads its records from
+        # it until its first save copies them to its own log
+        legacy = write(self.state, "annotations/p_q.jsonl", jsonl(
+            {"id": "n1", "srckey": "p_q", "text": "bare"},
+            {"id": "n2", "srckey": "p+q", "text": "unsafe"},
+            {"id": "n3", "text": "unowned"}))
+        before = read(legacy)
+        texts = lambda q: [n["text"] for n in self.get_json("/anno-feedback?page=" + q)["items"]]
+        self.assertEqual((texts("p_q"), texts("p%2Bq")), (["bare", "unowned"], ["unsafe", "unowned"]))
+        self.assertEqual(self.form("/anno-feedback-add", page="p+q", srckey="p+q", comment="new")[0], 200)
+        self.assertEqual(self.form("/anno-feedback-remove", page="p+q", id="n2")[1], {"ok": True, "removed": 1})
+        self.assertEqual((texts("p_q"), texts("p%2Bq")), (["bare", "unowned"], ["unowned", "new"]))
+        self.assertEqual(read(legacy), before)
 
     def test_an_id_less_note_with_a_lone_surrogate_is_served(self):
         # its id is a hash of its text; an ordinary note's hash is the one it always had

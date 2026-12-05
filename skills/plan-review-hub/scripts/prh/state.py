@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import uuid
 
@@ -91,11 +92,18 @@ def preserve_shared_feedback(key):
 
 
 def _replace_file(path, text, encoding="utf-8"):
-    """Rewrite path in one step, so a reader on another thread never sees half a file.
-    Bytes a log was read with as surrogate escapes go back as they were."""
-    with open(path + ".tmp", "w", encoding=encoding, errors="surrogateescape") as fh:
-        fh.write(text)
-    os.replace(path + ".tmp", path)
+    """Rewrite path in one step, so a reader on another thread never sees half a file,
+    and a write cut short leaves the old one as it was. The temporary file has a name
+    of its own, so a stray folder or another writer cannot block it. Bytes a log was
+    read with as surrogate escapes go back as they were."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path), suffix=".tmp")
+    try:
+        with open(fd, "w", encoding=encoding, errors="surrogateescape") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 _feedback_lock = threading.Lock()
@@ -220,26 +228,36 @@ def _safe_key(key):
     return re.sub(r"[^A-Za-z0-9._-]", "_", (key or "general"))[:120]
 
 
-def _state_name(key):
-    """State filename stem. Bare keys keep their original name; nested keys add a
-    hash of the full key so flattening or truncation cannot merge two plans."""
+def _hashed(key):
+    """Whether key's logs have a name of their own: a nested key, or a bare one that
+    _safe_key changes, so two keys could share its _safe_key name."""
     k = str(key or "")
-    if "/" not in k:
-        return _safe_key(k)
+    return "/" in k or _safe_key(k) != k
+
+
+def _state_name(key):
+    """State filename stem. A bare key _safe_key leaves as it is keeps its original
+    name; any other key adds a hash of the full key, so flattening or truncation
+    cannot merge two pages. Its _safe_key name is its legacy log."""
+    k = str(key or "")
+    if not _hashed(k):
+        return k
     return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
 
 
 def _owns_record(rec, key):
-    """Whether a change made on page key may touch rec. A bare key's file is kept
-    whole and can still hold a nested plan's records from the old flattened naming;
-    a nested key only ever rewrites its own."""
-    return "/" in str(key) or rec.get("srckey") in (key, None, "")
+    """Whether page key owns rec: whether its page shows rec once rec is in its log,
+    and so whether a change made on it may touch rec. A plain bare key's file is
+    kept whole and can still hold other keys' records from the old flattened
+    naming; a hashed key only ever writes its own file."""
+    return _hashed(key) or rec.get("srckey") in (key, None, "")
 
 
 def _owned_lines(lines, key):
-    """The lines of a shared log (a bare key's file, or the legacy flattened one a
-    nested key falls back to) that belong to key. Records are owned by their
-    srckey, and count as the bare plan's without one; an older cut undo or edit
+    """The lines of a shared log (a bare key's file, or the legacy one a hashed key
+    falls back to) that belong to key. Records are owned by their srckey, and count
+    as any bare key's without one (which of the bare keys sharing a legacy name
+    wrote it is not recorded, so each still sees it); an older cut undo or edit
     event without one follows the nearest add of that id before it."""
     owners = (key,) if "/" in str(key) else (key, None, "")
     owned, cuts = [], {}
@@ -257,9 +275,9 @@ def _owned_lines(lines, key):
 
 def _open_jsonl(path, key, rewrite=False):
     """A page's jsonl log as a file object (empty if none), minus other keys'
-    records. A nested key with no file yet falls back to the legacy flattened one.
-    rewrite=True keeps a bare file whole, so rewriting it loses nothing."""
-    nested = "/" in str(key)
+    records. A hashed key with no file yet falls back to its legacy one, its
+    _safe_key name. rewrite=True keeps a bare file whole, so rewriting it loses nothing."""
+    nested = _hashed(key)
     legacy = nested and not os.path.isfile(path)
     if legacy:
         path = os.path.join(os.path.dirname(path), f"{_safe_key(key)}.jsonl")
@@ -276,11 +294,10 @@ def _open_jsonl(path, key, rewrite=False):
 
 def _carry_legacy_log(path, key):
     """Before the first append under the new name, copy any legacy records across."""
-    if "/" in str(key) and not os.path.isfile(path):
+    if _hashed(key) and not os.path.isfile(path):
         text = _open_jsonl(path, key).read().strip()
         if text:
-            with open(path, "w", encoding="utf-8", errors="surrogateescape") as fh:
-                fh.write(text + "\n")
+            _replace_file(path, text + "\n")
 
 
 def _append_line(path, line):
@@ -390,10 +407,13 @@ def load_annotations(key, tombstones=False):
 
 
 def append_annotation(key, rec, cid=""):
-    """Append one feedback note to a page's log, and return it. The note keeps the
+    """Append one feedback note to a page's log, and return it, or None, writing
+    nothing, when the page would not show it (see _owns_record). The note keeps the
     browser's client ids for it in "cids", so a retried add returns the note it
     made the first time instead of adding another, even once the note is deleted."""
     with _anno_lock:
+        if not _owns_record(rec, key):  # its page would not show it
+            return None
         for note in load_annotations(key, tombstones=True) if cid else ():
             if cid in note.get("cids", ()):
                 return note
@@ -470,7 +490,8 @@ def _is_foreign_cut(path, key, rid):
 
 def _append_removed_event(key, ev):
     """Append-only event log for removed/cut passages (add / remove-undo), per page.
-    Returns the event written, or None for an undo or edit of another owner's cut.
+    Returns the event written, or None for an undo or edit of another owner's cut,
+    or an add its page would not show (see _owns_record).
     An event with a client id ("cid") already in the log is not written again; the
     first one is returned. A new edit needs a live cut, or it returns None too."""
     ev = dict(ev)
@@ -480,6 +501,8 @@ def _append_removed_event(key, ev):
         ev["srckey"] = key  # ids can collide in a shared log, so record the owner
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     with _removed_lock:
+        if ev.get("op") == "add" and not _owns_record(ev, key):
+            return None
         path = removed_path(key)
         _carry_legacy_log(path, key)
         if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
