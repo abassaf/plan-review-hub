@@ -165,13 +165,18 @@ After the reviewer submits feedback via the hub, each plan's feedback is written
 # quick JSON dump of all feedback (while server is running)
 curl http://localhost:8770/feedback | python3 -m json.tool
 
-# or read directly from disk
+# or read directly from disk (flat hubs only)
 cat .planning-hub/feedback/*.json
 ```
+
+**Nested hubs:** read reviews only from the `/feedback` export (start the server if it is
+stopped), keyed `<sub>/<id>`; `null` means not reviewed. Don't read them from disk: older
+files can sit beside current ones and carry stale approvals.
 
 Interpret each file:
 - `verdict`: `approve` | `approve_with_changes` | `hold` | `reject`
 - `decisions`: map of decision-id → chosen option value
+- `decisionNotes`: optional map of decision-id → the reviewer's note on that decision
 - `notes`: free-text guidance; apply these instructions to the implementation
 - `priority`: ordering hint (e.g. `high`, `1`, `urgent`)
 - `assignee`: optional routing hint
@@ -206,8 +211,9 @@ do a real `npm install` (or `pnpm install`) inside each worktree rather than sym
 For type-check-only or test-only worktrees, a symlink is fine.
 
 **Launch one implementation agent per plan** with a prompt that includes:
-- The plan folder (`plans/<id>/`) and feedback file (`.planning-hub/feedback/<id>.json`)
-- The reviewer's decisions and notes from the feedback file
+- The plan folder (`plans/<id>/`) and feedback file (`.planning-hub/feedback/<id>.json`);
+  for a nested plan, `plans/<sub>/plans/<id>/` and its entry from the `/feedback` export
+- The reviewer's `decisions`, `decisionNotes` and `notes` from that feedback
 - The instruction: implement everything in this worktree; do not touch the base branch
 - The rule: **commits must NOT add a `Co-Authored-By` trailer**
 

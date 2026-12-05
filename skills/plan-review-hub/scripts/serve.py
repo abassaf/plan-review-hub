@@ -22,6 +22,7 @@ Environment variables override config file; CLI flags override env vars.
 """
 import http.server
 import socketserver
+import io
 import json
 import os
 import re
@@ -35,6 +36,7 @@ import datetime
 import threading
 import uuid
 import hashlib
+import shutil
 
 # ─── configuration ────────────────────────────────────────────────────────────
 
@@ -110,8 +112,128 @@ def _infer_title_tagline(text):
     return title or "Untitled plan", tagline
 
 
-def load_plans():
-    """Return ordered list of plan dicts based on source setting."""
+# ─── nested hubs ───────────────────────────────────────────────────────────────
+# A plan entry is a SUB-HUB when its directory itself contains a `plans/` subtree:
+#
+#   plans/<leaf>/plan.json            -> leaf plan   (flat mode, unchanged)
+#   plans/<sub>/plans/<leaf>/...      -> sub-hub containing its own plans
+#   plans/<sub>/plan.json             -> optional metadata (title/tagline) for the sub-hub
+#
+# This recurses to arbitrary depth. A hub level is addressed by its tuple of
+# directory segments: () is the root hub, ("a","b") is plans/a/plans/b/plans.
+# Routing: /hub/<a>/<b> for a nested index, /hub/<a>/<b>/plan/<leaf> for a leaf.
+# `plan` is reserved by that routing: a sub-hub directory named `plan` is skipped.
+# Hub and plan directories that resolve (via symlinks) outside plansDir are too.
+# State keys: root-level keys stay bare ids (backward compatible with existing
+# state files); nested keys are "a/b/leaf", stored under _state_name(key).
+
+_SEG_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def is_sub_hub_dir(pdir):
+    """True when this plan directory is itself a hub (contains a plans/ subtree)."""
+    return os.path.isdir(os.path.join(pdir, "plans"))
+
+
+def hub_plans_dir(segments):
+    """Directory holding the plans for a hub level."""
+    d = _abs(CFG["plansDir"])
+    for seg in segments:
+        d = os.path.join(d, seg, "plans")
+    return d
+
+
+def _within_plans_dir(path):
+    """True when path, with symlinks resolved, is still under plansDir."""
+    root = os.path.realpath(_abs(CFG["plansDir"]))
+    return os.path.commonpath([root, os.path.realpath(path)]) == root
+
+
+def _is_listable(pdir, is_hub):
+    """Discovery filter for one plan or sub-hub directory; warns when skipping."""
+    if is_hub and os.path.basename(pdir) == "plan":
+        reason = "'plan' is a reserved sub-hub name"
+    elif not _within_plans_dir(pdir) or (is_hub and not _within_plans_dir(os.path.join(pdir, "plans"))):
+        reason = "resolves outside the plans directory"
+    else:
+        return True
+    print(f"  [warning] skipping {pdir}: {reason}", file=sys.stderr)
+    return False
+
+
+def resolve_hub(raw):
+    """'a/b' -> ('a','b') for an addressable nested hub, else None. The one check
+    shared by GET routing and /submit: canonical safe segments (no empty, dot or
+    reserved ones), spelled exactly as on disk (so a case-insensitive filesystem
+    cannot fork state), and every level is a directory under plansDir."""
+    segs = tuple(str(raw).split("/"))
+    if any(s in (".", "..", "plan") or not _SEG_RE.fullmatch(s) for s in segs):
+        return None
+    for i in range(1, len(segs) + 1):
+        parent = hub_plans_dir(segs[:i - 1])
+        if not (os.path.isdir(parent) and segs[i - 1] in os.listdir(parent)):
+            return None
+        plans_dir = hub_plans_dir(segs[:i])
+        if not (os.path.isdir(plans_dir) and _within_plans_dir(os.path.dirname(plans_dir))
+                and _within_plans_dir(plans_dir)):
+            return None
+    return segs
+
+
+def scoped_key(segments, pid):
+    """Annotation/feedback key for a plan. Root-level -> bare id (unchanged)."""
+    return "/".join(tuple(segments) + (pid,)) if segments else pid
+
+
+def hub_url(segments):
+    return "/" if not segments else "/hub/" + "/".join(segments)
+
+
+def plan_url(segments, pid):
+    return f"/plan/{pid}" if not segments else "/hub/" + "/".join(segments) + f"/plan/{pid}"
+
+
+def hub_title(segments):
+    """Display title for a hub level: the sub-hub's plan.json title, else its dir name."""
+    if not segments:
+        return CFG.get("title") or "Plan Review Hub"
+    pdir = os.path.dirname(hub_plans_dir(segments))  # strip trailing /plans
+    pjson = os.path.join(pdir, "plan.json")
+    if os.path.isfile(pjson):
+        try:
+            with open(pjson) as f:
+                t = (json.load(f) or {}).get("title")
+            if t:
+                return t
+        except Exception:
+            pass
+    return segments[-1].replace("-", " ").title()
+
+
+def hub_crumbs(segments, leaf_label=None):
+    """Breadcrumb trail: Root > Sub > ... (each level clickable), optional leaf label."""
+    root_label = html.escape(CFG.get("title") or "Hub")
+    parts = [f"<a href='/'>{root_label}</a>"]
+    for i in range(1, len(segments) + 1):
+        seg = segments[:i]
+        label = html.escape(hub_title(seg))
+        if i == len(segments) and leaf_label is None:
+            parts.append(f"<span>{label}</span>")
+        else:
+            parts.append(f"<a href='{html.escape(hub_url(seg))}'>{label}</a>")
+    if leaf_label is not None:
+        parts.append(f"<span>{html.escape(leaf_label)}</span>")
+    return " &rsaquo; ".join(parts)
+
+
+def load_plans(segments=()):
+    """Return ordered list of plan dicts for a hub level.
+
+    segments=() is the root hub and preserves the original source/auto behaviour.
+    Nested levels are always generic-style (<plansDir>/<seg>/plans/<id>/)."""
+    if segments:
+        return _load_generic(hub_plans_dir(segments))
+
     source = CFG["source"]
     plans_dir = _abs(CFG["plansDir"])
     openspec_dir = os.path.join(REPO, "openspec", "changes")
@@ -130,20 +252,36 @@ def load_plans():
 
 
 def _load_generic(plans_dir):
-    """Load plans from <plansDir>/<id>/plan.json subdirectories."""
+    """Load plans from <plansDir>/<id>/plan.json subdirectories.
+
+    A subdirectory that contains its own plans/ subtree is loaded as a SUB-HUB
+    (marked _is_hub) even when it has no plan.json; plan.json remains optional
+    metadata for it. Leaf loading is unchanged."""
     if not os.path.isdir(plans_dir):
         return []
     plans = []
     for name in sorted(os.listdir(plans_dir)):
         pdir = os.path.join(plans_dir, name)
+        if not os.path.isdir(pdir):
+            continue
         pjson = os.path.join(pdir, "plan.json")
-        if not os.path.isdir(pdir) or not os.path.isfile(pjson):
+        is_hub = is_sub_hub_dir(pdir)
+        has_json = os.path.isfile(pjson)
+        if not has_json and not is_hub:
             continue
-        try:
-            with open(pjson) as f:
-                p = json.load(f)
-        except Exception:
+        if not _is_listable(pdir, is_hub):
             continue
+        p = {}
+        if has_json:
+            try:
+                with open(pjson) as f:
+                    p = json.load(f)
+            except Exception:
+                # a leaf with unreadable plan.json is skipped (as before); a sub-hub
+                # still renders using defaults so the level stays navigable
+                if not is_hub:
+                    continue
+                p = {}
         p.setdefault("id", name)
         p.setdefault("num", f"{len(plans)+1:02d}")
         p.setdefault("title", name.replace("-", " ").title())
@@ -155,8 +293,25 @@ def _load_generic(plans_dir):
         p.setdefault("docs", [])
         p.setdefault("decisions", [])
         p["_dir"] = pdir
+        p["_is_hub"] = is_hub
+        if is_hub:
+            p["_child_count"] = _count_children(pdir)
         plans.append(p)
     return plans
+
+
+def _count_children(pdir):
+    """How many plan entries a sub-hub directly contains (for the index subtitle)."""
+    sub = os.path.join(pdir, "plans")
+    if not os.path.isdir(sub):
+        return 0
+    n = 0
+    for name in sorted(os.listdir(sub)):
+        d = os.path.join(sub, name)
+        is_hub = is_sub_hub_dir(d)
+        if os.path.isdir(d) and (os.path.isfile(os.path.join(d, "plan.json")) or is_hub) and _is_listable(d, is_hub):
+            n += 1
+    return n
 
 
 def _load_openspec(changes_dir):
@@ -420,15 +575,52 @@ def feedback_dir():
     return d
 
 
+def feedback_file_path(key):
+    """Feedback file for a plan key. A bare root-level id keeps its exact original
+    filename (backward compatible); a nested 'a/b/leaf' key uses _state_name."""
+    k = str(key or "")
+    name = k if "/" not in k else _state_name(k)
+    return os.path.join(feedback_dir(), f"{name}.json")
+
+
 def get_feedback(plan_id):
-    path = os.path.join(feedback_dir(), f"{plan_id}.json")
+    path = feedback_file_path(plan_id)
+    legacy = "/" in str(plan_id) and not os.path.isfile(path)
+    if legacy:
+        path = os.path.join(feedback_dir(), f"{_safe_key(plan_id)}.json")
     if not os.path.isfile(path):
         return None
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
+        # a bare or legacy flattened name can be shared: only accept this plan's own
+        # review (an unowned one counts as the bare plan's)
+        if legacy:
+            owners = (plan_id,)
+        elif "/" not in str(plan_id):
+            owners = (plan_id, None, "")
+        else:
+            return data
+        return data if data.get("planId") in owners else None
     except Exception:
         return None
+
+
+def preserve_shared_feedback(key):
+    """Before `key` overwrites a legacy flattened file holding a nested plan's
+    review, copy that review to its owner's own file, unless it already has one."""
+    path = feedback_file_path(key)
+    try:
+        with open(path) as f:
+            owner = json.load(f).get("planId")
+    except (OSError, ValueError, AttributeError):
+        return
+    if owner == key or "/" not in str(owner):
+        return
+    dest = feedback_file_path(owner)
+    if not os.path.exists(dest):
+        shutil.copyfile(path, dest + ".tmp")
+        os.replace(dest + ".tmp", dest)
 
 
 def get_progress():
@@ -737,6 +929,60 @@ def _safe_key(key):
     return re.sub(r"[^A-Za-z0-9._-]", "_", (key or "general"))[:120]
 
 
+def _state_name(key):
+    """State filename stem. Bare keys keep their original name; nested keys add a
+    hash of the full key so flattening or truncation cannot merge two plans."""
+    k = str(key or "")
+    if "/" not in k:
+        return _safe_key(k)
+    return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _owned_lines(lines, key):
+    """The lines of a shared log (a bare key's file, or the legacy flattened one a
+    nested key falls back to) that belong to key. Notes and cut adds are owned by
+    their srckey, and count as the bare plan's without one; a cut's undo and edit
+    events follow the cut."""
+    owners = (key,) if "/" in str(key) else (key, None, "")
+    recs = []
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            rec = None
+        recs.append(rec if isinstance(rec, dict) else {})
+    cuts = {str(r.get("id")): r.get("srckey") for r in recs if r.get("op") == "add"}
+    return [line for line, r in zip(lines, recs)
+            if (cuts.get(str(r.get("id"))) if r.get("op") in ("remove", "edit")
+                else r.get("srckey")) in owners]
+
+
+def _open_jsonl(path, key, rewrite=False):
+    """A page's jsonl log as a file object (empty if none), minus other keys'
+    records. A nested key with no file yet falls back to the legacy flattened one.
+    rewrite=True keeps a bare file whole, so rewriting it loses nothing."""
+    nested = "/" in str(key)
+    legacy = nested and not os.path.isfile(path)
+    if legacy:
+        path = os.path.join(os.path.dirname(path), f"{_safe_key(key)}.jsonl")
+    if not os.path.isfile(path):
+        return io.StringIO()
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    if legacy or not (nested or rewrite):
+        lines = _owned_lines(lines, key)
+    return io.StringIO("\n".join(lines))
+
+
+def _carry_legacy_log(path, key):
+    """Before the first append under the new name, copy any legacy records across."""
+    if "/" in str(key) and not os.path.isfile(path):
+        text = _open_jsonl(path, key).read().strip()
+        if text:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+
+
 def annotations_dir():
     d = os.path.join(state_dir(), "annotations")
     os.makedirs(d, exist_ok=True)
@@ -744,7 +990,7 @@ def annotations_dir():
 
 
 def annotation_path(key):
-    return os.path.join(annotations_dir(), f"{_safe_key(key)}.jsonl")
+    return os.path.join(annotations_dir(), f"{_state_name(key)}.jsonl")
 
 
 def removed_dir():
@@ -755,7 +1001,7 @@ def removed_dir():
 
 def removed_path(key):
     """Per-page removed/cut event log (decision: removed_scope = per_page)."""
-    return os.path.join(removed_dir(), f"{_safe_key(key)}.jsonl")
+    return os.path.join(removed_dir(), f"{_state_name(key)}.jsonl")
 
 
 def _anno_id(rec):
@@ -777,10 +1023,8 @@ def new_anno_id():
 def load_annotations(key):
     """Selection-anchored feedback notes for one page key (plan id / audit id)."""
     p = annotation_path(key)
-    if not os.path.isfile(p):
-        return []
     notes = []
-    with open(p, encoding="utf-8") as fh:
+    with _open_jsonl(p, key) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -798,11 +1042,9 @@ def remove_annotation(key, rid):
     """Delete the note whose effective id == rid by rewriting the jsonl without it.
     Returns how many lines were removed; unparseable lines are preserved as-is."""
     p = annotation_path(key)
-    if not os.path.isfile(p):
-        return 0
     with _anno_lock:
         kept, removed = [], 0
-        with open(p, encoding="utf-8") as fh:
+        with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -826,11 +1068,9 @@ def edit_annotation(key, rid, new_text):
     """Edit a feedback note in place: rewrite the jsonl with the matching record's text
     updated (mirrors remove_annotation's rewrite pattern). Returns how many were edited."""
     p = annotation_path(key)
-    if not os.path.isfile(p):
-        return 0
     with _anno_lock:
         out, edited = [], 0
-        with open(p, encoding="utf-8") as fh:
+        with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -858,7 +1098,9 @@ def _append_removed_event(key, ev):
     ev = dict(ev)
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     with _removed_lock:
-        with open(removed_path(key), "a", encoding="utf-8") as fh:
+        path = removed_path(key)
+        _carry_legacy_log(path, key)
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev) + "\n")
     return ev
 
@@ -866,10 +1108,8 @@ def _append_removed_event(key, ev):
 def load_removed(key):
     """Replay one page's removed-cut event log into its current ordered set."""
     p = removed_path(key)
-    if not os.path.isfile(p):
-        return []
     items, order = {}, []
-    with open(p, encoding="utf-8") as fh:
+    with _open_jsonl(p, key) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -981,6 +1221,8 @@ ANNO_CSS = """
   .anno-content,.prose,.prose p,.prose li,.fi-note,.fi-sel,.ci-text,.ci-reason{overflow-wrap:anywhere;word-break:break-word}
   /* 16px inputs so iOS does not auto-zoom on focus */
   textarea,input{font-size:16px}
+  /* keep the per-decision note compact on mobile, but >=16px so iOS does not zoom */
+  textarea.dec-note{font-size:16px;padding:10px;min-height:44px}
 
   /* Selection popup -> full-width bar pinned near the bottom, big tap targets */
   .keep-pop{position:fixed;left:8px;right:8px;bottom:10px;top:auto !important;width:auto;max-width:none;
@@ -1576,6 +1818,11 @@ details.spec-section>summary:hover{{text-decoration:underline}}
 .verdict-grid{{display:grid;grid-template-columns:1fr 1fr;gap:7px}}
 textarea{{width:100%;min-height:110px;border:1px solid var(--line);border-radius:var(--radius);padding:11px;font-family:var(--font-body);font-size:13.5px;resize:vertical;color:var(--ink-900)}}
 textarea:focus{{outline:2px solid var(--accent);border-color:transparent}}
+/* optional per-decision note: sits under its radio group, visually subordinate to it */
+textarea.dec-note{{min-height:0;height:auto;margin:2px 0 4px;padding:8px 10px;font-size:12.5px;
+  background:var(--surface-warm,transparent);border-style:dashed;color:var(--ink-700)}}
+textarea.dec-note::placeholder{{color:var(--ink-500);opacity:.85}}
+textarea.dec-note:focus{{border-style:solid;background:var(--surface)}}
 .field-row{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}}
 @media(max-width:540px){{.field-row{{grid-template-columns:1fr}}}}
 .field-row input{{width:100%;border:1px solid var(--line);border-radius:var(--radius);padding:9px 11px;font-family:var(--font-body);font-size:13.5px;color:var(--ink-900)}}
@@ -1653,13 +1900,29 @@ textarea:focus{{outline:2px solid var(--accent);border-color:transparent}}
 
 # ─── page renderers ────────────────────────────────────────────────────────────
 
-def render_index(plans, theme_css):
+def render_index(plans, theme_css, segments=()):
+    """Hub index for a level. segments=() is the root hub (unchanged flat behaviour);
+    a non-empty tuple renders that sub-hub's own isolated list."""
     progress = get_progress()
-    total = len(plans)
-    decided = sum(1 for p in plans if get_feedback(p["id"]))
-    done_count = sum(1 for pid, pr in progress.items() if pr.get("state") in ("done", "done_merged"))
+    leaves = [p for p in plans if not p.get("_is_hub")]
+    subhubs = [p for p in plans if p.get("_is_hub")]
+    total = len(leaves)
+    decided = sum(1 for p in leaves if get_feedback(scoped_key(segments, p["id"])))
+    done_count = sum(1 for p in leaves
+                     if (progress.get(scoped_key(segments, p["id"])) or {}).get("state") in ("done", "done_merged"))
+    this_title = hub_title(segments)
 
     if not plans:
+        if segments:
+            body = f"""
+<div class='wrap'>
+  <div class='empty-state'>
+    <h2>No plans in this sub-hub</h2>
+    <p>Add plan subfolders under <code>{html.escape(os.path.relpath(hub_plans_dir(segments), _abs(CFG['plansDir'])))}/</code> inside the plans directory.</p>
+    <p><a href='{html.escape(hub_url(segments[:-1]))}'>&larr; Back up a level</a></p>
+  </div>
+</div>"""
+            return page_shell(f"{this_title} — Plan Review Hub", hub_crumbs(segments), body, theme_css)
         body = """
 <div class='wrap'>
   <div class='empty-state'>
@@ -1674,7 +1937,24 @@ def render_index(plans, theme_css):
     rows = []
     for p in plans:
         pid = p["id"]
-        fb = get_feedback(pid) or {}
+        key = scoped_key(segments, pid)
+
+        # a sub-hub is a level, not a reviewable plan: it drills down instead
+        if p.get("_is_hub"):
+            n = p.get("_child_count", 0)
+            sub = f"{n} sub-plan{'s' if n != 1 else ''}" if n else "empty"
+            rows.append(f"""
+<a class='index-row' href='{html.escape(hub_url(segments + (pid,)))}'>
+  <div class='num'>&#128193;</div>
+  <div class='body'>
+    <h3>{html.escape(p['title'])}<span style='font-size:11.5px;color:var(--ink-500);margin-left:8px'>sub-hub</span></h3>
+    <p>{html.escape(p['tagline'] or p.get('headline') or '')}</p>
+  </div>
+  <div class='aside'><div style='font-size:11px;color:var(--ink-500)'>{html.escape(sub)} &rarr;</div></div>
+</a>""")
+            continue
+
+        fb = get_feedback(key) or {}
         verdict = fb.get("verdict")
         verdict_chip_html = ""
         if verdict:
@@ -1684,7 +1964,7 @@ def render_index(plans, theme_css):
         # Badge precedence: active implementation progress > reviewer verdict >
         # leftover not_started progress entry. A seeded not_started must not hide
         # an Approve/Hold/etc. chip after feedback is submitted.
-        pr = progress.get(pid)
+        pr = progress.get(key)
         aside_html = ""
         state = (pr or {}).get("state") or "not_started"
         if pr and state in _IMPLEMENTATION_STATES:
@@ -1709,7 +1989,7 @@ def render_index(plans, theme_css):
 
         effort_html = f"<span style='font-size:11.5px;color:var(--ink-500);margin-left:8px'>{html.escape(p['effort'])}</span>" if p.get('effort') else ""
         rows.append(f"""
-<a class='index-row' href='/plan/{html.escape(pid)}'>
+<a class='index-row' href='{html.escape(plan_url(segments, pid))}'>
   <div class='num'>{html.escape(p['num'])}</div>
   <div class='body'>
     <h3>{html.escape(p['title'])}{effort_html}</h3>
@@ -1718,10 +1998,15 @@ def render_index(plans, theme_css):
   <div class='aside'>{aside_html}</div>
 </a>""")
 
-    audits = load_audits()
+    # Audits and research docs are root-level artefacts: only surface them on the
+    # root hub so sub-hub levels stay isolated to their own plans.
+    audits = load_audits() if not segments else []
+    # only emitted when this level actually has sub-hubs, so flat renders are unchanged
+    subhub_stat = (f"\n  <div class='stat'><b>{len(subhubs)}</b> "
+                   f"Sub-hub{'s' if len(subhubs) != 1 else ''}</div>") if subhubs else ""
     stats_html = f"""
 <div class='hub-progress'>
-  <div class='stat'><b>{total}</b> Plans</div>
+  <div class='stat'><b>{total}</b> Plans</div>{subhub_stat}
   <div class='stat'><b>{decided}</b> Reviewed</div>
   <div class='stat'><b>{done_count}</b> Implemented</div>
   <div class='stat'><b>{total - done_count}</b> Remaining</div>
@@ -1748,7 +2033,7 @@ def render_index(plans, theme_css):
             + "".join(audit_rows)
         )
 
-    research_docs = load_research_docs()
+    research_docs = load_research_docs() if not segments else []
     research_section = ""
     if research_docs:
         doc_rows = []
@@ -1767,18 +2052,20 @@ def render_index(plans, theme_css):
             + "".join(doc_rows)
         )
 
-    body = f"""
-<div class='wrap'>
-  <div class='hero'>
-    <div class='eyebrow'>Planning · {total} plan{'s' if total!=1 else ''}</div>
-    <h1 class='page-title'>{html.escape(CFG.get('title') or 'Plan Review Hub')}</h1>
-    <p class='lead'>Review each plan, answer the decisions, set a verdict, and submit feedback. Approved plans will be dispatched to implementation.</p>
-  </div>
-  {stats_html}
-  {''.join(rows)}
-  {audits_section}
-  {research_section}
-  <div class='card' style='margin-top:20px'>
+    eyebrow = (
+        f"Planning · {total} plan{'s' if total!=1 else ''}"
+        + (f" · {len(subhubs)} sub-hub{'s' if len(subhubs)!=1 else ''}" if subhubs else "")
+    )
+    if segments:
+        lead = ("This sub-hub is reviewed on its own: its plans, feedback and annotations are "
+                "scoped to this level. Use the breadcrumbs to go back up.")
+        up_link = f"\n    <p style='margin-top:10px'><a href='{html.escape(hub_url(segments[:-1]))}'>&larr; Back to {html.escape(hub_title(segments[:-1]))}</a></p>"
+        how_card = ""
+    else:
+        lead = "Review each plan, answer the decisions, set a verdict, and submit feedback. Approved plans will be dispatched to implementation."
+        up_link = ""
+        # kept inline (identical bytes to the pre-nesting flat render)
+        how_card = """<div class='card' style='margin-top:20px'>
     <h2>How this works</h2>
     <p style='font-size:13.5px;color:var(--ink-700)'>
       Open a plan, read it, answer the decision questions, and submit your verdict + notes.
@@ -1788,23 +2075,43 @@ def render_index(plans, theme_css):
       and dispatch a dedicated subagent to each — nothing merges to <code>main</code> without you.
     </p>
   </div>
-  <div class='footer'>plan-review-hub · state in <code>.planning-hub/</code> · <a href='/feedback'>view raw feedback JSON</a></div>
+  """
+
+    body = f"""
+<div class='wrap'>
+  <div class='hero'>
+    <div class='eyebrow'>{eyebrow}</div>
+    <h1 class='page-title'>{html.escape(this_title)}</h1>
+    <p class='lead'>{lead}</p>{up_link}
+  </div>
+  {stats_html}
+  {''.join(rows)}
+  {audits_section}
+  {research_section}
+  {how_card}<div class='footer'>plan-review-hub · state in <code>.planning-hub/</code> · <a href='/feedback'>view raw feedback JSON</a></div>
 </div>"""
-    return page_shell("Plan Review Hub", "Hub", body, theme_css)
+    crumbs = hub_crumbs(segments) if segments else "Hub"
+    shell_title = f"{this_title} — Plan Review Hub" if segments else "Plan Review Hub"
+    return page_shell(shell_title, crumbs, body, theme_css)
 
 
-def render_plan(plan, plans, theme_css):
+def render_plan(plan, plans, theme_css, segments=()):
+    """Render a leaf plan. segments is the hub path it lives under; () = root hub,
+    which keeps the original bare-id state keys and /plan/<id> links."""
     pid = plan["id"]
+    key = scoped_key(segments, pid)
     progress = get_progress()
-    fb = get_feedback(pid) or {}
+    fb = get_feedback(key) or {}
 
-    # side nav
+    # side nav (siblings within this hub level only; sub-hubs link to their level)
     nav_items = []
     for p in plans:
         active = " active" if p["id"] == pid else ""
+        href = hub_url(segments + (p["id"],)) if p.get("_is_hub") else plan_url(segments, p["id"])
+        label = p["title"] + (" /" if p.get("_is_hub") else "")
         nav_items.append(
-            f"<a class='{active}' href='/plan/{html.escape(p['id'])}'>"
-            f"<span>{html.escape(p['title'])}</span>"
+            f"<a class='{active}' href='{html.escape(href)}'>"
+            f"<span>{html.escape(label)}</span>"
             f"<span class='n'>{html.escape(p['num'])}</span></a>"
         )
 
@@ -1812,14 +2119,14 @@ def render_plan(plan, plans, theme_css):
     dec_blocks = []
     for d in plan.get("decisions", []):
         saved = (fb.get("decisions") or {}).get(d["id"], d.get("default"))
+        dec_id = html.escape(d["id"])
         opts_html = []
-        for o in d["options"]:
+        for o in d.get("options", []):
             opt_val = o.get("v") or o.get("value", "")
             is_sel = (saved == opt_val)
             sel_cls = " sel" if is_sel else ""
             checked = "checked" if is_sel else ""
             rec_badge = " <span style='font-size:10.5px;color:var(--green);font-weight:700'>recommended</span>" if o.get("recommended") else ""
-            dec_id = html.escape(d["id"])
             opt_v = html.escape(opt_val)
             opts_html.append(
                 f"<label class='opt{sel_cls}'>"
@@ -1827,10 +2134,17 @@ def render_plan(plan, plans, theme_css):
                 f"<span>{html.escape(o['label'])}{rec_badge}</span></label>"
             )
         d_question = d.get("q") or d.get("question", "")
+        # optional per-decision note, scoped to this plan's feedback under decisionNotes
+        dnotes = fb.get("decisionNotes")
+        dnote = dnotes.get(d["id"]) if isinstance(dnotes, dict) else None
+        saved_dnote = html.escape(dnote if isinstance(dnote, str) else "")
+        dnote_ph = html.escape(d.get("notePlaceholder") or "Why this choice / notes on this decision (optional)")
         dec_blocks.append(
             f"<label class='q'>{html.escape(d_question)}</label>"
             f"<div class='help-text'>{html.escape(d.get('help',''))}</div>"
             + "".join(opts_html)
+            + f"<textarea class='dec-note' name='decnote__{dec_id}' rows='2' "
+              f"placeholder='{dnote_ph}'>{saved_dnote}</textarea>"
         )
 
     # verdict radios
@@ -1880,10 +2194,10 @@ def render_plan(plan, plans, theme_css):
     if plan.get("headline"):
         headline_html = f"<div class='card'><h2>Overview</h2><div class='headline-box'>{plan['headline']}</div></div>"
 
-    progress_card = render_progress_card(pid, progress)
+    progress_card = render_progress_card(key, progress)
 
-    # audits linked to this plan
-    linked_audits = [a for a in load_audits() if a.get("planId") == pid]
+    # audits linked to this plan (root-level artefacts, as on the index)
+    linked_audits = [a for a in load_audits() if a.get("planId") == pid] if not segments else []
     audits_card = ""
     if linked_audits:
         links = []
@@ -1915,11 +2229,11 @@ def render_plan(plan, plans, theme_css):
       {headline_html}
       {progress_card}
       {audits_card}
-      <div class='anno-content' data-srckey='{html.escape(pid)}' data-srclabel='{html.escape(plan['title'])}'>{''.join(doc_sections)}</div>
+      <div class='anno-content' data-srckey='{html.escape(key)}' data-srclabel='{html.escape(plan['title'])}'>{''.join(doc_sections)}</div>
       <div class='card fb'>
         <h2>Your feedback</h2>
         <form id='fbform'>
-          <input type='hidden' name='planId' value='{html.escape(pid)}'>
+          <input type='hidden' name='planId' value='{html.escape(key)}'>
           <input type='hidden' name='title' value='{html.escape(plan['title'])}'>
           <label class='q'>Verdict</label>
           <div class='verdict-grid'>{verdict_html}</div>
@@ -1969,6 +2283,7 @@ def render_plan(plan, plans, theme_css):
       title:     f.title.value,
       verdict:   (f.querySelector('input[name=verdict]:checked') || {{}}).value || null,
       decisions: {{}},
+      decisionNotes: {{}},
       notes:     f.notes.value,
       priority:  f.priority.value,
       assignee:  f.assignee.value,
@@ -1977,6 +2292,10 @@ def render_plan(plan, plans, theme_css):
     }};
     f.querySelectorAll('input[type=radio]:checked').forEach(r => {{
       if (r.name.startsWith('dec__')) data.decisions[r.name.slice(5)] = r.value;
+    }});
+    // per-decision optional notes; only non-empty ones are persisted
+    f.querySelectorAll('textarea[name^="decnote__"]').forEach(t => {{
+      if (t.value.trim()) data.decisionNotes[t.name.slice(9)] = t.value;
     }});
     const receipt = document.getElementById('receipt');
     try {{
@@ -1997,8 +2316,9 @@ def render_plan(plan, plans, theme_css):
   }});
 </script>"""
 
-    crumbs = f"<a href='/'>Hub</a> &nbsp;/&nbsp; Plan {html.escape(plan['num'])}"
-    return page_shell(f"{plan['title']} — Plan Review Hub", crumbs, body, theme_css, page_key=pid)
+    crumbs = (hub_crumbs(segments, leaf_label=f"Plan {plan['num']}") if segments
+              else f"<a href='/'>Hub</a> &nbsp;/&nbsp; Plan {html.escape(plan['num'])}")
+    return page_shell(f"{plan['title']} — Plan Review Hub", crumbs, body, theme_css, page_key=key)
 
 
 AUDIT_BADGE = {
@@ -2165,6 +2485,25 @@ def _set_token_cookie(handler, tok):
     """Return a Set-Cookie header value for the token."""
     return f"{COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Strict"
 
+
+def nested_feedback(plans, segments=(), seen=()):
+    """{scoped key: feedback} for every leaf below this level's sub-hubs."""
+    data = {}
+    for p in plans:
+        if not p.get("_is_hub"):
+            if segments:
+                key = scoped_key(segments, p["id"])
+                data[key] = get_feedback(key)
+            continue
+        segs = resolve_hub(scoped_key(segments, p["id"]))
+        if segs is None:
+            continue
+        real = os.path.realpath(hub_plans_dir(segs))
+        if real not in seen:  # a symlink back to an ancestor would never end
+            data.update(nested_feedback(load_plans(segs), segs, seen + (real,)))
+    return data
+
+
 # ─── HTTP handler ──────────────────────────────────────────────────────────────
 
 class HubHandler(http.server.BaseHTTPRequestHandler):
@@ -2215,7 +2554,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, '{"status":"ok"}', "application/json", extra_headers=extra_headers)
 
         if path == "/feedback":
-            data = {p["id"]: get_feedback(p["id"]) for p in plans}
+            # sub-hubs are not reviewable: a verdict left from before a plan became
+            # a sub-hub must not be dispatched
+            data = {p["id"]: get_feedback(p["id"]) for p in plans if not p.get("_is_hub")}
+            data.update(nested_feedback(plans))
             return self._send(200, json.dumps(data, indent=2), "application/json", extra_headers=extra_headers)
 
         if path == "/audits":
@@ -2256,12 +2598,48 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             plan = plan_by_id.get(pid)
             if not plan:
                 return self._404(f"Unknown plan '{pid}'")
+            # a root entry that is really a sub-hub belongs at its own level
+            if plan.get("_is_hub"):
+                return self._redirect(hub_url((pid,)), extra_headers)
             return self._send(200, render_plan(plan, plans, theme_css), extra_headers=extra_headers)
+
+        # ── nested hubs: /hub/<a>/<b> (level index) and /hub/<a>/<b>/plan/<leaf> ──
+        if path.startswith("/hub/"):
+            rest = path[len("/hub/"):]
+            # split on the LAST '/plan/' so a leaf may itself be named 'plan'
+            if "/plan/" in rest:
+                hub_raw, leaf = rest.rsplit("/plan/", 1)
+                segs = resolve_hub(hub_raw)
+                leaf = leaf.strip("/")
+                if segs is None:
+                    return self._404(f"Unknown hub '{hub_raw}'")
+                sub_plans = load_plans(segs)
+                sub_plan = {p["id"]: p for p in sub_plans}.get(leaf)
+                if not sub_plan:
+                    return self._404(f"Unknown plan '{leaf}' in hub '{hub_raw}'")
+                if sub_plan.get("_is_hub"):
+                    return self._redirect(hub_url(segs + (leaf,)), extra_headers)
+                return self._send(200, render_plan(sub_plan, sub_plans, theme_css, segments=segs),
+                                  extra_headers=extra_headers)
+            segs = resolve_hub(rest)
+            if segs is None:
+                return self._404(f"Unknown hub '{rest}'")
+            return self._send(200, render_index(load_plans(segs), theme_css, segments=segs),
+                              extra_headers=extra_headers)
 
         if path.startswith("/assets/"):
             return self._serve_asset(path[len("/assets/"):], extra_headers)
 
         return self._404()
+
+    def _redirect(self, location, extra_headers=None):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
 
     def _serve_asset(self, rel, extra_headers=None):
         # prevent path traversal
@@ -2314,6 +2692,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
                 }
+                _carry_legacy_log(annotation_path(page), page)
                 with _anno_lock, open(annotation_path(page), "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(rec) + "\n")
                 print(f"  [annotation] {page}/{rec['srclabel']}: {comment[:60]!r}")
@@ -2379,20 +2758,32 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length)
+        status = 400
         try:
             data = json.loads(raw)
             pid = data.get("planId")
             if not pid:
                 raise ValueError("missing planId")
-            # validate plan exists
-            plans = load_plans()
-            plan_by_id = {p["id"]: p for p in plans}
-            if pid not in plan_by_id:
+            # validate plan exists. planId may be a scoped key ('sub/leaf') for a
+            # plan inside a nested hub; a bare id resolves against the root hub.
+            hub_raw, sep, leaf = str(pid).rpartition("/")
+            segs = resolve_hub(hub_raw) if sep else ()
+            if segs is None:
+                status = 404
+                raise ValueError(f"unknown hub for planId '{pid}'")
+            plan_by_id = {p["id"]: p for p in load_plans(segs)}
+            target = plan_by_id.get(leaf)
+            if not target or target.get("_is_hub"):
                 raise ValueError(f"unknown planId '{pid}'")
+            notes = data.get("decisionNotes")
+            if notes is not None and not (isinstance(notes, dict)
+                                          and all(isinstance(v, str) for v in notes.values())):
+                raise ValueError("decisionNotes must map strings to strings")
         except Exception as e:
-            return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
+            return self._send(status, json.dumps({"ok": False, "error": str(e)}), "application/json")
 
-        out_path = os.path.join(feedback_dir(), f"{pid}.json")
+        preserve_shared_feedback(pid)
+        out_path = feedback_file_path(pid)
         with open(out_path, "w") as f:
             json.dump(data, f, indent=2)
         # Keep hub index badge in sync: progress.json is what the badge prefers
