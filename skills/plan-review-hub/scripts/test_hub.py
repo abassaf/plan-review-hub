@@ -498,22 +498,26 @@ class StateRoundTrips(ProjectCase):
 
     def test_a_cut_read_back_as_live_is_always_on_the_page(self):
         # a cut's read-back and the page's GET are one replay: over random logs, with
-        # junk lines and ids no replay can use, neither raises, and "live" is listed
+        # junk lines and ids no replay can use, neither raises, "live" is listed, and
+        # "undone" only answers for an add of that same cut
         rng = random.Random(19)
         state = sys.modules["prh.state"]
         ids = ["a", "b", "", None, 7, ["a"], {"a": 1}]
         path = serve.removed_path("x")
-        for _ in range(300):
-            lines = [rng.choice(["null", "[1]", "{"]) if rng.random() < 0.2 else
-                     json.dumps({"op": rng.choice(["add", "remove", "edit"]), "id": rng.choice(ids),
-                                 "cid": rng.choice(["x", "y", None]), "srckey": "x", "text": "t"})
-                     for _ in range(rng.randrange(10))]
+        for _ in range(500):
+            events = [{"op": rng.choice(["add", "remove", "edit"]), "id": rng.choice(ids),
+                       "cid": rng.choice(["x", "y", None, [], {}]), "srckey": "x", "text": "t"}
+                      for _ in range(rng.randrange(10))]
+            lines = [rng.choice(["null", "[1]", "{"]) if rng.random() < 0.2 else json.dumps(e) for e in events]
             write(self.root, path, "".join(line + "\n" for line in lines))
             shown = [c["id"] for c in serve.load_removed("x")]
             for rid in ("a", "b"):
                 for cid in ("x", "y"):
-                    if state.cut_state("x", cid, rid) == "live":
+                    got = state.cut_state("x", cid, rid)
+                    if got == "live":
                         self.assertIn(rid, shown)
+                    elif got == "undone":
+                        self.assertIn({"op": "add", "id": rid, "cid": cid, "srckey": "x", "text": "t"}, events)
 
     def test_legacy_bare_id_state_loads_unchanged(self):
         review = {"verdict": "approve", "notes": "old"}  # no planId, no decisionNotes
@@ -1825,6 +1829,23 @@ class HttpSmoke(unittest.TestCase):
         status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
         self.assertEqual((status, reply.get("deleted")), (200, None))
         self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], [7, "r_new"])
+
+    def test_an_undo_answers_only_for_its_own_cut(self):
+        # an undone add whose client id is not text still replays; and an undo of one
+        # cut never answers a save of another that reuses its client id
+        write(self.state, "annotations-removed/alpha.jsonl", jsonl(
+            {"op": "add", "id": "old", "cid": [], "srckey": "alpha", "text": "old"},
+            {"op": "remove", "id": "old", "srckey": "alpha"},
+            {"op": "add", "id": "a", "cid": "c1", "srckey": "alpha", "text": "a"},
+            {"op": "remove", "id": "a", "cid": "c2", "srckey": "alpha"},
+            {"op": "add", "id": "b", "cid": "c3", "srckey": "alpha", "text": "b"}))
+        status, reply = self.form("/anno-removed-add", page="alpha", id="new", srckey="alpha", text="new", cid="c4")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        for i in ("b", "missing"):
+            with self.subTest(id=i):
+                self.assertEqual(self.form("/anno-removed-add", page="alpha", id=i, srckey="alpha", text=i, cid="c1"),
+                                 (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["b", "new"])
 
     def test_the_log_keeps_no_submitted_field(self):
         status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",

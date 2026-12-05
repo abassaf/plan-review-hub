@@ -496,9 +496,9 @@ def _append_removed_event(key, ev):
 
 def _replay_removed(key):
     """Replay one page's removed-cut event log: its live cuts in order, the client id
-    of the add behind each live cut, and the client ids of adds an undo ended. The
-    page's GET and a cut's read-back share this one replay, so a save is never
-    confirmed as live unless the page shows it."""
+    of the add behind each live cut, and the (cut id, client id) of each add an undo
+    ended. The page's GET and a cut's read-back share this one replay, so a save is
+    never confirmed as live unless the page shows it."""
     items, cids, undone = {}, {}, set()  # a dict keeps insertion order: a re-add keeps its place
     with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
         for ev in _records(fh):
@@ -521,7 +521,9 @@ def _replay_removed(key):
                 cids[i] = ev.get("cid")
             elif op == "remove" and i in items:
                 del items[i]
-                undone.add(cids.pop(i))
+                c = cids.pop(i)
+                if isinstance(c, str):  # only a text client id can match a request's
+                    undone.add((i, c))
             elif op == "edit" and i in items:
                 items[i]["reason"] = ev.get("reason", "")
     return list(items.values()), cids, undone
@@ -530,12 +532,13 @@ def _replay_removed(key):
 def cut_state(key, cid, rid):
     """Where page key's log, read by the page's own replay, leaves the add of cut rid
     with client id cid: "live" while that add is the cut the page shows, "undone" once
-    an undo ended it, else None (the log does not hold that add, or a later add of the
-    same id replaced it). It matches the add itself, so a reply never speaks for another."""
+    an undo of that cut ended it, else None (the log does not hold that add of that cut,
+    or a later add of the same id replaced it). It matches the add itself, so a reply
+    never speaks for another."""
     _, cids, undone = _replay_removed(key)
     if cid and cids.get(rid) == cid:
         return "live"
-    return "undone" if cid and cid in undone else None
+    return "undone" if cid and (rid, cid) in undone else None
 
 
 def load_removed(key):
