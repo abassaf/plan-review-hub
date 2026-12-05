@@ -65,10 +65,17 @@ Location: `<plansDir>/<id>/plan.json`
 ### Mockup files
 
 Served at `/mock/<plan-key>/-/<path>` from the plan folder only — paths that escape it,
-and extensions outside `.html .css .svg .png .jpg .jpeg .webp .gif`, return 404. Frames are
-sandboxed with `allow-scripts` **only**: mockup JS may drive a toggle or tab, but runs in an
-opaque origin with no access to the hub's cookies, state, or parent page. Never add
-`allow-same-origin` alongside it. See `SKILL.md` §"UI mockups" for authoring rules.
+and extensions outside `.html .css .svg .png .jpg .jpeg .webp .gif`, return 404. So do
+absolute paths, `..` segments, backslashes, and a plan folder that is a symlink to somewhere
+outside the plans directory.
+
+Frames are sandboxed with scripts allowed and no same-origin access: mockup JS may drive a
+toggle or tab, but runs in an opaque origin with no access to the hub's cookies, state, or
+parent page. Never add `allow-same-origin` alongside `allow-scripts`. Subresources are
+limited to inline and `data:` content, so mockups must be self-contained. HTML mockups
+opened directly get the same limits from a `Content-Security-Policy` header, and SVG files
+opened directly run no scripts. This limits subresources only: a script can still navigate
+its own frame to another URL. See `SKILL.md` §"UI mockups" for authoring rules.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 

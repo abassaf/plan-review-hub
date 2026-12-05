@@ -371,15 +371,20 @@ none, because the reviewer approves the picture, not the plan.
 **Steps:**
 
 1. Write one file per option under `plans/<id>/mockups/<name>.html`. Rules:
-   - **Self-contained**: inline `<style>`, no CDN, no external fonts, no fetch — the frame has
-     no network access and anything remote silently fails to load.
+   - **Self-contained**: inline `<style>` and `<script>`, images and fonts as `data:` URIs;
+     no CDN, no external fonts, no fetch, no sibling files — the browser blocks them.
    - **Real content**: the actual field labels, statuses, and copy the plan specifies. Never
      lorem ipsum, never invented data that the plan does not describe.
    - **Wireframe fidelity is enough** — boxes, type scale, and layout. It communicates the
      decision; it is not a design deliverable and not production code.
    - **Readable at 320px** and inside a ~300px-wide frame; the reviewer is often on a phone.
    - **JS is allowed** for demonstrating an interaction (a toggle, tabs, a hover state), but
-     keep it under ~30 lines, no frameworks, no build step. Scripts run in an opaque origin.
+     keep it under ~30 lines, no frameworks, no build step.
+
+   What the hub enforces: frames are sandboxed with scripts allowed and no same-origin
+   access, and subresources are limited to inline and `data:` content. A mockup opened
+   directly ("Open full") gets the same limits from its `Content-Security-Policy` header.
+   This limits subresources only: a script can still navigate its own frame to another URL.
 2. Register them in `plan.json` (`preview` per option and/or `mockups`) — see
    `docs/plan-format.md`. Nothing renders until they are listed.
 3. **Keep them honest**: when the plan's UI changes, update the mockup in the same edit. A
