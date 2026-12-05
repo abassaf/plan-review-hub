@@ -332,20 +332,28 @@ def new_anno_id():
     return "fb_" + uuid.uuid4().hex[:12]
 
 
+def _records(fh):
+    """The JSON objects in a jsonl log. Blank, unparseable and non-object lines are
+    skipped, so every replay of a log (a page's GET, a save's read-back) agrees."""
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            yield rec
+
+
 def load_annotations(key, tombstones=False):
     """Selection-anchored feedback notes for one page key (plan id / audit id), and
     with tombstones=True the records of deleted notes too (see remove_annotation)."""
     p = annotation_path(key)
     notes = []
     with _anno_lock, _open_jsonl(p, key) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for rec in _records(fh):
             if not rec.get("deleted"):
                 rec["id"] = _anno_id(rec)
             elif not tombstones:
@@ -385,6 +393,8 @@ def remove_annotation(key, rid):
                 try:
                     rec = json.loads(s)
                 except json.JSONDecodeError:
+                    rec = None
+                if not isinstance(rec, dict):  # kept as it is, like any line it cannot read
                     kept.append(s)
                     continue
                 if _anno_id(rec) == rid:
@@ -418,6 +428,8 @@ def edit_annotation(key, rid, new_text, cid=""):
                 try:
                     rec = json.loads(s)
                 except json.JSONDecodeError:
+                    rec = None
+                if not isinstance(rec, dict):  # kept as it is, like any line it cannot read
                     out.append(s)
                     continue
                 if _owns_record(rec, key) and _anno_id(rec) == rid:
@@ -490,12 +502,8 @@ def cut_state(key, cid, rid):
     itself, not any live cut with that id, so a reply never speaks for another."""
     state = None
     with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
-        for line in fh:
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict) or ev.get("id") != rid:
+        for ev in _records(fh):  # read as load_removed reads it
+            if ev.get("id") != rid:
                 continue
             if ev.get("op") == "add":
                 state = "live" if cid and ev.get("cid") == cid else (None if state == "live" else state)
@@ -509,14 +517,7 @@ def load_removed(key):
     p = removed_path(key)
     items, order = {}, []
     with _removed_lock, _open_jsonl(p, key) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for ev in _records(fh):
             op = ev.get("op")
             if op == "add":
                 i = ev.get("id")

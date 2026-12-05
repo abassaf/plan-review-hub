@@ -511,11 +511,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "reason": f("reason"),
                 }
                 ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
-                print(f"  [removed] {len(text)} chars")
                 # this add, or the saved one it retries, by its client id: not any cut with that id
                 state = _stored(cut_state, page, ev.get("cid"), i)
                 if state is None:
                     raise _NotSaved()  # it does not read back
+                print(f"  [removed] {len(text)} chars")
                 return self._json(200, dict(item, ts=ev["ts"], **({} if state == "live" else GONE_ADD)))
 
             if path == "/anno-removed-undo":

@@ -492,7 +492,8 @@ class StateRoundTrips(ProjectCase):
                                  (cut, serve.removed_path("x"), lambda: serve.load_removed("x"))):
             with self.subTest(path=path):
                 write(self.root, path, "\n".join([
-                    make(1), make(9)[:12], "\0\0\0\0", make(8) + make(7), "", "}{", make(2)]) + "\n")
+                    make(1), make(9)[:12], "\0\0\0\0", make(8) + make(7), "", "}{",
+                    "null", "5", "[1]", '"s"', make(2)]) + "\n")
                 self.assertEqual([r["text"] for r in load()], ["1", "2"])
 
     def test_legacy_bare_id_state_loads_unchanged(self):
@@ -768,6 +769,7 @@ class InProcess(ProjectCase):
                   ("/anno-removed-add", "_append_removed_event", dict(id="r_marker", text="marker words")),
                   ("/anno-removed-undo", "_append_removed_event", dict(id="r_marker")),
                   ("/anno-removed-edit", "_append_removed_event", dict(id="r_marker", reason="marker")),
+                  ("/anno-removed-add", "cut_state", dict(id="r_marker2", text="marker words")),
                   ("/anno-feedback-add", "hub_id", dict(comment="marker words")))
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -1772,6 +1774,26 @@ class HttpSmoke(unittest.TestCase):
         status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
         self.assertEqual((status, reply.get("deleted")), (200, None))
         self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["r_old", "r_new"])
+
+    def test_a_save_after_a_record_that_is_not_an_object_reads_back_and_shows(self):
+        # JSON that is not an object is skipped by every replay alike, so a save's
+        # read-back and the page's GET agree: a 200 is always visible on reload
+        junk = ["null", "5", "[1]", '"s"', "{"]
+        write(self.state, "annotations/alpha.jsonl", "\n".join(junk) + "\n")
+        write(self.state, "annotations-removed/alpha.jsonl", "\n".join(junk) + "\n")
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["r_new"])
+        cid = "b" * 24
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", srckey="alpha", comment="new", cid=cid),
+                         (200, {"ok": True, "id": "fb_" + cid}))
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=alpha")["items"]], ["new"])
+        # an edit or a removal rewrites the log: the lines it cannot read stay as they were
+        self.assertEqual(self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="newer")[0], 200)
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=alpha")["items"]], ["newer"])
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[0], 200)
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha")["items"], [])
+        self.assertEqual(read(os.path.join(self.state, "annotations", "alpha.jsonl")).split("\n")[:len(junk)], junk)
 
     def test_the_log_keeps_no_submitted_field(self):
         status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",
