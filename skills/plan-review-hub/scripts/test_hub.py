@@ -236,7 +236,7 @@ class DesignSystem(unittest.TestCase):
         for source in (scripts[0], read(os.path.join(ASSETS, "hub.js"))):
             self.assertNotIn("prh:", source)
         self.assertEqual(sorted(re.findall(r"[\"'](prh-[\w-]+)", read(os.path.join(ASSETS, "hub.js")))),
-                         ["prh-reload", "prh-theme", "prh-theme"])
+                         ["prh-read-", "prh-reload", "prh-theme", "prh-theme"])
 
     def test_a_missing_theme_file_falls_back_to_the_built_in_palette(self):
         with mock.patch.dict(serve.CFG, themePath=os.path.join(ASSETS, "themes", "nope.css")):
@@ -1184,6 +1184,81 @@ class HttpSmoke(unittest.TestCase):
         icons = re.findall(r"<symbol id='i-([a-z]+)'", page)
         self.assertGreaterEqual(len(icons), 15)
         self.assertEqual(set(re.findall(r"href='#i-([a-z]+)'", page)), set(icons))
+
+    def test_plan_page_has_three_zones(self):
+        page = self.page("/plan/alpha")
+        for landmark in ('<a class="skip" href="#main">', '<header class="topbar">',
+                         "<nav class='outline sheet' id='outline' aria-label='Plan outline'",
+                         "<main id='main' class='centre'>",
+                         "<aside class='panel sheet' id='review' aria-label='Review'",
+                         '<nav class="tabbar" aria-label="Plan sections">'):
+            with self.subTest(landmark=landmark):
+                self.assertEqual(page.count(landmark), 1)
+        self.assertEqual(page.count("<main"), 1)
+        # the small-screen menu and bottom bar open the three sheets
+        for sheet in ("outline", "review", "cut-tray"):
+            self.assertRegex(page, r"<button[^>]* data-sheet=['\"]%s['\"]" % sheet)
+            self.assertRegex(page, r"<(nav|aside) [^>]*\bid=['\"]%s['\"]" % sheet)
+        # the outline: a document with its read tick, and a link to each heading
+        self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
+        self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
+        self.assertIn("<li><a href='#h-0-0'>Proposal</a></li>", page)
+        self.assertIn("<h3 class='md-h' id='h-0-0'>Proposal</h3>", page)
+        self.assertEqual(page.count("0 of 1 docs read"), 2)
+        # the verdict and each decision stay real radio inputs, inside the form
+        form = page[page.index("<form id='fbform'"):page.index("</form>")]
+        self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='verdict' ", form)), 4)
+        self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='dec__d1' ", form)), 2)
+        self.assertIn("<div id='receipt' class='receipt' role='status'>", form)
+        # a decision with mockups links to them in the document column
+        self.assertIn("<a href='#prev-d1'>Compare the mockups</a>", form)
+        self.assertIn("<div class='card' id='prev-d1'>", page[:page.index("<form id='fbform'")])
+
+    def test_heading_ids_leave_the_annotated_text_alone(self):
+        write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")
+        page = self.page("/plan/alpha")
+        self.assertIn("<h3 class='md-h' id='h-0-0'>One <em>two</em></h3>", page)
+        self.assertIn("<li><a href='#h-0-0'>One two</a></li><li><a href='#h-0-1'>Three</a></li></ul>", page)
+        self.assertNotIn("h-0-2", page)  # the outline stops at the second level
+
+    def test_index_filters_progress_and_note_counts(self):
+        page = self.page("/")
+        self.assertIn("<progress max='1' value='0' aria-label='Plans reviewed'></progress><span>0 of 1 reviewed</span>", page)
+        self.assertIn("data-f='' aria-pressed='true'>All <b>1</b>", page)
+        self.assertEqual(re.findall(r"data-f='(\w+)' aria-pressed='false'>([\w ]+) <b>(\d)</b>", page),
+                         [("needs", "Needs review", "1"), ("approved", "Approved", "0"), ("hold", "Hold", "0"),
+                          ("progress", "In progress", "0"), ("done", "Done", "0")])
+        self.assertIn("<input class='input search' type='search'", page)
+        self.assertIn("href='/plan/alpha' data-s='needs'>", page)
+        self.assertIn("href='/hub/team' data-s=''>", page)  # a sub-hub is in no status
+        self.assertIn("<span>No notes</span>", page)
+
+        self.submit({"planId": "alpha", "verdict": "reject"})
+        self.form("/anno-feedback-add", page="alpha", srckey="alpha", text="quote", comment="note", gstart="1", gend="6")
+        self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut", gstart="1", gend="4")
+        page = self.page("/")
+        self.assertIn("value='1' aria-label='Plans reviewed'></progress><span>1 of 1 reviewed</span>", page)
+        self.assertIn("data-f='rejected' aria-pressed='false'>Rejected <b>1</b>", page)
+        self.assertIn("href='/plan/alpha' data-s='rejected'>", page)
+        self.assertIn("<span>2 notes</span>", page)
+        # a sub-hub level has its own list and controls
+        level = self.page("/hub/team")
+        self.assertIn("<span>0 of 1 reviewed</span>", level)
+        self.assertIn("href='/hub/team/plan/leaf' data-s='needs'>", level)
+
+    def test_every_page_has_the_shell_landmarks(self):
+        write(self.root, "state/audits/sweep.json", {"id": "sweep", "title": "Sweep", "findings": []})
+        for path in ("/", "/hub/team", "/plan/alpha", "/docs/notes", "/audit/sweep", "/_styleguide"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                self.assertEqual(page.count("<main id='main'"), 1)
+                self.assertEqual(page.count('<a class="skip" href="#main">'), 1)
+                self.assertEqual(page.count('<header class="topbar">'), 1)
+                self.assertIn("aria-label='Theme'", page)
+                self.assertNotIn("style='color", page)
+        status, _, missing = self.get("/plan/nope")
+        self.assertEqual(status, 404)
+        self.assertIn("<main id='main' class='page'>", missing)
 
     def test_research_docs(self):
         self.assertIn("href='/docs/notes'", self.page("/"))

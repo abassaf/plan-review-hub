@@ -35,7 +35,6 @@ button,input,textarea{font:inherit;color:inherit}
 .muted{color:var(--muted-foreground)}
 .xs{font-size:var(--text-xs)}
 .spacer{flex:1}
-.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 
 /* ── top bar and breadcrumb ── */
 .topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:var(--space-2);height:var(--top);padding:0 var(--space-4);background:var(--background);border-bottom:1px solid var(--border)}
@@ -179,7 +178,8 @@ dialog h2{margin:0 0 12px;font-size:var(--text-lg)}
 .side-nav .active{font-weight:600}
 .side-nav .n{color:var(--muted-foreground);font:var(--text-xs)/1.8 var(--font-mono)}
 .centre{min-width:0;padding:28px 40px 72px}
-.centre>*{max-width:72ch;margin-inline:auto}
+/* about 72 characters of body text */
+.centre>*{max-width:44rem;margin-inline:auto}
 .panel{border-left:1px solid var(--border)}
 .panel form{display:flex;flex:1;flex-direction:column;min-height:0}
 .ph{padding:14px var(--space-4);border-bottom:1px solid var(--border)}
