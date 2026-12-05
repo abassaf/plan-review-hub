@@ -2642,9 +2642,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def _serve_asset(self, rel, extra_headers=None):
-        # realpath containment: no "..", absolute path or symlink may leave assets/
+        # realpath containment: no "..", absolute path or symlink may leave assets/.
+        # NUL, backslashes and drive colons are refused before they reach the filesystem.
         base = os.path.realpath(os.path.join(REPO, "assets"))
-        full = os.path.realpath(os.path.join(base, rel.lstrip("/")))
+        rel = rel.lstrip("/")
+        full = "" if re.search(r"[\x00\\:]", rel) else os.path.realpath(os.path.join(base, rel))
         if not full.startswith(base + os.sep) or not os.path.isfile(full):
             return self._send(404, "not found", "text/plain")
         ctype = "text/css; charset=utf-8" if full.endswith(".css") else "application/octet-stream"
