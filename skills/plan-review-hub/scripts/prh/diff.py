@@ -48,7 +48,9 @@ _MAX_PAIRS = 40000
 _MAX_LINE_WORK = 3000000
 
 # Inside one changed run of a code diff, at most this many removed x added
-# line pairs are scored for word highlights; bigger runs get none.
+# line pairs are scored for similarity. The cap applies only to that pairing:
+# lines equal apart from indentation are matched first, by a plain
+# SequenceMatcher, and always get highlights.
 _MAX_LINE_PAIRS = 2500
 
 
@@ -130,9 +132,10 @@ def _fm_inline_list(raw):
 
 
 def _is_yaml_block(lines):
-    """True when lines read as a key/value block: every line is blank, a
-    comment, a "key: value" line or, after a key, an indented or "- item"
-    continuation. Prose between two "---" rules is not frontmatter."""
+    """True when lines read as a key/value block: at least one "key: value"
+    line, and every other line blank, a comment or, after a key, an indented
+    or "- item" continuation. Prose between two "---" rules is not
+    frontmatter, and nor is an empty or comment-only block."""
     seen_key = False
     for l in lines:
         if not l.strip() or l.lstrip().startswith("#"):
@@ -144,7 +147,7 @@ def _is_yaml_block(lines):
             seen_key = True
         else:
             return False
-    return True
+    return seen_key
 
 
 def _frontmatter_span(md):
@@ -407,7 +410,8 @@ def _tokens(s):
 
 def _list_openers(blocks):
     """Indexes of ordered list items that open their list, whose number is
-    the list's start number."""
+    the list's start number. Changing the delimiter ("." or ")") starts a
+    new list, as in CommonMark."""
     out = set()
     for idx, b in enumerate(blocks):
         if b["type"] != "list_item" or not b["ordered"]:
@@ -417,7 +421,7 @@ def _list_openers(blocks):
             k -= 1  # skip the previous item's nested items
         prev = blocks[k] if k >= 0 else None
         if not (prev and prev["type"] == "list_item" and prev["ordered"]
-                and prev["indent"] == b["indent"]):
+                and prev["indent"] == b["indent"] and prev["marker"][-1] == b["marker"][-1]):
             out.add(idx)
     return out
 
@@ -701,12 +705,14 @@ class _MeteredMatcher(difflib.SequenceMatcher):
 
 
 def _line_opcodes(a, b, max_changed):
-    """difflib opcodes for two line lists, or None when more than
-    max_changed lines changed or matching would cost too much.
+    """(opcodes, too_large) for two line lists.
 
-    The shared prefix and suffix are trimmed first. Lines whose counts
-    differ give a lower bound on the changes, so most oversized diffs fall
-    back before any matching; the metered matcher bounds the rest.
+    The shared prefix and suffix are taken as unchanged first, so an edit
+    next to repeated lines is anchored before the repeated run (difflib can
+    place it elsewhere). Lines whose counts differ give a lower bound on the
+    changes, so most oversized diffs stop before any matching, and the
+    metered matcher bounds the rest. When either gives up, the unmatched
+    middle becomes one coarse replace: no unmetered matching ever runs.
     """
     n, m = len(a), len(b)
     p = 0
@@ -717,12 +723,16 @@ def _line_opcodes(a, b, max_changed):
         q += 1
     ma, mb = a[p:n - q], b[p:m - q]
     ca, cb = collections.Counter(ma), collections.Counter(mb)
-    if sum(((ca - cb) + (cb - ca)).values()) > max_changed:
-        return None
-    try:
-        mid = _MeteredMatcher(ma, mb, _MAX_LINE_WORK).get_opcodes()
-    except _TooCostly:
-        return None
+    mid = None
+    if sum(((ca - cb) + (cb - ca)).values()) <= max_changed:
+        try:
+            mid = _MeteredMatcher(ma, mb, _MAX_LINE_WORK).get_opcodes()
+        except _TooCostly:
+            pass
+    coarse = mid is None
+    if coarse:
+        tag = "replace" if ma and mb else "delete" if ma else "insert"
+        mid = [(tag, 0, len(ma), 0, len(mb))] if ma or mb else []
     ops = [("equal", 0, p, 0, p)] if p else []
     for tag, i1, i2, j1, j2 in mid:
         if tag == "equal" and ops and ops[-1][0] == "equal":
@@ -734,18 +744,32 @@ def _line_opcodes(a, b, max_changed):
             ops[-1] = ("equal", ops[-1][1], n, ops[-1][3], m)
         else:
             ops.append(("equal", n - q, n, m - q, m))
-    if sum(i2 - i1 + j2 - j1 for tag, i1, i2, j1, j2 in ops if tag != "equal") > max_changed:
-        return None
-    return ops
+    changes = sum(i2 - i1 + j2 - j1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
+    return ops, coarse or changes > max_changed
 
 
-def _too_large(a, b, context):
+def _unified(a, b, opcodes, context):
+    """Unified diff text for opcodes, laid out as difflib.unified_diff does;
+    a last line without a newline gets git's "\\ No newline at end of file"
+    marker instead of running into the next."""
+    out = ["--- before\n", "+++ after\n"]
+    for group in _Opcodes(opcodes).get_grouped_opcodes(context):
+        i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
+        out.append("@@ -%s +%s @@\n" % (_range(i1, i2 - i1), _range(j1, j2 - j1)))
+        for tag, x1, x2, y1, y2 in group:
+            if tag == "equal":
+                out += [" " + l for l in a[x1:x2]]
+            else:
+                out += ["-" + l for l in a[x1:x2]] + ["+" + l for l in b[y1:y2]]
+    return "".join(l if l.endswith("\n") else l + "\n\\ No newline at end of file\n" for l in out)
+
+
+def _too_large(a, b, opcodes, context):
     """The fallback: a plain unified diff and its line counts."""
-    text = _unified(a, b, context, "before", "after")
-    lines = text.split("\n")[2:]
-    return {"too_large": True, "unified": text, "hunks": [], "hidden_after": 0,
-            "added": sum(1 for l in lines if l.startswith("+")),
-            "removed": sum(1 for l in lines if l.startswith("-"))}
+    return {"too_large": True, "unified": _unified(a, b, opcodes, context), "hunks": [],
+            "hidden_after": 0,
+            "added": sum(j2 - j1 for tag, i1, i2, j1, j2 in opcodes if tag != "equal"),
+            "removed": sum(i2 - i1 for tag, i1, i2, j1, j2 in opcodes if tag != "equal")}
 
 
 def _line_sim(old, new):
@@ -754,15 +778,6 @@ def _line_sim(old, new):
     if sm.real_quick_ratio() < SIMILARITY or sm.quick_ratio() < SIMILARITY:
         return 0.0
     return sm.ratio()
-
-
-def _unified(a, b, context, name_a, name_b):
-    """difflib.unified_diff text; a last line without a newline gets git's
-    "\\ No newline at end of file" marker instead of running into the next."""
-    out = []
-    for l in difflib.unified_diff(a, b, name_a, name_b, n=context):
-        out.append(l if l.endswith("\n") else l + "\n\\ No newline at end of file\n")
-    return "".join(out)
 
 
 def _line_words(old, new):
@@ -790,12 +805,16 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
     """Line diff of two texts with line numbers and intra-line word ranges.
 
     Returns a dict:
-      too_large  True when removed + added lines exceed max_changed; then
-                 hunks is [] and unified holds difflib.unified_diff text
+      too_large  True when removed + added lines exceed max_changed, or
+                 matching would cost too much; then hunks is [] and unified
+                 holds a plain unified diff, whose unmatched middle may be
+                 one coarse replace
       unified    the plain unified diff (only when too_large)
       added, removed   line counts
-      hunks      list of hunks, the same grouping difflib.unified_diff(n=context)
-                 produces, each:
+      hunks      list of hunks, grouped as difflib.unified_diff(n=context)
+                 groups them; the shared prefix and suffix are matched
+                 first, so next to repeated lines a change can sit in a
+                 different place than difflib puts it. Each hunk has:
           header        "@@ -a,b +c,d @@" exactly as difflib writes it
           old_start, old_count, new_start, new_count (1-based starts)
           hidden_before lines of unchanged context collapsed above this hunk
@@ -813,9 +832,9 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
     """
     a = before.splitlines(True)
     b = after.splitlines(True)
-    opcodes = _line_opcodes(a, b, max_changed)
-    if opcodes is None:
-        return _too_large(a, b, context)
+    opcodes, too_large = _line_opcodes(a, b, max_changed)
+    if too_large:
+        return _too_large(a, b, opcodes, context)
     added = sum(j2 - j1 for tag, i1, i2, j1, j2 in opcodes if tag in ("insert", "replace"))
     removed = sum(i2 - i1 for tag, i1, i2, j1, j2 in opcodes if tag in ("delete", "replace"))
     result = {"too_large": False, "added": added, "removed": removed, "hunks": [],
@@ -879,9 +898,10 @@ def diff_markdown(before, after, max_changed=MAX_CHANGED_LINES):
     ops are empty, and "unified" holds a plain unified diff instead.
     """
     la, lb = before.splitlines(True), after.splitlines(True)
-    if _line_opcodes(la, lb, max_changed) is None:
+    opcodes, too_large = _line_opcodes(la, lb, max_changed)
+    if too_large:
         return {"too_large": True, "before": [], "after": [], "ops": [],
-                "unified": _unified(la, lb, 3, "before", "after")}
+                "unified": _unified(la, lb, opcodes, 3)}
     ba, bb = parse_blocks(before), parse_blocks(after)
     ops = align(ba, bb)
 

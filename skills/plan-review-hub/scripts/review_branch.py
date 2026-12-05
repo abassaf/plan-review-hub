@@ -9,13 +9,12 @@ For each head branch it writes <plans>/<id>/:
     before/<path> the file at the merge-base (text files only)
     after/<path>  the file at the head (text files only)
 
-The repository is only read: rev-parse, merge-base, diff, cat-file, config and
-log on refs and objects that already exist. Nothing is fetched (lazy fetches
-in a partial clone are switched off), checked out or written inside it.
-Re-running refreshes only what the generator wrote itself and keeps
-everything else: the id, title, decisions, hand-written files and docs
-entries, and any fields you added. A refresh either completes or leaves the
-folder as it was.
+The repository is only read: rev-parse, merge-base, diff, cat-file and log on
+refs and objects that already exist. Nothing is fetched (every git transport
+is switched off), checked out or written inside it. Re-running refreshes only
+what the generator wrote itself and keeps everything else: the id, title,
+decisions, hand-written files and docs entries, and any fields you added. A
+refresh that is interrupted is finished by running it again.
 
 The contract is documented in references/review-mode.md.
 """
@@ -25,15 +24,18 @@ import datetime
 import json
 import os
 import re
-import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 import unicodedata
 
-# GIT_NO_LAZY_FETCH (Git 2.45+) stops a partial clone fetching missing objects.
+# No git call may fetch: GIT_NO_LAZY_FETCH stops a partial clone fetching
+# missing objects (Git 2.45.1+), and GIT_ALLOW_PROTOCOL set but empty allows
+# no transport at all, so older gits cannot fetch either.
 GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
-           "GIT_NO_LAZY_FETCH": "1"}
+           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+PENDING = ".review-pending.json"   # what an unfinished run was writing or removing
+STAGING = ".review-staging"        # new files before they are moved into place
 _PR_SUFFIX = re.compile(r"^(.+?)=(https?://\S+)$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
@@ -55,23 +57,6 @@ def git(repo, *args, binary=False):
         msg = proc.stderr.decode("utf-8", "replace").strip()
         raise GitError("git %s failed: %s" % (" ".join(args[:3]), msg))
     return proc.stdout if binary else proc.stdout.decode("utf-8", "replace")
-
-
-def is_partial_clone(repo):
-    try:
-        out = git(repo, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
-    except GitError:
-        return False  # git config exits 1 when nothing matches
-    for line in out.splitlines():
-        key, _, val = line.partition(" ")
-        if (key == "extensions.partialclone" and val) or val.lower() in ("true", "yes", "on", "1"):
-            return True
-    return False
-
-
-def git_version(repo):
-    m = re.search(r"(\d+)\.(\d+)", git(repo, "--version"))
-    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
 def slug(text):
@@ -144,10 +129,20 @@ def resolve(repo, ref):
 def repo_top(repo):
     """The repository's identity: its top level (git dir when bare), real path."""
     try:
-        top = git(repo, "rev-parse", "--show-toplevel").strip()
+        top = git(repo, "rev-parse", "--show-toplevel")
     except ReviewError:
-        top = git(repo, "rev-parse", "--absolute-git-dir").strip()
-    return os.path.realpath(top)
+        top = git(repo, "rev-parse", "--absolute-git-dir")
+    return os.path.realpath(top[:-1] if top.endswith("\n") else top)  # only git's newline
+
+
+def decode_paths(out):
+    """git diff -z output as text. A path that is not valid UTF-8 is refused:
+    two such names could otherwise read as one."""
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReviewError("a changed path is not valid UTF-8 (near %r); review_branch.py does not "
+                          "support such names, rename the file" % out[max(0, exc.start - 20):exc.end + 20])
 
 
 _DIFF = ("diff", "-z", "-M", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -157,7 +152,7 @@ _DIFF = ("diff", "-z", "-M", "--no-color", "--no-ext-diff", "--no-textconv",
 def changed_files(repo, merge_base, head):
     """Changed files between two commits as dicts with status, path, old,
     full blob ids, modes and line counts (None for binary)."""
-    raw = git(repo, *_DIFF, "--raw", "--no-abbrev", merge_base, head).split("\0")
+    raw = decode_paths(git(repo, *_DIFF, "--raw", "--no-abbrev", merge_base, head, binary=True)).split("\0")
     files = []
     i = 0
     while i < len(raw) - 1:
@@ -178,7 +173,7 @@ def changed_files(repo, merge_base, head):
                       "new_mode": new_mode, "old_sha": old_sha, "new_sha": new_sha,
                       "added": None, "removed": None})
     # numstat gives line counts and git's own binary verdict ("-").
-    stats = git(repo, *_DIFF, "--numstat", merge_base, head).split("\0")
+    stats = decode_paths(git(repo, *_DIFF, "--numstat", merge_base, head, binary=True)).split("\0")
     counts = {}
     i = 0
     while i < len(stats) - 1:
@@ -225,18 +220,32 @@ def _owned_ok(rel):
     return True
 
 
+def _owned_list(value):
+    return isinstance(value, list) and all(isinstance(w, str) and _owned_ok(w) for w in value)
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except ValueError as exc:
+        raise ReviewError("%s is not valid JSON (%s); fix it or move it away" % (path, exc))
+
+
 def load_existing(plan_dir):
-    """The plan.json of an existing folder, or None for a new one. Refuses a
-    folder that holds something other than a well-formed review plan."""
-    pj = os.path.join(plan_dir, "plan.json")
+    """(plan, pending) for a plan folder. plan is its plan.json, or None for a
+    new plan; pending is the .review-pending.json an interrupted run left, or
+    None. Refuses a folder that holds something other than a well-formed
+    review plan."""
+    pj, pp = os.path.join(plan_dir, "plan.json"), os.path.join(plan_dir, PENDING)
     if os.path.islink(plan_dir) or (os.path.exists(plan_dir) and not os.path.isdir(plan_dir)):
         raise ReviewError("%s is not a plain folder; refusing to write there" % plan_dir)
+    pending = _read_json(pp) if os.path.lexists(pp) else None
+    if pending is not None and not (isinstance(pending, dict) and _owned_list(pending.get("paths"))
+                                    and all(isinstance(pending.get(k), str) for k in ("repo", "head"))):
+        raise ReviewError("%s is damaged; nothing was changed" % pp)
     if os.path.isfile(pj):
-        try:
-            with open(pj, encoding="utf-8") as f:
-                data = json.load(f)
-        except ValueError as exc:
-            raise ReviewError("%s is not valid JSON (%s); fix it or move it away" % (pj, exc))
+        data = _read_json(pj)
         if not isinstance(data, dict) or data.get("kind") != "review":
             raise ReviewError("%s is not a review plan; refusing to overwrite it" % plan_dir)
         review = data.get("review", {})
@@ -250,18 +259,17 @@ def load_existing(plan_dir):
         if not isinstance(review, dict):
             problems.append("review is not an object")
         else:
-            for k in ("repo", "head"):
-                if not isinstance(review.get(k, ""), str):
-                    problems.append("review.%s is not a string" % k)
-            written = review.get("written", [])
-            if not (isinstance(written, list) and all(isinstance(w, str) and _owned_ok(w) for w in written)):
+            for k in ("repo", "head"):  # the plan's identity
+                if not isinstance(review.get(k), str):
+                    problems.append("review.%s is missing or not a string" % k)
+            if not _owned_list(review.get("written", [])):
                 problems.append("review.written is not a list of summary.md, before/ and after/ paths")
         if problems:
             raise ReviewError("%s: %s; fix it by hand, nothing was changed" % (pj, "; ".join(problems)))
-        return data
-    if os.path.isdir(plan_dir) and os.listdir(plan_dir):
+        return data, pending
+    if pending is None and os.path.isdir(plan_dir) and os.listdir(plan_dir):
         raise ReviewError("%s exists without a plan.json; refusing to overwrite it" % plan_dir)
-    return None
+    return None, pending
 
 
 def summary_md(title, review, files, commits):
@@ -314,89 +322,89 @@ def check_aliases(files):
                                   % (paths[0], other, side))
 
 
-def check_ownership(plan_dir, new_paths, old_owned):
-    """Before anything is written: every path the run will write must be
-    free or written by an earlier run, and no folder on the way to a path it
-    writes or removes may be a link or a file the generator does not own."""
-    stale = old_owned - new_paths
+def _lstat(path):
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+def check_ownership(plan_dir, new_paths, owned):
+    """Before anything is written: return the stale files to remove, and
+    refuse if a new file would land on something the generator does not own.
+
+    A path counts as the generator's only when it is listed in owned and is a
+    regular file reached through real folders inside the plan folder (by real
+    path). Owned paths that are anything else are left alone, never removed.
+    A folder may give way to a new file only when it holds nothing but stale
+    owned files (or nothing at all)."""
+    root = os.path.realpath(plan_dir)
 
     def full(rel):
         return os.path.join(plan_dir, *rel.split("/"))
 
-    def same_as_stale(path, rel):
-        # an old snapshot under another case or normalisation (APFS): the same file
-        st = os.lstat(path)
-        return any(alias_key(s) == alias_key(rel) and os.path.lexists(full(s))
-                   and (os.lstat(full(s)).st_ino, os.lstat(full(s)).st_dev) == (st.st_ino, st.st_dev)
-                   for s in stale)
+    files = {}  # owned rel -> (st_dev, st_ino) of the file it names
+    for rel in owned:
+        st = _lstat(full(rel))
+        if (st and stat.S_ISREG(st.st_mode) and os.path.realpath(os.path.dirname(full(rel)))
+                == os.path.join(root, *rel.split("/")[:-1])):
+            files[rel] = (st.st_dev, st.st_ino)
+    stale = sorted(rel for rel in files if rel not in new_paths)
+    stale_ids = {files[rel] for rel in stale}
 
-    for rel in sorted(stale):
-        parts = rel.split("/")
-        for n in range(1, len(parts)):
-            path = full("/".join(parts[:n]))
-            if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
-                raise ReviewError("%s is a link or a file where review_branch.py expects a folder; "
-                                  "nothing was changed" % path)
+    def only_stale(path):
+        return all(
+            only_stale(e.path) if e.is_dir(follow_symlinks=False)
+            else e.is_file(follow_symlinks=False)
+            and (e.stat(follow_symlinks=False).st_dev, e.stat(follow_symlinks=False).st_ino) in stale_ids
+            for e in os.scandir(path))
+
     for rel in sorted(new_paths):
         parts = rel.split("/")
         for n in range(1, len(parts) + 1):
-            sub = "/".join(parts[:n])
-            path = full(sub)
-            if not os.path.lexists(path):
+            path = full("/".join(parts[:n]))
+            st = _lstat(path)
+            if st is None:
                 break
             last = n == len(parts)
-            if last and not os.path.isdir(path) and (rel in old_owned or same_as_stale(path, rel)):
-                break
-            if not last and os.path.isdir(path) and not os.path.islink(path):
+            if stat.S_ISDIR(st.st_mode) and not last:
                 continue
-            if not last and sub in stale and not os.path.isdir(path):
-                break  # an old snapshot file, removed before this one is written
+            # an owned file (APFS: under another case too), a stale file in the
+            # way of a folder, or a folder of stale files
+            if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) in (
+                    set(files.values()) if last else stale_ids):
+                break
+            if last and stat.S_ISDIR(st.st_mode) and only_stale(path):
+                break
             raise ReviewError("%s already exists and was not written by review_branch.py; "
                               "move it away or rename it, nothing was changed" % path)
+    return stale
 
 
-def commit_files(plan_dir, staging, moves, removals):
-    """Move staged files into place and remove stale ones, all or nothing.
+def write_plan(plan_dir, staged, stale, pending):
+    """Put staged files in place and remove stale ones, rolling forward.
 
-    moves is [(staged name, plan-relative path)], removals plan-relative
-    paths. Replaced and removed files go to staging first, so a failure part
-    way through puts every one of them back."""
-    journal = []  # ("placed", path) | ("saved", path, backup) | ("dir", path)
-    backup = os.path.join(staging, "old")
-    os.mkdir(backup)
-    try:
-        for k, rel in enumerate(removals):
-            path = os.path.join(plan_dir, *rel.split("/"))
-            if os.path.lexists(path):
-                saved = os.path.join(backup, "r%d" % k)
-                os.replace(path, saved)
-                journal.append(("saved", path, saved))
-        for k, (name, rel) in enumerate(moves):
-            path = os.path.join(plan_dir, *rel.split("/"))
-            parent = os.path.dirname(path)
-            todo = []
-            while not os.path.isdir(parent):
-                todo.append(parent)
-                parent = os.path.dirname(parent)
-            for d in reversed(todo):
-                os.mkdir(d)
-                journal.append(("dir", d))
-            if os.path.lexists(path):
-                saved = os.path.join(backup, "m%d" % k)
-                os.replace(path, saved)
-                journal.append(("saved", path, saved))
-            os.replace(os.path.join(staging, name), path)
-            journal.append(("placed", path))
-    except BaseException:
-        for entry in reversed(journal):
-            if entry[0] == "placed":
-                os.unlink(entry[1])
-            elif entry[0] == "saved":
-                os.replace(entry[2], entry[1])
-            else:
-                os.rmdir(entry[1])
-        raise
-    for rel in removals:  # prune folders the stale snapshots leave empty
+    staged maps plan-relative paths to bytes; plan.json goes last, by
+    os.replace, so it is never missing. pending is written first and names
+    every path this run touches, so if the run stops part way the next run
+    owns those files and finishes the job."""
+    os.makedirs(plan_dir, exist_ok=True)
+    staging = os.path.join(plan_dir, STAGING)
+    if os.path.islink(staging) or (os.path.lexists(staging) and not os.path.isdir(staging)):
+        raise ReviewError("%s is not a plain folder; nothing was changed" % staging)
+    os.makedirs(staging, exist_ok=True)
+    for name in os.listdir(staging):  # left by an interrupted run: only its own files
+        os.unlink(os.path.join(staging, name))
+    order = sorted(staged, key=lambda r: (r == "plan.json", r))
+    for k, rel in enumerate(order):
+        with open(os.path.join(staging, str(k)), "wb") as out:
+            out.write(staged[rel])
+    with open(os.path.join(staging, "pending"), "w", encoding="utf-8") as out:
+        json.dump(pending, out)
+    os.replace(os.path.join(staging, "pending"), os.path.join(plan_dir, PENDING))
+    for rel in stale:
+        os.unlink(os.path.join(plan_dir, *rel.split("/")))
+    for rel in stale:  # prune the folders that leaves empty
         parts = rel.split("/")[:-1]
         while parts:
             try:
@@ -404,15 +412,20 @@ def commit_files(plan_dir, staging, moves, removals):
             except OSError:
                 break
             parts.pop()
+    for k, rel in enumerate(order):
+        path = os.path.join(plan_dir, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.isdir(path) and not os.path.islink(path):
+            for d, _, _ in os.walk(path, topdown=False):  # emptied folders give way
+                os.rmdir(d)  # never removes a file
+        os.replace(os.path.join(staging, str(k)), path)
+    os.unlink(os.path.join(plan_dir, PENDING))
+    os.rmdir(staging)
 
 
 def build_review(repo, base, head, pr, plans, plan_id=None):
     """Write or refresh one review plan folder and return its path."""
     repo = os.path.abspath(repo)
-    partial = is_partial_clone(repo)
-    if partial and git_version(repo) < (2, 45):
-        raise ReviewError("%s is a partial clone and this git is older than 2.45, so reading it "
-                          "could fetch missing objects; upgrade git or use a full clone" % repo)
     head_sha = resolve(repo, head)
     base_sha = resolve(repo, base)
     try:
@@ -425,13 +438,13 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
         raise ReviewError("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % plan_id)
 
     plan_dir = os.path.join(os.path.abspath(plans), plan_id)
-    existing = load_existing(plan_dir)
+    existing, pending = load_existing(plan_dir)
     old_review = (existing or {}).get("review", {})
-    for key, now in (("repo", top), ("head", head)):
-        was = old_review.get(key)
-        if existing is not None and was is not None and was != now:
-            raise ReviewError("%s was generated for %s %r, not %r; pass --id to make a distinct plan"
-                              % (plan_dir, key, was, now))
+    for ident in (old_review, pending or {}):
+        for key, now in (("repo", top), ("head", head)):
+            if key in ident and ident[key] != now:
+                raise ReviewError("%s was generated for %s %r, not %r; pass --id to make a distinct plan"
+                                  % (plan_dir, key, ident[key], now))
 
     try:
         files = changed_files(repo, merge_base, head_sha)
@@ -457,11 +470,9 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
                 outputs["after/" + f["path"]] = after
         log = git(repo, "log", "--no-color", "--format=%H%x00%s", "%s..%s" % (merge_base, head_sha))
     except GitError as exc:
-        if partial:
-            raise ReviewError("%s\nAn object this review needs is missing from the partial clone %s. "
-                              "Lazy fetching is off, so fetch it first (for example "
-                              "git -C %s fetch origin %s) and run again." % (exc, repo, repo, head))
-        raise
+        raise ReviewError("%s\nIf %s is a partial clone, an object this review needs is missing from "
+                          "the partial clone. Nothing is fetched, so fetch it first (for example "
+                          "git -C %s fetch origin %s) and run again." % (exc, repo, repo, head))
     commits = [tuple(l.split("\0", 1)) for l in log.splitlines() if "\0" in l]
 
     review = dict(old_review)  # keeps fields added by hand
@@ -501,28 +512,17 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
     plan.setdefault("decisions", [])
 
     new_paths = set(review["written"])
-    old_owned = set(old_review.get("written", []))
-    check_ownership(plan_dir, new_paths, old_owned)
-
-    created = not os.path.isdir(plan_dir)
-    os.makedirs(plan_dir, exist_ok=True)
-    staging = tempfile.mkdtemp(prefix=".staging-", dir=plan_dir)
+    owned = set(old_review.get("written", [])) | set((pending or {}).get("paths", []))
+    stale = check_ownership(plan_dir, new_paths, owned)
+    staged = {"summary.md": summary_md(plan["title"], review, files, commits).encode("utf-8"),
+              "plan.json": (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8")}
+    staged.update(outputs)
     try:
-        staged = {"summary.md": summary_md(plan["title"], review, files, commits).encode("utf-8"),
-                  "plan.json": (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8")}
-        staged.update(outputs)
-        moves = []
-        for k, rel in enumerate(sorted(staged, key=lambda r: r == "plan.json")):  # plan.json last
-            with open(os.path.join(staging, "n%d" % k), "wb") as out:
-                out.write(staged[rel])
-            moves.append(("n%d" % k, rel))
-        commit_files(plan_dir, staging, moves, sorted(old_owned - new_paths))
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        if created:
-            shutil.rmtree(plan_dir, ignore_errors=True)
-        raise
-    shutil.rmtree(staging, ignore_errors=True)
+        write_plan(plan_dir, staged, stale,
+                   {"repo": top, "head": head, "paths": sorted(owned | new_paths)})
+    except OSError as exc:
+        raise ReviewError("%s\nThe refresh of %s stopped part way; run the same command again to "
+                          "finish it." % (exc, plan_dir))
     return plan_dir
 
 

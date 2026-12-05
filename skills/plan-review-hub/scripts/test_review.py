@@ -27,6 +27,26 @@ import review_branch  # noqa: E402
 
 PERF_BUDGET_MS = 150   # plan 04 budget for a 1,000-line resume diff on 3.9
 
+# Runs build_review and exits with status 9, as a kill would, just before
+# move number argv[2] (an os.replace or os.unlink); 0 is before the first.
+KILL_CHILD = r"""
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import review_branch
+kill_at, done = int(sys.argv[2]), [0]
+
+def counted(real):
+    def call(*a, **kw):
+        if done[0] == kill_at:
+            os._exit(9)
+        real(*a, **kw)
+        done[0] += 1
+    return call
+
+os.replace, os.unlink = counted(os.replace), counted(os.unlink)
+review_branch.build_review(*json.loads(sys.argv[3]))
+"""
+
 
 def changed(ops):
     return [o for o in ops if o["op"] != "equal"]
@@ -412,6 +432,51 @@ class DiffRegressionTests(unittest.TestCase):
         self.assertEqual((r["hunks"][0]["hidden_before"], r["hidden_after"]), (9997, 9996))
 
 
+# ─── review cycle 3 regressions (diff engine) ─────────────────────────────────
+
+class DiffCycle3Tests(unittest.TestCase):
+    def test_list_delimiter_change_starts_a_new_list(self):
+        r = diff.diff_markdown("1. first\n7) second\n", "1. first\n8) second\n")
+        self.assertEqual([o["op"] for o in r["ops"]], ["equal", "replace"])
+        r = diff.diff_markdown("1. a\n2. b\n", "1. a\n2) b\n")
+        self.assertEqual([o["op"] for o in r["ops"]], ["equal", "replace"])
+
+    def test_empty_or_comment_only_block_is_not_frontmatter(self):
+        for md in ("---\n---\nBody\n", "---\n\n# just a comment\n---\nBody\n"):
+            self.assertEqual(diff.parse_frontmatter(md), ([], md))
+            self.assertNotEqual(diff.parse_blocks(md)[0]["type"], "frontmatter")
+
+    def test_repetitive_12000_lines_fall_back_within_budget(self):
+        # every line occurs 120 times on each side: no count difference to stop
+        # early, and too many candidates for the metered matcher
+        a = "".join("l%d\n" % (i % 100) for i in range(12000))
+        b = "".join("l%d\n" % ((i * 7) % 100) for i in range(12000))
+        for fn in (diff.code_diff, diff.diff_markdown):
+            t0 = time.perf_counter()
+            r = fn(a, b)
+            ms = (time.perf_counter() - t0) * 1000
+            self.assertTrue(r["too_large"])
+            self.assertTrue(r["unified"].startswith("--- before\n+++ after\n@@ -1,12000 +1,12000 @@\n l0\n-l1\n"))
+            self.assertLess(ms, 1500, fn.__name__)
+
+    def test_hunks_anchor_after_the_shared_prefix_and_suffix(self):
+        # the shared suffix "x" is matched first, so the insertion is one hunk
+        # before it; difflib anchors the old "x" first and splits it in two
+        r = diff.code_diff("x\n", "y\nx\nx\n", context=0)
+        self.assertEqual(render_hunks(r), ["@@ -0,0 +1,2 @@", "+y", "+x"])
+        theirs = [l for l in difflib.unified_diff(["x\n"], ["y\n", "x\n", "x\n"], n=0) if l.startswith("@@")]
+        self.assertEqual(len(theirs), 2)
+        r = diff.code_diff("a\nx\nb\n", "a\nx\nx\nb\n", context=0)
+        self.assertEqual(render_hunks(r), ["@@ -2,0 +3 @@", "+x"])
+
+    def test_pair_cap_still_highlights_reindented_lines(self):
+        old = "".join("old line number %d\n" % i for i in range(60)) + "  keep(total)\n"
+        new = "".join("brand new text %d\n" % i for i in range(60)) + "    keep(total)\n"
+        lines = diff.code_diff(old, new)["hunks"][0]["lines"]
+        self.assertEqual([l["words"] for l in lines if "keep" in l["text"]], [[[0, 2]], [[0, 4]]])
+        self.assertTrue(all(l["words"] is None for l in lines if "keep" not in l["text"]))
+
+
 # ─── performance ──────────────────────────────────────────────────────────────
 
 def resume_pair(n_lines=1000, seed=11):
@@ -724,12 +789,15 @@ class GeneratorTests(unittest.TestCase):
 
     def plumbing_commit(self, ref, entries, parent="main"):
         """Commit parent's tree with top-level entries [(mode, type, data or sha,
-        name bytes)] added or replaced, built with git plumbing so names the file
+        name bytes)] added or replaced (mode None removes name), built with git plumbing so names the file
         system would reject still work."""
         listing = subprocess.run(["git", "-C", self.repo, "ls-tree", "-z", parent],
                                  capture_output=True, check=True).stdout
         rows = {r.split(b"\t", 1)[1]: r for r in listing.split(b"\0") if r}
         for mode, kind, data, name in entries:
+            if mode is None:
+                del rows[name]
+                continue
             sha = data if kind != "blob" else run_git(self.repo, "hash-object", "-w", "--stdin", input=data).strip()
             rows[name] = b"%s %s %s\t%s" % (mode, kind.encode(), sha.encode(), name)
         tree = run_git(self.repo, "mktree", "-z", input=b"".join(r + b"\0" for r in rows.values())).strip()
@@ -784,10 +852,10 @@ class GeneratorTests(unittest.TestCase):
         shutil.rmtree(os.path.join(plan_dir, "after", "notes"))
         os.symlink(outside, os.path.join(plan_dir, "after", "notes"))
         self.on_feature({"notes/new-name.md": None})
-        with self.assertRaises(review_branch.ReviewError):
-            self.build()
+        self.build()
         with open(os.path.join(outside, "new-name.md")) as f:
             self.assertEqual(f.read(), "not the plan's\n")
+        self.assertTrue(os.path.islink(os.path.join(plan_dir, "after", "notes")))
 
     def test_malformed_plan_json_refuses_with_nothing_changed(self):
         plan_dir = self.build()
@@ -804,32 +872,147 @@ class GeneratorTests(unittest.TestCase):
                 self.build()
             self.assertEqual(self.tree(plan_dir), state)
 
-    def test_failed_refresh_puts_everything_back(self):
+    def swap_scenario(self):
+        """A built plan with a hand-written file, then a branch update that
+        turns folder flip/ into a file, file swap into a folder, drops
+        added.md, edits edit.md and adds a deep new file."""
+        self.on_feature({"flip/child.md": "child\n", "swap": "a file\n"})
         plan_dir = self.build()
         with open(os.path.join(plan_dir, "before", "manual.md"), "w") as f:
             f.write("by hand\n")
-        self.on_feature({"added.md": None, "edit.md": "# Edit\n\n- three\n", "deep/new/file.md": "x\n"})
-        state = self.tree(plan_dir)
-        real_replace = os.replace
-        for fail_at in range(1, 40):
-            calls = []
+        run_git(self.repo, "checkout", "-q", "t3/feature")
+        for rel in ("flip/child.md", "swap", "added.md"):
+            os.remove(os.path.join(self.repo, rel))
+        os.rmdir(os.path.join(self.repo, "flip"))
+        self.write("flip", "now a file\n")
+        self.write("swap/inner.md", "now a folder\n")
+        self.write("edit.md", "# Edit\n\n- three\n")
+        self.write("deep/new/file.md", "x\n")
+        self.commit("swap places")
+        run_git(self.repo, "checkout", "-q", "main")
+        return plan_dir
 
-            def flaky(src, dst):
-                calls.append(dst)
-                if len(calls) == fail_at:
-                    raise OSError("disk full")
-                return real_replace(src, dst)
-
-            with mock.patch("os.replace", flaky):
-                try:
-                    self.build()
-                except OSError:
-                    self.assertEqual(self.tree(plan_dir), state, "failure at os.replace #%d" % fail_at)
-                    continue
-            break
-        self.assertGreater(fail_at, 5)
-        self.assertEqual(self.read(plan_dir, "after/deep/new/file.md"), "x\n")
+    def test_folder_and_file_swap_places(self):
+        plan_dir = self.swap_scenario()
+        self.build()
+        self.assertEqual(self.read(plan_dir, "after/flip"), "now a file\n")
+        self.assertEqual(self.read(plan_dir, "after/swap/inner.md"), "now a folder\n")
         self.assertEqual(self.read(plan_dir, "before/manual.md"), "by hand\n")
+        self.assertFalse(os.path.exists(os.path.join(plan_dir, "after", "added.md")))
+        # a folder holding a file the generator did not write never gives way
+        self.on_feature({"flip": None, "flip/child.md": "back\n"}, msg="flip back")
+        os.remove(os.path.join(plan_dir, "after", "flip"))
+        os.makedirs(os.path.join(plan_dir, "after", "flip"))
+        self.build()
+        run_git(self.repo, "checkout", "-q", "t3/feature")
+        shutil.rmtree(os.path.join(self.repo, "flip"))
+        self.write("flip", "a file again\n")
+        self.commit("flip again")
+        run_git(self.repo, "checkout", "-q", "main")
+        with open(os.path.join(plan_dir, "after", "flip", "mine.md"), "w") as f:
+            f.write("mine\n")
+        state = self.tree(plan_dir)
+        with self.assertRaises(review_branch.ReviewError) as cm:
+            self.build()
+        self.assertIn("not written by review_branch.py", str(cm.exception))
+        self.assertEqual(self.tree(plan_dir), state)
+
+    def comparable(self, plan_dir):
+        out = self.tree(plan_dir)
+        plan = json.loads(out.pop("plan.json"))
+        plan.pop("generatedAt")
+        return out, plan
+
+    def test_interrupted_refresh_rolls_forward(self):
+        plan_dir = self.swap_scenario()
+        saved = os.path.join(self.tmp, "saved")
+        shutil.copytree(plan_dir, saved)
+        ref_plans = os.path.join(self.tmp, "plans-ref")
+        shutil.copytree(saved, os.path.join(ref_plans, "t3-feature"))
+        expected = self.comparable(self.build(plans=ref_plans))
+        args = json.dumps([self.repo, "main", "t3/feature", "https://github.com/o/r/pull/17", self.plans])
+        # kill the process before its first move, then after each move
+        # (os.replace or os.unlink), and let the next run finish the job
+        for kill_at in range(100):
+            shutil.rmtree(plan_dir)
+            shutil.copytree(saved, plan_dir)
+            proc = subprocess.run([sys.executable, "-c", KILL_CHILD, HERE, str(kill_at), args],
+                                  capture_output=True)
+            if proc.returncode == 0:
+                break
+            self.assertEqual(proc.returncode, 9, proc.stderr.decode())
+            self.build()
+            self.assertEqual(self.comparable(plan_dir), expected, "killed after %d moves" % kill_at)
+        self.assertGreater(kill_at, 10)
+        self.assertEqual(self.comparable(plan_dir), expected)
+        # a failure part way says how to finish
+        shutil.rmtree(plan_dir)
+        shutil.copytree(saved, plan_dir)
+        real_replace = os.replace
+        calls = []
+
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) == 3:
+                raise OSError("disk full")
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", flaky), self.assertRaises(review_branch.ReviewError) as cm:
+            self.build()
+        self.assertIn("run the same command again", str(cm.exception))
+        self.build()
+        self.assertEqual(self.comparable(plan_dir), expected)
+
+    def test_written_entries_never_remove_folders_or_links(self):
+        plan_dir = self.build()
+        with open(os.path.join(plan_dir, "after", "notes", "mine.md"), "w") as f:
+            f.write("mine\n")
+        outside = os.path.join(self.tmp, "outside.md")
+        with open(outside, "w") as f:
+            f.write("not the plan's\n")
+        os.symlink(outside, os.path.join(plan_dir, "after", "link.md"))
+        plan = self.load(plan_dir)
+        plan["review"]["written"] += ["after/notes", "after/link.md"]
+        self.save(plan_dir, plan)
+        self.on_feature({"edit.md": "# Edit\n\n- again\n"})
+        self.build()
+        self.assertEqual(self.read(plan_dir, "after/notes/mine.md"), "mine\n")
+        self.assertEqual(self.read(plan_dir, "after/notes/new-name.md"), RENAMED)
+        self.assertTrue(os.path.islink(os.path.join(plan_dir, "after", "link.md")))
+        with open(outside) as f:
+            self.assertEqual(f.read(), "not the plan's\n")
+
+    def test_repo_identity_is_exact(self):
+        plan_dir = self.build()
+        spaced = self.repo + " "   # another repository, one space longer
+        run_git(self.tmp, "clone", "-q", self.repo, spaced)
+        run_git(spaced, "branch", "t3/feature", "origin/t3/feature")
+        state = self.tree(plan_dir)
+        with self.assertRaises(review_branch.ReviewError) as cm:
+            self.build(repo=spaced, base="origin/main")
+        self.assertIn("--id", str(cm.exception))
+        self.assertEqual(self.tree(plan_dir), state)
+        # a plan whose identity is missing is refused, not adopted
+        good = self.load(plan_dir)
+        for key in ("repo", "head"):
+            plan = copy.deepcopy(good)
+            del plan["review"][key]
+            self.save(plan_dir, plan)
+            state = self.tree(plan_dir)
+            with self.assertRaises(review_branch.ReviewError) as cm:
+                self.build()
+            self.assertIn("review.%s is missing" % key, str(cm.exception))
+            self.assertEqual(self.tree(plan_dir), state)
+
+    def test_non_utf8_names_are_refused(self):
+        # a deleted name and a different added name that would both read as "x\ufffd.md"
+        self.plumbing_commit("nu-base", [(b"100644", "blob", b"old\n", b"x\xe9.md")])
+        self.plumbing_commit("nu-head", [(None, None, None, b"x\xe9.md"),
+                                         (b"100644", "blob", b"new\nlines\n", b"x\xe8.md")], parent="nu-base")
+        with self.assertRaises(review_branch.ReviewError) as cm:
+            self.build(base="nu-base", head="nu-head")
+        self.assertIn("not valid UTF-8", str(cm.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.plans, "nu-head")))
 
     def test_distinct_heads_never_share_a_plan(self):
         run_git(self.repo, "branch", "notes/new", "t3/feature")
@@ -868,22 +1051,22 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("fetch", str(cm.exception))
         self.assertEqual(objects(), state, "the generator fetched objects")
         self.assertFalse(os.path.exists(os.path.join(self.plans, "t3-feature")))
-        # git before 2.45 cannot switch lazy fetches off: refuse up front
-        with mock.patch.object(review_branch, "git_version", lambda repo: (2, 44)):
-            with self.assertRaises(review_branch.ReviewError) as cm:
+        # a git that ignores GIT_NO_LAZY_FETCH (before 2.45.1) still cannot
+        # fetch: GIT_ALLOW_PROTOCOL is set and empty, so no transport is allowed
+        env = {k: v for k, v in review_branch.GIT_ENV.items() if k != "GIT_NO_LAZY_FETCH"}
+        with mock.patch.object(review_branch, "GIT_ENV", env):
+            with self.assertRaises(review_branch.ReviewError):
                 self.build(repo=clone, base="origin/main")
-            self.assertIn("2.45", str(cm.exception))
-            self.build()  # a full clone is fine on any git
+        self.assertEqual(objects(), state, "the generator fetched objects")
+        self.assertFalse(os.path.exists(os.path.join(self.plans, "t3-feature")))
 
     def test_awkward_filenames(self):
         self.plumbing_commit("odd", [
-            (b"100644", "blob", b"# Tab\n\ntext\n", b"tab\there.md"),
-            (b"100644", "blob", b"latin-1 name\n", b"caf\xe9.md")])
+            (b"100644", "blob", b"# Tab\n\ntext\n", b"tab\there.md")])
         plan_dir = self.build(head="odd")
         entries = {e["path"]: e for e in self.load(plan_dir)["docs"][1:]}
         self.assertEqual(entries["tab\there.md"]["status"], "A")
         self.assertEqual(self.read(plan_dir, "after/tab\there.md"), "# Tab\n\ntext\n")
-        self.assertEqual(self.read(plan_dir, "after/caf\ufffd.md"), "latin-1 name\n")
         summary = self.read(plan_dir, "summary.md")
         self.assertIn("`tab\\x09here.md`", summary)
         self.assertNotIn("\t", summary)
@@ -893,7 +1076,7 @@ class GeneratorTests(unittest.TestCase):
             self.repo, "hash-object", "-w", "--stdin", input=b"two\n").strip()).encode()).strip()
         two = lambda name: (b"100644", "blob", b"two\n", name)
         for first, second in ((nfc, two(nfd)), (nfc, two("CAFÉ.md".encode())),
-                              (b"x\xe9.md", two(b"x\xe8.md")),  # both read as "x\ufffd.md"
+                              (b"x\xe9.md", two(b"x\xe8.md")),  # not UTF-8: refused
                               (nfc, (b"040000", "tree", inner, "Café.md".encode()))):
             self.plumbing_commit("alias", [(b"100644", "blob", b"one\n", first), second])
             with self.assertRaises(review_branch.ReviewError, msg=repr(second[3])):
