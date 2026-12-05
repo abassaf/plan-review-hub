@@ -36,6 +36,7 @@ import datetime
 import threading
 import uuid
 import hashlib
+import shutil
 
 # ─── configuration ────────────────────────────────────────────────────────────
 
@@ -163,11 +164,15 @@ def _is_listable(pdir, is_hub):
 def resolve_hub(raw):
     """'a/b' -> ('a','b') for an addressable nested hub, else None. The one check
     shared by GET routing and /submit: canonical safe segments (no empty, dot or
-    reserved ones), and every level is a directory that stays under plansDir."""
+    reserved ones), spelled exactly as on disk (so a case-insensitive filesystem
+    cannot fork state), and every level is a directory under plansDir."""
     segs = tuple(str(raw).split("/"))
     if any(s in (".", "..", "plan") or not _SEG_RE.fullmatch(s) for s in segs):
         return None
     for i in range(1, len(segs) + 1):
+        parent = hub_plans_dir(segs[:i - 1])
+        if not (os.path.isdir(parent) and segs[i - 1] in os.listdir(parent)):
+            return None
         plans_dir = hub_plans_dir(segs[:i])
         if not (os.path.isdir(plans_dir) and _within_plans_dir(os.path.dirname(plans_dir))
                 and _within_plans_dir(plans_dir)):
@@ -588,12 +593,34 @@ def get_feedback(plan_id):
     try:
         with open(path) as f:
             data = json.load(f)
-        # a legacy flattened name can be shared: only accept this plan's own review
-        if legacy and data.get("planId") != plan_id:
-            return None
-        return data
+        # a bare or legacy flattened name can be shared: only accept this plan's own
+        # review (an unowned one counts as the bare plan's)
+        if legacy:
+            owners = (plan_id,)
+        elif "/" not in str(plan_id):
+            owners = (plan_id, None, "")
+        else:
+            return data
+        return data if data.get("planId") in owners else None
     except Exception:
         return None
+
+
+def preserve_shared_feedback(key):
+    """Before `key` overwrites a legacy flattened file holding a nested plan's
+    review, copy that review to its owner's own file, unless it already has one."""
+    path = feedback_file_path(key)
+    try:
+        with open(path) as f:
+            owner = json.load(f).get("planId")
+    except (OSError, ValueError, AttributeError):
+        return
+    if owner == key or "/" not in str(owner):
+        return
+    dest = feedback_file_path(owner)
+    if not os.path.exists(dest):
+        shutil.copyfile(path, dest + ".tmp")
+        os.replace(dest + ".tmp", dest)
 
 
 def get_progress():
@@ -911,25 +938,39 @@ def _state_name(key):
     return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
 
 
-def _legacy_line_matches(line, key):
-    try:
-        return json.loads(line).get("srckey") in (None, "", key)
-    except (ValueError, AttributeError):
-        return True
+def _owned_lines(lines, key):
+    """The lines of a shared log (a bare key's file, or the legacy flattened one a
+    nested key falls back to) that belong to key. Notes and cut adds are owned by
+    their srckey, and count as the bare plan's without one; a cut's undo and edit
+    events follow the cut."""
+    owners = (key,) if "/" in str(key) else (key, None, "")
+    recs = []
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            rec = None
+        recs.append(rec if isinstance(rec, dict) else {})
+    cuts = {str(r.get("id")): r.get("srckey") for r in recs if r.get("op") == "add"}
+    return [line for line, r in zip(lines, recs)
+            if (cuts.get(str(r.get("id"))) if r.get("op") in ("remove", "edit")
+                else r.get("srckey")) in owners]
 
 
-def _open_jsonl(path, key):
-    """A page's jsonl log as a file object (empty if none). A nested key with no
-    file yet falls back to the legacy flattened one, minus other keys' records."""
-    legacy = "/" in str(key) and not os.path.isfile(path)
+def _open_jsonl(path, key, rewrite=False):
+    """A page's jsonl log as a file object (empty if none), minus other keys'
+    records. A nested key with no file yet falls back to the legacy flattened one.
+    rewrite=True keeps a bare file whole, so rewriting it loses nothing."""
+    nested = "/" in str(key)
+    legacy = nested and not os.path.isfile(path)
     if legacy:
         path = os.path.join(os.path.dirname(path), f"{_safe_key(key)}.jsonl")
     if not os.path.isfile(path):
         return io.StringIO()
     with open(path, encoding="utf-8") as fh:
         lines = fh.read().split("\n")
-    if legacy:
-        lines = [line for line in lines if _legacy_line_matches(line, key)]
+    if legacy or not (nested or rewrite):
+        lines = _owned_lines(lines, key)
     return io.StringIO("\n".join(lines))
 
 
@@ -1003,7 +1044,7 @@ def remove_annotation(key, rid):
     p = annotation_path(key)
     with _anno_lock:
         kept, removed = [], 0
-        with _open_jsonl(p, key) as fh:
+        with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -1029,7 +1070,7 @@ def edit_annotation(key, rid, new_text):
     p = annotation_path(key)
     with _anno_lock:
         out, edited = [], 0
-        with _open_jsonl(p, key) as fh:
+        with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -2155,8 +2196,8 @@ def render_plan(plan, plans, theme_css, segments=()):
 
     progress_card = render_progress_card(key, progress)
 
-    # audits linked to this plan
-    linked_audits = [a for a in load_audits() if a.get("planId") == pid]
+    # audits linked to this plan (root-level artefacts, as on the index)
+    linked_audits = [a for a in load_audits() if a.get("planId") == pid] if not segments else []
     audits_card = ""
     if linked_audits:
         links = []
@@ -2715,6 +2756,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length)
+        status = 400
         try:
             data = json.loads(raw)
             pid = data.get("planId")
@@ -2725,6 +2767,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             hub_raw, sep, leaf = str(pid).rpartition("/")
             segs = resolve_hub(hub_raw) if sep else ()
             if segs is None:
+                status = 404
                 raise ValueError(f"unknown hub for planId '{pid}'")
             plan_by_id = {p["id"]: p for p in load_plans(segs)}
             target = plan_by_id.get(leaf)
@@ -2735,8 +2778,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
         except Exception as e:
-            return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
+            return self._send(status, json.dumps({"ok": False, "error": str(e)}), "application/json")
 
+        preserve_shared_feedback(pid)
         out_path = feedback_file_path(pid)
         with open(out_path, "w") as f:
             json.dump(data, f, indent=2)
