@@ -716,7 +716,7 @@ class HttpSmoke(unittest.TestCase):
             conn.connect()
             conn.sock.sendall(b"GET /assets/hub.css\x00x HTTP/1.1\r\nHost: x\r\n"
                               b"Cookie: prh_token=" + TOKEN.encode() + b"\r\n\r\n")
-            self.assertRegex(conn.sock.recv(64), rb"^HTTP/1\.[01] 404 ")
+            self.assertRegex(conn.sock.makefile("rb").readline(), rb"^HTTP/1\.[01] 404 ")
 
     def test_research_docs(self):
         self.assertIn("href='/docs/notes'", self.page("/"))
