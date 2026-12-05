@@ -104,7 +104,6 @@ def annotation_ui_html():
     <button type="button" class="kp-feedback" title="Submit feedback (Cmd/Ctrl+Enter)">&#10003;</button>
     <button type="button" class="kp-remove" title="Mark as removed/cut (Cmd+Option+Delete)">&times;</button>
   </div>
-  <div class="kp-notice" hidden></div>
 </div>
 <div id="anno-tip" class="anno-tip" hidden></div>
 <button id="cut-toggle" class="keep-toggle" type="button">Feedback / Removed <span class="keep-count anno-total">0</span></button>
@@ -135,7 +134,9 @@ def asset_url(name):
 
 
 def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode="full"):
-    script = f'<script src="{asset_url("hub.js")}" defer></script>' if page_key else ""
+    # sync.js runs on every page, so queued saves send from wherever the reviewer is
+    script = "".join(f'<script src="{asset_url(name)}" defer></script>'
+                     for name in (("sync.js", "hub.js") if page_key else ("sync.js",)))
     return f"""<!doctype html>
 <html lang="en">
 <head>

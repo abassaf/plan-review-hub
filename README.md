@@ -180,6 +180,7 @@ Feedback and progress are written to `.planning-hub/` (gitignored by default):
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
+├── client-ids.jsonl    # saves already applied, so a retried one is not repeated
 └── progress.json
 ```
 
@@ -196,6 +197,18 @@ Update `progress.json` manually or have the implementing agent update it as plan
 | `/audits` | JSON dump of all findings audits |
 | `/assets/...` | Theme CSS and static assets |
 | `/healthz` | Health check — returns `{"status":"ok"}` |
+| `/version?plan=<id>` | A value that changes whenever a file in the plan folder does |
+
+## Slow or unreachable hub
+
+Highlights, edits and cuts show straight away and are saved in the background. If the hub
+cannot be reached, a banner says how many changes are waiting; they are kept in the browser
+and sent when it is back, even after a reload. Unsent feedback forms and half-written notes
+are kept too. The queue belongs to the hub's address (origin), so changes waiting for one
+address are not sent from another.
+
+An open plan checks for changes every five seconds while its tab is visible, and offers a
+reload that keeps your place and your drafts.
 
 ## Validation
 
@@ -203,11 +216,13 @@ Run the repository-local validation script before publishing skill changes:
 
 ```bash
 python3 skills/plan-review-hub/scripts/validate_skill.py --smoke
+python3 skills/plan-review-hub/scripts/validate_skill.py --bench
 ```
 
 The validator checks skill metadata, Codex UI metadata, JSON plan files and server syntax.
 With `--smoke` it also starts the server for a smoke test and runs the test suite
-(`scripts/test_hub.py`, standard library only).
+(`scripts/test_hub.py`, standard library only). `--bench` checks the speed budgets on a
+synthetic project (`scripts/bench_hub.py`).
 
 ## Provider notes
 

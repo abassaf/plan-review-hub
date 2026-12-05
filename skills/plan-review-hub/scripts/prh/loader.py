@@ -1,11 +1,13 @@
 """What the hub shows: plans (generic and OpenSpec), nested hubs, findings audits
 and research docs, read from disk on every call."""
+import hashlib
 import json
 import os
 import re
 import sys
 
 from .config import CFG, REPO, _abs
+from .markdown import md_file_to_html
 from .state import state_dir
 
 
@@ -272,15 +274,40 @@ def _load_openspec(changes_dir):
     return plans
 
 
-def read_plan_doc(plan, filename):
+def find_plan(key, root_plans):
+    """The leaf plan a key ('leaf' or 'sub/leaf') names, or None."""
+    hub_raw, sep, leaf = key.rpartition("/")
+    segs = resolve_hub(hub_raw) if sep else ()
+    if segs is None:
+        return None
+    return leaf_plans(load_plans(segs) if segs else root_plans).get(leaf)
+
+
+def plan_version(plan_dir):
+    """Short hash of the names, sizes and mtimes in a plan folder (dot files aside),
+    so an open page can tell that the plan changed without rendering it."""
+    seen = []
+    for root, dirs, files in os.walk(plan_dir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(files):
+            if name.startswith("."):
+                continue
+            path = os.path.join(root, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            seen.append(f"{os.path.relpath(path, plan_dir)} {st.st_mtime_ns} {st.st_size}")
+    return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
+
+
+def plan_doc_html(plan, filename):
+    """A plan document rendered, or None if it is missing or empty."""
     pdir = plan.get("_dir", "")
-    if not pdir:
-        return ""
     path = os.path.join(pdir, filename)
-    if not os.path.isfile(path):
-        return ""
-    with open(path) as f:
-        return f.read()
+    if not pdir or not os.path.isfile(path) or not os.path.getsize(path):
+        return None
+    return md_file_to_html(path)
 
 
 # ─── audit loading ─────────────────────────────────────────────────────────────
@@ -374,7 +401,7 @@ def load_research_docs():
             continue
         doc_id = fname[:-3]
         title, tagline = _infer_title_tagline(text)
-        docs.append({"id": doc_id, "title": title, "tagline": tagline, "text": text})
+        docs.append({"id": doc_id, "title": title, "tagline": tagline, "path": fpath})
     return docs
 
 

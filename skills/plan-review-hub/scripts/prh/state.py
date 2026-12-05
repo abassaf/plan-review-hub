@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 
 from .config import CFG, _abs
@@ -71,6 +72,65 @@ def preserve_shared_feedback(key):
     if not os.path.exists(dest):
         shutil.copyfile(path, dest + ".tmp")
         os.replace(dest + ".tmp", dest)
+
+
+def _replace_file(path, text, encoding=None):
+    """Rewrite path in one step, so a reader on another thread never sees half a file."""
+    with open(path + ".tmp", "w", encoding=encoding) as fh:
+        fh.write(text)
+    os.replace(path + ".tmp", path)
+
+
+_feedback_lock = threading.Lock()
+
+
+def save_feedback(key, data, composed=None):
+    """Write a submitted review and mirror its verdict into progress.json.
+
+    composed is when the reviewer sent it (server clock), given for a save that may
+    have waited in their browser: False, changing nothing, if a newer review of this
+    plan was saved after that."""
+    with _feedback_lock:
+        path = feedback_file_path(key)
+        if (composed is not None and get_feedback(key) is not None and os.path.isfile(path)
+                and os.path.getmtime(path) > composed + 1):
+            return False
+        preserve_shared_feedback(key)
+        _replace_file(path, json.dumps(data, indent=2))
+        if composed is not None:
+            os.utime(path, (time.time(), composed))
+        # Keep hub index badge in sync: progress.json is what the badge prefers
+        # once any entry exists (e.g. agent-seeded not_started). Mirror verdict now.
+        apply_verdict_to_progress(key, data.get("verdict"))
+    return True
+
+
+_once_lock = threading.Lock()
+
+
+def applied_once(client_id, apply):
+    """Run apply() once per client id. A save retried because its reply was lost
+    gets the first reply back and changes nothing, even if the note it made has
+    since been edited or removed. A reply with ok false is not remembered."""
+    if not client_id:
+        return apply()
+    path = os.path.join(state_dir(), "client-ids.jsonl")
+    with _once_lock:
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if rec.get("cid") == client_id:
+                        return rec["reply"]
+        reply = apply()
+        if reply.get("ok", True):
+            os.makedirs(state_dir(), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cid": client_id, "reply": reply}) + "\n")
+    return reply
 
 
 def get_progress():
@@ -274,9 +334,10 @@ def load_annotations(key):
 
 def append_annotation(key, rec):
     """Append one feedback note to a page's log."""
-    _carry_legacy_log(annotation_path(key), key)
-    with _anno_lock, open(annotation_path(key), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec) + "\n")
+    with _anno_lock:
+        _carry_legacy_log(annotation_path(key), key)
+        with open(annotation_path(key), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
 
 
 def remove_annotation(key, rid):
@@ -300,8 +361,7 @@ def remove_annotation(key, rid):
                     continue
                 kept.append(s)
         if removed:
-            with open(p, "w", encoding="utf-8") as fh:
-                fh.write(("\n".join(kept) + "\n") if kept else "")
+            _replace_file(p, ("\n".join(kept) + "\n") if kept else "", "utf-8")
     return removed
 
 
@@ -329,8 +389,7 @@ def edit_annotation(key, rid, new_text):
                 else:
                     out.append(s)
         if edited:
-            with open(p, "w", encoding="utf-8") as fh:
-                fh.write(("\n".join(out) + "\n") if out else "")
+            _replace_file(p, ("\n".join(out) + "\n") if out else "", "utf-8")
     return edited
 
 

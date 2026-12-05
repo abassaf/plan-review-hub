@@ -11,6 +11,7 @@ GET  /mock/<plan>/-/<f> UI mockup file from that plan's folder (sandboxed iframe
 GET  /assets/<path>     theme CSS and any other static assets
 GET  /feedback          JSON dump of all collected feedback
 GET  /healthz           200 {"status":"ok"}
+GET  /version?plan=<id> {"version":...}, which changes when the plan folder does
 POST /submit            write feedback JSON + mirror verdict into progress.json; returns {"ok":true}
 
 Usage:
@@ -26,7 +27,6 @@ This file is the entry point; the server itself is the package in scripts/prh/.
 import argparse
 import os
 import socket
-import socketserver
 import sys
 import urllib.parse
 
@@ -39,7 +39,7 @@ if _SCRIPTS not in sys.path:
 # CFG is the package's own dict. The other names that main() does not use are
 # re-exported for code that imports this file, such as test_hub.py.
 from prh.config import CFG, HERE, REPO, _abs, load_config
-from prh.handler import HubHandler
+from prh.handler import HubHandler, HubServer
 from prh.loader import hub_url, load_audits, load_plans, plan_url, resolve_hub
 from prh.markdown import inline_md, md_to_html, sanitise_svg
 from prh.pages import render_audit, render_doc, render_index, render_plan
@@ -96,8 +96,7 @@ def main():
     os.makedirs(state_dir(), exist_ok=True)
     os.makedirs(feedback_dir(), exist_ok=True)
 
-    socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.TCPServer((host, port), HubHandler) as httpd:
+    with HubServer((host, port), HubHandler) as httpd:
         port = httpd.server_address[1]  # the real port when started with --port 0
         plans = load_plans()
         audits = load_audits()

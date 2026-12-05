@@ -9,43 +9,69 @@ if (document.getElementById('fbform')) {
     }
     e.target.closest('.opt').classList.toggle('sel', e.target.checked);
   }));
-  document.getElementById('fbform').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const f = e.target;
-    const data = {
-      planId:    f.planId.value,
-      title:     f.title.value,
-      verdict:   (f.querySelector('input[name=verdict]:checked') || {}).value || null,
+  const form = document.getElementById('fbform');
+  const receipt = document.getElementById('receipt');
+  const planId = form.planId.value;
+  const draftKey = 'prh-draft:' + planId;
+  const submitId = 'submit:' + planId;
+  const say = (cls, text) => { receipt.className = 'receipt' + cls; receipt.textContent = text; };
+  const values = () => {
+    const v = {
+      verdict:   (form.querySelector('input[name=verdict]:checked') || {}).value || null,
       decisions: {},
       decisionNotes: {},
-      notes:     f.notes.value,
-      priority:  f.priority.value,
-      assignee:  f.assignee.value,
-      submittedAt: new Date().toISOString(),
-      ua: navigator.userAgent
+      notes:     form.notes.value,
+      priority:  form.priority.value,
+      assignee:  form.assignee.value
     };
-    f.querySelectorAll('input[type=radio]:checked').forEach(r => {
-      if (r.name.startsWith('dec__')) data.decisions[r.name.slice(5)] = r.value;
+    form.querySelectorAll('input[type=radio]:checked').forEach(r => {
+      if (r.name.startsWith('dec__')) v.decisions[r.name.slice(5)] = r.value;
     });
     // per-decision optional notes; only non-empty ones are persisted
-    f.querySelectorAll('textarea[name^="decnote__"]').forEach(t => {
-      if (t.value.trim()) data.decisionNotes[t.name.slice(9)] = t.value;
+    form.querySelectorAll('textarea[name^="decnote__"]').forEach(t => {
+      if (t.value.trim()) v.decisionNotes[t.name.slice(9)] = t.value;
     });
-    const receipt = document.getElementById('receipt');
-    try {
-      const resp = await fetch('/submit', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(data)
-      });
-      const j = await resp.json();
-      receipt.className = j.ok ? 'receipt ok' : 'receipt err';
-      receipt.textContent = j.ok
-        ? '\u2713 Saved — verdict: ' + (data.verdict || 'none') + '. You can revise and resubmit anytime.'
-        : 'Error: ' + j.error;
-    } catch (err) {
-      receipt.className = 'receipt err';
-      receipt.textContent = 'Network error: ' + err;
+    return v;
+  };
+  const fill = (v) => {
+    form.querySelectorAll('input[type=radio]').forEach(r => {
+      if (r.value === (r.name === 'verdict' ? v.verdict : v.decisions[r.name.slice(5)])) r.checked = true;
+    });
+    form.querySelectorAll('textarea[name^="decnote__"]').forEach(t => { t.value = v.decisionNotes[t.name.slice(9)] || ''; });
+    ['notes', 'priority', 'assignee'].forEach(n => { form[n].value = v[n]; });
+    form.querySelectorAll('.opt input').forEach(i => i.closest('.opt').classList.toggle('sel', i.checked));
+  };
+  // drafts: kept in this browser as the reviewer types, until the hub has them
+  const draft = HubSync.read(draftKey);
+  if (draft && JSON.stringify(draft) !== JSON.stringify(values())) {
+    fill(draft);
+    say('', 'Unsent draft restored. ');
+    const undo = document.createElement('button');
+    undo.type = 'button'; undo.className = 'sync-btn'; undo.textContent = 'Discard draft';
+    undo.addEventListener('click', () => { HubSync.write(draftKey, null); HubSync.drop(submitId); form.reset(); location.reload(); });
+    receipt.appendChild(undo);
+  } else {
+    HubSync.write(draftKey, null);
+  }
+  ['input', 'change'].forEach(type => form.addEventListener(type, () => HubSync.write(draftKey, values())));
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = values();
+    HubSync.write(draftKey, v);
+    HubSync.send({
+      rid: submitId, replace: true, page: planId, url: '/submit', json: true, draft: draftKey, draftValue: v,
+      body: Object.assign({planId: planId, title: form.title.value}, v,
+                          {submittedAt: new Date().toISOString(), ua: navigator.userAgent})
+    });
+  });
+  HubSync.on((event, op, reply) => {
+    if (event === 'change') {
+      const s = HubSync.statuses()[submitId];
+      if (s === 'saving') say('', 'Saving…');
+      if (s === 'waiting') say('', 'Kept in this browser. It sends by itself when the hub is back.');
+    } else if (op.rid === submitId) {
+      if (event === 'saved') say(' ok', '✓ Saved — verdict: ' + (op.draftValue.verdict || 'none') + '. You can revise and resubmit anytime.');
+      if (event === 'failed') say(' err', 'Error: ' + ((reply && reply.error) || 'refused by the hub'));
     }
   });
   // the button ships disabled so a native submit can't run before this handler exists
@@ -66,7 +92,7 @@ if (document.getElementById('fbform')) {
   var FB = POP.querySelector('.kp-feedback');
   var RM = POP.querySelector('.kp-remove');
   var COMMENT = POP.querySelector('.kp-comment');
-  var NOTICE = POP.querySelector('.kp-notice');
+  var PAGE = document.body.getAttribute('data-page')||'';
   // decision note: research-doc pages are feedback-only (no remove/cut action).
   var FEEDBACK_ONLY = (document.body.getAttribute('data-anno-mode')==='feedback-only');
   if(FEEDBACK_ONLY){
@@ -89,6 +115,17 @@ if (document.getElementById('fbform')) {
     var r=document.createRange(); r.selectNodeContents(container);
     try{ r.setEnd(node, off); }catch(e){ return 0; }
     return r.toString().length;
+  }
+  function rangeAt(container, gstart, gend){
+    var walker=document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
+    var pos=0, node, range=document.createRange(), started=false;
+    while((node=walker.nextNode())){
+      var end=pos+node.nodeValue.length;
+      if(!started && gstart<end){ range.setStart(node, gstart-pos); started=true; }
+      if(started && gend<=end){ range.setEnd(node, gend-pos); return range; }
+      pos=end;
+    }
+    return null;
   }
   function containerByKey(key){
     if(!key){ return null; }
@@ -117,8 +154,9 @@ if (document.getElementById('fbform')) {
       }catch(e){}
     }
   }
+  function marked(id){ return document.querySelector('span.anno[data-anno-id="'+CSS.escape(id)+'"]'); }
   function applyFeedbackHighlight(item){
-    var c=containerByKey(item.srckey); if(!c){ return; }
+    var c=containerByKey(item.srckey); if(!c||marked(item.id)){ return; }
     var txt=c.textContent, gs=item.gstart, ge=item.gend, sel=item.selection||'';
     if(gs==null||ge==null||txt.substring(gs,ge)!==sel){
       var idx = sel ? txt.indexOf(sel) : -1;
@@ -127,7 +165,7 @@ if (document.getElementById('fbform')) {
     highlightRange(c, gs, ge, item.id, 'anno-fb', 'Feedback', item.text||'');
   }
   function applyRemovedHighlight(item){
-    var c=containerByKey(item.srckey); if(!c){ return; }
+    var c=containerByKey(item.srckey); if(!c||marked(item.id)){ return; }
     var txt=c.textContent, gs=item.gstart, ge=item.gend, sel=item.text||'';
     if(gs==null||ge==null||txt.substring(gs,ge)!==sel){
       var idx = sel ? txt.indexOf(sel) : -1;
@@ -144,11 +182,11 @@ if (document.getElementById('fbform')) {
   window.__clearAnno = unhighlight;
 
   // ---- floating popup ----
-  function hidePop(){ POP.setAttribute('hidden',''); snap=null; hideNotice(); }
+  function hidePop(){ POP.setAttribute('hidden',''); snap=null; }
   function isMobile(){ return !!(window.matchMedia && window.matchMedia('(max-width:640px)').matches); }
   function showPop(rect){
     POP.removeAttribute('hidden');
-    COMMENT.value=''; COMMENT.placeholder='Feedback...'; hideNotice();
+    COMMENT.value=''; COMMENT.placeholder='Feedback...';
     if(isMobile()){
       // On phones the popup is a fixed full-width bar pinned near the bottom (see mobile CSS);
       // clear any desktop inline position so it can never land off the top/edge of the screen.
@@ -164,7 +202,8 @@ if (document.getElementById('fbform')) {
   // drag handles (may not emit mouseup), so we also react to touchend and a debounced
   // selectionchange so the popup reliably appears on phones.
   function evaluateSelection(evTarget){
-    if(evTarget && POP.contains(evTarget)){ return; }
+    // clicks in the popup, or on the sync banner and toasts, leave an open popup alone
+    if(evTarget && (POP.contains(evTarget) || (evTarget.closest && evTarget.closest('.sync-toasts,.sync-banner')))){ return; }
     var ae=document.activeElement;
     if(ae && ae.closest && (ae.closest('#keep-pop') || ae.closest('#cut-tray'))){ return; }
     var sel=window.getSelection();
@@ -210,17 +249,12 @@ if (document.getElementById('fbform')) {
     if(mod && (e.key==='Enter'||e.keyCode===13)){ e.preventDefault(); if(FB){ FB.click(); } return; }
     if(mod && e.altKey && (e.key==='Delete'||e.key==='Backspace'||e.keyCode===46||e.keyCode===8)){ e.preventDefault(); if(FEEDBACK_ONLY){ return; } if(RM){ RM.click(); } return; }
   });
-  function showNotice(msg){ if(!NOTICE){ return; } NOTICE.textContent=msg; NOTICE.removeAttribute('hidden'); }
-  function hideNotice(){ if(!NOTICE){ return; } NOTICE.textContent=''; NOTICE.setAttribute('hidden',''); }
   function clearSel(){ var s=window.getSelection(); if(s){ s.removeAllRanges(); } }
   // ---- two actions: blue tick = feedback (default), red cross = remove/cut ----
   if(FB){ FB.addEventListener('click', function(){
     if(!snap){ return; }
     var s=snap, comment=COMMENT.value;
-    saveFeedback(s, comment).then(function(res){
-      if(res&&res.ok){ showNotice('Feedback saved'); clearSel(); openTray(); showTab('feedback'); setTimeout(hidePop, 800); }
-      else { showNotice((res&&res.error)||'Could not save'); }
-    }).catch(function(){ showNotice('Could not save'); });
+    hidePop(); saveFeedback(s, comment); clearSel(); openTray(); showTab('feedback');
   }); }
   if(RM){
     RM.addEventListener('mouseenter', function(){ COMMENT.placeholder='Reason (optional)'; });
@@ -232,52 +266,53 @@ if (document.getElementById('fbform')) {
     });
   }
 
-  // ---- server calls ----
-  function post(url, obj){
-    var body=new URLSearchParams();
-    for(var k in obj){ if(obj.hasOwnProperty(k)){ body.append(k, obj[k]==null?'':obj[k]); } }
-    return fetch(url, {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:body.toString()});
+  // ---- saves: shown at once, then sent through the outbox (sync.js) ----
+  function queueSave(url, rid, body){
+    HubSync.send({url:url, rid:rid, page:PAGE, body:Object.assign({page:PAGE}, body)});
   }
+  // an add's client id is its record id without the prefix, so sending it again is harmless
+  function sendFeedback(item){
+    HubSync.send({cid:item.id.slice(3), url:'/anno-feedback-add', rid:item.id, page:PAGE,
+      body:{page:PAGE, srckey:item.srckey, srclabel:item.srclabel, text:item.selection,
+            comment:item.text, gstart:item.gstart, gend:item.gend}});
+  }
+  function sendCut(item){
+    HubSync.send({cid:item.id.slice(2), url:'/anno-removed-add', rid:item.id, page:PAGE,
+      body:{page:PAGE, id:item.id, srckey:item.srckey, srclabel:item.srclabel, text:item.text,
+            gstart:item.gstart, gend:item.gend, reason:item.reason}});
+  }
+  // a record the hub refused only exists here: change or delete the queued add itself
+  function refused(id){ return HubSync.statuses()[id]==='failed'; }
   function saveFeedback(s, comment){
-    var page=document.body.getAttribute('data-page')||'';
-    return post('/anno-feedback-add', {page:page, srckey:s.srckey, srclabel:s.srclabel,
-      text:s.text, comment:comment||'', gstart:s.gstart, gend:s.gend})
-      .then(function(r){ return r.json(); })
-      .then(function(res){
-        if(res&&res.ok&&res.id){
-          var item={id:res.id, kind:'selection', srckey:s.srckey, srclabel:s.srclabel,
-            gstart:s.gstart, gend:s.gend, selection:s.text, text:comment||''};
-          applyFeedbackHighlight(item);
-          state.feedback.push(item); renderFeedbackList();
-        }
-        return res;
-      });
+    var item={id:'fb_'+HubSync.id(), kind:'selection', srckey:s.srckey, srclabel:s.srclabel,
+      gstart:s.gstart, gend:s.gend, selection:s.text, text:comment||''};
+    state.feedback.push(item); applyFeedbackHighlight(item); renderFeedbackList();
+    sendFeedback(item);
   }
   function recordCut(s, reason){
-    var id='r_'+Date.now().toString(36)+'_'+Math.floor(Math.random()*1e6).toString(36);
-    var page=document.body.getAttribute('data-page')||'';
-    post('/anno-removed-add', {page:page, id:id, srckey:s.srckey, srclabel:s.srclabel, text:s.text, gstart:s.gstart, gend:s.gend, reason:reason||''})
-      .then(function(r){ return r.json(); })
-      .then(function(item){
-        if(!item||!item.id){ return; }
-        state.removed.push(item); renderRemoved(); applyRemovedHighlight(item); openTray(); showTab('removed');
-      }).catch(function(){});
+    var item={id:'r_'+HubSync.id(), srckey:s.srckey, srclabel:s.srclabel, text:s.text,
+      gstart:s.gstart, gend:s.gend, reason:reason||''};
+    state.removed.push(item); applyRemovedHighlight(item); renderRemoved(); openTray(); showTab('removed');
+    sendCut(item);
+  }
+  function forgetCut(id){
+    state.removed=state.removed.filter(function(x){ return x.id!==id; });
+    unhighlight(id); renderRemoved();
   }
   function undoCut(id){
-    var page=document.body.getAttribute('data-page')||'';
-    post('/anno-removed-undo', {page:page, id:id}).then(function(){
-      state.removed=state.removed.filter(function(x){ return x.id!==id; });
-      unhighlight(id); renderRemoved();
-    });
+    var unsaved=refused(id);
+    forgetCut(id);
+    if(unsaved){ HubSync.drop(id); } else { queueSave('/anno-removed-undo', id, {id:id}); }
   }
 
   // ---- edit-in-place helpers (shared by feedback notes and removed reasons) ----
   function updateAnnoNote(id, note){
     document.querySelectorAll('[data-anno-id="'+id+'"]').forEach(function(sp){ sp.setAttribute('data-anno-note', note||''); });
   }
-  function buildEditor(current, onSave, onCancel){
+  function buildEditor(item, current, onSave, onCancel){
     var wrap=el('div','anno-editwrap');
-    var ta=el('textarea','anno-edit'); ta.value=current||'';
+    var ta=el('textarea','anno-edit'); ta.value=item._draft!=null?item._draft:(current||'');
+    ta.addEventListener('input', function(){ item._draft=ta.value; });
     var row=el('div','anno-edit-row');
     var save=el('button','anno-edit-save'); save.type='button'; save.textContent='Save';
     var cancel=el('button','anno-edit-cancel'); cancel.type='button'; cancel.textContent='Cancel';
@@ -292,23 +327,18 @@ if (document.getElementById('fbform')) {
     setTimeout(function(){ ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 0);
     return wrap;
   }
-  function editFeedback(id, newText){
-    var page=document.body.getAttribute('data-page')||'';
-    post('/anno-feedback-edit', {page:page, id:id, text:newText}).then(function(r){ return r.json(); }).then(function(res){
-      if(res&&res.ok){
-        state.feedback.forEach(function(x){ if(x.id===id){ x.text=newText; delete x._editing; } });
-        updateAnnoNote(id, newText); renderFeedbackList();
-      }
-    }).catch(function(){});
+  function stopEditing(item){ delete item._editing; delete item._draft; }
+  function editFeedback(item, newText){
+    var unsaved=refused(item.id);
+    item.text=newText; stopEditing(item); updateAnnoNote(item.id, newText); renderFeedbackList();
+    if(unsaved){ HubSync.drop(item.id); sendFeedback(item); }
+    else { queueSave('/anno-feedback-edit', item.id, {id:item.id, text:newText}); }
   }
-  function editCut(id, newReason){
-    var page=document.body.getAttribute('data-page')||'';
-    post('/anno-removed-edit', {page:page, id:id, reason:newReason}).then(function(r){ return r.json(); }).then(function(res){
-      if(res&&res.ok){
-        state.removed.forEach(function(x){ if(x.id===id){ x.reason=newReason; delete x._editing; } });
-        updateAnnoNote(id, newReason); renderRemoved();
-      }
-    }).catch(function(){});
+  function editCut(item, newReason){
+    var unsaved=refused(item.id);
+    item.reason=newReason; stopEditing(item); updateAnnoNote(item.id, newReason); renderRemoved();
+    if(unsaved){ HubSync.drop(item.id); sendCut(item); }
+    else { queueSave('/anno-removed-edit', item.id, {id:item.id, reason:newReason}); }
   }
 
   // ---- removed / cut panel rendering ----
@@ -326,9 +356,9 @@ if (document.getElementById('fbform')) {
     var tx=el('div','ci-text'); tx.textContent=item.text;
     it.appendChild(top); it.appendChild(tx);
     if(item._editing){
-      it.appendChild(buildEditor(item.reason||'',
-        function(val){ editCut(item.id, val); },
-        function(){ delete item._editing; renderRemoved(); }));
+      it.appendChild(buildEditor(item, item.reason,
+        function(val){ editCut(item, val); },
+        function(){ stopEditing(item); renderRemoved(); }));
     } else if(item.reason){
       var rs=el('div','ci-reason'); rs.textContent='Reason: '+item.reason; it.appendChild(rs);
     }
@@ -341,18 +371,18 @@ if (document.getElementById('fbform')) {
     });
     document.querySelectorAll('.cut-empty').forEach(function(e){ e.style.display = state.removed.length ? 'none' : 'block'; });
     document.querySelectorAll('.cut-count').forEach(function(e){ e.textContent=state.removed.length; });
-    updateTotal();
+    updateTotal(); paint();
   }
 
   // ---- feedback panel rendering ----
+  function forgetFeedback(id){
+    state.feedback=state.feedback.filter(function(x){ return x.id!==id; });
+    unhighlight(id); renderFeedbackList();
+  }
   function removeFeedback(id){
-    var page=document.body.getAttribute('data-page')||'';
-    post('/anno-feedback-remove', {page:page, id:id}).then(function(r){ return r.json(); }).then(function(res){
-      if(res&&res.ok){
-        state.feedback=state.feedback.filter(function(x){ return x.id!==id; });
-        unhighlight(id); renderFeedbackList();
-      }
-    });
+    var unsaved=refused(id);
+    forgetFeedback(id);
+    if(unsaved){ HubSync.drop(id); } else { queueSave('/anno-feedback-remove', id, {id:id}); }
   }
   function buildFeedbackItem(item){
     var it=el('div','fb-item'); it.setAttribute('data-id', item.id);
@@ -368,9 +398,9 @@ if (document.getElementById('fbform')) {
     it.appendChild(top);
     if(item.selection){ var sl=el('div','fi-sel'); sl.textContent=item.selection; it.appendChild(sl); }
     if(item._editing){
-      it.appendChild(buildEditor(item.text||'',
-        function(val){ editFeedback(item.id, val); },
-        function(){ delete item._editing; renderFeedbackList(); }));
+      it.appendChild(buildEditor(item, item.text,
+        function(val){ editFeedback(item, val); },
+        function(){ stopEditing(item); renderFeedbackList(); }));
     } else {
       var nt=el('div','fi-note'); nt.textContent=item.text||'(no note)'; it.appendChild(nt);
     }
@@ -383,11 +413,24 @@ if (document.getElementById('fbform')) {
     });
     document.querySelectorAll('.fb-empty').forEach(function(e){ e.style.display = state.feedback.length ? 'none' : 'block'; });
     document.querySelectorAll('.fb-count').forEach(function(e){ e.textContent=state.feedback.length; });
-    updateTotal();
+    updateTotal(); paint();
   }
   function updateTotal(){
     document.querySelectorAll('.anno-total').forEach(function(e){ e.textContent=state.feedback.length+state.removed.length; });
   }
+  // mark highlights and tray items that the hub does not have yet
+  function paint(){
+    var s=HubSync.statuses();
+    document.querySelectorAll('span.anno,.fb-item,.cut-item').forEach(function(e){
+      var v=s[e.getAttribute('data-anno-id')||e.getAttribute('data-id')];
+      if(v){ e.setAttribute('data-sync', v); } else { e.removeAttribute('data-sync'); }
+    });
+  }
+  HubSync.on(function(event, op){
+    if(event==='change'){ paint(); }
+    else if(event==='discarded' && op.url==='/anno-feedback-add'){ forgetFeedback(op.rid); }
+    else if(event==='discarded' && op.url==='/anno-removed-add'){ forgetCut(op.rid); }
+  });
 
   // ---- tray toggle + tabs ----
   function openTray(){ if(TRAY){ TRAY.removeAttribute('hidden'); } }
@@ -455,17 +498,77 @@ if (document.getElementById('fbform')) {
     });
   }
 
-  // ---- init: load feedback annotations + removed, render, re-highlight ----
-  var __page=document.body.getAttribute('data-page')||'';
-  fetch('/anno-feedback?page='+encodeURIComponent(__page)).then(function(r){ return r.json(); })
-    .then(function(data){
-      state.feedback=(data&&data.items)||[];
-      state.feedback.forEach(applyFeedbackHighlight);
-      renderFeedbackList();
-    }).catch(function(){ renderFeedbackList(); });
-  fetch('/anno-removed?page='+encodeURIComponent(__page)).then(function(r){ return r.json(); }).then(function(data){
-    state.removed=(data&&data.items)||[];
-    renderRemoved();
+  // ---- what was typed but not sent survives a reload ----
+  var UNSENT='prh-unsent:'+location.pathname;
+  window.addEventListener('pagehide', function(){
+    var u={editing:[]};
+    if(snap && !POP.hasAttribute('hidden') && COMMENT.value){
+      var c=containerByKey(snap.srckey);
+      // the words before the quote tell it apart from the same words elsewhere
+      u.pop={snap:snap, comment:COMMENT.value,
+             before:c?c.textContent.substring(Math.max(0,snap.gstart-32), snap.gstart):''};
+    }
+    state.feedback.concat(state.removed).forEach(function(x){ if(x._editing && x._draft!=null){ u.editing.push({id:x.id, draft:x._draft}); } });
+    try{
+      if(u.pop||u.editing.length){ sessionStorage.setItem(UNSENT, JSON.stringify(u)); } else { sessionStorage.removeItem(UNSENT); }
+    }catch(e){}
+  });
+  function restoreUnsent(){
+    var u=null;
+    try{ u=JSON.parse(sessionStorage.getItem(UNSENT)); sessionStorage.removeItem(UNSENT); }catch(e){}
+    if(!u){ return; }
+    u.editing.forEach(function(saved){
+      state.feedback.concat(state.removed).forEach(function(x){ if(x.id===saved.id){ x._editing=true; x._draft=saved.draft; openTray(); } });
+    });
+    renderFeedbackList(); renderRemoved();
+    // after a "plan updated" reload has put the page back where it was
+    if(u.pop){ setTimeout(function(){ reopenPop(u.pop); }, 400); }
+  }
+  function reopenPop(saved){
+    if(snap){ return; }  // the reviewer has already selected something else
+    var s=saved.snap, c=containerByKey(s.srckey), text=c?c.textContent:'';
+    if(text.substring(s.gstart,s.gend)!==s.text){  // the plan moved under it
+      var at=text.indexOf(saved.before+s.text);
+      at=at<0?text.indexOf(s.text):at+saved.before.length;
+      s.gstart=at<0?null:at; s.gend=at<0?null:at+s.text.length;
+    }
+    var range=s.gstart==null?null:rangeAt(c, s.gstart, s.gend);
+    snap=s;
+    showPop(range?range.getBoundingClientRect():{bottom:120, left:40});  // quote gone: keep the note
+    COMMENT.value=saved.comment; COMMENT.focus({preventScroll:true});
+  }
+
+  // ---- init: load feedback annotations + removed, add what is still queued, re-highlight ----
+  function find(list, id){ return list.filter(function(x){ return x.id===id; })[0]; }
+  function without(list, id){ return list.filter(function(x){ return x.id!==id; }); }
+  function replay(op){
+    var b=op.body, id=op.rid, item;
+    if(op.url==='/anno-feedback-add' && !find(state.feedback, id)){
+      state.feedback.push({id:id, kind:'selection', srckey:b.srckey, srclabel:b.srclabel,
+        gstart:b.gstart, gend:b.gend, selection:b.text, text:b.comment});
+    } else if(op.url==='/anno-removed-add' && !find(state.removed, id)){
+      state.removed.push({id:id, srckey:b.srckey, srclabel:b.srclabel, text:b.text,
+        gstart:b.gstart, gend:b.gend, reason:b.reason});
+    } else if(op.url==='/anno-feedback-edit' && (item=find(state.feedback, id))){ item.text=b.text; }
+    else if(op.url==='/anno-removed-edit' && (item=find(state.removed, id))){ item.reason=b.reason; }
+    else if(op.url==='/anno-feedback-remove'){ state.feedback=without(state.feedback, id); }
+    else if(op.url==='/anno-removed-undo'){ state.removed=without(state.removed, id); }
+  }
+  function load(url){
+    return fetch(url+'?page='+encodeURIComponent(PAGE)).then(function(r){ return r.json(); })
+      .then(function(data){ return (data&&data.items)||[]; }).catch(function(){ return []; });
+  }
+  // the hub's list, then any made on this page while it was loading
+  function merge(theirs, ours){ return theirs.concat(ours.filter(function(x){ return !find(theirs, x.id); })); }
+  // read before asking the hub: a queued save may be confirmed while the lists load
+  var queued=HubSync.pending(PAGE);
+  Promise.all([load('/anno-feedback'), load('/anno-removed')]).then(function(lists){
+    state.feedback=merge(lists[0], state.feedback);
+    state.removed=merge(lists[1], state.removed);
+    var seen={};
+    queued.concat(HubSync.pending(PAGE)).forEach(function(op){ if(!seen[op.cid]){ seen[op.cid]=1; replay(op); } });
+    state.feedback.forEach(applyFeedbackHighlight);
     state.removed.forEach(applyRemovedHighlight);
-  }).catch(function(){ renderRemoved(); });
+    renderFeedbackList(); renderRemoved(); restoreUnsent();
+  });
 })();

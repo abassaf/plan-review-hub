@@ -1,23 +1,28 @@
 """HTTP: token auth, GET and POST routes, and file serving."""
 import datetime
+import gzip
+import hashlib
 import html
 import http.cookies
 import http.server
 import json
 import os
 import re
+import sys
+import time
 import urllib.parse
 
 from .config import CFG, REPO
-from .loader import (get_audit, get_research_doc, hub_plans_dir, hub_url, is_sub_hub_name,
-                     leaf_plans, load_audits, load_plans, resolve_hub, scoped_key)
+from .loader import (find_plan, get_audit, get_research_doc, hub_plans_dir, hub_url,
+                     is_sub_hub_name, leaf_plans, load_audits, load_plans, plan_version,
+                     resolve_hub, scoped_key)
 from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import load_theme_css
-from .state import (_append_removed_event, append_annotation, apply_verdict_to_progress,
-                    edit_annotation, feedback_file_path, get_feedback, load_annotations,
-                    load_removed, new_anno_id, preserve_shared_feedback, remove_annotation)
+from .state import (_append_removed_event, append_annotation, applied_once, edit_annotation,
+                    get_feedback, load_annotations, load_removed, new_anno_id,
+                    remove_annotation, save_feedback)
 
 
 # ─── token / cookie auth ───────────────────────────────────────────────────────
@@ -77,22 +82,93 @@ def _to_int(s):
 # ─── HTTP handler ──────────────────────────────────────────────────────────────
 
 ASSET_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
+TEXT_TYPES = ("text/", "application/json", "image/svg+xml")  # worth compressing
+REVALIDATE = "private, no-cache"  # kept by the browser, checked against the ETag each time
+IMMUTABLE = "private, max-age=31536000, immutable"
+
+
+def _accepts_gzip(header):
+    """True when an Accept-Encoding header allows gzip (q=0 refuses it)."""
+    for part in header.split(","):
+        name, _, params = part.partition(";")
+        if name.strip().lower() == "gzip":
+            return not re.fullmatch(r"\s*q\s*=\s*0(\.0*)?\s*", params)
+    return False
+
+
+class HubServer(http.server.ThreadingHTTPServer):
+    """One daemon thread per connection, so a stalled client only holds up itself."""
+
+    def handle_error(self, request, client_address):
+        # a phone dropping its connection is routine, not worth a traceback
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
 
 
 class HubHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # keep-alive: every reply states its length
+    timeout = 30                   # seconds a connection may sit without progress
+    disable_nagle_algorithm = True  # headers and body are two writes
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8", extra_headers=None):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # A body nobody reads would be parsed, and logged, as the next request on
+        # this connection, so it only stays open once _read_body has all of it.
+        self._reusable = not self.close_connection
+        if self.headers.get("Content-Length", "0").strip() != "0" or "Transfer-Encoding" in self.headers:
+            self.close_connection = True
+        return True
+
+    def _read_body(self):
+        """The whole request body, or None if it did not all arrive."""
+        declared = self.headers.get("Content-Length", "0").strip()
+        if not re.fullmatch(r"[0-9]{1,9}", declared) or "Transfer-Encoding" in self.headers:
+            return None
+        raw = self.rfile.read(int(declared))
+        if len(raw) != int(declared):
+            return None
+        self.close_connection = not self._reusable
+        return raw
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8", extra_headers=None,
+              cache="no-store"):
+        """Every reply with a body. Text is gzipped for a client that accepts it, and
+        a cacheable 200 carries an ETag that a later request can answer with a 304.
+        No body holds the hub token (it only travels in the Set-Cookie header), so
+        compression cannot leak it."""
         if isinstance(body, str):
             body = body.encode("utf-8")
+        headers = {"Content-Type": ctype, "Cache-Control": cache}
+        headers.update(extra_headers or {})
+        text = ctype.startswith(TEXT_TYPES)
+        if text:
+            headers["Vary"] = "Accept-Encoding"
+        if code == 200 and cache != "no-store":
+            tag = '"%s"' % hashlib.sha1(body).hexdigest()[:20]
+            headers["ETag"] = "W/" + tag  # weak: the same tag covers plain and gzip
+            if tag in re.findall(r'"[^"]*"', self.headers.get("If-None-Match", "")):
+                code, body = 304, None
+        if body is not None:
+            if text and _accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                body = gzip.compress(body, 6)
+                headers["Content-Encoding"] = "gzip"
+            headers["Content-Length"] = str(len(body))
+        if self.close_connection:
+            headers["Connection"] = "close"
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
+        for k, v in headers.items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        # in pieces, so the timeout limits a stall rather than a whole slow download
+        for i in range(0, len(body or b""), 65536):
+            self.wfile.write(body[i:i + 65536])
+
+    def _json(self, code, data, extra_headers=None):
+        self._send(code, json.dumps(data), "application/json", extra_headers)
+
+    def _page(self, body, extra_headers):
+        self._send(200, body, extra_headers=extra_headers, cache=REVALIDATE)
 
     def _401(self):
         self._send(401, "401 Unauthorised — supply ?token=<secret>", "text/plain")
@@ -120,10 +196,16 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             extra_headers["Set-Cookie"] = _set_token_cookie(self, tok)
 
         if path in ("", "/"):
-            return self._send(200, render_index(plans, theme_css), extra_headers=extra_headers)
+            return self._page(render_index(plans, theme_css), extra_headers)
 
         if path == "/healthz":
             return self._send(200, '{"status":"ok"}', "application/json", extra_headers=extra_headers)
+
+        if path == "/version":
+            plan = find_plan(params.get("plan", [""])[0], plans)
+            if not plan:
+                return self._json(404, {"ok": False, "error": "unknown plan"}, extra_headers)
+            return self._json(200, {"version": plan_version(plan["_dir"])}, extra_headers)
 
         if path == "/feedback":
             # sub-hubs are not reviewable: a verdict left from before a plan became
@@ -156,14 +238,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             doc = get_research_doc(did)
             if not doc:
                 return self._404(f"Unknown research doc '{did}'")
-            return self._send(200, render_doc(doc, theme_css), extra_headers=extra_headers)
+            return self._page(render_doc(doc, theme_css), extra_headers)
 
         if path.startswith("/audit/"):
             aid = path[len("/audit/"):].strip("/")
             audit = get_audit(aid)
             if not audit:
                 return self._404(f"Unknown audit '{aid}'")
-            return self._send(200, render_audit(audit, theme_css), extra_headers=extra_headers)
+            return self._page(render_audit(audit, theme_css), extra_headers)
 
         if path.startswith("/plan/"):
             pid = path[len("/plan/"):].strip("/")
@@ -173,7 +255,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if is_sub_hub_name(plans, pid):
                     return self._redirect(hub_url((pid,)), extra_headers)
                 return self._404(f"Unknown plan '{pid}'")
-            return self._send(200, render_plan(plan, plans, theme_css), extra_headers=extra_headers)
+            return self._page(render_plan(plan, plans, theme_css), extra_headers)
 
         # ── nested hubs: /hub/<a>/<b> (level index) and /hub/<a>/<b>/plan/<leaf> ──
         if path.startswith("/hub/"):
@@ -191,13 +273,13 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     if is_sub_hub_name(sub_plans, leaf):
                         return self._redirect(hub_url(segs + (leaf,)), extra_headers)
                     return self._404(f"Unknown plan '{leaf}' in hub '{hub_raw}'")
-                return self._send(200, render_plan(sub_plan, sub_plans, theme_css, segments=segs),
-                                  extra_headers=extra_headers)
+                return self._page(render_plan(sub_plan, sub_plans, theme_css, segments=segs),
+                                  extra_headers)
             segs = resolve_hub(rest)
             if segs is None:
                 return self._404(f"Unknown hub '{rest}'")
-            return self._send(200, render_index(load_plans(segs), theme_css, segments=segs),
-                              extra_headers=extra_headers)
+            return self._page(render_index(load_plans(segs), theme_css, segments=segs),
+                              extra_headers)
 
         # ── UI mockups: /mock/<scoped-plan-key>/-/<file inside the plan folder> ──
         if path.startswith("/mock/"):
@@ -205,11 +287,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if "/-/" not in rest:
                 return self._404("Malformed mockup URL (expected /mock/<plan>/-/<file>)")
             key_raw, rel = rest.split("/-/", 1)
-            hub_raw, sep, leaf = key_raw.rpartition("/")
-            segs = resolve_hub(hub_raw) if sep else ()
-            if segs is None or not leaf:
-                return self._404(f"Unknown plan '{key_raw}'")
-            plan = leaf_plans(load_plans(segs) if segs else plans).get(leaf)
+            plan = find_plan(key_raw, plans)
             if not plan:
                 return self._404(f"Unknown plan '{key_raw}'")
             full = resolve_mock_path(plan.get("_dir"), rel)
@@ -221,7 +299,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, body, MOCK_TYPES[ext], file_security_headers(ext))
 
         if path.startswith("/assets/"):
-            return self._serve_asset(path[len("/assets/"):], extra_headers)
+            return self._serve_asset(path[len("/assets/"):], params.get("v", [""])[0], extra_headers)
 
         if path.startswith("/hub-assets/"):
             return self._serve_hub_asset(path[len("/hub-assets/"):], extra_headers)
@@ -232,12 +310,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(302)
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
 
-    def _serve_asset(self, rel, extra_headers=None):
+    def _serve_asset(self, rel, version, extra_headers=None):
         # realpath containment: no "..", absolute path or symlink may leave assets/.
         # NUL, backslashes and drive colons are refused before they reach the filesystem.
         base = os.path.realpath(os.path.join(REPO, "assets"))
@@ -248,15 +328,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         ctype = ASSET_TYPES.get(os.path.splitext(full)[1], "application/octet-stream")
         with open(full, "rb") as f:
             body = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "max-age=3600")
-        self.send_header("Content-Length", str(len(body)))
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        # cache for good only under the URL that names these exact bytes (asset_url)
+        current = version == hashlib.sha1(body).hexdigest()[:8]
+        self._send(200, body, ctype, extra_headers, cache=IMMUTABLE if current else REVALIDATE)
 
     def _serve_hub_asset(self, rel, extra_headers=None):
         # image assets from <plansDir>/../assets only; realpath-contained, ext-whitelisted
@@ -266,17 +340,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(404, "not found", "text/plain")
         with open(full, "rb") as f:
             body = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", HUB_ASSET_TYPES[ext])
-        self.send_header("Cache-Control", "no-cache")
-        for k, v in file_security_headers(ext).items():
-            self.send_header(k, v)
-        self.send_header("Content-Length", str(len(body)))
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        headers = dict(file_security_headers(ext), **(extra_headers or {}))
+        self._send(200, body, HUB_ASSET_TYPES[ext], headers, cache="no-cache")
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -288,10 +353,13 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         # ── annotation / review layer endpoints (form-encoded) ──
         if path in ("/anno-feedback-add", "/anno-feedback-remove", "/anno-feedback-edit",
                     "/anno-removed-add", "/anno-removed-undo", "/anno-removed-edit"):
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length).decode("utf-8") if length else ""
-            form = urllib.parse.parse_qs(raw, keep_blank_values=True)
+            raw = self._read_body()
+            if raw is None:  # never save half a note; the browser sends it again
+                return self._json(408, {"ok": False, "error": "incomplete request body"})
+            form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
             f = lambda name: form.get(name, [""])[0]
+            cid = f("cid")
+            once = lambda apply: self._json(200, applied_once(cid and f"{path} {cid}", apply))
 
             if path == "/anno-feedback-add":
                 page = f("page").strip()
@@ -300,7 +368,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if not comment and not selection.strip():
                     return self._send(400, json.dumps({"ok": False, "error": "empty feedback"}), "application/json")
                 rec = {
-                    "id": new_anno_id(),
+                    # a browser that sends a client id names the note, so it can show,
+                    # edit and remove it before this reply arrives
+                    "id": f"fb_{cid}" if re.fullmatch(r"[0-9a-f]{24}", cid) else new_anno_id(),
                     "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "kind": "selection",
                     "srckey": f("srckey").strip(),
@@ -310,17 +380,21 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
                 }
-                append_annotation(page, rec)
-                print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
-                return self._send(200, json.dumps({"ok": True, "id": rec["id"]}), "application/json")
+                def add():
+                    append_annotation(page, rec)
+                    print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
+                    return {"ok": True, "id": rec["id"]}
+                return once(add)
 
             if path == "/anno-feedback-remove":
                 page = f("page").strip()
                 rid = f("id").strip()
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                removed = remove_annotation(page, rid)
-                return self._send(200, json.dumps({"ok": removed > 0, "removed": removed}), "application/json")
+                def remove():
+                    removed = remove_annotation(page, rid)
+                    return {"ok": removed > 0, "removed": removed}
+                return once(remove)
 
             if path == "/anno-feedback-edit":
                 page = f("page").strip()
@@ -328,9 +402,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 text = f("text")
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                edited = edit_annotation(page, rid, text)
-                print(f"  [annotation-edit] {len(text)} chars")
-                return self._send(200, json.dumps({"ok": edited > 0, "edited": edited}), "application/json")
+                def edit():
+                    edited = edit_annotation(page, rid, text)
+                    print(f"  [annotation-edit] {len(text)} chars")
+                    return {"ok": edited > 0, "edited": edited}
+                return once(edit)
 
             if path == "/anno-removed-add":
                 page = f("page").strip()
@@ -347,33 +423,36 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gend": _to_int(f("gend")),
                     "reason": f("reason"),
                 }
-                ev = _append_removed_event(page, {"op": "add", **item})
-                item["ts"] = ev["ts"]
-                print(f"  [removed] {len(text)} chars")
-                return self._send(200, json.dumps(item), "application/json")
+                def cut():
+                    ev = _append_removed_event(page, {"op": "add", **item})
+                    print(f"  [removed] {len(text)} chars")
+                    return dict(item, ts=ev["ts"])
+                return once(cut)
 
             if path == "/anno-removed-undo":
                 page = f("page").strip()
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                ev = _append_removed_event(page, {"op": "remove", "id": i})
-                return self._send(200, json.dumps({"ok": ev is not None}), "application/json")
+                return once(lambda: {"ok": _append_removed_event(page, {"op": "remove", "id": i}) is not None})
 
             if path == "/anno-removed-edit":
                 page = f("page").strip()
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
-                print("  [removed-edit]")
-                return self._send(200, json.dumps({"ok": ev is not None}), "application/json")
+                def reword():
+                    ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
+                    print("  [removed-edit]")
+                    return {"ok": ev is not None}
+                return once(reword)
 
         if path != "/submit":
             return self._send(404, json.dumps({"ok": False, "error": "not found"}), "application/json")
 
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length)
+        raw = self._read_body()
+        if raw is None:
+            return self._json(408, {"ok": False, "error": "incomplete request body"})
         status = 400
         try:
             data = json.loads(raw)
@@ -393,18 +472,25 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
+            # sent by the browser's outbox, and not part of the saved review
+            cid, age = data.pop("clientId", None), data.pop("ageMs", None)
+            composed = None
+            if age is not None:
+                if not 0 <= float(age) < 1e12:
+                    raise ValueError("ageMs out of range")
+                composed = time.time() - float(age) / 1000
         except Exception as e:
             return self._send(status, json.dumps({"ok": False, "error": str(e)}), "application/json")
 
-        preserve_shared_feedback(pid)
-        out_path = feedback_file_path(pid)
-        with open(out_path, "w") as f:
-            json.dump(data, f, indent=2)
-        # Keep hub index badge in sync: progress.json is what the badge prefers
-        # once any entry exists (e.g. agent-seeded not_started). Mirror verdict now.
-        apply_verdict_to_progress(pid, data.get("verdict"))
-        print(f"  [feedback] {pid}")
-        return self._send(200, json.dumps({"ok": True, "planId": pid}), "application/json")
+        def submit():
+            if not save_feedback(pid, data, composed):
+                return {"ok": False, "error": "a newer review of this plan was saved while "
+                        "this one was waiting; reload to see it, then submit again"}
+            print(f"  [feedback] {pid}")
+            return {"ok": True, "planId": pid}
+
+        reply = applied_once(cid and f"{path} {cid}", submit)
+        return self._json(200 if reply["ok"] else 409, reply)
 
     # Query strings can carry ?token=, so none reaches the log. log_request strips
     # self.requestline too: Python 3.15 formats the request line from it.
@@ -414,5 +500,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         msg = re.sub(r"\?\S*", "", fmt % args)  # error messages quote the request
-        if "GET /assets" not in msg and "GET /healthz" not in msg:
+        # routine traffic stays out: asset and health checks, the 5-second version
+        # poll, and idle keep-alive connections reaching the timeout
+        quiet = ("GET /assets", "GET /healthz", "GET /version", "Request timed out")
+        if not any(q in msg for q in quiet):
             super().log_message("%s", msg)

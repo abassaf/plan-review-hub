@@ -6,7 +6,9 @@ serve.py by file path, and only its top-level names are used. The one object
 touched besides functions is serve.CFG, which is only ever mutated in place.
 No network apart from 127.0.0.1.
 """
+import concurrent.futures
 import contextlib
+import gzip
 import hashlib
 import html
 import http.client
@@ -16,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -192,6 +195,29 @@ class MarkdownGoldens(ProjectCase):
                 src = f"/hub-assets/{name}?inline"
                 self.check(f"![d]({src})",
                            f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
+
+
+# ─── render cache ────────────────────────────────────────────────────────────
+
+class RenderCache(ProjectCase):
+    def page(self):
+        plans = serve.load_plans()
+        return serve.render_plan(plans[0], plans, "")
+
+    def test_an_edited_document_renders_again(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "first words")
+        self.assertIn("<p>first words</p>", self.page())
+        write(self.plans, "x/a.md", "second, longer words")
+        self.assertIn("<p>second, longer words</p>", self.page())
+
+    def test_an_inline_svg_is_never_stale(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "![d](/hub-assets/diagram.svg?inline)")
+        write(self.root, "assets/diagram.svg", SVG)
+        self.assertIn('width="10"', self.page())
+        write(self.root, "assets/diagram.svg", SVG.replace('width="10"', 'width="7"'))
+        self.assertIn('width="7"', self.page())
 
 
 # ─── SVG sanitiser ───────────────────────────────────────────────────────────
@@ -470,6 +496,26 @@ class HttpSmoke(unittest.TestCase):
     def get(self, path, **kw):
         return self.request("GET", path, **kw)
 
+    def fetch(self, path, headers=None, auth=True):
+        """Like get, with the body as the bytes that came over the wire."""
+        headers = dict(headers or {})
+        if auth:
+            headers.setdefault("Cookie", f"prh_token={TOKEN}")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        with contextlib.closing(conn):
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+
+    def connect(self, data=b""):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(sock.close)
+        sock.sendall(data)
+        return sock
+
+    def cookie(self):
+        return b"Cookie: prh_token=" + TOKEN.encode() + b"\r\n"
+
     def page(self, path):
         status, _, body = self.get(path)
         self.assertEqual(status, 200, path)
@@ -724,6 +770,209 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("Research notes", doc)
         self.assertIn("<li>finding one</li>", doc)
         self.assert_404("/docs/missing", "/docs/../research/notes")
+
+    # ── connections ──
+
+    def test_stalled_connections_block_nobody(self):
+        self.connect()                                             # says nothing
+        self.connect(b"GET / HTTP/1.1\r\nHost: x\r\n")             # half the headers
+        self.connect(b"POST /submit HTTP/1.1\r\nHost: x\r\n" + self.cookie()
+                     + b"Content-Length: 500\r\n\r\n{")                # half the body
+        for path in ("/healthz", "/", "/plan/alpha"):
+            with self.subTest(path=path):
+                started = time.perf_counter()
+                self.assertEqual(self.get(path)[0], 200)
+                self.assertLess(time.perf_counter() - started, 0.1)
+
+    def test_a_connection_is_reused(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        with contextlib.closing(conn):
+            headers = {"Cookie": f"prh_token={TOKEN}",
+                       "Content-Type": "application/x-www-form-urlencoded"}
+            sockets = []
+            for method, path, body in (("GET", "/plan/alpha", None),
+                                       ("POST", "/anno-feedback-add", "page=alpha&comment=hi"),
+                                       ("GET", "/plan/team", None),  # a redirect
+                                       ("GET", "/healthz", None)):
+                conn.request(method, path, body=body, headers=headers)
+                sockets.append(conn.sock)
+                resp = conn.getresponse()
+                self.assertEqual(resp.version, 11)
+                resp.read()
+            self.assertEqual(len(set(map(id, sockets))), 1)
+
+    def test_an_unread_body_is_never_taken_for_a_request(self):
+        body = b"notes=pasted-private-words"
+        for line, auth in ((b"POST /submit", b""), (b"POST /nope", self.cookie()),
+                           (b"GET /healthz", self.cookie())):
+            with self.subTest(line=line):
+                sock = self.connect(line + b" HTTP/1.1\r\nHost: x\r\n" + auth
+                                    + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                reply = sock.makefile("rb").read()  # ends because the server closes
+                self.assertEqual(reply.count(b"HTTP/1.1 "), 1)
+                self.assertIn(b"Connection: close", reply)
+        self.assertNotIn("pasted-private-words", read(self.log))
+
+    def test_half_a_note_is_not_saved(self):
+        sock = self.connect(b"POST /anno-feedback-add HTTP/1.1\r\nHost: x\r\n" + self.cookie()
+                            + b"Content-Length: 900\r\n\r\npage=alpha&comment=cut+off")
+        sock.shutdown(socket.SHUT_WR)
+        self.assertRegex(sock.makefile("rb").readline(), rb"^HTTP/1\.1 408 ")
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+
+    # ── bytes ──
+
+    def test_gzip(self):
+        with open(os.path.join(self.root, "assets", "dot.png"), "wb") as fh:
+            fh.write(b"\x89PNG" + bytes(400))
+        for path in ("/", "/plan/alpha", "/feedback", "/healthz", "/assets/hub.js",
+                     "/mock/alpha/-/mockups/a.html", "/hub-assets/diagram.svg", "/plan/missing"):
+            with self.subTest(path=path):
+                status, headers, plain = self.fetch(path)
+                self.assertNotIn("Content-Encoding", headers)
+                self.assertEqual(headers["Vary"], "Accept-Encoding")
+                packed = self.fetch(path, {"Accept-Encoding": "br, gzip;q=0.8"})
+                self.assertEqual((packed[0], packed[1]["Content-Encoding"], packed[1]["Vary"]),
+                                 (status, "gzip", "Accept-Encoding"))
+                self.assertEqual(int(packed[1]["Content-Length"]), len(packed[2]))
+                self.assertEqual(gzip.decompress(packed[2]), plain)
+        for path, accept in (("/plan/alpha", "gzip;q=0"), ("/hub-assets/dot.png", "gzip")):
+            self.assertNotIn("Content-Encoding", self.fetch(path, {"Accept-Encoding": accept})[1], path)
+
+    def test_pages_revalidate_with_an_etag(self):
+        status, headers, _ = self.fetch("/plan/alpha")
+        tag = headers["ETag"]
+        self.assertEqual((status, headers["Cache-Control"]), (200, "private, no-cache"))
+        for accept in ("identity", "gzip"):
+            status, headers, body = self.fetch("/plan/alpha", {"If-None-Match": tag, "Accept-Encoding": accept})
+            self.assertEqual((status, body, headers["ETag"], headers["Vary"]),
+                             (304, b"", tag, "Accept-Encoding"))
+        # never without auth, not even for the right tag
+        status, headers, _ = self.fetch("/plan/alpha", {"If-None-Match": tag}, auth=False)
+        self.assertEqual(status, 401)
+        self.assertNotIn("ETag", headers)
+        write(self.root, "plans/alpha/proposal.md", "# Proposal\n\nRewritten body.\n")
+        status, headers, body = self.fetch("/plan/alpha", {"If-None-Match": tag})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(headers["ETag"], tag)
+        self.assertIn(b"Rewritten body.", body)
+        for path in ("/", "/hub/team", "/hub/team/plan/leaf", "/docs/notes"):
+            tag = self.fetch(path)[1]["ETag"]
+            self.assertEqual(self.fetch(path, {"If-None-Match": tag})[0], 304, path)
+        # live data is never stored
+        for path in ("/feedback", "/anno-feedback?page=alpha", "/healthz"):
+            headers = self.fetch(path)[1]
+            self.assertEqual((headers["Cache-Control"], "ETag" in headers), ("no-store", False), path)
+
+    def test_assets_are_immutable_only_under_their_own_hash(self):
+        urls = re.findall(r'(?:href|src)="(/assets/[a-z]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
+        self.assertEqual(len(urls), 3)
+        for url in urls:
+            self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
+        for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):
+            status, headers, _ = self.fetch(url)
+            self.assertEqual((status, headers["Cache-Control"]), (200, "private, no-cache"), url)
+            self.assertEqual(self.fetch(url, {"If-None-Match": headers["ETag"]})[0], 304, url)
+        # mockups and hub assets keep their sandbox headers, also on a 304
+        mock = self.fetch("/mock/alpha/-/mockups/a.html")[1]
+        self.assertEqual((mock["Cache-Control"], mock["Content-Security-Policy"].split()[0]), ("no-store", "sandbox"))
+        svg = self.fetch("/hub-assets/diagram.svg")[1]
+        status, headers, _ = self.fetch("/hub-assets/diagram.svg", {"If-None-Match": svg["ETag"]})
+        self.assertEqual((status, headers["Content-Security-Policy"]), (304, svg["Content-Security-Policy"]))
+
+    # ── live updates ──
+
+    def test_version(self):
+        self.assertEqual(self.get("/version?plan=alpha", auth=False)[0], 401)
+        version = self.get_json("/version?plan=alpha")["version"]
+        self.assertRegex(version, r"^[0-9a-f]{12}$")
+        self.assertIn(f"id='plan-version' value='{version}'", self.page("/plan/alpha"))
+        write(self.root, "plans/alpha/.DS_Store", "noise")
+        self.assertEqual(self.get_json("/version?plan=alpha")["version"], version)
+        leaf = self.get_json("/version?plan=team%2Fleaf")["version"]
+        write(self.root, "plans/alpha/mockups/c.html", "<p>new</p>")
+        self.assertNotEqual(self.get_json("/version?plan=alpha")["version"], version)
+        self.assertEqual(self.get_json("/version?plan=team%2Fleaf")["version"], leaf)
+        self.assert_404("/version", "/version?plan=team", "/version?plan=nope",
+                        "/version?plan=..%2Falpha", "/version?plan=plan%2Fhidden")
+        self.assertNotIn("/version", read(self.log))
+
+    # ── retried and concurrent saves ──
+
+    def test_a_retried_save_is_applied_once(self):
+        cid = "0123456789abcdef01234567"
+        add = dict(page="alpha", srckey="alpha", text="quote", comment="first", cid=cid)
+        first = self.form("/anno-feedback-add", **add)
+        self.assertEqual(first, (200, {"ok": True, "id": "fb_" + cid}))
+        self.assertEqual(self.form("/anno-feedback-add", **add), first)
+        self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 1)
+        # a retried edit does not undo a later one
+        edit = dict(page="alpha", id="fb_" + cid, text="second", cid="e1")
+        self.form("/anno-feedback-edit", **edit)
+        self.form("/anno-feedback-edit", **dict(edit, text="third", cid="e2"))
+        self.assertEqual(self.form("/anno-feedback-edit", **edit)[1], {"ok": True, "edited": 1})
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha")["items"][0]["text"], "third")
+        # nor does a retried add bring back a note removed since
+        self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid, cid="r1")
+        self.assertEqual(self.form("/anno-feedback-add", **add), first)
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+
+        cut = dict(page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        first = self.form("/anno-removed-add", **cut)
+        self.assertEqual(self.form("/anno-removed-add", **cut), first)
+        self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")
+        self.form("/anno-removed-add", **cut)
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+        with open(os.path.join(self.state, "annotations-removed", "alpha.jsonl")) as fh:
+            self.assertEqual(len(fh.readlines()), 2)
+
+        held = {"planId": "alpha", "verdict": "hold", "clientId": "s1", "ageMs": 0}
+        self.assertEqual(self.submit(held)[0], 200)
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "reject"})[0], 200)
+        self.assertEqual(self.submit(held)[0], 200)
+        self.assertEqual(self.get_json("/feedback")["alpha"], {"planId": "alpha", "verdict": "reject"})
+
+    def test_a_queued_review_never_overwrites_a_newer_one(self):
+        def send(verdict, cid, age):
+            return self.submit({"planId": "alpha", "verdict": verdict, "clientId": cid, "ageMs": age})
+
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "reject"})[0], 200)
+        status, body = send("approve", "old", 60000)  # sent a minute ago, before the reject
+        self.assertEqual((status, json.loads(body)["ok"]), (409, False))
+        self.assertEqual(self.get_json("/feedback")["alpha"]["verdict"], "reject")
+        self.assertEqual(self.submit({"planId": "team/leaf", "verdict": "hold"})[0], 200)
+        # two waiting saves from one browser arrive in the order they were made
+        os.remove(os.path.join(self.state, "feedback", "alpha.json"))
+        self.assertEqual(send("approve", "a", 90000)[0], 200)
+        self.assertEqual(send("hold", "b", 30000)[0], 200)
+        for bad in (-1, "soon", float("inf")):
+            self.assertEqual(send("hold", "c", bad)[0], 400, bad)
+
+    def test_concurrent_writes(self):
+        keys = ("alpha", "team/leaf", "team/deep/core")
+        for key in keys:
+            self.assertEqual(self.submit({"planId": key, "verdict": "hold"})[0], 200)
+
+        def submit(i):
+            return self.submit({"planId": keys[i % 3], "verdict": "approve", "notes": "n" * 20000})[0]
+
+        def read_back(_):
+            data = self.get_json("/feedback")
+            return 200 if all(data[k] for k in keys) else "half-written review"
+
+        def note(i):
+            # every third add repeats the same client id
+            cid = "same" if i % 3 == 0 else f"c{i}"
+            return self.form("/anno-feedback-add", page="alpha", comment=f"n{i}", cid=cid)[0]
+
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            jobs = [pool.submit(fn, i) for i in range(30) for fn in (submit, read_back, note)]
+            self.assertEqual({job.result() for job in jobs}, {200})
+        self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 21)
+        progress = json.loads(read(os.path.join(self.state, "progress.json")))
+        self.assertEqual({progress[k]["verdict"] for k in keys}, {"approve"})
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, "feedback"))),
+                         sorted(os.path.basename(serve.feedback_file_path(k)) for k in keys))
 
 
 if __name__ == "__main__":

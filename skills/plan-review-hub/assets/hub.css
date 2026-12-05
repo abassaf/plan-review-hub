@@ -78,6 +78,8 @@ pre.code-block code{background:none;color:inherit;padding:0;font-size:inherit}
 details.spec-section{margin:12px 0}
 details.spec-section>summary{cursor:pointer;font:700 13.5px/1 var(--font-display);color:var(--accent);padding:10px 0;user-select:none}
 details.spec-section>summary:hover{text-decoration:underline}
+/* an open section off screen is not laid out or painted; the size is a first guess */
+details.spec-section[open]{content-visibility:auto;contain-intrinsic-size:auto 600px}
 /* ── progress ── */
 .branch-note{font-size:12px;color:var(--ink-500);margin:-6px 0 12px}
 .prog-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}
@@ -197,8 +199,6 @@ textarea.dec-note:focus{border-style:solid;background:var(--surface)}
 .keep-pop .kp-feedback:hover{filter:brightness(1.07)}
 .keep-pop .kp-remove{background:var(--red,#dc2626);color:#fff;border:0;border-radius:7px;padding:7px 14px;font:600 16px/1 inherit;cursor:pointer}
 .keep-pop .kp-remove:hover{filter:brightness(1.07)}
-.keep-pop .kp-notice{margin-top:7px;font-size:12px;color:var(--yellow-bg,#ffd9a8)}
-.keep-pop .kp-notice[hidden]{display:none}
 .keep-toggle{position:fixed;right:18px;bottom:18px;z-index:50;background:var(--ink-900,#111827);color:var(--surface,#fff);border:0;border-radius:var(--radius-pill,999px);padding:11px 17px;font:600 14px/1 inherit;cursor:pointer;box-shadow:var(--shadow-sm,0 6px 20px rgba(0,0,0,.2));display:flex;gap:8px;align-items:center}
 .keep-toggle .keep-count{background:var(--surface,#fff);color:var(--ink-900,#111827);border-radius:var(--radius-pill,999px);min-width:21px;height:21px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;padding:0 5px}
 .keep-tray{position:fixed;top:0;right:0;width:374px;max-width:93vw;height:100vh;z-index:55;background:var(--surface,#fff);border-left:1px solid var(--line,#e4e1d9);box-shadow:-10px 0 36px rgba(0,0,0,.14);display:flex;flex-direction:column}
@@ -275,4 +275,34 @@ textarea.dec-note:focus{border-style:solid;background:var(--surface)}
   .anno-edit{min-height:64px;font-size:16px}
   .anno-edit-save,.anno-edit-cancel{min-height:40px}
   .anno-tip{max-width:80vw}
+}
+
+/* ============ sync: saving states, offline banner and toasts (assets/sync.js) ============ */
+.anno.anno-fb[data-sync]{box-shadow:none;border-bottom:2px dashed var(--blue,#2563eb)}
+.anno.anno-cut[data-sync]{box-shadow:none;border-bottom:2px dashed var(--red,#dc2626)}
+.anno.anno-fb[data-sync=failed]{border-bottom-color:var(--red,#dc2626)}
+.fb-item[data-sync],.cut-item[data-sync]{border-style:dashed;border-color:var(--ink-500,#6b7280)}
+.fb-item[data-sync]::after,.cut-item[data-sync]::after{display:block;margin-top:6px;font-size:11.5px;font-weight:600;color:var(--ink-500,#6b7280)}
+.fb-item[data-sync=saving]::after,.cut-item[data-sync=saving]::after{content:"Saving\2026"}
+.fb-item[data-sync=waiting]::after,.cut-item[data-sync=waiting]::after{content:"Waiting to send"}
+.fb-item[data-sync=failed]::after,.cut-item[data-sync=failed]::after{content:"Not saved";color:var(--red,#dc2626)}
+.topbar.has-banner{flex-wrap:wrap}
+.sync-banner{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px 5px;margin:4px -22px -13px;padding:8px 22px;background:var(--yellow-bg,#fef3c7);color:var(--ink-900,#111827);font-size:13px;font-weight:500}
+.sync-banner[hidden],.sync-banner [hidden]{display:none}
+.sync-banner .sync-retry{margin-left:8px}
+.sync-btn{background:transparent;color:inherit;border:1px solid currentColor;border-radius:var(--radius-sm,8px);padding:5px 11px;font:600 12px/1 var(--font-body,system-ui);cursor:pointer}
+.sync-toasts{position:fixed;left:18px;bottom:18px;z-index:65;display:flex;flex-direction:column;align-items:flex-start;gap:8px;max-width:calc(100vw - 36px)}
+.sync-toast{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;background:var(--surface,#fff);color:var(--ink-900,#111827);border:1px solid var(--line,#e4e7ec);border-radius:var(--radius,12px);box-shadow:0 12px 32px -8px rgba(0,0,0,.25);padding:10px 14px;font-size:13px}
+.sync-toast[hidden],.sync-toast [hidden]{display:none}
+.sync-spin{width:12px;height:12px;border-radius:50%;border:2px solid var(--line,#e4e7ec);border-top-color:var(--ink-900,#111827);animation:sync-spin .8s linear infinite}
+@keyframes sync-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.sync-spin{animation:none}}
+.sync-acts{display:flex;gap:6px;margin-left:auto}
+.sync-primary{background:var(--accent,#4f46e5);border-color:var(--accent,#4f46e5);color:#fff}
+.sync-update small{flex-basis:100%;color:var(--ink-500,#6b7280);font-size:12px}
+@media (max-width:640px){
+  /* the top bar does not stick on phones (body clips overflow-x), so the banner pins itself */
+  .sync-banner{position:fixed;top:0;left:0;right:0;margin:0;padding:8px 14px}
+  .sync-toasts{left:14px;bottom:74px;max-width:calc(100vw - 28px)}
+  .sync-btn{min-height:36px}
 }

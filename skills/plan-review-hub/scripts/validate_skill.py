@@ -172,7 +172,7 @@ def run_checked(cmd: list[str]) -> None:
 
 
 def check_hub_assets() -> None:
-    for name in ("hub.css", "hub.js", "fallback-theme.css"):
+    for name in ("hub.css", "hub.js", "sync.js", "fallback-theme.css"):
         read_text(ROOT / "assets" / name)
 
 
@@ -185,6 +185,12 @@ def check_server_syntax() -> None:
 
 def run_test_suite() -> None:
     run_checked([sys.executable, "scripts/test_hub.py"])
+
+
+def run_bench() -> None:
+    sys.stdout.flush()  # the budgets print as they are measured
+    if subprocess.run([sys.executable, "scripts/bench_hub.py"], cwd=ROOT, env=child_env()).returncode:
+        raise CheckError("a speed budget was missed (see above)")
 
 
 def fetch_json(url: str) -> object:
@@ -267,6 +273,7 @@ def check_provider_wording() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="start the server, fetch smoke-test pages and run the test suite")
+    parser.add_argument("--bench", action="store_true", help="check the speed budgets (scripts/bench_hub.py)")
     args = parser.parse_args()
 
     checks = [
@@ -280,6 +287,8 @@ def main() -> int:
     if args.smoke:
         checks.append(("Python server smoke", smoke_server))
         checks.append(("test suite", run_test_suite))
+    if args.bench:
+        checks.append(("speed budgets", run_bench))
 
     failed = False
     for label, fn in checks:

@@ -5,8 +5,8 @@ import os
 
 from .config import CFG, _abs
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
-                     load_research_docs, plan_url, read_plan_doc, scoped_key)
-from .markdown import inline_md, md_to_html
+                     load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
+from .markdown import inline_md, md_file_to_html
 from .mockups import render_mock_frame, render_mockups_card
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, hub_crumbs, page_shell,
                     render_progress_card)
@@ -215,6 +215,8 @@ def render_plan(plan, plans, theme_css, segments=()):
     which keeps the original bare-id state keys and /plan/<id> links."""
     pid = plan["id"]
     key = scoped_key(segments, pid)
+    # taken before any document is read, so an edit made while rendering still shows
+    version = plan_version(plan["_dir"])
     progress = get_progress()
     fb = get_feedback(key) or {}
 
@@ -288,11 +290,10 @@ def render_plan(plan, plans, theme_css, segments=()):
     # rendered docs
     doc_sections = []
     for doc_file in plan.get("docs", []):
-        raw = read_plan_doc(plan, doc_file)
-        if not raw:
+        rendered = plan_doc_html(plan, doc_file)
+        if rendered is None:
             continue
         section_name = doc_file.replace(".md", "").replace("-", " ").title()
-        rendered = md_to_html(raw)
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""
         doc_sections.append(
@@ -359,6 +360,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         <h2>Your feedback</h2>
         <form id='fbform' method='post'>
           <input type='hidden' name='planId' value='{html.escape(key)}'>
+          <input type='hidden' id='plan-version' value='{version}'>
           <input type='hidden' name='title' value='{html.escape(plan['title'])}'>
           <label class='q'>Verdict</label>
           <div class='verdict-grid'>{verdict_html}</div>
@@ -555,7 +557,7 @@ def render_doc(doc, theme_css):
       <h1 class='page-title'>{html.escape(doc['title'])}</h1>
       {'<p class="lead">'+inline_md(doc['tagline'])+'</p>' if doc['tagline'] else ''}
       <div class='card' style='margin-top:16px'>
-        <div class='prose anno-content' data-srckey='{html.escape(doc['id'])}' data-srclabel='{html.escape(doc['title'])}'>{md_to_html(doc['text'])}</div>
+        <div class='prose anno-content' data-srckey='{html.escape(doc['id'])}' data-srclabel='{html.escape(doc['title'])}'>{md_file_to_html(doc['path'], "utf-8")}</div>
       </div>
     </div>
   </div>
