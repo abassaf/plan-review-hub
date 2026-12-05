@@ -408,6 +408,27 @@ class LifecycleTests(Case):
             self.assertEqual(code, 1)
             self.assertIn(expected, out)
 
+    def test_status_fails_when_the_token_file_is_missing_or_blank(self):
+        host, runner = self.host()
+        self.start(host)
+        path = os.path.join(self.state, "token")
+        for blank in (True, False):
+            with self.subTest(blank=blank):
+                if blank:
+                    with open(path, "w") as f:
+                        f.write("\n")
+                else:
+                    os.remove(path)
+                code, out, _ = self.cli(host, "status")
+                self.assertEqual(code, 1)
+                self.assertIn("health:     FAILED, token file is missing", out)
+                self.assertIn("hubctl restart", out)
+
+    def test_healthz_cookie_is_encoded_like_the_browsers(self):
+        server = Healthz(token="a%20b%3Bc%22%E2%82%AC%0Ad")
+        self.addCleanup(server.close)
+        self.assertIsNone(hubctl.healthz("127.0.0.1", server.port, 'a b;c"\u20ac\nd')[0])
+
     def test_status_without_server_json(self):
         code, out, _ = self.cli(self.host()[0], "status")
         self.assertEqual(code, 1)

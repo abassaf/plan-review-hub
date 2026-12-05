@@ -115,7 +115,7 @@ def main():
 
     token_kept = None
     try:
-        if args.tokenFile:
+        if args.tokenFile is not None:  # even an empty path must not fall through
             CFG["token"] = hubctl.token_from_file(args.tokenFile)
         elif CFG.get("token") == "auto":
             os.makedirs(state_dir(), exist_ok=True)

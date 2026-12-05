@@ -9,7 +9,7 @@ import re
 import time
 import urllib.parse
 
-from . import VERSION
+from . import VERSION, cookie_value
 from .config import CFG, REPO
 from .loader import (get_audit, get_research_doc, hub_plans_dir, hub_url, is_sub_hub_name,
                      leaf_plans, load_audits, load_plans, resolve_hub, scoped_key)
@@ -25,8 +25,6 @@ from .state import (_append_removed_event, append_annotation, apply_verdict_to_p
 # ─── token / cookie auth ───────────────────────────────────────────────────────
 
 COOKIE_NAME = "prh_token"
-# Cookie-safe characters left as they are; anything else in a token is %-encoded.
-COOKIE_SAFE = "!#$&'()*+-./:<=>?@[]^_`{|}~"
 STARTED = time.monotonic()
 
 
@@ -34,19 +32,31 @@ def _same_token(given, tok):
     return hmac.compare_digest(given.encode("utf-8"), tok.encode("utf-8"))
 
 
+def _is_token_field(field):
+    """Auth and the redirect read a query one way: fields split on "&" only.
+    parse_qs on Python 3.9.0 and 3.9.1 also splits on ";"."""
+    return urllib.parse.unquote_plus(field.partition("=")[0]) == "token"
+
+
 def _query_authorised(handler, tok):
-    params = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
-    return _same_token(params.get("token", [""])[0], tok)
+    # the first token field decides, even when it is blank
+    for field in urllib.parse.urlsplit(handler.path).query.split("&"):
+        if _is_token_field(field):
+            return _same_token(urllib.parse.unquote_plus(field.partition("=")[2]), tok)
+    return False
 
 
 def _cookie_authorised(handler, tok):
     # split by hand: SimpleCookie drops every cookie after one it cannot parse,
     # and other apps on the same host name share the Cookie header
-    for pair in handler.headers.get("Cookie", "").split(";"):
-        name, _, value = pair.strip().partition("=")
-        if name == COOKIE_NAME and (_same_token(value, tok)
-                                    or _same_token(urllib.parse.unquote(value), tok)):
-            return True
+    for header in handler.headers.get_all("Cookie", []):
+        for pair in header.split(";"):
+            name, _, value = pair.strip().partition("=")
+            if len(value) > 1 and value[0] == value[-1] == '"':
+                value = value[1:-1]
+            if name == COOKIE_NAME and (_same_token(value, tok)
+                                        or _same_token(urllib.parse.unquote(value), tok)):
+                return True
     return False
 
 
@@ -58,7 +68,7 @@ def _check_auth(handler):
 
 def _token_cookie(handler, tok):
     """Return a Set-Cookie header value for the token."""
-    cookie = f"{COOKIE_NAME}={urllib.parse.quote(tok, safe=COOKIE_SAFE)}; Path=/; HttpOnly; SameSite=Strict"
+    cookie = f"{COOKIE_NAME}={cookie_value(tok)}; Path=/; HttpOnly; SameSite=Strict"
     proto = handler.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
     return cookie + "; Secure" if proto == "https" else cookie
 
@@ -66,8 +76,7 @@ def _token_cookie(handler, tok):
 def _without_token(target):
     """The request target minus ?token=, always as a path on this host."""
     parts = urllib.parse.urlsplit(target)
-    query = "&".join(p for p in parts.query.split("&")
-                     if urllib.parse.unquote_plus(p.partition("=")[0]) != "token")
+    query = "&".join(f for f in parts.query.split("&") if not _is_token_field(f))
     # "//host" and "/\\host" would send the browser to another site
     path = "/" + parts.path.lstrip("/\\")
     return path + ("?" + query if query else "")
@@ -130,10 +139,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self._send(404, f"<div style='font-family:sans-serif;padding:40px'><h1>404</h1><p>{html.escape(msg)}</p><a href='/'>Back to hub</a></div>")
 
     def do_GET(self):
-        # reload plans on every request so file changes are picked up without restart
-        plans = load_plans()
-        theme_css = load_theme_css()
-
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         params = urllib.parse.parse_qs(parsed.query)
@@ -145,20 +150,22 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._redirect(_without_token(self.path), {
                 "Set-Cookie": _token_cookie(self, tok), "Cache-Control": "no-store"})
         authed = _check_auth(self)
-        if not authed and path != "/healthz":  # the one public route
+        if path == "/healthz":  # the one public route
+            status = {"status": "ok"}
+            if tok and authed:  # with no token configured, nobody has proved anything
+                status.update(version=VERSION, uptime=int(time.monotonic() - STARTED),
+                              plans=len(leaf_plans(load_plans())))
+            return self._send(200, json.dumps(status, separators=(",", ":")), "application/json")
+        if not authed:
             return self._401()
 
+        # reload plans on every request so file changes are picked up without restart
+        plans = load_plans()
+        theme_css = load_theme_css()
         extra_headers = {}
 
         if path in ("", "/"):
             return self._send(200, render_index(plans, theme_css), extra_headers=extra_headers)
-
-        if path == "/healthz":  # only the bare status without auth
-            status = {"status": "ok"}
-            if authed:
-                status.update(version=VERSION, uptime=int(time.monotonic() - STARTED),
-                              plans=len(leaf_plans(plans)))
-            return self._send(200, json.dumps(status, separators=(",", ":")), "application/json")
 
         if path == "/feedback":
             # sub-hubs are not reviewable: a verdict left from before a plan became
@@ -440,6 +447,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         apply_verdict_to_progress(pid, data.get("verdict"))
         print(f"  [feedback] {pid}")
         return self._send(200, json.dumps({"ok": True, "planId": pid}), "application/json")
+
+    def send_error(self, code, message=None, explain=None):
+        # The stdlib's parser errors quote the request line, ?token= and all, in the
+        # reason, body and log. Only the stock text for the status goes out.
+        self.requestline = ""
+        super().send_error(code)
 
     def end_headers(self):
         # every response, errors included: a link out of a plan must not leak the URL

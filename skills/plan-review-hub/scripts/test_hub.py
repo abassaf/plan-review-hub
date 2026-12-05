@@ -541,6 +541,7 @@ class HttpSmoke(unittest.TestCase):
                 (f"/anno-feedback?page=team%2Fleaf&token={TOKEN}", "/anno-feedback?page=team%2Fleaf"),
                 (f"/hub/team/?%74oken={TOKEN}&token=again", "/hub/team/"),
                 (f"/healthz?token={TOKEN}", "/healthz"),
+                (f"/?a=1;b=%3B&token={TOKEN}&c;d", "/?a=1;b=%3B&c;d"),
                 (f"/missing;p?token={TOKEN}", "/missing;p")):
             with self.subTest(path=path):
                 status, headers, body = self.get(path, auth=False)
@@ -558,7 +559,9 @@ class HttpSmoke(unittest.TestCase):
 
     def test_wrong_token_gets_no_redirect_and_no_cookie(self):
         for path in ("/?token=wrong", f"/?token={TOKEN}x", "/?token=%C3%A9", "/?token=",
-                     f"/?token=wrong&token={TOKEN}", "/plan/alpha?token=s3cre"):
+                     f"/?token=wrong&token={TOKEN}", f"/?token=&token={TOKEN}",
+                     f"/?token&token={TOKEN}", f"/?x=1;token={TOKEN}", f"/?token={TOKEN};x=1",
+                     "/plan/alpha?token=s3cre"):
             with self.subTest(path=path):
                 status, headers, body = self.get(path, auth=False)
                 self.assertEqual(status, 401)
@@ -574,10 +577,44 @@ class HttpSmoke(unittest.TestCase):
     def test_cookie_header(self):
         for header, expected in ((f'other={{"a": 1}}; prh_token={TOKEN}; x', 200),
                                  (f"prh_token=stale; prh_token={TOKEN}", 200),
+                                 (f'prh_token="{TOKEN}"', 200), ('prh_token="wrong"', 401),
+                                 (f'prh_token="{TOKEN}', 401), (f'"prh_token"={TOKEN}', 401),
                                  (f"xprh_token={TOKEN}", 401), ("prh_token=wrong", 401),
                                  ("prh_token=\u00e9", 401)):
             with self.subTest(header=header):
                 self.assertEqual(self.get("/", auth=False, headers={"Cookie": header})[0], expected)
+
+    def test_cookie_in_a_later_header_field(self):
+        for values, expected in ((("other=1", f"prh_token={TOKEN}"), 200),
+                                 (("prh_token=stale", f"prh_token={TOKEN}"), 200),
+                                 (("other=1", "prh_token=wrong"), 401)):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            with self.subTest(values=values), contextlib.closing(conn):
+                conn.putrequest("GET", "/")
+                for value in values:
+                    conn.putheader("Cookie", value)
+                conn.endheaders()
+                self.assertEqual(conn.getresponse().status, expected)
+
+    def test_parser_errors_never_echo_the_request(self):
+        target = f"/?token={TOKEN}"
+        long_line = f"GET {target}".ljust(65537, "a")
+        # each sends only what the server reads before refusing, so no reset loses the reply
+        for sent, code in ((f"GET {target} x HTTP/1.1\r\n", 400),        # bad syntax
+                           (f"GET /x token={TOKEN} HTTP/1.1\r\n", 400),  # no "?" to strip
+                           (f"GET {target} HTTP/{target}\r\n", 400),     # bad version
+                           (f"token={TOKEN} /\r\n", 400),                # bad HTTP/0.9 method
+                           (f"token={TOKEN} / HTTP/1.1\r\n\r\n", 501),    # unsupported method
+                           (f"GET {target} HTTP/2.0\r\n", 505),
+                           (long_line, 414)):
+            with self.subTest(sent=sent[:60]):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=3) as sock:
+                    sock.sendall(sent.encode())
+                    reply = b"".join(iter(lambda: sock.recv(65536), b"")).decode("latin-1")
+                self.assertIn(f"Error code: {code}", reply)
+                self.assertNotIn(TOKEN, reply)
+        time.sleep(0.2)
+        self.assertNotIn(TOKEN, read(self.log))
 
     def test_cookie_is_secure_behind_https(self):
         base = f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict"
@@ -854,12 +891,46 @@ class HttpSmoke(unittest.TestCase):
         self.assert_404("/docs/missing", "/docs/../research/notes")
 
 
+def headers_with(cookie=None):
+    headers = http.client.HTTPMessage()
+    if cookie:
+        headers["Cookie"] = cookie
+    return headers
+
+
 class TokenComparison(ProjectCase):
+    def test_query_fields_split_on_ampersand_only_on_every_python(self):
+        handler_module = sys.modules[serve.HubHandler.__module__]
+        parse_qs = urllib.parse.parse_qs
+
+        def as_python_3_9_0(query, *args, **kwargs):
+            return parse_qs(query.replace(";", "&"), *args, **kwargs)
+
+        with mock.patch.object(urllib.parse, "parse_qs", as_python_3_9_0):
+            for query in (f"x=1;token={TOKEN}", f"token={TOKEN};x=1", f";token={TOKEN}"):
+                with self.subTest(query=query):
+                    request = mock.Mock(path="/?" + query)
+                    self.assertFalse(handler_module._query_authorised(request, TOKEN))
+            path = f"/?a;b=1&token={TOKEN}&c=;d"
+            self.assertTrue(handler_module._query_authorised(mock.Mock(path=path), TOKEN))
+            self.assertEqual(handler_module._without_token(path), "/?a;b=1&c=;d")
+
+    def test_public_healthz_loads_no_plans_or_theme(self):
+        handler_module = sys.modules[serve.HubHandler.__module__]
+        for token in (None, TOKEN):
+            serve.CFG["token"] = token
+            request = mock.Mock(path="/healthz", headers=headers_with())
+            unused = mock.Mock(side_effect=AssertionError("loaded for a public probe"))
+            with self.subTest(token=token), mock.patch.multiple(
+                    handler_module, load_plans=unused, load_theme_css=unused):
+                serve.HubHandler.do_GET(request)
+                request._send.assert_called_once_with(200, '{"status":"ok"}', "application/json")
+
     def test_tokens_are_compared_in_constant_time(self):
         handler_module = sys.modules[serve.HubHandler.__module__]
         serve.CFG["token"] = TOKEN
-        for request in (mock.Mock(path="/", headers={"Cookie": "prh_token=" + TOKEN}),
-                        mock.Mock(path="/?token=" + TOKEN, headers={})):
+        for request in (mock.Mock(path="/", headers=headers_with("prh_token=" + TOKEN)),
+                        mock.Mock(path="/?token=" + TOKEN, headers=headers_with())):
             with mock.patch.object(handler_module.hmac, "compare_digest", return_value=False) as compare:
                 self.assertFalse(handler_module._check_auth(request))
             self.assertIn(mock.call(TOKEN.encode(), TOKEN.encode()), compare.call_args_list)
@@ -903,6 +974,14 @@ class BindDefault(unittest.TestCase):
         _, _, log = launch(self, self.root, "--token", TOKEN, env_extra={"PLAN_HUB_HOST": "127.0.0.1"})
         self.assertIn("running on 127.0.0.1:", read(log))
 
+    def test_healthz_without_a_token_gives_no_details(self):
+        _, port, _ = launch(self, self.root)
+        for path, headers in (("/healthz", {}), ("/healthz?token=x", {}),
+                              ("/healthz", {"Cookie": "prh_token=x"})):
+            with self.subTest(path=path, headers=headers):
+                status, _, body = fetch(port, path, headers=headers)
+                self.assertEqual((status, body), (200, '{"status":"ok"}'))
+
     def test_token_auto(self):
         _, port, log = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
         path = os.path.join(self.state, "token")
@@ -940,16 +1019,26 @@ class BindDefault(unittest.TestCase):
         self.assertEqual(status, 302)
         cookie = headers["Set-Cookie"].split(";")[0]
         self.assertEqual(fetch(port, "/", headers={"Cookie": cookie})[0], 200)
+        self.assertIsNone(serve.hubctl.healthz("127.0.0.1", port, token)[0])
 
     def test_a_bad_token_file_never_yields_an_open_hub(self):
         empty = write(self.root, "empty", "\n")
-        for flags in (["--token-file", empty], ["--token-file", empty + ".missing"],
-                      ["--token-file", empty, "--token", "x"]):
+        for flags, env in ((["--token-file", empty], {}),
+                           (["--token-file", empty + ".missing"], {}),
+                           (["--token-file", self.root], {}),  # unreadable: a directory
+                           (["--token-file", empty, "--token", "x"], {}),
+                           (["--token-file", ""], {}),
+                           (["--token-file="], {"PLAN_HUB_TOKEN": "inherited"})):
             with self.subTest(flags=flags):
-                proc, log = spawn(self.root, *flags)
+                # loopback, so a regression here never opens a hub to the network
+                proc, log = spawn(self.root, "--host", "127.0.0.1", *flags, env_extra=env)
+                self.addCleanup(proc.wait)
                 self.addCleanup(proc.kill)
                 self.assertNotEqual(proc.wait(timeout=5), 0)
                 self.assertNotIn("running on", read(log))
+                if "--token" not in flags:  # argparse refuses that pair itself
+                    self.assertIn("plan-review-hub: ", read(log))
+                    self.assertIn("token file", read(log))
 
 
 if __name__ == "__main__":

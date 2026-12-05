@@ -71,13 +71,32 @@ bash(command='python3 /abs/skills/plan-review-hub/scripts/hubctl.py url '
              '--state /abs/project/.planning-hub')   # local and LAN links, with the token
 ```
 
-Copilot CLI ends processes a `bash` call leaves behind. A launchd or systemd hub does not
-belong to that call. If `status` shows `supervisor: pidfile` and the hub is gone in the next
-call, run `serve.py --token auto` with the same paths in a `bash` call with `mode="async"`
-and `detach=true` instead. This flow has not been tried inside Copilot CLI.
-
 Stop the hub with `hubctl.py stop --state /abs/project/.planning-hub` (no `pkill` or
 `lsof` needed).
+
+### If the pidfile hub does not survive
+
+Copilot CLI ends processes a `bash` call leaves behind. A launchd or systemd hub does not
+belong to that call. If `status` shows `supervisor: pidfile` and the hub is gone in the next
+call, run `hubctl.py stop` to clear its record, then run `serve.py` itself in a `bash` call
+with `mode="async"` and `detach=true`. This flow has not been tried inside Copilot CLI.
+
+```python
+bash(command='python3 /abs/skills/plan-review-hub/scripts/serve.py '
+             '--plans /abs/project/plans --state /abs/project/.planning-hub '
+             '--port 8770 --token auto', mode="async", detach=True)
+```
+
+This hub has a separate lifecycle. It writes no `server.json` and no launchd, systemd or
+pidfile job, so `hubctl.py stop`, `status` and `url` cannot operate it:
+
+- **Status:** `curl -s http://127.0.0.1:8770/healthz` shows that something is answering. To
+  check that it is this hub, send the token as the `auth` function in SKILL.md §2 does: only
+  the right token adds the version, uptime and plan count.
+- **Link:** take an address from the start-up output and add `?token=` followed by the
+  contents of `/abs/project/.planning-hub/token`. Send it privately.
+- **Stop:** find the process with `ps -ax -ww -o pid=,args=` (look for `serve.py` with this
+  `--state`), then run `kill <PID>`.
 
 ### Plan ordering
 

@@ -28,7 +28,7 @@ import sys
 import time
 import urllib.parse
 
-from prh import VERSION
+from prh import VERSION, cookie_value
 
 HUBCTL = os.path.abspath(__file__)
 SERVE = os.path.join(os.path.dirname(HUBCTL), "serve.py")
@@ -364,7 +364,7 @@ def healthz(address, port, token):
     conn = http.client.HTTPConnection(address, port, timeout=3)
     try:
         conn.request("GET", "/healthz",
-                     headers={"Cookie": "prh_token=" + token} if token else {})
+                     headers={"Cookie": "prh_token=" + cookie_value(token)} if token else {})
         response = conn.getresponse()
         body = response.read(4096)
     except (OSError, ValueError, http.client.HTTPException) as exc:
@@ -393,6 +393,8 @@ def health(host, info):
     if not pid or not alive(pid):
         return pid, "process is not running", {}
     token = read_token(opts["state"]) if opts["token"] else ""
+    if opts["token"] and not token:  # an unauthenticated probe would get the public "ok"
+        return pid, "token file is missing or empty; run `hubctl restart` (delete an empty file first)", {}
     return (pid,) + healthz(probe_host(opts["host"]), opts["port"], token)
 
 
