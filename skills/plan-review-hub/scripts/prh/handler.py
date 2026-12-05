@@ -1,13 +1,15 @@
 """HTTP: token auth, GET and POST routes, and file serving."""
 import datetime
+import hmac
 import html
-import http.cookies
 import http.server
 import json
 import os
 import re
+import time
 import urllib.parse
 
+from . import VERSION, cookie_value
 from .config import CFG, REPO
 from .loader import (get_audit, get_research_doc, hub_plans_dir, hub_url, is_sub_hub_name,
                      leaf_plans, load_audits, load_plans, resolve_hub, scoped_key)
@@ -23,30 +25,63 @@ from .state import (_append_removed_event, append_annotation, apply_verdict_to_p
 # ─── token / cookie auth ───────────────────────────────────────────────────────
 
 COOKIE_NAME = "prh_token"
+STARTED = time.monotonic()
+
+
+def _same_token(given, tok):
+    return hmac.compare_digest(given.encode("utf-8"), tok.encode("utf-8"))
+
+
+def _is_token_field(field):
+    """Auth and the redirect read a query one way: fields split on "&" only.
+    parse_qs on Python 3.9.0 and 3.9.1 also splits on ";"."""
+    return urllib.parse.unquote_plus(field.partition("=")[0]) == "token"
+
+
+def _query_authorised(handler, tok):
+    # the first token field decides, even when it is blank
+    for field in urllib.parse.urlsplit(handler.path).query.split("&"):
+        if _is_token_field(field):
+            return _same_token(urllib.parse.unquote_plus(field.partition("=")[2]), tok)
+    return False
+
+
+def _cookie_authorised(handler, tok):
+    # split by hand: SimpleCookie drops every cookie after one it cannot parse,
+    # and other apps on the same host name share the Cookie header
+    if not handler.headers:  # a header-less HTTP/0.9 request gets a plain empty dict
+        return False
+    for header in handler.headers.get_all("Cookie", []):
+        for pair in header.split(";"):
+            name, _, value = pair.strip().partition("=")
+            if len(value) > 1 and value[0] == value[-1] == '"':
+                value = value[1:-1]
+            if name == COOKIE_NAME and (_same_token(value, tok)
+                                        or _same_token(urllib.parse.unquote(value), tok)):
+                return True
+    return False
 
 
 def _check_auth(handler):
     """Return True if the request is authorised (or no token configured)."""
     tok = CFG.get("token")
-    if not tok:
-        return True
-    # check cookie
-    cookie_header = handler.headers.get("Cookie", "")
-    if cookie_header:
-        c = http.cookies.SimpleCookie(cookie_header)
-        if COOKIE_NAME in c and c[COOKIE_NAME].value == tok:
-            return True
-    # check ?token= query param
-    parsed = urllib.parse.urlparse(handler.path)
-    params = urllib.parse.parse_qs(parsed.query)
-    if params.get("token", [""])[0] == tok:
-        return True
-    return False
+    return not tok or _cookie_authorised(handler, tok) or _query_authorised(handler, tok)
 
 
-def _set_token_cookie(handler, tok):
+def _token_cookie(handler, tok):
     """Return a Set-Cookie header value for the token."""
-    return f"{COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Strict"
+    cookie = f"{COOKIE_NAME}={cookie_value(tok)}; Path=/; HttpOnly; SameSite=Strict"
+    proto = handler.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    return cookie + "; Secure" if proto == "https" else cookie
+
+
+def _without_token(target):
+    """The request target minus ?token=, always as a path on this host."""
+    parts = urllib.parse.urlsplit(target)
+    query = "&".join(f for f in parts.query.split("&") if not _is_token_field(f))
+    # "//host" and "/\\host" would send the browser to another site
+    path = "/" + parts.path.lstrip("/\\")
+    return path + ("?" + query if query else "")
 
 
 def nested_feedback(plans, segments=(), seen=()):
@@ -95,35 +130,44 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _401(self):
-        self._send(401, "401 Unauthorised — supply ?token=<secret>", "text/plain")
+        # A SameSite=Strict cookie is withheld while a link from another site is
+        # being followed, redirect included; the same-page link then sends it.
+        self._send(401, "<!doctype html><meta name='viewport' content='width=device-width'>"
+                        "<title>401 Unauthorised</title>"
+                        "<p>401 Unauthorised — supply ?token=&lt;secret&gt;</p>"
+                        "<p>Followed a token link from another page? <a href=''>Continue to the hub</a></p>")
 
     def _404(self, msg="404 Not Found"):
         self._send(404, f"<div style='font-family:sans-serif;padding:40px'><h1>404</h1><p>{html.escape(msg)}</p><a href='/'>Back to hub</a></div>")
 
     def do_GET(self):
-        # reload plans on every request so file changes are picked up without restart
-        plans = load_plans()
-        theme_css = load_theme_css()
-
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         params = urllib.parse.parse_qs(parsed.query)
 
-        # auth gate
-        if not _check_auth(self):
+        # auth gate. A valid ?token= becomes a cookie, and the browser is sent to
+        # the same URL without it, so it leaves the address bar and history.
+        tok = CFG.get("token")
+        if tok and _query_authorised(self, tok):
+            return self._redirect(_without_token(self.path), {
+                "Set-Cookie": _token_cookie(self, tok), "Cache-Control": "no-store"})
+        authed = _check_auth(self)
+        if path == "/healthz":  # the one public route
+            status = {"status": "ok"}
+            if tok and authed:  # with no token configured, nobody has proved anything
+                status.update(version=VERSION, uptime=int(time.monotonic() - STARTED),
+                              plans=len(leaf_plans(load_plans())))
+            return self._send(200, json.dumps(status, separators=(",", ":")), "application/json")
+        if not authed:
             return self._401()
 
+        # reload plans on every request so file changes are picked up without restart
+        plans = load_plans()
+        theme_css = load_theme_css()
         extra_headers = {}
-        # set cookie if token param was supplied
-        tok = CFG.get("token")
-        if tok and params.get("token", [""])[0] == tok:
-            extra_headers["Set-Cookie"] = _set_token_cookie(self, tok)
 
         if path in ("", "/"):
             return self._send(200, render_index(plans, theme_css), extra_headers=extra_headers)
-
-        if path == "/healthz":
-            return self._send(200, '{"status":"ok"}', "application/json", extra_headers=extra_headers)
 
         if path == "/feedback":
             # sub-hubs are not reviewable: a verdict left from before a plan became
@@ -405,6 +449,21 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         apply_verdict_to_progress(pid, data.get("verdict"))
         print(f"  [feedback] {pid}")
         return self._send(200, json.dumps({"ok": True, "planId": pid}), "application/json")
+
+    def send_error(self, code, message=None, explain=None):
+        # The stdlib's parser errors quote the request line, ?token= and all, in the
+        # reason, body and log. Only the stock text for the status goes out.
+        self.requestline = ""
+        if self.request_version == "HTTP/0.9":
+            # the parser can fail before it reads the version; still send a status line
+            # and headers (Connection: close, Referrer-Policy) rather than a bare body
+            self.request_version = "HTTP/1.0"
+        super().send_error(code)
+
+    def end_headers(self):
+        # every response, errors included: a link out of a plan must not leak the URL
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
 
     # Query strings can carry ?token=, so none reaches the log. log_request strips
     # self.requestline too: Python 3.15 formats the request line from it.
