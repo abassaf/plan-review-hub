@@ -253,6 +253,35 @@ class MarkdownGoldens(ProjectCase):
         cases = ["".join(rng.choice(pieces) for _ in range(rng.randint(1, 16))) for _ in range(4000)]
         self.assertEqual(render_in_child(cases), [])
 
+    def test_a_link_is_never_read_out_of_an_emitted_anchor(self):
+        # the relative-link pass once scanned the anchors the absolute pass had made,
+        # and matched from inside one's label into the text after it
+        for url in ("javascript:alert%281%29", "JaVaScRiPt:x", "data:text/html,x", "vbscript:x"):
+            source = f"[x [y](https://a.test)]({url})"
+            with self.subTest(url=url):
+                self.check(source, '<p><a href="https://a.test" target="_blank" rel="noopener">x [y</a>'
+                                   f"]({html.escape(url)})</p>")
+
+    def test_fuzzed_links_only_ever_point_at_allowed_schemes(self):
+        rng = random.Random(20261207)
+        pieces = ["[", "]", "(", ")", "![", "](", ")](", "[x [y](", "https://a.test", "http://b.test",
+                  "mailto:m@x.test", "javascript:", "JaVaScRiPt:", "java\tscript:", " javascript:",
+                  "\x01javascript:", "data:", "data:image/", "vbscript:", "file:", "x", "/", "#",
+                  "*", "**", "`", ":", "%28", "&", '"', "'", "<", ">", " ", "\n", "/hub-assets/a.png"]
+        allowed = {"href": ("http", "https", "mailto"), "src": ("http", "https", "data")}
+        for _ in range(6000):
+            source = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 24)))
+            for out in (serve.md_to_html(source), serve.inline_md(source)):
+                for attr, value in re.findall(r'\b(href|src)="([^"]*)"', out):
+                    # as a browser reads it: entities decoded, and the scheme with no
+                    # whitespace or control characters and in any case
+                    url = re.sub(r"[\x00-\x20\x7f-\x9f]", "", html.unescape(value)).lower()
+                    scheme = re.match(r"([a-z][a-z0-9+.-]*):", url)
+                    ok = not scheme or scheme.group(1) in allowed[attr]
+                    if attr == "src" and scheme and scheme.group(1) == "data":
+                        ok = url.startswith("data:image/")
+                    self.assertTrue(ok, (source, out))
+
     def test_accepted_images(self):
         for src in ("/hub-assets/a.png", "https://example.com/a.png", "data:image/png;base64,AAAA"):
             with self.subTest(src=src):
@@ -704,13 +733,76 @@ class InProcess(ProjectCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out), \
-                mock.patch.object(sys.modules["prh.handler"], "load_removed", return_value=[]):
+                mock.patch.object(sys.modules["prh.handler"], "cut_state", return_value=None):
             for cid in ("c1", ""):
                 with self.subTest(cid=cid):
                     self.assertEqual(add(cid), (500, {"ok": False, "error": "could not save"}))
         self.assertNotIn("secret", out.getvalue())
         self.assertNotIn("r_1", out.getvalue())
         self.assertIn("[annotation] could not save", out.getvalue())
+
+    def serve_in_process(self, handler):
+        server = serve.HubServer(("127.0.0.1", 0), handler)
+        server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return server.server_address
+
+    def post(self, address, path, **fields):
+        conn = http.client.HTTPConnection(*address, timeout=3)
+        with contextlib.closing(conn):
+            conn.request("POST", path, urllib.parse.urlencode(fields))
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+
+    def test_a_filesystem_timeout_is_answered_like_any_storage_error(self):
+        # on Python 3.10 and later socket.timeout is TimeoutError, which a state
+        # folder on a network mount can raise too: it is a storage error all the same
+        address = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
+        handler = sys.modules["prh.handler"]
+        stalled = mock.Mock(side_effect=TimeoutError(60, "timed out", "/state/annotations/alpha-marker.jsonl"))
+        routes = (("/anno-feedback-add", "append_annotation", dict(comment="marker words")),
+                  ("/anno-feedback-remove", "remove_annotation", dict(id="fb_marker")),
+                  ("/anno-feedback-edit", "edit_annotation", dict(id="fb_marker", text="marker words")),
+                  ("/anno-removed-add", "_append_removed_event", dict(id="r_marker", text="marker words")),
+                  ("/anno-removed-undo", "_append_removed_event", dict(id="r_marker")),
+                  ("/anno-removed-edit", "_append_removed_event", dict(id="r_marker", reason="marker")),
+                  ("/anno-feedback-add", "hub_id", dict(comment="marker words")))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            for path, call, fields in routes:
+                with self.subTest(path=path, call=call), mock.patch.object(handler, call, stalled):
+                    self.assertEqual(self.post(address, path, page="alpha-marker", **fields),
+                                     (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual(out.getvalue(), "  [annotation] could not save\n" * len(routes))
+
+    def test_a_reply_that_cannot_be_written_is_never_sent_twice(self):
+        import errno
+        for error in (BrokenPipeError(errno.EPIPE, "broken pipe"),
+                      ConnectionResetError(errno.ECONNRESET, "reset"),
+                      OSError(errno.ENOTCONN, "not connected")):  # a transport error as a plain OSError
+            sent = []
+
+            class Failing(serve.HubHandler):
+                log_message = lambda *args: None
+
+                def send_response(self, code, message=None):
+                    sent.append(code)
+                    super().send_response(code, message)
+
+                def flush_headers(self, error=error):
+                    raise error
+
+            address = self.serve_in_process(Failing)
+            out = io.StringIO()
+            with self.subTest(error=type(error).__name__), contextlib.redirect_stdout(out):
+                with self.assertRaises((http.client.HTTPException, OSError)):
+                    self.post(address, "/anno-feedback-add", page="alpha", comment="hi")
+                self.assertEqual(sent, [200])
+                self.assertNotIn("could not save", out.getvalue())
+                self.assertEqual(len(serve.load_annotations("alpha")), 1)
+            os.remove(serve.annotation_path("alpha"))
 
     def test_a_reader_never_sees_half_an_append(self):
         state = sys.modules["prh.state"]
@@ -1474,6 +1566,29 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
         self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
 
+    def test_a_cut_is_acknowledged_by_its_own_add_only(self):
+        # an older cut with the same id is live on the bare page; the new add is
+        # another owner's, so the page's replay leaves it out
+        write(self.state, "annotations-removed/alpha.jsonl",
+              jsonl({"op": "add", "id": "r_1", "srckey": "alpha", "text": "old words", "cid": "c0"}))
+        for cid in ("c1", ""):
+            with self.subTest(cid=cid):
+                self.assertEqual(self.form("/anno-removed-add", page="alpha", id="r_1", srckey="team/leaf",
+                                           text="new words", cid=cid),
+                                 (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual([c["text"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["old words"])
+        # a genuine retry of a saved add is still acknowledged, and an undo still settles it
+        cut = dict(page="alpha", id="r_2", srckey="alpha", text="cut me", cid="c2")
+        first = self.form("/anno-removed-add", **cut)
+        self.assertEqual((first[0], first[1].get("text"), first[1].get("deleted")), (200, "cut me", None))
+        self.assertEqual(self.form("/anno-removed-add", **cut), first)
+        self.form("/anno-removed-undo", page="alpha", id="r_2", cid="u2")
+        self.assertEqual(self.form("/anno-removed-add", **cut), (200, dict(first[1], deleted=True)))
+        # a re-cut of the same id under a new client id is its own add
+        again = self.form("/anno-removed-add", **dict(cut, text="cut again", cid="c3"))
+        self.assertEqual((again[0], again[1].get("deleted")), (200, None))
+        self.assertEqual(self.form("/anno-removed-add", **cut), (200, dict(first[1], deleted=True)))
+
     def test_an_edit_of_a_removed_cut_is_refused(self):
         self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
         edit = dict(page="alpha", id="r_1", reason="first reason", cid="e1")
@@ -1579,23 +1694,28 @@ class HttpSmoke(unittest.TestCase):
             self.assertNotIn(private, log)
 
     def test_an_unreadable_review_is_never_replaced(self):
-        path = os.path.join(self.state, "feedback", "alpha.json")
         refused = (500, '{"ok": false, "error": "could not read the saved review"}')
-        broken = ['{"planId": "alpha", "verd', "[1, 2]", "null", b"\xff\xfe{}"]
-        for content in broken:
-            with self.subTest(content=content):
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "wb") as fh:
-                    fh.write(content if isinstance(content, bytes) else content.encode())
-                for rev in ({}, {"rev": serve.review_rev(None)}):  # what a blank form sends
-                    self.assertEqual(self.submit(dict({"planId": "alpha", "verdict": "approve"}, **rev)), refused)
-                with open(path, "rb") as fh:
-                    self.assertEqual(fh.read(), content if isinstance(content, bytes) else content.encode())
-                # the other readers still see no review, as before
-                self.assertIsNone(self.get_json("/feedback")["alpha"])
-                self.assertEqual(self.get("/")[0], 200)
-                self.assertEqual(self.get("/plan/alpha")[0], 200)
-        refusals = 2 * len(broken)
+        broken = ['{"planId": "alpha", "verd', "[1, 2]", "null", "7", b"\xff\xfe{}"]
+        nested = sys.modules["prh.state"]._state_name("team/leaf")  # its own file, not the legacy one
+        for key, name, page in (("alpha", "alpha", "/plan/alpha"),
+                                ("team/leaf", nested, "/hub/team/plan/leaf")):
+            path = os.path.join(self.state, "feedback", name + ".json")
+            for content in broken:
+                with self.subTest(key=key, content=content):
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "wb") as fh:
+                        fh.write(content if isinstance(content, bytes) else content.encode())
+                    for rev in ({}, {"rev": serve.review_rev(None)}):  # what a blank form sends
+                        self.assertEqual(self.submit(dict({"planId": key, "verdict": "approve"}, **rev)), refused)
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), content if isinstance(content, bytes) else content.encode())
+                    # the other readers still see no review, as before
+                    self.assertIsNone(self.get_json("/feedback")[key])
+                    self.assertEqual(self.get("/")[0], 200)
+                    self.assertEqual(self.get(page)[0], 200)
+            os.remove(path)
+        path = os.path.join(self.state, "feedback", "alpha.json")
+        refusals = 2 * 2 * len(broken)
         if os.geteuid() != 0:  # root reads a file whatever its mode
             write(self.state, "feedback/alpha.json", {"planId": "alpha", "verdict": "hold"})
             os.chmod(path, 0)

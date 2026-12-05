@@ -58,18 +58,23 @@ def inline_md(s, links=True):
     s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
     # markdown links [text](url)
     if links:
+        # Each anchor is held aside as it is made, so a later scan cannot read a new
+        # link out of one and the text beside it. Its destination is checked here
+        # too, the last gate before an href is written.
+        def anchor(attrs):
+            def emit(m):
+                if not _allowed_link(m.group(2)):
+                    return m.group(0)
+                raw.append(m.group(0))
+                held.append(re.sub(r"\0(\d+)\0", lambda r: held[int(r.group(1))],
+                                   f'<a href="{m.group(2)}"{attrs}>{m.group(1)}</a>'))
+                return f"\0{len(held) - 1}\0"
+            return emit
+
         # absolute http/https links — open in a new tab
-        s = re.sub(
-            r"\[([^\]]+)\]\((https?://[^)\0]+)\)",
-            r'<a href="\2" target="_blank" rel="noopener">\1</a>',
-            s,
-        )
+        s = re.sub(r"\[([^\]]+)\]\((https?://[^)\0]+)\)", anchor(' target="_blank" rel="noopener"'), s)
         # relative and mailto: links, open in the same tab
-        s = re.sub(
-            r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)",
-            r'<a href="\2">\1</a>',
-            s,
-        )
+        s = re.sub(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)", anchor(""), s)
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)

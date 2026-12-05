@@ -52,6 +52,8 @@ def get_feedback(plan_id, strict=False):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):  # null, a list or a scalar is no review
+            raise ValueError("not a review")
         # a bare or legacy flattened name can be shared: only accept this plan's own
         # review (an unowned one counts as the bare plan's)
         if legacy:
@@ -454,7 +456,9 @@ def _append_removed_event(key, ev):
     An event with a client id ("cid") already in the log is not written again; the
     first one is returned. A new edit needs a live cut, or it returns None too."""
     ev = dict(ev)
-    if not ev.get("cid"):
+    if ev.get("op") == "add" and not ev.get("cid"):
+        ev["cid"] = uuid.uuid4().hex  # every add is known by its client id (see cut_state)
+    elif not ev.get("cid"):
         ev.pop("cid", None)
     if ev.get("op") != "add":
         ev["srckey"] = key  # ids can collide in a shared log, so record the owner
@@ -478,24 +482,26 @@ def _append_removed_event(key, ev):
     return ev
 
 
-def cut_undone(key, cid):
-    """True when page key's log holds the cut added with client id cid and, after
-    that add, an undo of it: the one case in which a retried add is settled as
-    deleted rather than saved."""
-    cut = None
+def cut_state(key, cid, rid):
+    """Where page key's log, as replayed for that page, leaves the add of cut rid
+    with client id cid: "live" while that add is the cut's current record, "undone"
+    once an undo of the cut follows it, else None (the page's log does not hold
+    that add, or a later add of the same id has replaced it). Matching the add
+    itself, not any live cut with that id, so a reply never speaks for another."""
+    state = None
     with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
         for line in fh:
             try:
                 ev = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(ev, dict):
+            if not isinstance(ev, dict) or ev.get("id") != rid:
                 continue
-            if cid and ev.get("op") == "add" and ev.get("cid") == cid:
-                cut = ev.get("id")
-            elif cut is not None and ev.get("op") == "remove" and ev.get("id") == cut:
-                return True
-    return False
+            if ev.get("op") == "add":
+                state = "live" if cid and ev.get("cid") == cid else (None if state == "live" else state)
+            elif ev.get("op") == "remove" and state == "live":
+                state = "undone"
+    return state
 
 
 def load_removed(key):
