@@ -46,7 +46,7 @@ from prh.pages import render_audit, render_doc, render_index, render_plan
 from prh.state import (_append_removed_event, annotation_path, apply_verdict_to_progress,
                        edit_annotation, feedback_dir, feedback_file_path, get_feedback,
                        get_progress, load_annotations, load_removed, preserve_shared_feedback,
-                       remove_annotation, removed_path, state_dir, write_progress)
+                       remove_annotation, removed_path, review_rev, state_dir, write_progress)
 
 
 def local_ips():

@@ -8,8 +8,8 @@ import http.server
 import json
 import os
 import re
+import socket
 import sys
-import time
 import urllib.parse
 
 from .config import CFG, REPO
@@ -20,9 +20,9 @@ from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import load_theme_css
-from .state import (_append_removed_event, append_annotation, applied_once, edit_annotation,
-                    get_feedback, load_annotations, load_removed, new_anno_id,
-                    remove_annotation, save_feedback)
+from .state import (_append_removed_event, append_annotation, edit_annotation, get_feedback,
+                    hub_id, load_annotations, load_removed, new_anno_id, remove_annotation,
+                    save_feedback)
 
 
 # ─── token / cookie auth ───────────────────────────────────────────────────────
@@ -87,6 +87,9 @@ REVALIDATE = "private, no-cache"  # kept by the browser, checked against the ETa
 IMMUTABLE = "private, max-age=31536000, immutable"
 
 
+OTHER_HUB = {"ok": False, "error": "it belongs to another hub; it stays in this browser"}
+
+
 def _accepts_gzip(header):
     """True when an Accept-Encoding header allows gzip (q=0 refuses it)."""
     for part in header.split(","):
@@ -98,6 +101,9 @@ def _accepts_gzip(header):
 
 class HubServer(http.server.ThreadingHTTPServer):
     """One daemon thread per connection, so a stalled client only holds up itself."""
+    # Python 3.9 listens with a backlog of 5, and macOS resets connections past it:
+    # a browser opens up to six at once. 3.11 and later use 128.
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         # a phone dropping its connection is routine, not worth a traceback
@@ -125,7 +131,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         declared = self.headers.get("Content-Length", "0").strip()
         if not re.fullmatch(r"[0-9]{1,9}", declared) or "Transfer-Encoding" in self.headers:
             return None
-        raw = self.rfile.read(int(declared))
+        try:
+            raw = self.rfile.read(int(declared))
+        except socket.timeout:  # stalled past the timeout: 408, and the connection closes
+            return None
         if len(raw) != int(declared):
             return None
         self.close_connection = not self._reusable
@@ -147,7 +156,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         if code == 200 and cache != "no-store":
             tag = '"%s"' % hashlib.sha1(body).hexdigest()[:20]
             headers["ETag"] = "W/" + tag  # weak: the same tag covers plain and gzip
-            if tag in re.findall(r'"[^"]*"', self.headers.get("If-None-Match", "")):
+            match = self.headers.get("If-None-Match", "")
+            if match.strip() == "*" or tag in re.findall(r'"[^"]*"', match):
                 code, body = 304, None
         if body is not None:
             if text and _accepts_gzip(self.headers.get("Accept-Encoding", "")):
@@ -160,12 +170,20 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
+        if self.command == "HEAD":
+            return
         # in pieces, so the timeout limits a stall rather than a whole slow download
         for i in range(0, len(body or b""), 65536):
             self.wfile.write(body[i:i + 65536])
 
     def _json(self, code, data, extra_headers=None):
         self._send(code, json.dumps(data), "application/json", extra_headers)
+
+    def _changed(self, ok, **reply):
+        """The reply to a change of an existing note or cut."""
+        if not ok:
+            reply["error"] = "it is gone, perhaps removed in another tab"
+        return self._json(200, dict(reply, ok=ok))
 
     def _page(self, body, extra_headers):
         self._send(200, body, extra_headers=extra_headers, cache=REVALIDATE)
@@ -175,6 +193,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
     def _404(self, msg="404 Not Found"):
         self._send(404, f"<div style='font-family:sans-serif;padding:40px'><h1>404</h1><p>{html.escape(msg)}</p><a href='/'>Back to hub</a></div>")
+
+    def do_HEAD(self):  # GET's headers, auth included, without the body (_send)
+        self.do_GET()
 
     def do_GET(self):
         # reload plans on every request so file changes are picked up without restart
@@ -341,7 +362,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             body = f.read()
         headers = dict(file_security_headers(ext), **(extra_headers or {}))
-        self._send(200, body, HUB_ASSET_TYPES[ext], headers, cache="no-cache")
+        self._send(200, body, HUB_ASSET_TYPES[ext], headers, cache=REVALIDATE)
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -358,8 +379,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(408, {"ok": False, "error": "incomplete request body"})
             form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
             f = lambda name: form.get(name, [""])[0]
+            if f("hub") not in ("", hub_id()):
+                return self._json(409, OTHER_HUB)
             cid = f("cid")
-            once = lambda apply: self._json(200, applied_once(cid and f"{path} {cid}", apply))
 
             if path == "/anno-feedback-add":
                 page = f("page").strip()
@@ -380,21 +402,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
                 }
-                def add():
-                    append_annotation(page, rec)
-                    print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
-                    return {"ok": True, "id": rec["id"]}
-                return once(add)
+                saved = append_annotation(page, rec, cid)
+                print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
+                return self._json(200, {"ok": True, "id": saved["id"]})
 
             if path == "/anno-feedback-remove":
                 page = f("page").strip()
                 rid = f("id").strip()
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                def remove():
-                    removed = remove_annotation(page, rid)
-                    return {"ok": removed > 0, "removed": removed}
-                return once(remove)
+                removed = remove_annotation(page, rid)  # None: another page's note
+                return self._changed(removed is not None, removed=removed or 0)
 
             if path == "/anno-feedback-edit":
                 page = f("page").strip()
@@ -402,11 +420,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 text = f("text")
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                def edit():
-                    edited = edit_annotation(page, rid, text)
-                    print(f"  [annotation-edit] {len(text)} chars")
-                    return {"ok": edited > 0, "edited": edited}
-                return once(edit)
+                edited = edit_annotation(page, rid, text, cid)
+                print(f"  [annotation-edit] {len(text)} chars")
+                return self._changed(edited > 0, edited=edited)
 
             if path == "/anno-removed-add":
                 page = f("page").strip()
@@ -423,29 +439,26 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gend": _to_int(f("gend")),
                     "reason": f("reason"),
                 }
-                def cut():
-                    ev = _append_removed_event(page, {"op": "add", **item})
-                    print(f"  [removed] {len(text)} chars")
-                    return dict(item, ts=ev["ts"])
-                return once(cut)
+                ev = _append_removed_event(page, {"op": "add", **item, "cid": cid})
+                print(f"  [removed] {len(text)} chars")
+                return self._json(200, dict(item, ts=ev["ts"]))
 
             if path == "/anno-removed-undo":
                 page = f("page").strip()
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                return once(lambda: {"ok": _append_removed_event(page, {"op": "remove", "id": i}) is not None})
+                ev = _append_removed_event(page, {"op": "remove", "id": i, "cid": cid})
+                return self._changed(ev is not None)
 
             if path == "/anno-removed-edit":
                 page = f("page").strip()
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                def reword():
-                    ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
-                    print("  [removed-edit]")
-                    return {"ok": ev is not None}
-                return once(reword)
+                ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason"), "cid": cid})
+                print("  [removed-edit]")
+                return self._changed(ev is not None)
 
         if path != "/submit":
             return self._send(404, json.dumps({"ok": False, "error": "not found"}), "application/json")
@@ -473,24 +486,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
             # sent by the browser's outbox, and not part of the saved review
-            cid, age = data.pop("clientId", None), data.pop("ageMs", None)
-            composed = None
-            if age is not None:
-                if not 0 <= float(age) < 1e12:
-                    raise ValueError("ageMs out of range")
-                composed = time.time() - float(age) / 1000
+            hub, cid, rev = data.pop("hub", ""), data.pop("clientId", None), data.pop("rev", None)
         except Exception as e:
             return self._send(status, json.dumps({"ok": False, "error": str(e)}), "application/json")
-
-        def submit():
-            if not save_feedback(pid, data, composed):
-                return {"ok": False, "error": "a newer review of this plan was saved while "
-                        "this one was waiting; reload to see it, then submit again"}
-            print(f"  [feedback] {pid}")
-            return {"ok": True, "planId": pid}
-
-        reply = applied_once(cid and f"{path} {cid}", submit)
-        return self._json(200 if reply["ok"] else 409, reply)
+        if hub not in ("", hub_id()):
+            return self._json(409, OTHER_HUB)
+        saved = save_feedback(pid, data, cid, rev)
+        if saved is None:
+            return self._json(409, {"ok": False, "error": "a newer review of this plan has been "
+                                    "saved; reload to see it, then submit again"})
+        print("  [feedback] saved")  # no planId: the log keeps no submitted field
+        return self._json(200, {"ok": True, "planId": pid, "rev": saved})
 
     # Query strings can carry ?token=, so none reaches the log. log_request strips
     # self.requestline too: Python 3.15 formats the request line from it.

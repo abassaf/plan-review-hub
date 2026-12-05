@@ -9,6 +9,7 @@ import os
 
 from .config import CFG, REPO, _abs
 from .loader import hub_title, hub_url
+from .state import hub_id
 
 
 # ─── theming ───────────────────────────────────────────────────────────────────
@@ -148,7 +149,7 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 </style>
 <link rel="stylesheet" href="{asset_url('hub.css')}">
 </head>
-<body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}">
+<body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}" data-hub="{html.escape(hub_id())}">
 <div class="topbar">
   <div class="logo">&#9646;</div>
   <div class="title-block"><b>{html.escape(CFG.get('title') or 'Plan Review Hub')}</b><span class="sub">plan-review-hub</span></div>

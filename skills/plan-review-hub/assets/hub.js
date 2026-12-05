@@ -12,8 +12,12 @@ if (document.getElementById('fbform')) {
   const form = document.getElementById('fbform');
   const receipt = document.getElementById('receipt');
   const planId = form.planId.value;
-  const draftKey = 'prh-draft:' + planId;
+  const draftKey = 'draft:' + planId;  // HubSync keeps it under this hub's id
   const submitId = 'submit:' + planId;
+  // the reviews this page sends, and those still waiting when it loaded, whose values
+  // the restored draft shows: their replies are this form's to report and build on
+  const loadId = HubSync.id();
+  const mine = HubSync.pending(planId).filter(o => o.rid === submitId && !o.error).map(o => o.from).concat(loadId);
   const say = (cls, text) => { receipt.className = 'receipt' + cls; receipt.textContent = text; };
   const values = () => {
     const v = {
@@ -42,7 +46,10 @@ if (document.getElementById('fbform')) {
     form.querySelectorAll('.opt input').forEach(i => i.closest('.opt').classList.toggle('sel', i.checked));
   };
   // drafts: kept in this browser as the reviewer types, until the hub has them
-  const draft = HubSync.read(draftKey);
+  // or, once another tab's save has cleared that, the review the hub refused
+  const refusedReview = HubSync.pending(planId).filter(o => o.rid === submitId && o.error)[0];
+  const draft = HubSync.read(draftKey) || (refusedReview && refusedReview.draftValue);
+  let supersedes = refusedReview ? refusedReview.key : true;  // what the next submit replaces
   if (draft && JSON.stringify(draft) !== JSON.stringify(values())) {
     fill(draft);
     say('', 'Unsent draft restored. ');
@@ -59,8 +66,8 @@ if (document.getElementById('fbform')) {
     const v = values();
     HubSync.write(draftKey, v);
     HubSync.send({
-      rid: submitId, replace: true, page: planId, url: '/submit', json: true, draft: draftKey, draftValue: v,
-      body: Object.assign({planId: planId, title: form.title.value}, v,
+      rid: submitId, from: loadId, replace: supersedes, page: planId, url: '/submit', json: true, draft: draftKey, draftValue: v,
+      body: Object.assign({planId: planId, title: form.title.value, rev: form.rev.value}, v,
                           {submittedAt: new Date().toISOString(), ua: navigator.userAgent})
     });
   });
@@ -69,8 +76,12 @@ if (document.getElementById('fbform')) {
       const s = HubSync.statuses()[submitId];
       if (s === 'saving') say('', 'Saving…');
       if (s === 'waiting') say('', 'Kept in this browser. It sends by itself when the hub is back.');
-    } else if (op.rid === submitId) {
-      if (event === 'saved') say(' ok', '✓ Saved — verdict: ' + (op.draftValue.verdict || 'none') + '. You can revise and resubmit anytime.');
+    } else if (op.rid === submitId && mine.includes(op.from)) {
+      if (event === 'saved') {
+        form.rev.value = reply.rev;  // the review a resubmit from this form replaces
+        say(' ok', '✓ Saved — verdict: ' + (op.draftValue.verdict || 'none') + '. You can revise and resubmit anytime.');
+      }
+      if (event === 'failed') supersedes = op.key;
       if (event === 'failed') say(' err', 'Error: ' + ((reply && reply.error) || 'refused by the hub'));
     }
   });
@@ -430,6 +441,8 @@ if (document.getElementById('fbform')) {
     if(event==='change'){ paint(); }
     else if(event==='discarded' && op.url==='/anno-feedback-add'){ forgetFeedback(op.rid); }
     else if(event==='discarded' && op.url==='/anno-removed-add'){ forgetCut(op.rid); }
+    // a refused edit or removal was shown here as done: show the hub's own copy again
+    else if(event==='discarded' && op.page===PAGE && op.url.indexOf('/anno-')===0){ HubSync.reload(); }
   });
 
   // ---- tray toggle + tabs ----
@@ -499,7 +512,7 @@ if (document.getElementById('fbform')) {
   }
 
   // ---- what was typed but not sent survives a reload ----
-  var UNSENT='prh-unsent:'+location.pathname;
+  var UNSENT='prh-unsent:'+HubSync.hub+':'+location.pathname;
   window.addEventListener('pagehide', function(){
     var u={editing:[]};
     if(snap && !POP.hasAttribute('hidden') && COMMENT.value){

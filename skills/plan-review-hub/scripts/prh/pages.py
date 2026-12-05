@@ -10,7 +10,7 @@ from .markdown import inline_md, md_file_to_html
 from .mockups import render_mock_frame, render_mockups_card
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, hub_crumbs, page_shell,
                     render_progress_card)
-from .state import _IMPLEMENTATION_STATES, get_feedback, get_progress
+from .state import _IMPLEMENTATION_STATES, get_feedback, get_progress, review_rev
 
 
 # ─── page renderers ────────────────────────────────────────────────────────────
@@ -218,7 +218,9 @@ def render_plan(plan, plans, theme_css, segments=()):
     # taken before any document is read, so an edit made while rendering still shows
     version = plan_version(plan["_dir"])
     progress = get_progress()
-    fb = get_feedback(key) or {}
+    fb = get_feedback(key)
+    rev = review_rev(fb)  # /submit refuses the form once another review replaces this one
+    fb = fb or {}
 
     # side nav (siblings within this hub level only; sub-hubs link to their level)
     nav_items = []
@@ -361,6 +363,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         <form id='fbform' method='post'>
           <input type='hidden' name='planId' value='{html.escape(key)}'>
           <input type='hidden' id='plan-version' value='{version}'>
+          <input type='hidden' name='rev' value='{rev}'>
           <input type='hidden' name='title' value='{html.escape(plan['title'])}'>
           <label class='q'>Verdict</label>
           <div class='verdict-grid'>{verdict_html}</div>

@@ -286,6 +286,8 @@ textarea.dec-note:focus{border-style:solid;background:var(--surface)}
 .fb-item[data-sync=saving]::after,.cut-item[data-sync=saving]::after{content:"Saving\2026"}
 .fb-item[data-sync=waiting]::after,.cut-item[data-sync=waiting]::after{content:"Waiting to send"}
 .fb-item[data-sync=failed]::after,.cut-item[data-sync=failed]::after{content:"Not saved";color:var(--red,#dc2626)}
+.anno.anno-fb[data-sync=change-failed]{border-bottom-color:var(--red,#dc2626)}
+.fb-item[data-sync=change-failed]::after,.cut-item[data-sync=change-failed]::after{content:"Your last change was not saved";color:var(--red,#dc2626)}
 .topbar.has-banner{flex-wrap:wrap}
 .sync-banner{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px 5px;margin:4px -22px -13px;padding:8px 22px;background:var(--yellow-bg,#fef3c7);color:var(--ink-900,#111827);font-size:13px;font-weight:500}
 .sync-banner[hidden],.sync-banner [hidden]{display:none}

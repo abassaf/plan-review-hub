@@ -1,27 +1,35 @@
 /* Saves that survive a slow or unreachable hub, and news that the open plan changed.
 
-   HubSync.send(op) queues a save in localStorage (so one queue per hub origin),
-   sends the queue in order, retries with backoff, and gives each save a client id
-   the server de-duplicates on. This file also draws the "Saving…" toast, the
-   offline banner and the "plan updated" toast; their styles are the "sync" block
-   in hub.css, and hub.js follows along with HubSync.on.
+   HubSync.send(op) queues a save in localStorage, sends the queue in order, retries
+   with backoff, and gives each save a client id the server de-duplicates on. This
+   file also draws the "Saving…" toast, the offline banner and the "plan updated"
+   toast; their styles are the "sync" block in hub.css, and hub.js follows along
+   with HubSync.on.
+
+   Every key is under this hub's id (data-hub on <body>), which also goes with each
+   save, so a different hub later at the same address never sees or takes them. Each
+   queued save is its own key, prh:<hub>:op:<seq>-<cid>, so tabs never overwrite
+   each other's queue; key order is send order.
 
    Loaded on every hub page, before hub.js. The hub is plain http on a LAN, so no
    secure-context APIs (crypto.randomUUID is one). */
 window.HubSync = (function(){
-  var QUEUE = 'prh-outbox';
+  var HUB = document.body.getAttribute('data-hub') || '';
+  var PREFIX = 'prh:'+HUB+':', OPS = PREFIX+'op:';
   var RELOAD = 'prh-reload';
-  var memory = {};  // stands in when localStorage is unavailable or full
+  var memory = {};  // what localStorage refused (denied or full): this tab only
 
-  function read(key){
+  function read(name){
+    var key=PREFIX+name;
     if(key in memory){ return memory[key]; }
     try{ return JSON.parse(localStorage.getItem(key)); }catch(e){ return null; }
   }
-  function write(key, value){
+  function write(name, value){
+    var key=PREFIX+name;
     try{
       if(value==null){ localStorage.removeItem(key); } else { localStorage.setItem(key, JSON.stringify(value)); }
       delete memory[key];
-    }catch(e){ memory[key]=value; }
+    }catch(e){ if(value==null){ delete memory[key]; } else { memory[key]=value; } }
   }
   function newId(){
     return Array.prototype.map.call(crypto.getRandomValues(new Uint8Array(12)), function(b){
@@ -37,18 +45,26 @@ window.HubSync = (function(){
   }
 
   // ---- the outbox ----
-  // op: {cid, rid (the record it changes), page, url, body, json, at, error}
-  var listeners=[], busy=false, offline='', delay=1, due=0, timer=null;
-  function queue(){ return read(QUEUE) || []; }
-  function keep(ops){ write(QUEUE, ops.length ? ops : null); }
+  // op: {key, cid, rid (the record it changes), page, url, body, json, error}
+  var listeners=[], busy=false, offline='', delay=1, due=0, timer=null, last=0;
+  function queue(){
+    var keys={};
+    try{ for(var i=0; i<localStorage.length; i++){ keys[localStorage.key(i)]=1; } }catch(e){}
+    Object.keys(memory).forEach(function(k){ keys[k]=1; });
+    return Object.keys(keys).filter(function(k){ return k.indexOf(OPS)===0; }).sort().map(function(k){
+      var op=read(k.slice(PREFIX.length)); if(op){ op.key=k.slice(PREFIX.length); } return op;
+    }).filter(Boolean);
+  }
+  function put(op){ if(read(op.key)){ write(op.key, op); } }  // unless another tab has settled it
+  function unsaved(){ return queue().filter(function(o){ return PREFIX+o.key in memory; }).length; }
   function emit(event, op, reply){ listeners.forEach(function(fn){ fn(event, op, reply); }); }
   function changed(){ draw(); emit('change'); }
 
   // {ok, reply} when the hub has answered for good, {retry: why} to send again later
   function post(op){
-    var body=Object.assign({}, op.body), type, data;
+    var body=Object.assign({}, op.body, {hub:HUB}), type, data;
     if(op.json){
-      body.clientId=op.cid; body.ageMs=Math.max(0, Date.now()-op.at);
+      body.clientId=op.cid;
       type='application/json'; data=JSON.stringify(body);
     } else {
       body.cid=op.cid;
@@ -59,7 +75,8 @@ window.HubSync = (function(){
     return request(op.url, {method:'POST', headers:{'Content-Type':type}, body:data}, 20000).then(function(r){
       if(r.status===401){ return {retry:'auth'}; }
       if(r.status===408 || r.status===429 || r.status>=500){ return {retry:'offline'}; }
-      return r.json().then(function(reply){ return {ok:r.ok, reply:reply}; });
+      // a 200 with ok false is a refusal too: an edit of a note removed in another tab
+      return r.json().then(function(reply){ return {ok:r.ok && !(reply && reply.ok===false), reply:reply}; });
     }).catch(function(){ return {retry:'offline'}; });
   }
   function flush(){
@@ -71,15 +88,17 @@ window.HubSync = (function(){
       busy=false;
       if(res.retry){ offline=res.retry; wait(); changed(); return; }
       offline=''; delay=1;
-      var ops=queue();
       if(res.ok){
-        ops=ops.filter(function(o){ return o.cid!==op.cid; });
+        write(op.key, null);
         // the draft is saved now, unless the reviewer has typed on since sending it
         if(op.draft && JSON.stringify(read(op.draft))===JSON.stringify(op.draftValue)){ write(op.draft, null); }
-      } else {  // refused: keep the text, and let the reviewer retry or discard it
-        ops.forEach(function(o){ if(o.cid===op.cid){ o.error=(res.reply&&res.reply.error)||'refused by the hub'; } });
+        // a later review queued by the same page builds on this one
+        queue().forEach(function(o){
+          if(o.rid===op.rid && o.from===op.from && o.body.rev && o.body.rev===op.body.rev){ o.body.rev=res.reply.rev; put(o); }
+        });
+      } else {  // refused: keep it, and let the reviewer retry or discard it
+        op.error=(res.reply&&res.reply.error)||'refused by the hub'; put(op);
       }
-      keep(ops);
       emit(res.ok?'saved':'failed', op, res.reply);
       changed(); flush();
     });
@@ -98,29 +117,38 @@ window.HubSync = (function(){
     }).catch(function(){ wait(); draw(); });
   }
   function retryNow(){
-    var ops=queue(); ops.forEach(function(o){ delete o.error; }); keep(ops);
+    queue().forEach(function(o){ if(o.error){ delete o.error; put(o); } });
     delay=1; changed();
     if(offline){ probe(); } else { flush(); }
   }
   function discardRefused(){
-    var ops=queue();
-    keep(ops.filter(function(o){ return !o.error; }));
-    ops.filter(function(o){ return o.error; }).forEach(function(o){ emit('discarded', o); });
+    queue().filter(function(o){ return o.error; }).forEach(function(o){ write(o.key, null); emit('discarded', o); });
     changed();
   }
   function send(op){
-    op.cid=op.cid||newId(); op.at=Date.now();
-    var ops=queue().filter(function(o){ return !(op.replace && o.rid===op.rid); });
-    ops.push(op); keep(ops);
+    op.cid=op.cid||newId();
+    // replace: drop what is queued for the same record, but not a refused one (it
+    // may be another tab's, not yet recovered) unless replace names its key
+    queue().forEach(function(o){
+      if(op.replace && o.rid===op.rid && (!o.error || o.key===op.replace)){ write(o.key, null); }
+    });
+    last=Math.max(last+1, Date.now());
+    op.key='op:'+('00000000000000'+last).slice(-15)+'-'+op.cid;
+    write(op.key, op);
     changed(); flush();
   }
-  function drop(rid){ keep(queue().filter(function(o){ return o.rid!==rid; })); changed(); }
-  // {record id: 'saving' | 'waiting' | 'failed'} for everything still queued
+  function drop(rid){
+    queue().forEach(function(o){ if(o.rid===rid){ write(o.key, null); } });
+    changed();
+  }
+  // {record id: 'saving' | 'waiting' | 'failed' (its add was refused, so it exists
+  // only here) | 'change-failed' (a later edit or removal was refused)}
   function statuses(){
     var out={};
     queue().forEach(function(o){
-      if(o.error){ out[o.rid]='failed'; }
-      else if(out[o.rid]!=='failed'){ out[o.rid]=offline?'waiting':'saving'; }
+      var was=out[o.rid];
+      if(o.error){ out[o.rid]=(was==='failed' || /-add$/.test(o.url)) ? 'failed' : 'change-failed'; }
+      else if(!was){ out[o.rid]=offline?'waiting':'saving'; }
     });
     return out;
   }
@@ -152,6 +180,7 @@ window.HubSync = (function(){
     var waiting=ops.length-refused.length, down=!!(offline && waiting), parts=[];
     if(down){ parts.push(offline==='auth'?'Sign in again with the hub link':'Offline', changes(waiting)+' waiting'); }
     if(refused.length){ parts.push(changes(refused.length)+' not saved: '+refused[0].error); }
+    if((down || refused.length) && unsaved()){ parts.push('Not saved on this device: keep this tab open'); }
     banner.hidden=!parts.length;
     bar.classList.toggle('has-banner', !!parts.length);
     setText(bannerText, parts.join(' · '));
@@ -171,7 +200,9 @@ window.HubSync = (function(){
   setInterval(function(){ if(offline){ draw(); } }, 1000);
   window.addEventListener('online', function(){ if(offline){ retryNow(); } });
   document.addEventListener('visibilitychange', function(){ if(offline && !document.hidden){ probe(); } });
-  window.addEventListener('storage', function(e){ if(e.key===QUEUE){ changed(); } });
+  window.addEventListener('storage', function(e){ if(!e.key || e.key.indexOf(OPS)===0){ changed(); } });
+  // with localStorage denied or full, closing the tab would lose what is still queued
+  window.addEventListener('beforeunload', function(e){ if(unsaved()){ e.preventDefault(); e.returnValue=''; } });
 
   // ---- "this plan was updated", and a reload that keeps the reader's place ----
   var BLOCKS='.hero, .main-col > .card > h2, .spec-section > summary, .spec-section > div > *, .fb form > *';
@@ -236,7 +267,7 @@ window.HubSync = (function(){
   draw();
   setTimeout(flush, 0);  // after hub.js has subscribed
 
-  return {id:newId, read:read, write:write, send:send, drop:drop, statuses:statuses,
+  return {id:newId, hub:HUB, read:read, write:write, send:send, drop:drop, statuses:statuses, reload:reload,
           pending:function(page){ return queue().filter(function(o){ return o.page===page; }); },
           on:function(fn){ listeners.push(fn); }};
 })();

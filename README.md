@@ -180,7 +180,7 @@ Feedback and progress are written to `.planning-hub/` (gitignored by default):
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
-├── client-ids.jsonl    # saves already applied, so a retried one is not repeated
+├── hub-id              # random, made once: the browser keeps queued saves and drafts under it
 └── progress.json
 ```
 
