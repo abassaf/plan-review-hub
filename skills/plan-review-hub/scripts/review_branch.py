@@ -9,10 +9,13 @@ For each head branch it writes <plans>/<id>/:
     before/<path> the file at the merge-base (text files only)
     after/<path>  the file at the head (text files only)
 
-The repository is only read: rev-parse, merge-base, diff, show and log on refs
-that already exist. Nothing is fetched, checked out or written inside it.
-Re-running refreshes the snapshots, summary and review fields and keeps the
-folder, id, title and decisions, so verdicts and annotations stay attached.
+The repository is only read: rev-parse, merge-base, diff, cat-file, config and
+log on refs and objects that already exist. Nothing is fetched (lazy fetches
+in a partial clone are switched off), checked out or written inside it.
+Re-running refreshes only what the generator wrote itself and keeps
+everything else: the id, title, decisions, hand-written files and docs
+entries, and any fields you added. A refresh either completes or leaves the
+folder as it was.
 
 The contract is documented in references/review-mode.md.
 """
@@ -26,13 +29,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
-GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+# GIT_NO_LAZY_FETCH (Git 2.45+) stops a partial clone fetching missing objects.
+GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+           "GIT_NO_LAZY_FETCH": "1"}
 _PR_SUFFIX = re.compile(r"^(.+?)=(https?://\S+)$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 
 class ReviewError(Exception):
+    pass
+
+
+class GitError(ReviewError):
     pass
 
 
@@ -43,8 +53,25 @@ def git(repo, *args, binary=False):
     proc = subprocess.run(cmd, capture_output=True, env=env)
     if proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", "replace").strip()
-        raise ReviewError("git %s failed: %s" % (" ".join(args[:3]), msg))
+        raise GitError("git %s failed: %s" % (" ".join(args[:3]), msg))
     return proc.stdout if binary else proc.stdout.decode("utf-8", "replace")
+
+
+def is_partial_clone(repo):
+    try:
+        out = git(repo, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
+    except GitError:
+        return False  # git config exits 1 when nothing matches
+    for line in out.splitlines():
+        key, _, val = line.partition(" ")
+        if (key == "extensions.partialclone" and val) or val.lower() in ("true", "yes", "on", "1"):
+            return True
+    return False
+
+
+def git_version(repo):
+    m = re.search(r"(\d+)\.(\d+)", git(repo, "--version"))
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
 def slug(text):
@@ -65,6 +92,18 @@ def safe_rel_path(path):
             or any(p in ("", ".", "..") for p in parts)):
         raise ReviewError("refusing unsafe path %r: it would escape the plan folder" % path)
     return path
+
+
+def alias_key(path):
+    """Paths with equal keys name one file on a case-insensitive or
+    normalising file system such as APFS."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def show(text):
+    """Text for summary.md: control characters escaped, table pipes escaped."""
+    return "".join("\\x%02x" % ord(c) if unicodedata.category(c) == "Cc" else c
+                   for c in text).replace("|", "\\|")
 
 
 def parse_head(spec):
@@ -102,11 +141,23 @@ def resolve(repo, ref):
                           % (ref, repo))
 
 
+def repo_top(repo):
+    """The repository's identity: its top level (git dir when bare), real path."""
+    try:
+        top = git(repo, "rev-parse", "--show-toplevel").strip()
+    except ReviewError:
+        top = git(repo, "rev-parse", "--absolute-git-dir").strip()
+    return os.path.realpath(top)
+
+
+_DIFF = ("diff", "-z", "-M", "--no-color", "--no-ext-diff", "--no-textconv",
+         "--ignore-submodules=none")
+
+
 def changed_files(repo, merge_base, head):
     """Changed files between two commits as dicts with status, path, old,
-    blob SHAs, modes and line counts (None for binary)."""
-    raw = git(repo, "diff", "--raw", "-z", "-M", "--no-color", "--no-ext-diff",
-              "--no-textconv", merge_base, head).split("\0")
+    full blob ids, modes and line counts (None for binary)."""
+    raw = git(repo, *_DIFF, "--raw", "--no-abbrev", merge_base, head).split("\0")
     files = []
     i = 0
     while i < len(raw) - 1:
@@ -124,14 +175,14 @@ def changed_files(repo, merge_base, head):
         if code == "T" or code not in "ADMR":
             code = "M"
         files.append({"status": code, "path": path, "old": old, "old_mode": old_mode,
-                      "new_mode": new_mode, "added": None, "removed": None})
+                      "new_mode": new_mode, "old_sha": old_sha, "new_sha": new_sha,
+                      "added": None, "removed": None})
     # numstat gives line counts and git's own binary verdict ("-").
-    stats = git(repo, "diff", "--numstat", "-z", "-M", "--no-color", "--no-ext-diff",
-                "--no-textconv", merge_base, head).split("\0")
+    stats = git(repo, *_DIFF, "--numstat", merge_base, head).split("\0")
     counts = {}
     i = 0
     while i < len(stats) - 1:
-        fields = stats[i].split("\t")
+        fields = stats[i].split("\t", 2)  # a path may itself hold a tab
         if len(fields) == 3 and fields[2] == "":
             path = stats[i + 2]
             i += 3
@@ -156,48 +207,69 @@ def is_text(data):
     return True
 
 
-def blob(repo, sha, path):
-    return git(repo, "show", "--no-textconv", "%s:%s" % (sha, path), binary=True)
+def blob(repo, sha):
+    return git(repo, "cat-file", "blob", sha, binary=True)
+
+
+def _owned_ok(rel):
+    """A path the generator may own: summary.md or a snapshot under before/ or after/."""
+    if rel == "summary.md":
+        return True
+    side, _, rest = rel.partition("/")
+    if side not in ("before", "after") or not rest:
+        return False
+    try:
+        safe_rel_path(rel)
+    except ReviewError:
+        return False
+    return True
 
 
 def load_existing(plan_dir):
     """The plan.json of an existing folder, or None for a new one. Refuses a
-    folder that holds something other than a review plan."""
+    folder that holds something other than a well-formed review plan."""
     pj = os.path.join(plan_dir, "plan.json")
     if os.path.islink(plan_dir) or (os.path.exists(plan_dir) and not os.path.isdir(plan_dir)):
         raise ReviewError("%s is not a plain folder; refusing to write there" % plan_dir)
     if os.path.isfile(pj):
-        with open(pj, encoding="utf-8") as f:
-            data = json.load(f)
+        try:
+            with open(pj, encoding="utf-8") as f:
+                data = json.load(f)
+        except ValueError as exc:
+            raise ReviewError("%s is not valid JSON (%s); fix it or move it away" % (pj, exc))
         if not isinstance(data, dict) or data.get("kind") != "review":
             raise ReviewError("%s is not a review plan; refusing to overwrite it" % plan_dir)
+        review = data.get("review", {})
+        problems = []
+        if not isinstance(data.get("docs", []), list):
+            problems.append("docs is not a list")
+        elif not all(isinstance(d, (str, dict)) for d in data.get("docs", [])):
+            problems.append("a docs entry is neither a string nor an object")
+        if not isinstance(data.get("decisions", []), list):
+            problems.append("decisions is not a list")
+        if not isinstance(review, dict):
+            problems.append("review is not an object")
+        else:
+            for k in ("repo", "head"):
+                if not isinstance(review.get(k, ""), str):
+                    problems.append("review.%s is not a string" % k)
+            written = review.get("written", [])
+            if not (isinstance(written, list) and all(isinstance(w, str) and _owned_ok(w) for w in written)):
+                problems.append("review.written is not a list of summary.md, before/ and after/ paths")
+        if problems:
+            raise ReviewError("%s: %s; fix it by hand, nothing was changed" % (pj, "; ".join(problems)))
         return data
     if os.path.isdir(plan_dir) and os.listdir(plan_dir):
         raise ReviewError("%s exists without a plan.json; refusing to overwrite it" % plan_dir)
     return None
 
 
-def write_atomic(path, text):
-    d = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
-
-
-def remove_tree(path):
-    if os.path.islink(path) or os.path.isfile(path):
-        os.unlink(path)
-    elif os.path.isdir(path):
-        shutil.rmtree(path)
-
-
 def summary_md(title, review, files, commits):
     pr = review["pr"]
-    lines = ["# %s" % title, "",
-             "- **Repository:** `%s`" % review["repo"],
-             "- **Head:** `%s` at `%s`" % (review["head"], review["headSha"][:12]),
-             "- **Base:** `%s` at `%s`" % (review["base"], review["baseSha"][:12]),
+    lines = ["# %s" % show(title), "",
+             "- **Repository:** `%s`" % show(review["repo"]),
+             "- **Head:** `%s` at `%s`" % (show(review["head"]), review["headSha"][:12]),
+             "- **Base:** `%s` at `%s`" % (show(review["base"]), review["baseSha"][:12]),
              "- **Merge-base:** `%s`" % review["mergeBase"][:12]]
     if pr:
         lines.append("- **Pull request:** [%s](%s)" % (pr, pr))
@@ -206,13 +278,13 @@ def summary_md(title, review, files, commits):
     lines += ["", "%d file%s changed, +%d −%d lines." % (
         len(files), "" if len(files) == 1 else "s", added, removed), ""]
     if commits:
-        lines += ["## Commits", ""] + ["- `%s` %s" % (c[:12], s) for c, s in commits] + [""]
+        lines += ["## Commits", ""] + ["- `%s` %s" % (c[:12], show(s)) for c, s in commits] + [""]
     if files:
         lines += ["## Files", "", "| Status | File | Added | Removed |", "| --- | --- | --- | --- |"]
         for f in files:
-            name = "`%s`" % f["path"]
+            name = "`%s`" % show(f["path"])
             if f["status"] == "R":
-                name = "`%s` → `%s`" % (f["old"], f["path"])
+                name = "`%s` → `%s`" % (show(f["old"]), show(f["path"]))
             if f["binary"]:
                 lines.append("| %s, binary | %s | – | – |" % (f["status"], name))
             else:
@@ -221,70 +293,185 @@ def summary_md(title, review, files, commits):
     return "\n".join(lines)
 
 
-def build_review(repo, base, head, pr, plans, plan_id=None, title=None):
+def check_aliases(files):
+    """Refuse two snapshot paths that would name one file (or a file and a
+    folder) on a case-insensitive or Unicode-normalising file system."""
+    for side, key, skip in (("before", "old", "A"), ("after", "path", "D")):
+        names, dirs = {}, {}
+        for f in files:
+            if f["status"] == skip:
+                continue
+            p = f[key]
+            names.setdefault(alias_key(p), []).append(p)
+            parts = p.split("/")
+            for n in range(1, len(parts)):
+                dirs.setdefault(alias_key("/".join(parts[:n])), "/".join(parts[:n]))
+        for k, paths in names.items():
+            other = paths[1] if len(paths) > 1 else dirs.get(k)
+            if other is not None:
+                raise ReviewError("%r and %r would be the same %s/ snapshot on a case-insensitive "
+                                  "or normalising file system; refusing to snapshot them"
+                                  % (paths[0], other, side))
+
+
+def check_ownership(plan_dir, new_paths, old_owned):
+    """Before anything is written: every path the run will write must be
+    free or written by an earlier run, and no folder on the way to a path it
+    writes or removes may be a link or a file the generator does not own."""
+    stale = old_owned - new_paths
+
+    def full(rel):
+        return os.path.join(plan_dir, *rel.split("/"))
+
+    def same_as_stale(path, rel):
+        # an old snapshot under another case or normalisation (APFS): the same file
+        st = os.lstat(path)
+        return any(alias_key(s) == alias_key(rel) and os.path.lexists(full(s))
+                   and (os.lstat(full(s)).st_ino, os.lstat(full(s)).st_dev) == (st.st_ino, st.st_dev)
+                   for s in stale)
+
+    for rel in sorted(stale):
+        parts = rel.split("/")
+        for n in range(1, len(parts)):
+            path = full("/".join(parts[:n]))
+            if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+                raise ReviewError("%s is a link or a file where review_branch.py expects a folder; "
+                                  "nothing was changed" % path)
+    for rel in sorted(new_paths):
+        parts = rel.split("/")
+        for n in range(1, len(parts) + 1):
+            sub = "/".join(parts[:n])
+            path = full(sub)
+            if not os.path.lexists(path):
+                break
+            last = n == len(parts)
+            if last and not os.path.isdir(path) and (rel in old_owned or same_as_stale(path, rel)):
+                break
+            if not last and os.path.isdir(path) and not os.path.islink(path):
+                continue
+            if not last and sub in stale and not os.path.isdir(path):
+                break  # an old snapshot file, removed before this one is written
+            raise ReviewError("%s already exists and was not written by review_branch.py; "
+                              "move it away or rename it, nothing was changed" % path)
+
+
+def commit_files(plan_dir, staging, moves, removals):
+    """Move staged files into place and remove stale ones, all or nothing.
+
+    moves is [(staged name, plan-relative path)], removals plan-relative
+    paths. Replaced and removed files go to staging first, so a failure part
+    way through puts every one of them back."""
+    journal = []  # ("placed", path) | ("saved", path, backup) | ("dir", path)
+    backup = os.path.join(staging, "old")
+    os.mkdir(backup)
+    try:
+        for k, rel in enumerate(removals):
+            path = os.path.join(plan_dir, *rel.split("/"))
+            if os.path.lexists(path):
+                saved = os.path.join(backup, "r%d" % k)
+                os.replace(path, saved)
+                journal.append(("saved", path, saved))
+        for k, (name, rel) in enumerate(moves):
+            path = os.path.join(plan_dir, *rel.split("/"))
+            parent = os.path.dirname(path)
+            todo = []
+            while not os.path.isdir(parent):
+                todo.append(parent)
+                parent = os.path.dirname(parent)
+            for d in reversed(todo):
+                os.mkdir(d)
+                journal.append(("dir", d))
+            if os.path.lexists(path):
+                saved = os.path.join(backup, "m%d" % k)
+                os.replace(path, saved)
+                journal.append(("saved", path, saved))
+            os.replace(os.path.join(staging, name), path)
+            journal.append(("placed", path))
+    except BaseException:
+        for entry in reversed(journal):
+            if entry[0] == "placed":
+                os.unlink(entry[1])
+            elif entry[0] == "saved":
+                os.replace(entry[2], entry[1])
+            else:
+                os.rmdir(entry[1])
+        raise
+    for rel in removals:  # prune folders the stale snapshots leave empty
+        parts = rel.split("/")[:-1]
+        while parts:
+            try:
+                os.rmdir(os.path.join(plan_dir, *parts))
+            except OSError:
+                break
+            parts.pop()
+
+
+def build_review(repo, base, head, pr, plans, plan_id=None):
     """Write or refresh one review plan folder and return its path."""
     repo = os.path.abspath(repo)
+    partial = is_partial_clone(repo)
+    if partial and git_version(repo) < (2, 45):
+        raise ReviewError("%s is a partial clone and this git is older than 2.45, so reading it "
+                          "could fetch missing objects; upgrade git or use a full clone" % repo)
     head_sha = resolve(repo, head)
     base_sha = resolve(repo, base)
     try:
         merge_base = git(repo, "merge-base", base_sha, head_sha).strip()
     except ReviewError:
         raise ReviewError("%s and %s share no history" % (base, head))
+    top = repo_top(repo)
     plan_id = plan_id or slug(head)
     if not _ID.match(plan_id):
         raise ReviewError("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % plan_id)
 
-    files = changed_files(repo, merge_base, head_sha)
-    for f in files:  # validate every path before anything is written
-        safe_rel_path(f["path"])
-        safe_rel_path(f["old"])
-    for side, key, skip in (("before", "old", "A"), ("after", "path", "D")):
-        seen = {}  # paths differing only by case would overwrite each other on macOS
-        for f in files:
-            k = f[key].casefold()
-            if f["status"] != skip and seen.setdefault(k, f[key]) != f[key]:
-                raise ReviewError("%s and %s differ only by case; refusing to snapshot them"
-                                  % (seen[k], f[key]))
-
     plan_dir = os.path.join(os.path.abspath(plans), plan_id)
     existing = load_existing(plan_dir)
-    os.makedirs(plan_dir, exist_ok=True)
-    staging = tempfile.mkdtemp(prefix=".staging-", dir=plan_dir)
+    old_review = (existing or {}).get("review", {})
+    for key, now in (("repo", top), ("head", head)):
+        was = old_review.get(key)
+        if existing is not None and was is not None and was != now:
+            raise ReviewError("%s was generated for %s %r, not %r; pass --id to make a distinct plan"
+                              % (plan_dir, key, was, now))
+
     try:
+        files = changed_files(repo, merge_base, head_sha)
+        for f in files:  # validate every path before anything is read or written
+            safe_rel_path(f["path"])
+            safe_rel_path(f["old"])
+        check_aliases(files)
+        outputs = {}  # plan-relative path -> bytes
         for f in files:
             gitlink = "160000" in (f["old_mode"], f["new_mode"])
-            before = after = None
-            if not gitlink and f["status"] != "A":
-                before = blob(repo, merge_base, f["old"])
-            if not gitlink and f["status"] != "D":
-                after = blob(repo, head_sha, f["path"])
-            f["binary"] = (gitlink or f["added"] is None
-                           or not all(is_text(x) for x in (before, after) if x is not None))
+            # git's numstat "-" already says binary: do not read those blobs
+            f["binary"] = gitlink or f["added"] is None
             if f["binary"]:
-                f["added"] = f["removed"] = None
                 continue
-            for side, rel, data in (("before", f["old"], before), ("after", f["path"], after)):
-                if data is None:
-                    continue
-                dest = os.path.join(staging, side, *rel.split("/"))
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, "wb") as out:
-                    out.write(data)
-        for side in ("before", "after"):
-            remove_tree(os.path.join(plan_dir, side))
-            if os.path.isdir(os.path.join(staging, side)):
-                os.rename(os.path.join(staging, side), os.path.join(plan_dir, side))
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-
-    log = git(repo, "log", "--no-color", "--format=%H%x00%s", "%s..%s" % (merge_base, head_sha))
+            before = None if f["status"] == "A" else blob(repo, f["old_sha"])
+            after = None if f["status"] == "D" else blob(repo, f["new_sha"])
+            if not all(is_text(x) for x in (before, after) if x is not None):
+                f["binary"] = True
+                continue
+            if before is not None:
+                outputs["before/" + f["old"]] = before
+            if after is not None:
+                outputs["after/" + f["path"]] = after
+        log = git(repo, "log", "--no-color", "--format=%H%x00%s", "%s..%s" % (merge_base, head_sha))
+    except GitError as exc:
+        if partial:
+            raise ReviewError("%s\nAn object this review needs is missing from the partial clone %s. "
+                              "Lazy fetching is off, so fetch it first (for example "
+                              "git -C %s fetch origin %s) and run again." % (exc, repo, repo, head))
+        raise
     commits = [tuple(l.split("\0", 1)) for l in log.splitlines() if "\0" in l]
-    review = {"repo": repo, "base": base, "baseSha": base_sha, "head": head,
-              "headSha": head_sha, "mergeBase": merge_base, "pr": pr}
+
+    review = dict(old_review)  # keeps fields added by hand
+    review.update({"repo": top, "base": base, "baseSha": base_sha, "head": head,
+                   "headSha": head_sha, "mergeBase": merge_base, "pr": pr,
+                   "written": ["summary.md"] + sorted(outputs)})
     plan = dict(existing or {})
     plan["id"] = plan_id
     plan["kind"] = "review"
-    plan["title"] = title or plan.get("title") or "Review: %s" % head
+    plan["title"] = plan.get("title") or "Review: %s" % head
     added = sum(f["added"] or 0 for f in files)
     removed = sum(f["removed"] or 0 for f in files)
     plan["tagline"] = "%d file%s changed, +%d −%d, %s against %s." % (
@@ -292,7 +479,8 @@ def build_review(repo, base, head, pr, plans, plan_id=None, title=None):
     plan["branch"] = head
     plan["review"] = review
     plan["generatedAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    extra_docs = [d for d in plan.get("docs", []) if isinstance(d, str) and d != "summary.md"]
+    kept = [d for d in plan.get("docs", [])
+            if d != "summary.md" and not (isinstance(d, dict) and d.get("generated") is True)]
     entries = []
     for f in files:
         e = {"path": f["path"], "status": "binary" if f["binary"] else f["status"]}
@@ -305,28 +493,53 @@ def build_review(repo, base, head, pr, plans, plan_id=None, title=None):
             e["added"], e["removed"] = f["added"], f["removed"]
         if f["status"] == "R":
             e["old"] = f["old"]
+        e["oldMode"] = None if f["old_mode"] == "000000" else f["old_mode"]
+        e["newMode"] = None if f["new_mode"] == "000000" else f["new_mode"]
+        e["generated"] = True
         entries.append(e)
-    plan["docs"] = ["summary.md"] + extra_docs + entries
+    plan["docs"] = ["summary.md"] + kept + entries
     plan.setdefault("decisions", [])
-    write_atomic(os.path.join(plan_dir, "summary.md"), summary_md(plan["title"], review, files, commits))
-    write_atomic(os.path.join(plan_dir, "plan.json"), json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
+
+    new_paths = set(review["written"])
+    old_owned = set(old_review.get("written", []))
+    check_ownership(plan_dir, new_paths, old_owned)
+
+    created = not os.path.isdir(plan_dir)
+    os.makedirs(plan_dir, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=".staging-", dir=plan_dir)
+    try:
+        staged = {"summary.md": summary_md(plan["title"], review, files, commits).encode("utf-8"),
+                  "plan.json": (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8")}
+        staged.update(outputs)
+        moves = []
+        for k, rel in enumerate(sorted(staged, key=lambda r: r == "plan.json")):  # plan.json last
+            with open(os.path.join(staging, "n%d" % k), "wb") as out:
+                out.write(staged[rel])
+            moves.append(("n%d" % k, rel))
+        commit_files(plan_dir, staging, moves, sorted(old_owned - new_paths))
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        if created:
+            shutil.rmtree(plan_dir, ignore_errors=True)
+        raise
+    shutil.rmtree(staging, ignore_errors=True)
     return plan_dir
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(
         description="Write a review-mode plan folder per head branch (read-only on the repo).",
-        epilog="Example: review_branch.py --repo ~/code/site --base origin/main "
-               "--head t3/refresh-site=https://github.com/o/r/pull/17 --plans review-hub/plans")
+        epilog="Example: review_branch.py --repo ~/code/site --base origin/main --head t3/refresh-site "
+               "--pr https://github.com/o/r/pull/17 --plans review-hub/plans")
     p.add_argument("--repo", required=True, help="path to the git repository (only read)")
     p.add_argument("--base", required=True, help="base ref, e.g. origin/main; diffs start at its merge-base with each head")
     p.add_argument("--head", action="append", default=[], metavar="REF[=PR_URL]",
                    help="head ref to review, optionally followed by =<PR link>; repeat for several heads")
+    p.add_argument("--pr", metavar="URL", help="PR link for a single --head")
     p.add_argument("--branches", metavar="FILE",
                    help="file with one head per line: 'ref', 'ref=PR_URL' or 'ref PR_URL'; # starts a comment")
     p.add_argument("--plans", required=True, help="plans directory; each head gets <plans>/<id>/")
     p.add_argument("--id", help="plan id (only with a single head); default: the head ref, slugged")
-    p.add_argument("--title", help="plan title (only with a single head); default 'Review: <head>', kept on re-runs")
     args = p.parse_args(argv)
 
     heads = [parse_head(h) for h in args.head]
@@ -335,13 +548,21 @@ def main(argv=None):
             heads += read_branches(args.branches)
         if not heads:
             p.error("give at least one --head or a --branches file")
-        if (args.id or args.title) and len(heads) != 1:
-            p.error("--id and --title need exactly one head")
+        if args.id and len(heads) != 1:
+            p.error("--id needs exactly one head")
+        if args.pr:
+            if len(heads) != 1 or args.branches:
+                p.error("--pr needs exactly one --head; use REF=URL or --branches for several")
+            if heads[0][1]:
+                p.error("give the PR link once: either --pr or REF=URL")
+            if not re.match(r"https?://\S+$", args.pr):
+                p.error("--pr must be an http(s) link")
+            heads = [(heads[0][0], args.pr)]
         ids = [args.id or slug(h) for h, _ in heads]
         if len(set(ids)) != len(ids):
             raise ReviewError("two heads map to the same id: %s" % ", ".join(sorted(ids)))
         for (head, pr), pid in zip(heads, ids):
-            out = build_review(args.repo, args.base, head, pr, args.plans, pid, args.title)
+            out = build_review(args.repo, args.base, head, pr, args.plans, pid)
             print(out)
     except (ReviewError, OSError, ValueError) as exc:
         print("review_branch: %s" % exc, file=sys.stderr)

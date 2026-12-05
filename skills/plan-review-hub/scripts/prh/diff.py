@@ -17,6 +17,7 @@ does not recognise becomes a paragraph, and YAML it does not recognise comes
 back as raw text.
 """
 
+import collections
 import difflib
 import json
 import re
@@ -38,6 +39,17 @@ SIMILARITY = 0.5
 # Bigger regions fall back to plain deletes and inserts, which keeps the cost
 # bounded on pathological input.
 _MAX_PAIRS = 40000
+
+# Line matching is metered: each search for a longest match is charged the
+# number of after-side occurrences of the before lines it scans. Above this
+# total the diff falls back to the plain unified diff, so highly repetitive
+# files stay fast. The meter counts work, not time, so the result does not
+# depend on the machine.
+_MAX_LINE_WORK = 3000000
+
+# Inside one changed run of a code diff, at most this many removed x added
+# line pairs are scored for word highlights; bigger runs get none.
+_MAX_LINE_PAIRS = 2500
 
 
 # ─── frontmatter ──────────────────────────────────────────────────────────────
@@ -117,16 +129,37 @@ def _fm_inline_list(raw):
     return out
 
 
+def _is_yaml_block(lines):
+    """True when lines read as a key/value block: every line is blank, a
+    comment, a "key: value" line or, after a key, an indented or "- item"
+    continuation. Prose between two "---" rules is not frontmatter."""
+    seen_key = False
+    for l in lines:
+        if not l.strip() or l.lstrip().startswith("#"):
+            continue
+        if l[:1].isspace() or l.startswith("-"):
+            if not seen_key:
+                return False
+        elif _FM_KEY.match(l):
+            seen_key = True
+        else:
+            return False
+    return True
+
+
 def _frontmatter_span(md):
-    """Return (yaml_lines, body, n_lines) when md opens with frontmatter."""
+    """Return (yaml_lines, body, n_lines) when md opens with frontmatter: a
+    "---" first line, a valid key/value block and a closing "---" or "..."."""
     text = md[1:] if md.startswith("﻿") else md
     if not (text.startswith("---\n") or text.startswith("---\r\n") or text.rstrip("\r\n") == "---"):
         return None
     lines = text.split("\n")
     for i in range(1, len(lines)):
         if lines[i].rstrip("\r") in ("---", "..."):
-            body = "\n".join(lines[i + 1:])
-            return [l.rstrip("\r") for l in lines[1:i]], body, i + 1
+            yaml = [l.rstrip("\r") for l in lines[1:i]]
+            if not _is_yaml_block(yaml):
+                return None
+            return yaml, "\n".join(lines[i + 1:]), i + 1
     return None
 
 
@@ -237,6 +270,15 @@ def _block(btype, lines, first, content, **extra):
     return b
 
 
+def _is_table_sep(line):
+    return "|" in line and "-" in line and bool(_TABLE_SEP.match(line))
+
+
+def _table_row(line, i):
+    return _block("table_row", [line], i + 1, line.strip(), cells=_table_cells(line),
+                  separator=_is_table_sep(line))
+
+
 def _starts_block(line):
     """True when line opens a block that ends the current paragraph or item."""
     return bool(_HEADING.match(line) or _FENCE.match(line) or _LIST.match(line)
@@ -259,7 +301,8 @@ def parse_blocks(md):
       list_item  indent (columns, tabs = 4), ordered (bool), start (int for
                  ordered items, else None), marker ("-", "1." ...)
       table_row  cells (list of str), separator (True for |---|---| rows);
-                 only rows that start with "|" count as table rows
+                 a row starts with "|", or the table is found by its
+                 delimiter row ("Name | Cost" then "--- | ---")
       fence      lang ("" when none), fence (the opening run, e.g. "```"),
                  closed (False when the file ends inside the fence)
       frontmatter pairs (from parse_frontmatter)
@@ -311,10 +354,16 @@ def parse_blocks(md):
             i += 1
             continue
         if _TABLE.match(line):
-            sep = bool(_TABLE_SEP.match(line)) and "-" in line
-            blocks.append(_block("table_row", [line], i + 1, line.strip(),
-                                 cells=_table_cells(line), separator=sep))
+            blocks.append(_table_row(line, i))
             i += 1
+            continue
+        if "|" in line and i + 1 < len(lines) and _is_table_sep(lines[i + 1]):
+            # a table without leading pipes, found by its delimiter row
+            j = i + 2
+            while j < len(lines) and lines[j].strip() and "|" in lines[j]:
+                j += 1
+            blocks.extend(_table_row(lines[k], k) for k in range(i, j))
+            i = j
             continue
         m = _LIST.match(line)
         if m:
@@ -356,16 +405,34 @@ def _tokens(s):
     return _TOKEN.findall(s)
 
 
-def _key(b):
-    """Identity of a block for exact matching. Whitespace is normalised, and
-    an ordered item's number is ignored so renumbering is not a change."""
+def _list_openers(blocks):
+    """Indexes of ordered list items that open their list, whose number is
+    the list's start number."""
+    out = set()
+    for idx, b in enumerate(blocks):
+        if b["type"] != "list_item" or not b["ordered"]:
+            continue
+        k = idx - 1
+        while k >= 0 and blocks[k]["type"] == "list_item" and blocks[k]["indent"] > b["indent"]:
+            k -= 1  # skip the previous item's nested items
+        prev = blocks[k] if k >= 0 else None
+        if not (prev and prev["type"] == "list_item" and prev["ordered"]
+                and prev["indent"] == b["indent"]):
+            out.add(idx)
+    return out
+
+
+def _key(b, opener=False):
+    """Identity of a block for exact matching. Whitespace is normalised. An
+    ordered item's number is ignored so renumbering is not a change, except
+    on the item that opens the list, where it is the list's start number."""
     t = b["type"]
     if t == "heading":
         extra = b["level"]
     elif t == "list_item":
-        extra = (b["indent"], b["ordered"])
+        extra = (b["indent"], b["ordered"], b["start"] if opener else None)
     elif t == "fence":
-        return (t, b["lang"], b["content"])
+        return (t, b["lang"], b["closed"], b["content"])
     elif t == "frontmatter":
         return (t, b["content"])
     else:
@@ -373,22 +440,16 @@ def _key(b):
     return (t, extra, " ".join(b["content"].split()))
 
 
-def _words(b):
-    w = b.get("_w")
-    if w is None:
-        w = b["_w"] = [t for t in _tokens(b["content"]) if not t.isspace()]
-    return w
-
-
-def _similarity(a, b):
-    """Word-level difflib ratio of two blocks, 0.0 for different types."""
+def _similarity(a, b, words):
+    """Word-level difflib ratio of two blocks, 0.0 for different types.
+    words(block) returns the block's word tokens."""
     if a["type"] != b["type"]:
         return 0.0
     if a["type"] in ("hr", "frontmatter"):
         return 1.0
     if a["type"] == "table_row" and a.get("separator") != b.get("separator"):
         return 0.0
-    wa, wb = _words(a), _words(b)
+    wa, wb = words(a), words(b)
     if not wa and not wb:
         return 1.0
     sm = difflib.SequenceMatcher(None, wa, wb, autojunk=False)
@@ -397,21 +458,14 @@ def _similarity(a, b):
     return sm.ratio()
 
 
-def _movable(b):
-    return b["type"] not in ("hr", "frontmatter") and not b.get("separator") and _words(b)
+def _pair_in_order(n, m, score):
+    """Best order-preserving pairing of n old and m new items.
 
-
-def _pair_region(a_idx, b_idx, before, after):
-    """Best order-preserving pairing of similar blocks in one changed region.
-
-    A small DP over the region maximises the summed similarity of pairs at or
-    above SIMILARITY, so pairs never cross (crossings are moves, handled
-    elsewhere). Returns [(i, j, score)] in order.
+    A small DP maximises the summed similarity of pairs at or above
+    SIMILARITY, so pairs never cross and unrelated items stay unpaired.
+    score(x, y) rates item x against item y. Returns [(x, y, score)] in order.
     """
-    n, m = len(a_idx), len(b_idx)
-    if not n or not m or n * m > _MAX_PAIRS:
-        return []
-    sim = [[_similarity(before[a_idx[x]], after[b_idx[y]]) for y in range(m)] for x in range(n)]
+    sim = [[score(x, y) for y in range(m)] for x in range(n)]
     best = [[0.0] * (m + 1) for _ in range(n + 1)]
     for x in range(n - 1, -1, -1):
         row, nxt = best[x], best[x + 1]
@@ -425,7 +479,7 @@ def _pair_region(a_idx, b_idx, before, after):
     while x < n and y < m:
         s = sim[x][y]
         if s >= SIMILARITY and best[x][y] == s + best[x + 1][y + 1]:
-            pairs.append((a_idx[x], b_idx[y], s))
+            pairs.append((x, y, s))
             x += 1
             y += 1
         elif best[x][y] == best[x + 1][y]:
@@ -456,8 +510,20 @@ def align(before_blocks, after_blocks):
     in a list is one replace and its neighbours stay equal); finally similar
     blocks left across regions become moves.
     """
-    keys_a = [_key(b) for b in before_blocks]
-    keys_b = [_key(b) for b in after_blocks]
+    cache = {}  # id(block) -> word tokens; never stored on the caller's blocks
+
+    def words(b):
+        w = cache.get(id(b))
+        if w is None:
+            w = cache[id(b)] = [t for t in _tokens(b["content"]) if not t.isspace()]
+        return w
+
+    def movable(b):
+        return b["type"] not in ("hr", "frontmatter") and not b.get("separator") and words(b)
+
+    open_a, open_b = _list_openers(before_blocks), _list_openers(after_blocks)
+    keys_a = [_key(b, i in open_a) for i, b in enumerate(before_blocks)]
+    keys_b = [_key(b, j in open_b) for j, b in enumerate(after_blocks)]
     sm = difflib.SequenceMatcher(None, keys_a, keys_b, autojunk=False)
     regions = [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag != "equal"]
     opcodes = sm.get_opcodes()
@@ -470,7 +536,7 @@ def align(before_blocks, after_blocks):
     # Pass 1: exact twins anywhere among the leftovers are moves.
     by_key = {}
     for i in left_a:
-        if _movable(before_blocks[i]):
+        if movable(before_blocks[i]):
             by_key.setdefault(keys_a[i], []).append(i)
     for j in left_b:
         cands = by_key.get(keys_b[j])
@@ -485,19 +551,21 @@ def align(before_blocks, after_blocks):
     for i1, i2, j1, j2 in regions:
         ra = [i for i in range(i1, i2) if i not in used_a]
         rb = [j for j in range(j1, j2) if j not in used_b]
-        for i, j, s in _pair_region(ra, rb, before_blocks, after_blocks):
-            replaced[i] = (j, s)
+        if ra and rb and len(ra) * len(rb) <= _MAX_PAIRS:
+            sim = lambda x, y: _similarity(before_blocks[ra[x]], after_blocks[rb[y]], words)
+            for x, y, s in _pair_in_order(len(ra), len(rb), sim):
+                replaced[ra[x]] = (rb[y], s)
     used_a.update(replaced)
     used_b.update(j for j, _ in replaced.values())
 
     # Pass 3: similar blocks across regions are moved and edited.
-    rest_a = [i for i in left_a if i not in used_a and _movable(before_blocks[i])]
-    rest_b = [j for j in left_b if j not in used_b and _movable(after_blocks[j])]
+    rest_a = [i for i in left_a if i not in used_a and movable(before_blocks[i])]
+    rest_b = [j for j in left_b if j not in used_b and movable(after_blocks[j])]
     if rest_a and rest_b and len(rest_a) * len(rest_b) <= _MAX_PAIRS:
         cands = []
         for i in rest_a:
             for j in rest_b:
-                s = _similarity(before_blocks[i], after_blocks[j])
+                s = _similarity(before_blocks[i], after_blocks[j], words)
                 if s >= SIMILARITY:
                     cands.append((-s, i, j))
         cands.sort()
@@ -599,9 +667,93 @@ def _range(start, length):
     return "%d,%d" % (beginning, length)
 
 
-def _changed_lines(sm):
-    return sum(max(i2 - i1, 0) + max(j2 - j1, 0)
-               for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag != "equal")
+class _Opcodes(difflib.SequenceMatcher):
+    """get_grouped_opcodes() over opcodes computed elsewhere."""
+
+    def __init__(self, opcodes):  # pylint: disable=super-init-not-called
+        self._ops = opcodes
+
+    def get_opcodes(self):
+        return self._ops
+
+
+class _TooCostly(Exception):
+    pass
+
+
+class _MeteredMatcher(difflib.SequenceMatcher):
+    """A SequenceMatcher (no autojunk) that raises _TooCostly once its
+    longest-match searches have scanned more than budget candidates."""
+
+    def __init__(self, a, b, budget):
+        super().__init__(None, a, b, autojunk=False)
+        pref = [0]
+        for line in a:
+            pref.append(pref[-1] + len(self.b2j.get(line, ())))
+        self._pref, self._left = pref, budget
+
+    def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
+        ahi = len(self.a) if ahi is None else ahi
+        self._left -= self._pref[ahi] - self._pref[alo]
+        if self._left < 0:
+            raise _TooCostly()
+        return super().find_longest_match(alo, ahi, blo, len(self.b) if bhi is None else bhi)
+
+
+def _line_opcodes(a, b, max_changed):
+    """difflib opcodes for two line lists, or None when more than
+    max_changed lines changed or matching would cost too much.
+
+    The shared prefix and suffix are trimmed first. Lines whose counts
+    differ give a lower bound on the changes, so most oversized diffs fall
+    back before any matching; the metered matcher bounds the rest.
+    """
+    n, m = len(a), len(b)
+    p = 0
+    while p < n and p < m and a[p] == b[p]:
+        p += 1
+    q = 0
+    while q < n - p and q < m - p and a[n - 1 - q] == b[m - 1 - q]:
+        q += 1
+    ma, mb = a[p:n - q], b[p:m - q]
+    ca, cb = collections.Counter(ma), collections.Counter(mb)
+    if sum(((ca - cb) + (cb - ca)).values()) > max_changed:
+        return None
+    try:
+        mid = _MeteredMatcher(ma, mb, _MAX_LINE_WORK).get_opcodes()
+    except _TooCostly:
+        return None
+    ops = [("equal", 0, p, 0, p)] if p else []
+    for tag, i1, i2, j1, j2 in mid:
+        if tag == "equal" and ops and ops[-1][0] == "equal":
+            ops[-1] = ("equal", ops[-1][1], i2 + p, ops[-1][3], j2 + p)
+        else:
+            ops.append((tag, i1 + p, i2 + p, j1 + p, j2 + p))
+    if q:
+        if ops and ops[-1][0] == "equal":
+            ops[-1] = ("equal", ops[-1][1], n, ops[-1][3], m)
+        else:
+            ops.append(("equal", n - q, n, m - q, m))
+    if sum(i2 - i1 + j2 - j1 for tag, i1, i2, j1, j2 in ops if tag != "equal") > max_changed:
+        return None
+    return ops
+
+
+def _too_large(a, b, context):
+    """The fallback: a plain unified diff and its line counts."""
+    text = _unified(a, b, context, "before", "after")
+    lines = text.split("\n")[2:]
+    return {"too_large": True, "unified": text, "hunks": [], "hidden_after": 0,
+            "added": sum(1 for l in lines if l.startswith("+")),
+            "removed": sum(1 for l in lines if l.startswith("-"))}
+
+
+def _line_sim(old, new):
+    """Character-level difflib ratio of two lines, ignoring indentation."""
+    sm = difflib.SequenceMatcher(None, old.strip(), new.strip(), autojunk=False)
+    if sm.real_quick_ratio() < SIMILARITY or sm.quick_ratio() < SIMILARITY:
+        return 0.0
+    return sm.ratio()
 
 
 def _unified(a, b, context, name_a, name_b):
@@ -661,21 +813,20 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
     """
     a = before.splitlines(True)
     b = after.splitlines(True)
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
-    added = sum(j2 - j1 for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag in ("insert", "replace"))
-    removed = sum(i2 - i1 for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag in ("delete", "replace"))
+    opcodes = _line_opcodes(a, b, max_changed)
+    if opcodes is None:
+        return _too_large(a, b, context)
+    added = sum(j2 - j1 for tag, i1, i2, j1, j2 in opcodes if tag in ("insert", "replace"))
+    removed = sum(i2 - i1 for tag, i1, i2, j1, j2 in opcodes if tag in ("delete", "replace"))
     result = {"too_large": False, "added": added, "removed": removed, "hunks": [],
               "hidden_after": 0}
-    if added + removed > max_changed:
-        result.update(too_large=True, unified=_unified(a, b, context, "before", "after"))
-        return result
 
     def line(tag, old, new, text, words=None):
         return {"tag": tag, "old": old, "new": new, "text": text.rstrip("\r\n"),
                 "words": words, "noeol": not text.endswith("\n")}
 
     shown_to = 0  # old-side index after the last hunk
-    for group in sm.get_grouped_opcodes(context):
+    for group in _Opcodes(opcodes).get_grouped_opcodes(context):
         i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
         hunk = {"header": "@@ -%s +%s @@" % (_range(i1, i2 - i1), _range(j1, j2 - j1)),
                 "old_start": i1 + 1, "old_count": i2 - i1,
@@ -689,14 +840,23 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
                 continue
             olds = [line("-", x + 1, None, a[x]) for x in range(x1, x2)]
             news = [line("+", None, y + 1, b[y]) for y in range(y1, y2)]
-            # Pair removed and added lines in order, matching on stripped text
-            # first so a re-indented block pairs line for line.
+            # Pair removed and added lines in order: lines equal apart from
+            # indentation first, so a re-indented block pairs line for line,
+            # then similar lines, so an unrelated inserted line stays unpaired.
             pm = difflib.SequenceMatcher(None, [o["text"].strip() for o in olds],
                                          [n["text"].strip() for n in news], autojunk=False)
             for ptag, p1, p2, q1, q2 in pm.get_opcodes():
-                if ptag in ("equal", "replace"):
-                    for o, n in zip(olds[p1:p2], news[q1:q2]):
-                        o["words"], n["words"] = _line_words(o["text"], n["text"])
+                if ptag == "equal":
+                    pairs = [(k, k) for k in range(p2 - p1)]
+                elif ptag == "replace" and (p2 - p1) * (q2 - q1) <= _MAX_LINE_PAIRS:
+                    ro, rn = olds[p1:p2], news[q1:q2]
+                    pairs = [(x, y) for x, y, _ in _pair_in_order(
+                        len(ro), len(rn), lambda x, y: _line_sim(ro[x]["text"], rn[y]["text"]))]
+                else:
+                    pairs = []
+                for x, y in pairs:
+                    o, n = olds[p1 + x], news[q1 + y]
+                    o["words"], n["words"] = _line_words(o["text"], n["text"])
             out.extend(olds)
             out.extend(news)
         result["hunks"].append(hunk)
@@ -719,19 +879,25 @@ def diff_markdown(before, after, max_changed=MAX_CHANGED_LINES):
     ops are empty, and "unified" holds a plain unified diff instead.
     """
     la, lb = before.splitlines(True), after.splitlines(True)
-    sm = difflib.SequenceMatcher(None, la, lb, autojunk=False)
-    if _changed_lines(sm) > max_changed:
+    if _line_opcodes(la, lb, max_changed) is None:
         return {"too_large": True, "before": [], "after": [], "ops": [],
                 "unified": _unified(la, lb, 3, "before", "after")}
     ba, bb = parse_blocks(before), parse_blocks(after)
     ops = align(ba, bb)
+
+    def code_text(blk, source):
+        # Keep the line terminators: every inner line of a closed fence or of
+        # frontmatter ends with one; an open fence's last line ends the file.
+        t = blk["content"]
+        if t and (blk["type"] == "frontmatter" or blk["closed"] or source.endswith("\n")):
+            t += "\n"
+        return t
+
     for op in ops:
         if op["op"] == "replace" or (op["op"] == "move" and op["score"] < 1.0):
             x, y = ba[op["a"]], bb[op["b"]]
             if x["type"] in ("fence", "frontmatter"):
-                op["code"] = code_diff(x["content"], y["content"])
+                op["code"] = code_diff(code_text(x, before), code_text(y, after))
             else:
                 op["words"] = word_diff(x["content"], y["content"])
-    for blk in ba + bb:
-        blk.pop("_w", None)
     return {"too_large": False, "before": ba, "after": bb, "ops": ops}
