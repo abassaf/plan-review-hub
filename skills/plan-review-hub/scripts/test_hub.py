@@ -697,6 +697,15 @@ class HttpSmoke(unittest.TestCase):
             "/hub-assets/../outside/secret.svg", "/hub-assets/%2e%2e/outside/secret.svg",
             "/hub-assets/..%2Foutside%2Fsecret.svg")
 
+    def test_assets(self):
+        for name, ctype in (("hub.css", "text/css; charset=utf-8"), ("hub.js", "text/javascript; charset=utf-8")):
+            status, headers, _ = self.get(f"/assets/{name}?v=1")
+            self.assertEqual((status, headers["Content-Type"]), (200, ctype), name)
+        linked = re.findall(r'(?:href|src)="(/assets/hub\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
+        self.assertEqual(len(linked), 2)
+        self.assert_404("/assets/....//SKILL.md", "/assets/themes/....//....//SKILL.md",
+                        "/assets/..././scripts/serve.py")
+
     def test_research_docs(self):
         self.assertIn("href='/docs/notes'", self.page("/"))
         doc = self.page("/docs/notes")

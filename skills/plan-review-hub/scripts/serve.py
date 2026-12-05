@@ -2246,7 +2246,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         # prevent path traversal
         rel = re.sub(r"\.\./", "", rel).lstrip("/")
         full = os.path.join(REPO, "assets", rel)
-        if not os.path.isfile(full):
+        # the substitution above can itself leave a ".." behind, so check the result
+        if ".." in rel.split("/") or not os.path.isfile(full):
             return self._send(404, "not found", "text/plain")
         ctype = ASSET_TYPES.get(os.path.splitext(full)[1], "application/octet-stream")
         with open(full, "rb") as f:
