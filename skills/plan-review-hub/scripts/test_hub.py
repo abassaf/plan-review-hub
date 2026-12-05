@@ -75,7 +75,8 @@ SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="
 RENDER_CHILD = r"""
 import json, signal, sys
 sys.path.insert(0, sys.argv[1])
-from prh.markdown import md_to_html
+from prh import markdown
+render = getattr(markdown, sys.argv[2])
 
 class Hang(Exception):
     pass
@@ -88,7 +89,7 @@ bad = []
 for text in json.load(sys.stdin):
     signal.setitimer(signal.ITIMER_REAL, 1.0)
     try:
-        md_to_html(text)
+        render(text)
     except Hang:
         bad.append(["hang", text])
     except Exception as e:
@@ -101,11 +102,11 @@ print(json.dumps(bad))
 """
 
 
-def render_in_child(cases):
-    """[[problem, input], ...] for the inputs md_to_html hangs or fails on."""
+def render_in_child(cases, render="md_to_html"):
+    """[[problem, input], ...] for the inputs a prh.markdown renderer hangs or fails on."""
     if not hasattr(signal, "setitimer"):
         raise unittest.SkipTest("needs signal.setitimer")
-    done = subprocess.run([sys.executable, "-c", RENDER_CHILD, HERE], input=json.dumps(cases),
+    done = subprocess.run([sys.executable, "-c", RENDER_CHILD, HERE, render], input=json.dumps(cases),
                           capture_output=True, text=True, timeout=60)
     if done.returncode:
         raise AssertionError(done.stderr)
@@ -551,6 +552,183 @@ class RenderCache(ProjectCase):
         self.assertIn('width="10"', self.page())
         write(self.root, "assets/diagram.svg", SVG.replace('width="10"', 'width="7"'))
         self.assertIn('width="7"', self.page())
+
+
+# ─── inline HTML: a plan's headline and an audit's why ───────────────────────
+
+EXAMPLES = os.path.join(serve.REPO, "examples")
+HTML_TAGS = {"p", "br", "strong", "b", "em", "i", "code", "ul", "ol", "li", "a"}
+
+
+def inline_html_problem(out):
+    """Why sanitised output is unsafe or malformed, or None. Every tag must be an
+    allowed one with no attribute but an <a>'s checked href, nothing else may hold
+    a < or >, and the tags must nest."""
+    stack = []
+    for m in re.finditer(r'<(/?)([a-z]+)( href="([^"<>]*)")?>|[<>]', out):
+        if m.group(0) in "<>" or m.group(2) not in HTML_TAGS:
+            return f"stray markup {m.group(0)!r}"
+        if m.group(3):
+            if m.group(1) or m.group(2) != "a":
+                return f"an attribute on {m.group(0)!r}"
+            # as a browser reads it: entities decoded, and the scheme with no
+            # whitespace or control characters and in any case
+            url = re.sub(r"[\x00-\x20\x7f-\x9f]", "", html.unescape(m.group(4))).lower()
+            scheme = re.match(r"([a-z][a-z0-9+.-]*):", url)
+            if scheme and scheme.group(1) not in ("http", "https", "mailto"):
+                return f"a {scheme.group(1)}: link"
+        if m.group(2) == "br":
+            if m.group(1):
+                return "</br>"
+        elif m.group(1):
+            if not stack or stack.pop() != m.group(2):
+                return f"misnested {m.group(0)!r}"
+        else:
+            stack.append(m.group(2))
+    return f"unclosed {stack}" if stack else None
+
+
+class InlineHtml(ProjectCase):
+    HOSTILE = [
+        ("<script>alert(1)</script>ok", "ok"),
+        ("<SCRIPT >alert(1)", ""),
+        ("<img src=x onerror=alert(1)>ok", "ok"),
+        ('<img src="x" onerror="fetch(\'/submit\',{method:\'POST\'})">ok', "ok"),
+        ("<svg onload=alert(1)><circle r=1 /></svg>ok", "ok"),
+        ("<svg><script>alert(1)</script></svg>ok", "ok"),
+        ("<math><mi xlink:href=javascript:alert(1)>x</mi></math>ok", "ok"),
+        ("<iframe src=/plan/x>fallback</iframe>ok", "ok"),
+        ("<style>body{display:none}</style>ok", "ok"),
+        ("<template><img src=x onerror=alert(1)></template>ok", "ok"),
+        ("<object data=x>fallback</object>ok", "ok"),
+        ("<embed src=x>ok", "ok"),
+        ("<textarea><img src=x onerror=alert(1)></textarea>ok", "ok"),
+        ('<b style="position:fixed;inset:0">x</b>', "<b>x</b>"),
+        ('<p class="card" onclick="alert(1)">x</p>', "<p>x</p>"),
+        ('<p id="doc-0">x</p>', "<p>x</p>"),
+        ('<p id="prev-0">x</p>', "<p>x</p>"),
+        ('<a id="h-0-0" name="h-0-0" href="#doc-0">x</a>', '<a href="#doc-0">x</a>'),
+        ("<b><i>open", "<b><i>open</i></b>"),
+        ("<b><i>x</b>y</i>", "<b><i>x</i></b>y"),
+        ("</b>stray</p></div>", "stray"),
+        ("<a href=/a>a<a href=/b>b</a>c</a>", '<a href="/a">ab</a>c'),
+        ("<p>one<p>two<ul><li>x</ul>", "<p>one</p><p>two</p><ul><li>x</li></ul>"),
+        ("<div><span>kept text</span></div>", "kept text"),
+        ("<!-- <script>alert(1)</script> -->ok", "ok"),
+        ("<!DOCTYPE html><?xml version='1.0'?>ok", "ok"),
+        ("a </script> b", "a  b"),
+        ("<code>&lt;/script&gt;</code>", "<code>&lt;/script&gt;</code>"),
+        ('"><script>alert(1)</script>', '"&gt;'),
+        ("<a href='/x\" onmouseover=\"alert(1)'>x</a>", '<a href="/x&quot; onmouseover=&quot;alert(1)">x</a>'),
+        ('<b title="a>b" onclick=x>t</b>', "<b>t</b>"),
+        ("&amp;lt;script&amp;gt;", "&amp;lt;script&amp;gt;"),
+        ("&lt;img src=x onerror=alert(1)&gt;", "&lt;img src=x onerror=alert(1)&gt;"),
+    ]
+    # each stays text in an <a> with no href
+    HOSTILE_URLS = [
+        "javascript:alert(1)", "JaVaScRiPt:alert(1)", " javascript:alert(1)",
+        "java\tscript:alert(1)", "java\nscript:alert(1)", "java\x01script:alert(1)",
+        "\x00javascript:alert(1)", "java&#x09;script:alert(1)", "java&Tab;script:alert(1)",
+        "&#106;avascript:alert(1)", "&#x6A;&#x61;vascript:alert(1)", "javascript&colon;alert(1)",
+        "data:text/html,<script>alert(1)</script>", "DATA:text/html;base64,PHNjcmlwdD4=",
+        "vbscript:msgbox(1)", "file:///etc/passwd",
+    ]
+    # each must come out safe, though the text kept differs between parser versions
+    TRICKY = [
+        "<!--><script>alert(1)</script>-->", "<!--!><script>alert(1)</script>-->",
+        "<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\"></noscript>",
+        "<svg><title></svg><img src=x onerror=alert(1)>", "<![CDATA[<script>alert(1)</script>]]>",
+        "<![x[<script>alert(1)</script>", "<scr<script>ipt>alert(1)</script>", "<a href=\"javascript:x",
+        "<p <img src=x onerror=alert(1)>>", "<b/onclick=alert(1)>x", "<a\thref=javascript:x>y</a>",
+    ]
+
+    def headline(self, source):
+        write(self.plans, "x/plan.json", {"headline": source})
+        plans = serve.load_plans()
+        page = serve.render_plan(plans[0], plans, "")
+        return re.search(r"<div class='headline-box'>(.*?)</div></div>", page, re.S).group(1)
+
+    def why(self, source):
+        self.state_file("audits/a.json", {"id": "a", "title": "A", "why": source})
+        page = serve.render_audit(serve.load_audits()[0], "")
+        return re.search(r"<div class='alert alert-info'>(.*?)</div>\n  <div class='anno-content'", page, re.S).group(1)
+
+    def test_hostile_markup_is_rebuilt_from_the_allowlist(self):
+        cases = self.HOSTILE + [(f'<a href="{u}">x</a>', "<a>x</a>") for u in self.HOSTILE_URLS]
+        cases += [(f"<a href='{u}'>x</a>", "<a>x</a>") for u in self.HOSTILE_URLS if "'" not in u]
+        for render in (self.headline, self.why):
+            for source, expected in cases:
+                with self.subTest(field=render.__name__, source=source):
+                    self.assertEqual(render(source), expected)
+
+    def test_tricky_markup_comes_out_safe(self):
+        for render in (self.headline, self.why):
+            for source in self.TRICKY:
+                with self.subTest(field=render.__name__, source=source):
+                    out = render(source)
+                    self.assertIsNone(inline_html_problem(out), out)
+                    self.assertNotIn("alert(1)<", out)
+
+    def test_page_anchors_cannot_be_claimed(self):
+        write(self.plans, "x/plan.json", {"headline": '<p id="doc-0">a</p><a id="h-0-0" name="prev-0">b</a>',
+                                          "docs": ["a.md"]})
+        write(self.plans, "x/a.md", "# Heading\n\nbody\n")
+        plans = serve.load_plans()
+        page = serve.render_plan(plans[0], plans, "")
+        for anchor in ("doc-0", "h-0-0", "prev-0"):
+            with self.subTest(anchor=anchor):
+                self.assertLessEqual(len(re.findall(rf"\b(?:id|name)='?\"?{anchor}\b", page)), 1)
+
+    def test_an_unknown_audit_status_is_escaped(self):
+        self.state_file("audits/a.json", {"id": "a", "title": "A", "findings": [
+            {"file": "f", "status": "<img src=x onerror=alert(1)>"}, {"file": "g", "status": 7}]})
+        page = serve.render_audit(serve.load_audits()[0], "")
+        self.assertNotIn("<img", page)
+        self.assertIn("<span class='badge badge-bug'>&lt;img src=x onerror=alert(1)&gt;</span>", page)
+        self.assertIn("<span class='badge badge-bug'>7</span>", page)
+
+    def test_supported_formatting_renders_unchanged(self):
+        goldens = [
+            "Plain text with an &amp; and &lt;angle&gt; brackets, “quotes”, \"straight\" ones and don't.",
+            "Uses <code>hex</code> colours and <b>no git branch</b>, <strong>strong</strong>, "
+            "<em>em</em> and <i>i</i>.",
+            "<code>nohup … &amp; disown</code> died; <code>launchctl submit</code> did not.",
+            "<p>One paragraph.</p><p>Two<br>lines.</p>",
+            "<ul><li>one <code>x</code></li><li>two</li></ul><ol><li>first</li></ol>",
+            '<a href="https://example.com/a?b=1&amp;c=2">abs</a> <a href="/plan/x">root</a> '
+            '<a href="docs/a.md">rel</a> <a href="#doc-0">frag</a> <a href="mailto:me@x.test">mail</a>',
+        ]
+        for name in ("api-versioning", "dark-mode", "rate-limiting"):
+            with open(os.path.join(EXAMPLES, "plans", name, "plan.json"), encoding="utf-8") as fh:
+                goldens.append(json.load(fh)["headline"])
+        with open(os.path.join(EXAMPLES, "audits", "operator-precedence-sweep.json"), encoding="utf-8") as fh:
+            goldens.append(json.load(fh)["why"])
+        for render in (self.headline, self.why):
+            for source in goldens:
+                with self.subTest(field=render.__name__, source=source):
+                    self.assertEqual(render(source), source)
+
+    def test_equivalent_markup_is_normalised(self):
+        for source, expected in (("<B>x</B><br/><BR>", "<b>x</b><br><br>"),
+                                 ("<a href=https://x.test/?a=1&b=2>l</a>", '<a href="https://x.test/?a=1&amp;b=2">l</a>'),
+                                 ("&#60;b&#62; &nbsp;", "&lt;b&gt; \xa0"),
+                                 ("<p>a</p></p>", "<p>a</p>")):
+            with self.subTest(source=source):
+                self.assertEqual(serve.sanitise_html(source), expected)
+
+    def test_fuzzed_tag_soup_is_always_safe_and_well_formed(self):
+        rng = random.Random(20261208)
+        pieces = ["<", ">", "</", "/>", "<!--", "-->", "<!", "<![CDATA[", "]]>", "<?", "<![", "=", '"', "'",
+                  " ", "\t", "\n", "&", "&#", "&#x", ";", "9", "x", "a", "b", "p", "br", "li", "ul", "code",
+                  "script", "style", "svg", "math", "title", "textarea", "noscript", "template", "iframe",
+                  "img", "div", "href", "id", "onerror", "style", "javascript:", "java&#x09;script:",
+                  "&#106;avascript:", "data:", "vbscript:", "https://a.test", "#doc-0", "mailto:", "alert(1)",
+                  "<a href=", "<p id=", "<b>", "</b>", "<script>", "</script>", "<svg>", "</svg>"]
+        cases = ["".join(rng.choice(pieces) for _ in range(rng.randint(1, 30))) for _ in range(6000)]
+        self.assertEqual(render_in_child(cases, "sanitise_html"), [])  # always returns, quickly
+        for source in cases:
+            out = serve.sanitise_html(source)
+            self.assertIsNone(inline_html_problem(out), (source, out))
 
 
 # ─── SVG sanitiser ───────────────────────────────────────────────────────────

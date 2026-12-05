@@ -7,7 +7,7 @@ import re
 from .config import CFG, _abs
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
-from .markdown import inline_md, md_file_to_html
+from .markdown import inline_md, md_file_to_html, sanitise_html
 from .mockups import render_mock_frame, render_mockups_card
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
@@ -244,7 +244,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     # decisions: radio cards in the review panel. One whose options carry mockups
     # also gets a card in the document column, where the frames have room. The
     # decision says where they are in words: a link to the card needs an id, and
-    # headline HTML or an encoded fragment could match another element first.
+    # a fragment could match another element first.
     dec_blocks = []
     preview_cards = []
     for d in plan.get("decisions", []):
@@ -367,7 +367,7 @@ def render_plan(plan, plans, theme_css, segments=()):
 
     headline_html = ""
     if plan.get("headline"):
-        headline_html = f"<div class='card'><h2>Overview</h2><div class='headline-box'>{plan['headline']}</div></div>"
+        headline_html = f"<div class='card'><h2>Overview</h2><div class='headline-box'>{sanitise_html(plan['headline'])}</div></div>"
 
     progress_card = render_progress_card(key, progress)
     mockups_card = render_mockups_card(key, plan.get("mockups"))
@@ -508,7 +508,7 @@ def _render_finding(f):
     return f"""
 <div class='audit-card'>
   <div class='ac-head'>
-    <span class='badge {badge_cls}'>{badge_label}</span>
+    <span class='badge {badge_cls}'>{html.escape(str(badge_label))}</span>
     <span class='ac-file'>{file_html}</span>
     {line_html}
     {ref_html}
@@ -538,7 +538,7 @@ def render_audit(audit, theme_css):
             parts.append(f"correct <code>{html.escape(pattern['correct'])}</code>")
         pat_html = " &rarr; ".join(parts)
 
-    why_html = f"<div class='alert alert-info'>{audit['why']}</div>" if audit.get("why") else ""
+    why_html = f"<div class='alert alert-info'>{sanitise_html(audit['why'])}</div>" if audit.get("why") else ""
 
     stats_html = f"""
 <div class='audit-stats'>

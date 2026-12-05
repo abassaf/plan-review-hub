@@ -1,7 +1,8 @@
-"""Markdown to HTML, the SVG sanitiser, and the contained file lookups they rely on."""
+"""Markdown to HTML, the inline HTML and SVG sanitisers, and the contained file lookups they rely on."""
 import functools
 import hashlib
 import html
+import html.parser
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -79,6 +80,74 @@ def inline_md(s, links=True):
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     return re.sub(r"\0(\d+)\0", lambda m: held[int(m.group(1))], s)
+
+
+# ─── inline HTML sanitiser ─────────────────────────────────────────────────────
+# A plan's headline and an audit's why are HTML from whoever wrote the plan, and
+# that may be an untrusted branch, issue or brief. They are rebuilt from an
+# allowlist: these tags, no attribute but a checked href on <a>, and the text.
+
+_HTML_TAGS = frozenset("p br strong b em i code ul ol li a".split())
+# never shown, so dropped with everything inside them, not just the tag
+_HTML_DROP = frozenset("script style template iframe object noscript textarea title svg math "
+                       "xmp noembed noframes plaintext select".split())
+# a browser closes an open <p> before these, and would then read the </p> after
+# them as a new, empty paragraph
+_HTML_CLOSES_P = frozenset("p ul ol li".split())
+
+
+class _InlineHtml(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)  # references are decoded once
+        self.out, self.open, self.skip = [], [], []
+
+    def _close_to(self, tag):
+        while self.open:
+            last = self.open.pop()
+            self.out.append(f"</{last}>")
+            if last == tag:
+                return
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip or tag in _HTML_DROP:
+            if tag in _HTML_DROP:
+                self.skip.append(tag)
+            return
+        if tag not in _HTML_TAGS or (tag == "a" and "a" in self.open):
+            return  # the tag goes, its text stays
+        if tag in _HTML_CLOSES_P and "p" in self.open:
+            self._close_to("p")
+        if tag == "br":
+            self.out.append("<br>")
+            return
+        href = next((v for k, v in attrs if k == "href"), None) if tag == "a" else None
+        self.out.append(f'<a href="{html.escape(href)}">' if href is not None and _allowed_link(href)
+                        else f"<{tag}>")
+        self.open.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag in self.skip:
+                del self.skip[self.skip.index(tag):]
+        elif tag in self.open:
+            self._close_to(tag)
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(html.escape(data, quote=False))
+
+
+def sanitise_html(source):
+    """Well-formed inline HTML from source, keeping only allowlisted tags. Comments,
+    doctypes and processing instructions are dropped, and text is escaped again."""
+    parser = _InlineHtml()
+    try:
+        parser.feed(str(source))
+        parser.close()
+    except (AssertionError, NotImplementedError):  # how 3.9 to 3.12 reject a bad <![ section
+        return html.escape(str(source), quote=False)
+    parser._close_to(None)
+    return "".join(parser.out)
 
 
 def contained_file(root, rel):
