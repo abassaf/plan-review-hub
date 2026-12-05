@@ -728,6 +728,48 @@ class InlineHtml(ProjectCase):
             with self.subTest(source=source):
                 self.assertEqual(serve.sanitise_html(source), expected)
 
+    # (href as written, what a browser decodes it to): a legacy reference with no ";"
+    # stays as written in an attribute when "=", a letter or a digit follows it
+    HREFS = [
+        ("/search?q=x&copy=1", "/search?q=x&copy=1"), ("/s?a&notify=1", "/s?a&notify=1"),
+        ("/s?a&times=2", "/s?a&times=2"), ("/s?&copyright", "/s?&copyright"),
+        ("/s?&ampx;", "/s?&ampx;"), ("/s?a&amp;b", "/s?a&b"), ("/s?a&lt", "/s?a<"),
+        ("/s?a&copy-x", "/s?a\u00a9-x"), ("/s?&#65;", "/s?A"), ("/s?&#65", "/s?A"),
+        ("/s?&#x41;", "/s?A"), ("/s?&#x41", "/s?A"), ("/s?&#128;x", "/s?\u20acx"),
+        ("/s?&#0;", "/s?\ufffd"),
+    ]
+
+    def test_link_destinations_decode_as_a_browser_reads_them(self):
+        cases = [(f"<a href='/a\"b'>x</a>", '/a"b')]
+        for raw, decoded in self.HREFS:
+            cases += [(f"<a href='{raw}'>x</a>", decoded), (f'<a href="{raw}">x</a>', decoded),
+                      (f"<a href={raw}>x</a>", decoded)]
+        for render in (self.headline, self.why):
+            for source, decoded in cases:
+                with self.subTest(field=render.__name__, source=source):
+                    self.assertEqual(render(source), f'<a href="{html.escape(decoded)}">x</a>')
+
+    def test_an_overlong_character_reference_renders_safely(self):
+        # Python 3.11 and later refuse to convert an integer this long
+        ref = "&#" + "9" * 5000 + ";"
+        for render in (self.headline, self.why):
+            for source in (ref, f"<b>{ref}</b>", f'<a href="/{ref}">x</a>'):
+                with self.subTest(field=render.__name__, source=source[:20]):
+                    self.assertIsNone(inline_html_problem(render(source)))
+
+    def test_deep_nesting_takes_linear_work(self):
+        def best(n):
+            source = "<li>" * n + "</i>" * n + "<svg>" * n + "</math>" * n
+            times = []
+            for _ in range(3):
+                start = time.perf_counter()
+                serve.sanitise_html(source)
+                times.append(time.perf_counter() - start)
+            return min(times)
+        # four times the input: about 4 times the work when linear, 16 when quadratic
+        ratio = best(8000) / best(2000)
+        self.assertLess(ratio, 8, f"{ratio:.1f} times slower for 4 times the input")
+
     def test_fuzzed_tag_soup_is_always_safe_and_well_formed(self):
         rng = random.Random(20261208)
         pieces = ["<", ">", "</", "/>", "<!--", "-->", "<!", "<![CDATA[", "]]>", "<?", "<![", "=", '"', "'",

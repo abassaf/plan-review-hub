@@ -1,7 +1,9 @@
 """Markdown to HTML, the inline HTML and SVG sanitisers, and the contained file lookups they rely on."""
+import collections
 import functools
 import hashlib
 import html
+import html.entities
 import html.parser
 import os
 import re
@@ -94,43 +96,86 @@ _HTML_DROP = frozenset("script style template iframe object noscript textarea ti
 # a browser closes an open <p> before these, and would then read the </p> after
 # them as a new, empty paragraph
 _HTML_CLOSES_P = frozenset("p ul ol li".split())
+# a character reference, as html.unescape finds one
+_CHARREF = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+
+
+def _attr_charref(m):
+    """A reference in an attribute value decoded as a browser decodes it. A legacy
+    name with no ";" (the longest that fits, as in &copy) decodes only when no "=",
+    letter or digit follows it, so &copy=1 in a link stays as written."""
+    name = m.group(1)
+    if name[0] == "#" or name in html.entities.html5:
+        return html.unescape(m.group(0))
+    for n in range(len(name) - 1, 1, -1):
+        if name[:n] in html.entities.html5:
+            return m.group(0) if name[n] == "=" or name[n].isalnum() else html.entities.html5[name[:n]] + name[n:]
+    return m.group(0)
 
 
 class _InlineHtml(html.parser.HTMLParser):
     def __init__(self):
-        super().__init__(convert_charrefs=True)  # references are decoded once
-        self.out, self.open, self.skip = [], [], []
+        super().__init__(convert_charrefs=True)  # references in text are decoded once
+        # open: the allowed elements still open; skip: the dropped ones being skipped.
+        # count says how many of each tag either holds, so no check scans them.
+        self.out, self.open, self.skip, self.count = [], [], [], collections.Counter()
 
-    def _close_to(self, tag):
-        while self.open:
-            last = self.open.pop()
-            self.out.append(f"</{last}>")
+    def _pop_to(self, stack, tag):
+        """Pop stack down to the last tag (all of it for None), closing what it held
+        if it is the open stack."""
+        while stack:
+            last = stack.pop()
+            self.count[last] -= 1
+            if stack is self.open:
+                self.out.append(f"</{last}>")
             if last == tag:
                 return
+
+    def _raw_href(self):
+        """The first href in this start tag as written, found with the running
+        parser's own patterns, or None. The parser's decoded value is not used:
+        before Python 3.14 it decodes &copy=1 in an attribute, where a browser does not."""
+        text = self.get_starttag_text()
+        k = html.parser.tagfind_tolerant.match(text, 1).end()
+        while k < len(text):
+            m = html.parser.attrfind_tolerant.match(text, k)
+            if not m:
+                return None
+            name, rest, value = m.group(1, 2, 3)
+            if name.lower() == "href":
+                if not rest:
+                    return None
+                return value[1:-1] if value[:1] in ("'", '"') and value[:1] == value[-1:] else value
+            k = m.end()
+        return None
 
     def handle_starttag(self, tag, attrs):
         if self.skip or tag in _HTML_DROP:
             if tag in _HTML_DROP:
                 self.skip.append(tag)
+                self.count[tag] += 1
             return
-        if tag not in _HTML_TAGS or (tag == "a" and "a" in self.open):
+        if tag not in _HTML_TAGS or (tag == "a" and self.count["a"]):
             return  # the tag goes, its text stays
-        if tag in _HTML_CLOSES_P and "p" in self.open:
-            self._close_to("p")
+        if tag in _HTML_CLOSES_P and self.count["p"]:
+            self._pop_to(self.open, "p")
         if tag == "br":
             self.out.append("<br>")
             return
-        href = next((v for k, v in attrs if k == "href"), None) if tag == "a" else None
+        href = self._raw_href() if tag == "a" else None
+        if href is not None:  # what a browser reads, checked and then written out again
+            href = _CHARREF.sub(_attr_charref, href)
         self.out.append(f'<a href="{html.escape(href)}">' if href is not None and _allowed_link(href)
                         else f"<{tag}>")
         self.open.append(tag)
+        self.count[tag] += 1
 
     def handle_endtag(self, tag):
-        if self.skip:
-            if tag in self.skip:
-                del self.skip[self.skip.index(tag):]
-        elif tag in self.open:
-            self._close_to(tag)
+        if tag in _HTML_DROP:
+            if self.count[tag]:
+                self._pop_to(self.skip, tag)
+        elif self.count[tag] and not self.skip:
+            self._pop_to(self.open, tag)
 
     def handle_data(self, data):
         if not self.skip:
@@ -144,9 +189,11 @@ def sanitise_html(source):
     try:
         parser.feed(str(source))
         parser.close()
-    except (AssertionError, NotImplementedError):  # how 3.9 to 3.12 reject a bad <![ section
+    # how 3.9 to 3.12 reject a bad <![ section, and how int() refuses a reference
+    # with more digits than Python 3.11 and later convert: show it all as text
+    except (AssertionError, NotImplementedError, ValueError):
         return html.escape(str(source), quote=False)
-    parser._close_to(None)
+    parser._pop_to(parser.open, None)
     return "".join(parser.out)
 
 
