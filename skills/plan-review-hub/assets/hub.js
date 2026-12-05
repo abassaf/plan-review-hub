@@ -93,12 +93,12 @@ if (search) {
   }));
 }
 
-// Outline: a link opens the document it points into and closes the outline sheet.
-// A browser does not scroll to a heading that was in a closed document, so this does.
-all('.outline a[href^="#"]').forEach(a => a.addEventListener('click', () => {
+// A link in a sheet closes it and opens its target's document: a browser does not scroll to what is hidden.
+all('.sheet a[href^="#"]').forEach(a => a.addEventListener('click', () => {
   const to = byId(a.hash.slice(1)), doc = to.closest('details');
   if (doc) doc.open = true;
-  sheet('');
+  opener = sheet('');
+  to.focus();
   to.scrollIntoView();
 }));
 
@@ -186,6 +186,7 @@ if (byId('fbform')) {
         saved = JSON.stringify(v); button.textContent = label;
         say(' ok', '✓ Saved — verdict: ' + (v.verdict || 'none') + '. You can revise and resubmit anytime.');
         const next = byId('next-plan');
+        if (v.verdict && next.dataset.done) next.textContent = next.dataset.done;
         next.hidden = false; next.focus();
       } else if (status === 409 && reply.rev) {
         // the next submit replaces the review saved since, knowingly
@@ -219,12 +220,13 @@ if (byId('fbform')) {
   const bar = document.querySelector('.topbar') || document.body;
   const sections = () => [...all('.spec-section')];
   function reload() {
-    let anchor = null;
-    const blocks = [...all(BLOCKS)];
-    for (let y = bar.offsetHeight + 4; y < innerHeight && !anchor; y += 12) {
-      const hit = document.elementFromPoint(innerWidth / 3, y), block = hit && hit.closest(BLOCKS);
-      if (block) anchor = {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: block.getBoundingClientRect().top};
-    }
+    // the first laid-out block that ends below the top bar. Not a hit test: a sheet may cover it
+    const blocks = [...all(BLOCKS)], y = bar.offsetHeight + 4, below = e => e.getBoundingClientRect().bottom > y;
+    const block = blocks.find(b => {
+      const d = b.closest('details');
+      return (!d || below(d) && (d.open || b.parentNode === d)) && below(b);
+    });
+    const anchor = block && {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: block.getBoundingClientRect().top};
     try {
       sessionStorage.setItem(RELOAD, JSON.stringify({path: location.pathname, y: scrollY, anchor: anchor,
         open: sections().map(d => [d.firstElementChild.textContent, d.open])}));
@@ -626,9 +628,8 @@ document.addEventListener('keydown', e => {
     if (form && form.contains(t)) form.querySelector('[type=submit]').click();
     return;
   }
-  // a single key does nothing while typing; AltGr (Ctrl+Alt) may be needed to type "["
-  if (e.metaKey || (e.ctrlKey && !e.altKey) || t.isContentEditable || /^(TEXTAREA|SELECT)$/.test(t.tagName) ||
-      (t.tagName === 'INPUT' && !/radio|checkbox/.test(t.type))) return;
+  // a single key does nothing in a field; AltGr (Ctrl+Alt) may be needed to type "["
+  if (e.metaKey || (e.ctrlKey && !e.altKey) || t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
   const top = h => h.getBoundingClientRect().top;
   if (k === '?') {
     keys.showModal();

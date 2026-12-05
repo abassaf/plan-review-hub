@@ -85,7 +85,7 @@ metadata.
   bar overrides it, and the choice is kept in that browser.
 - **Keyboard.** `j` / `k` next and previous heading, `[` / `]` previous and next plan,
   `r` review panel, `?` the list of shortcuts, Ctrl or Cmd + Enter to submit, Esc to close
-  a popup or sheet. Single keys do nothing while you type in a field.
+  a popup or sheet. Single keys do nothing while a field has the focus.
 
 ## Try the examples
 

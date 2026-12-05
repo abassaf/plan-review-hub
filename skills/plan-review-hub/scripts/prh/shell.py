@@ -186,7 +186,7 @@ SHORTCUTS = "<dialog id='keys' aria-labelledby='keys-h'><h2 id='keys-h'>Keyboard
         (("Ctrl or ⌘", "Enter"), "Submit the review, or save the comment being written"),
         (("Esc",), "Close a popup, a sheet or this list"),
         (("?",), "Show this list"),
-    )) + ("</dl><p class='muted xs'>Single keys do nothing while you type in a field.</p>"
+    )) + ("</dl><p class='muted xs'>Single keys do nothing while a field has the focus.</p>"
           "<form method='dialog'><button class='btn btn-outline'>Close</button></form></dialog>")
 KEYS_BTN = ("<button class='btn btn-ghost btn-icon keys-open' type='button' "
             "aria-label='Keyboard shortcuts' title='Keyboard shortcuts'><kbd>?</kbd></button>")
@@ -213,8 +213,10 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
     hub = html.escape(CFG.get('title') or 'Plan Review Hub')
     menu_btn = ("<button class='btn btn-ghost btn-icon menu' type='button' data-sheet='outline' "
                 f"aria-pressed='false' aria-label='Outline'>{icon('menu')}</button>") if menu else ""
+    # a narrow screen hides the label; the button is still named "Notes" and its count
     notes_btn = ("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
-                 f"aria-pressed='false'>{icon('message')}Notes <span class='anno-total'>0</span></button>") if page_key else ""
+                 f"aria-pressed='false' aria-labelledby='notes-label notes-total'>{icon('message')}"
+                 "<span id='notes-label'>Notes</span> <span class='anno-total' id='notes-total'>0</span></button>") if page_key else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>

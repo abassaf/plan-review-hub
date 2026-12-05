@@ -265,8 +265,8 @@ def render_plan(plan, plans, theme_css, segments=()):
                               f"{render_mock_frame(key, o['preview'], o.get('label', ''))}</div>")
         compare = ""
         if frames:
-            compare = f" <a href='#prev-{dec_id}'>Compare the mockups</a>"
-            preview_cards.append(f"<div class='card' id='prev-{dec_id}'><h2>{d_question}</h2>"
+            compare = f"<a class='btn btn-outline btn-sm' href='#prev-{dec_id}'>Compare the mockups</a>"
+            preview_cards.append(f"<div class='card' id='prev-{dec_id}' tabindex='-1'><h2>{d_question}</h2>"
                                  f"<div class='mock-grid'>{''.join(frames)}</div></div>")
         # optional per-decision note, scoped to this plan's feedback under decisionNotes
         dnotes = fb.get("decisionNotes")
@@ -275,7 +275,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         dnote_ph = html.escape(d.get("notePlaceholder") or "Why this choice / notes on this decision (optional)")
         dec_blocks.append(
             f"<fieldset class='fs dec'><legend class='q'>{d_question}</legend>"
-            f"<div class='help-text'>{html.escape(d.get('help',''))}{compare}</div>"
+            f"<div class='help-text'>{html.escape(d.get('help',''))}</div>{compare}"
             + "".join(opts_html)
             + f"<textarea class='dec-note' name='decnote__{dec_id}' rows='2' "
               f"aria-label='Note on this decision' placeholder='{dnote_ph}'>{saved_dnote}</textarea></fieldset>"
@@ -289,7 +289,8 @@ def render_plan(plan, plans, theme_css, segments=()):
                  f"<progress id='dec-bar' max='{ndec}' value='{answered}' aria-label='Decisions answered'></progress>"
                  ) if ndec else ""
 
-    # after a submit: the next plan at this level that has no verdict yet
+    # after a submit: the next plan at this level that has no verdict yet. With none
+    # waiting, hub.js says all are reviewed only once this plan's verdict is saved too.
     leaves = [p["id"] for p in plans if not p.get("_is_hub")]
     at = leaves.index(pid) if pid in leaves else 0
     waiting = next((p for p in leaves[at + 1:] + leaves[:at]
@@ -298,8 +299,8 @@ def render_plan(plan, plans, theme_css, segments=()):
         next_plan = (f"<a class='btn btn-outline' id='next-plan' href='{html.escape(plan_url(segments, waiting))}' hidden>"
                      f"Next plan to review {icon('arrow')}</a>")
     else:
-        next_plan = (f"<a class='btn btn-outline' id='next-plan' href='{html.escape(hub_url(segments))}' hidden>"
-                     "All plans reviewed: back to the hub</a>")
+        next_plan = (f"<a class='btn btn-outline' id='next-plan' href='{html.escape(hub_url(segments))}' "
+                     "data-done='All plans reviewed: back to the hub' hidden>Back to the hub</a>")
 
     # verdict radios
     verdicts = [

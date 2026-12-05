@@ -32,7 +32,7 @@ PLAN_HUB_THEME=path/to/my-theme.css python3 scripts/serve.py
 | `--foreground` | `#09090b` | `#fafafa` | Body text |
 | `--card` | `#fff` | `#111113` | Cards, the review panel, sheets |
 | `--popover` | `#fff` | `#18181b` | Popups, toasts, dialogs |
-| `--primary` | `#18181b` | `#fafafa` | Primary buttons, selected radio cards, active tabs |
+| `--primary` | `#18181b` | `#fafafa` | Primary buttons, selected radio cards and segments, active tabs |
 | `--primary-foreground` | `#fafafa` | `#18181b` | Text on `--primary` |
 | `--secondary` | `#f4f4f5` | `#27272a` | Secondary buttons, hover and current-item tint |
 | `--muted` | `#f4f4f5` | `#1f1f23` | Code, table headers, progress tracks, plain badges |

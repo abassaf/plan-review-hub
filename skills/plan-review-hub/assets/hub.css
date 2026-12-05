@@ -88,7 +88,7 @@ textarea{min-height:84px;resize:vertical}
 .seg{display:inline-flex;gap:2px;padding:3px;border-radius:var(--radius);background:var(--muted)}
 .seg input{position:absolute;opacity:0;width:1px;height:1px}
 .seg span{display:grid;place-items:center;min-width:30px;height:30px;padding:0 8px;border-radius:var(--radius-sm);color:var(--muted-foreground);font:500 var(--text-sm)/1 var(--font-sans);cursor:pointer}
-.seg :checked+span{background:var(--background);color:var(--foreground);box-shadow:var(--shadow-sm)}
+.seg :checked+span{background:var(--primary);color:var(--primary-foreground)}
 .seg :focus-visible+span{outline:2px solid var(--ring);outline-offset:2px}
 /* a theme with a dark palette sets --theme-toggle */
 .theme{display:var(--theme-toggle,none)}
@@ -222,7 +222,7 @@ details.spec-section>summary{font-size:var(--text-base);font-weight:600;cursor:p
 details.spec-section[open]>summary{margin-bottom:12px}
 /* an open section off screen is not laid out; the size is a first guess */
 details.spec-section[open]{content-visibility:auto;contain-intrinsic-size:auto 600px}
-.md-h,details{scroll-margin-top:calc(var(--top) + 12px)}
+.md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}
 .md-h{margin:24px 0 8px;font-size:var(--text-base);line-height:1.3}
 h3.md-h{font-size:19px;letter-spacing:-.01em}
 h4.md-h{font-size:16px}
@@ -316,13 +316,14 @@ pre code{padding:0;background:0 0;font-size:inherit;overflow-wrap:normal}
   .tabbar{position:fixed;right:0;bottom:0;left:0;z-index:30;display:grid;grid-template-columns:repeat(3,1fr);padding-bottom:env(safe-area-inset-bottom);border-top:1px solid var(--border);background:var(--background)}
   .tabbar button{height:58px;margin-top:-1px;border:0;border-top:2px solid transparent;background:0 0;color:var(--muted-foreground);font:500 14px/1 var(--font-sans);cursor:pointer}
   .tabbar [aria-pressed=true]{border-top-color:var(--primary);color:var(--foreground);font-weight:600}
-  .has-bar .topbar .notes,.keys-open,.brand span+span{display:none}
+  .has-bar .topbar .notes,.keys-open,.brand span+span,#notes-label{display:none}
   .sheet-open{overflow:hidden}
   .sheet-open main{visibility:hidden}
   .outline,.panel{border:0}
   /* 44 px touch targets; 16 px inputs so iOS does not zoom */
   .btn,.filter,.search,.seg span{min-height:44px}
   .btn-icon,.seg span{min-width:44px}
+  .brand{padding:11px}
   .input,textarea,textarea.dec-note,input[type=text]{font-size:16px}
   .opt,.doc a,.side-nav a,.heads a,.tab{min-height:44px;align-items:center}
   .opt input{margin:0}
@@ -336,6 +337,7 @@ pre code{padding:0;background:0 0;font-size:inherit;overflow-wrap:normal}
   .index-row{grid-template-columns:30px minmax(0,1fr)}
   .index-row .aside{grid-column:2;flex-direction:row;align-items:center;flex-wrap:wrap}
   .page{padding-top:var(--space-4)}
+  .topbar{gap:2px;padding:0 6px}
   /* the selection popup docks above the bottom bar */
   .keep-pop{position:fixed;top:auto!important;right:8px;bottom:calc(var(--bar) + 8px);left:8px!important;width:auto}
 }
