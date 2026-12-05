@@ -1,7 +1,10 @@
-"""Markdown to HTML, the SVG sanitiser, and the contained file lookups they rely on."""
+"""Markdown to HTML, the inline HTML and SVG sanitisers, and the contained file lookups they rely on."""
+import collections
 import functools
 import hashlib
 import html
+import html.entities
+import html.parser
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -79,6 +82,146 @@ def inline_md(s, links=True):
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     return re.sub(r"\0(\d+)\0", lambda m: held[int(m.group(1))], s)
+
+
+# ─── inline HTML sanitiser ─────────────────────────────────────────────────────
+# A plan's headline and an audit's why are HTML from whoever wrote the plan, and
+# that may be an untrusted branch, issue or brief. They are rebuilt from an
+# allowlist: these tags, no attribute but a checked href on <a>, and the text.
+
+_HTML_TAGS = frozenset("p br strong b em i code ul ol li a".split())
+# never shown, so dropped with everything inside them, not just the tag
+_HTML_DROP = frozenset("script style template iframe object noscript textarea title svg math "
+                       "xmp noembed noframes plaintext select".split())
+# a browser closes an open <p> before these, and would then read the </p> after
+# them as a new, empty paragraph
+_HTML_CLOSES_P = frozenset("p ul ol li".split())
+# a character reference, as html.unescape finds one
+_CHARREF = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+# the parser's own start-tag patterns, to read an href as it read the tag. They are
+# not documented, so a Python without them leaves each link its text and no href
+_TAGFIND, _ATTRFIND = (getattr(html.parser, n, None) for n in ("tagfind_tolerant", "attrfind_tolerant"))
+
+
+def _attr_charref(m):
+    """A reference in an attribute value decoded as a browser decodes it. A legacy
+    name with no ";" (the longest that fits, as in &copy) decodes only when no "=",
+    ASCII letter or digit follows it, so &copy=1 in a link stays as written."""
+    name = m.group(1)
+    if name[0] == "#":
+        return _charref_number(name)
+    if name in html.entities.html5:
+        return html.unescape(m.group(0))
+    for n in range(len(name) - 1, 1, -1):
+        if name[:n] in html.entities.html5:
+            after = name[n]
+            return (m.group(0) if after == "=" or (after.isascii() and after.isalnum())
+                    else html.entities.html5[name[:n]] + name[n:])
+    return m.group(0)
+
+
+def _charref_number(ref):
+    """A numeric reference ("#65;", "#x41") as a browser decodes it: 0, a surrogate
+    or past U+10FFFF is U+FFFD, the C1 range maps as windows-1252 where that has a
+    character, and any other number is kept, the controls and noncharacters
+    html.unescape drops too."""
+    hexa = ref[1] in "xX"
+    digits = ref[1 + hexa:].rstrip(";").lstrip("0")
+    n = int(digits or "0", 16 if hexa else 10) if len(digits) < 9 else 0x110000  # never int()'s digit limit
+    if n == 0 or n > 0x10FFFF or 0xD800 <= n <= 0xDFFF:
+        return "�"
+    if 0x80 <= n <= 0x9F:
+        try:
+            return bytes([n]).decode("cp1252")
+        except UnicodeDecodeError:
+            pass  # 81, 8D, 8F, 90 and 9D stay as they are
+    return chr(n)
+
+
+class _InlineHtml(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)  # references in text are decoded once
+        # open: the allowed elements still open; skip: the dropped ones being skipped.
+        # count says how many of each tag either holds, so no check scans them.
+        self.out, self.open, self.skip, self.count = [], [], [], collections.Counter()
+
+    def _pop_to(self, stack, tag):
+        """Pop stack down to the last tag (all of it for None), closing what it held
+        if it is the open stack."""
+        while stack:
+            last = stack.pop()
+            self.count[last] -= 1
+            if stack is self.open:
+                self.out.append(f"</{last}>")
+            if last == tag:
+                return
+
+    def _raw_href(self):
+        """The first href in this start tag as written, found with the running
+        parser's own patterns, or None. The parser's decoded value is not used:
+        before Python 3.14 it decodes &copy=1 in an attribute, where a browser does not."""
+        if _TAGFIND is None or _ATTRFIND is None:
+            return None
+        text = self.get_starttag_text()
+        k = _TAGFIND.match(text, 1).end()
+        while k < len(text):
+            m = _ATTRFIND.match(text, k)
+            if not m:
+                return None
+            name, rest, value = m.group(1, 2, 3)
+            if name.lower() == "href":
+                if not rest:
+                    return None
+                return value[1:-1] if value[:1] in ("'", '"') and value[:1] == value[-1:] else value
+            k = m.end()
+        return None
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip or tag in _HTML_DROP:
+            if tag in _HTML_DROP:
+                self.skip.append(tag)
+                self.count[tag] += 1
+            return
+        if tag not in _HTML_TAGS or (tag == "a" and self.count["a"]):
+            return  # the tag goes, its text stays
+        if tag in _HTML_CLOSES_P and self.count["p"]:
+            self._pop_to(self.open, "p")
+        if tag == "br":
+            self.out.append("<br>")
+            return
+        href = self._raw_href() if tag == "a" else None
+        if href is not None:  # what a browser reads, checked and then written out again
+            href = _CHARREF.sub(_attr_charref, href)
+        self.out.append(f'<a href="{html.escape(href)}">' if href is not None and _allowed_link(href)
+                        else f"<{tag}>")
+        self.open.append(tag)
+        self.count[tag] += 1
+
+    def handle_endtag(self, tag):
+        if tag in _HTML_DROP:
+            if self.count[tag]:
+                self._pop_to(self.skip, tag)
+        elif self.count[tag] and not self.skip:
+            self._pop_to(self.open, tag)
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(html.escape(data, quote=False))
+
+
+def sanitise_html(source):
+    """Well-formed inline HTML from source, keeping only allowlisted tags. Comments,
+    doctypes and processing instructions are dropped, and text is escaped again."""
+    parser = _InlineHtml()
+    try:
+        parser.feed(str(source))
+        parser.close()
+    # how 3.9 to 3.12 reject a bad <![ section, and how int() refuses a reference
+    # with more digits than Python 3.11 and later convert: show it all as text
+    except (AssertionError, NotImplementedError, ValueError):
+        return html.escape(str(source), quote=False)
+    parser._pop_to(parser.open, None)
+    return "".join(parser.out)
 
 
 def contained_file(root, rel):
