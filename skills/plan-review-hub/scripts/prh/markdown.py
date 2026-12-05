@@ -11,45 +11,61 @@ from .config import CFG, _abs
 
 # ─── markdown renderer ─────────────────────────────────────────────────────────
 
+def safe_url(url, image=False):
+    """True for an http:, https: or (links only) mailto: URL, or one with no
+    scheme (relative, or a #fragment). url is as found in the HTML-escaped
+    source; the scheme is read the way a browser reads it, ignoring case,
+    whitespace and control characters."""
+    clean = re.sub(r"[\x00-\x20\x7f-\x9f]", "", html.unescape(url))
+    m = re.match(r"([^/?#]*):", clean)
+    return not m or m.group(1).lower() in (("http", "https") if image else ("http", "https", "mailto"))
+
+
 def inline_md(s, links=True):
     """Render inline markdown (bold, italic, code, links) to HTML. Escapes HTML first.
+    A backslash before ASCII punctuation (outside code spans) makes it literal.
     Pass links=False to collapse [text](url) to just the text — use inside <a> containers
     to avoid invalid nested anchors."""
     s = html.escape(s.replace("\0", ""))
 
-    # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
-    # http(s), or data:image). A rejected one stays literal text, never a link.
-    # Both are held aside so later rules cannot add markup to alt or src, or turn
-    # a rejected image into a link.
+    # Literal text is held aside so no later rule can add markup to it:
+    # backslash-escaped punctuation, and markdown images ![alt](src). An
+    # image's src must pass safe_url; a rejected one stays literal text,
+    # never a link.
     held = []
+
+    def hold_escape(m):
+        if m.group(1) is None:  # a code span, left whole for the code rule
+            return m.group(0)
+        held.append(m.group(1))
+        return f"\0{len(held) - 1}\0"
 
     def hold(m):
         alt, src = m.group(1), m.group(2)
-        if re.fullmatch(r"(?:/|https?://|data:image/)[^\s]+", src):
+        if re.fullmatch(r"[^\s]+", src) and safe_url(src, image=True):
             held.append(f'<img class="md-img" src="{src}" alt="{alt}" loading="lazy">')
         else:
             held.append(m.group(0))
         return f"\0{len(held) - 1}\0"
 
+    s = re.sub(r"`[^`]+`|\\([!-/:-@\[-`{-~])", hold_escape, s)
     s = re.sub(r"!\[([^\]]*)\]\(([^)\0]*)\)", hold, s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     # italics: a single * pair, not part of a ** run, wrapping non-space text
     s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
-    # markdown links [text](url)
+    # markdown links [text](url): http(s) opens in a new tab; mailto and
+    # relative links in the same tab; any other scheme stays literal text
     if links:
-        # absolute http/https links — open in a new tab
-        s = re.sub(
-            r"\[([^\]]+)\]\((https?://[^)\0]+)\)",
-            r'<a href="\2" target="_blank" rel="noopener">\1</a>',
-            s,
-        )
-        # relative paths and file:// links — local resources, open in the same tab
-        s = re.sub(
-            r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)",
-            r'<a href="\2">\1</a>',
-            s,
-        )
+        def link(m):
+            text, url = m.group(1), m.group(2)
+            if not safe_url(url):
+                return m.group(0)
+            if re.match(r"https?://", url):
+                return f'<a href="{url}" target="_blank" rel="noopener">{text}</a>'
+            return f'<a href="{url}">{text}</a>'
+
+        s = re.sub(r"\[([^\]]+)\]\(([^)\0]+)\)", link, s)
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
@@ -348,8 +364,8 @@ def md_to_html(text):
 
         # GFM table: header row | separator row | data rows
         if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
-            def split_row(r):
-                return [c.strip() for c in r.strip().strip("|").split("|")]
+            def split_row(r):  # an escaped \| stays in its cell
+                return [c.strip() for c in re.split(r"(?<!\\)\|", r.strip().strip("|"))]
             headers = split_row(lines[i])
             i += 2  # skip header + separator
             cells = []

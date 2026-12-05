@@ -30,6 +30,32 @@ python3 scripts/review_branch.py --repo ~/code/site --base origin/main --head t3
   and `log` on refs and objects that already exist locally. Nothing is
   fetched, checked out, committed or written inside the repository, so fetch
   first if you want the latest remote state.
+- **Only `--repo` picks the repository.** Git runs with every inherited
+  `GIT_*` variable removed (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+  `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_CONFIG*`, `GIT_TRACE*` and the
+  rest), then with only the variables below set. Git's own checks, such as
+  `safe.directory` ownership, still apply.
+- **No trace logs.** `GIT_TRACE2`, `GIT_TRACE2_EVENT` and `GIT_TRACE2_PERF`
+  are set to `0`, which switches each trace2 target off and overrides a
+  `trace2.*Target` setting in the global or system config (git(1) and
+  `config/trace2.txt` at v2.30.0; an empty value would not override it).
+  The older `GIT_TRACE*` variables are among those removed.
+- **Shallow and grafted history is refused**, before anything is written: a
+  shallow repository (`git rev-parse --is-shallow-repository`) or one with a
+  grafts file (`git rev-parse --git-path info/grafts`) could give the wrong
+  merge-base and `before` files. Run `git fetch --unshallow` first, or review
+  from a clone without a grafts file (or remove the grafts file if it is
+  yours).
+- **The plan never goes into git storage.** `--plans` is resolved with
+  `os.path.realpath` (symlinks, and junctions on Windows) before anything is
+  created, and the run writes only through that resolved path. It is
+  refused when it is at or inside the repository's git directory, its common
+  directory (linked worktrees), its object directory or any alternate object
+  directory (`objects/info/alternates`, followed as git follows them).
+  Folders are compared by file identity, so a case variant such as `.GIT` on
+  a case-insensitive file system is caught too. A folder in the work tree,
+  such as `review-hub/plans`, is fine.
 - **Partial clones.** Every git call runs with `GIT_NO_LAZY_FETCH=1` and with
   `GIT_ALLOW_PROTOCOL` set to an empty value. The first stops a blobless or
   treeless clone fetching a missing object on demand (Git 2.45.1 and later;
@@ -172,13 +198,20 @@ supported yet (see [Known limits](#known-limits)).
    meantime; the run then refuses with the same message.
 3. **Write order.** Every snapshot and `summary.md` is created new (a file
    that already exists is never opened for writing). `plan.json` comes last:
-   it is written to `plan.json.tmp` in the new folder, then renamed into
-   place.
+   it is written to `plan.json.tmp` in the new folder, then published with a
+   hard link to `plan.json`, which never replaces a file, and the temp name
+   is removed. If a `plan.json` appeared there during the run, it is left
+   untouched, the generated plan stays in `plan.json.tmp`, and the run says
+   so: use a new `--id`. Where hard links fail, Windows uses `os.rename`,
+   which also refuses an existing file; elsewhere the run stops with an
+   error rather than risk replacing one.
 
 **Interrupted runs.** A run that is killed or fails part way leaves a folder
 without `plan.json`. The hub lists only folders with a `plan.json`, so it
-ignores this one, and the next run for the same id refuses it. Remove it, or
-use a new `--id`.
+ignores this one, and the next run for the same id refuses it. Use a new
+`--id`, or move the folder aside. A run killed between the hard link and
+removing the temp name leaves a complete `plan.json` with an identical
+`plan.json.tmp` beside it.
 
 ### Path safety
 
@@ -197,16 +230,24 @@ stops with an error, creating nothing, when a path:
 - on Windows only: has a segment that holds `:` (drive or stream syntax) or
   another character Windows forbids (`<>"|?*` or a control character), is a
   reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1`
-  to `LPT9`, in any case, with or without an extension, such as `con.txt`),
+  to `LPT9`, the superscript forms `COM¹` `COM²` `COM³` `LPT¹` `LPT²` `LPT³`,
+  in any case, with or without an extension, such as `con.txt`),
   or ends in a dot or a space. These names are legal on macOS and Linux and
   work there.
 
 After joining, every snapshot path must still be inside the plan folder
 (compared as normalised absolute paths), on every platform.
 
-Git does not normally store such paths, but a crafted tree can. `summary.md`
-shows control characters in paths and commit subjects as `\xNN` escapes, so a
-tab or newline in a file name cannot break its table.
+Git does not normally store such paths, but a crafted tree can.
+
+**`summary.md` shows branch text literally.** Commit subjects, ref names, the
+repository path and file paths are written as plain text with the Markdown
+punctuation ``\ ` * _ [ ] ( ) < > ! | ~ &`` backslash-escaped, which both
+CommonMark and the hub's renderer read as literal characters. Control
+characters and line or paragraph separators (U+2028, U+2029) are shown as
+`\xNN` or `\uNNNN` escapes, so a tab or newline in a file name cannot break
+its table and nothing starts a new line. Commit records are split on LF only.
+The PR link's target is percent-encoded so it cannot end the link early.
 
 ## Diff engine: scripts/prh/diff.py
 
@@ -282,7 +323,7 @@ Rules:
   - pending claims left by an interrupted run;
   - cleanup of a staging folder.
 - **An interrupted first run** leaves a folder without `plan.json`. The hub
-  ignores it; remove it or use a new `--id`.
+  ignores it; use a new `--id`, or move the folder aside.
 - **No crash guarantee on power loss.** Nothing is `fsync`ed, so the
   write-order guarantee covers a killed process, not a power cut.
 - **The coarse fallback diff** can show matching lines inside the unmatched

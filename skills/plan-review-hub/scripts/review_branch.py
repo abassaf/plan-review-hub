@@ -11,7 +11,10 @@ For each head branch it creates a new folder <plans>/<id>/ holding:
 
 The repository is only read: rev-parse, merge-base, diff, cat-file and log on
 refs and objects that already exist. Nothing is fetched (every git transport
-is switched off), checked out or written inside it.
+is switched off), checked out or written inside it. Inherited GIT_*
+variables are dropped, so --repo alone picks the repository. A shallow
+repository, one with a grafts file, and a --plans folder inside the
+repository's git storage are refused before anything is written.
 
 First run only: an existing <plans>/<id>/ is refused, whatever it holds.
 Refreshing a plan is not supported yet.
@@ -28,16 +31,24 @@ import re
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
 
-# No git call may fetch: GIT_NO_LAZY_FETCH stops a partial clone fetching
-# missing objects (Git 2.45.1+), and GIT_ALLOW_PROTOCOL set but empty allows
-# no transport at all, so older gits cannot fetch either.
+# Git runs with every inherited GIT_* variable removed (GIT_DIR,
+# GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG*, GIT_TRACE*
+# and the rest), then only these set. No git call may fetch: GIT_NO_LAZY_FETCH
+# stops a partial clone fetching missing objects (Git 2.45.1+), and
+# GIT_ALLOW_PROTOCOL set but empty allows no transport at all, so older gits
+# cannot fetch either. "0" switches each trace2 target off and, being
+# non-empty, overrides a trace2.*Target setting in the global or system config.
 GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
-           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "",
+           "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"}
 _PR_SUFFIX = re.compile(r"^(.+?)=(https?://\S+)$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _WIN_CHARS = re.compile(r'[<>:"|?*\\\x00-\x1f]')
-_WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {"%s%d" % (d, n) for d in ("COM", "LPT") for n in range(1, 10)}
+_WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {d + n for d in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
+# Markdown punctuation that summary.md escapes so branch text renders literally
+_MD_PUNCT = re.compile(r"([\\`*_\[\]()<>!|~&])")
 
 
 class ReviewError(Exception):
@@ -55,7 +66,8 @@ def git(repo, *args, binary=False):
     the log call."""
     cmd = ["git", "--no-pager", "--no-replace-objects", "-C", repo, "-c", "core.fsmonitor=false",
            "-c", "core.quotepath=off", "-c", "core.bigFileThreshold=512m", *args]
-    env = dict(os.environ, **GIT_ENV)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_ENV)
     proc = subprocess.run(cmd, capture_output=True, env=env)
     if proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", "replace").strip()
@@ -103,9 +115,13 @@ def alias_key(path):
 
 
 def show(text):
-    """Text for summary.md: control characters escaped, table pipes escaped."""
-    return "".join("\\x%02x" % ord(c) if unicodedata.category(c) == "Cc" else c
-                   for c in text).replace("|", "\\|")
+    """Branch-controlled text for summary.md, rendered as literal text: Markdown
+    punctuation is backslash-escaped (CommonMark, and the hub's renderer), and
+    control characters and line or paragraph separators become \\xNN or
+    \\uNNNN, so the text stays on its line."""
+    return "".join(("\\x%02x" % ord(c) if ord(c) < 0x100 else "\\u%04x" % ord(c))
+                   if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c
+                   for c in _MD_PUNCT.sub(r"\\\1", text))
 
 
 def parse_head(spec):
@@ -238,12 +254,12 @@ def blob(repo, sha):
 def summary_md(title, review, files, commits):
     pr = review["pr"]
     lines = ["# %s" % show(title), "",
-             "- **Repository:** `%s`" % show(review["repo"]),
-             "- **Head:** `%s` at `%s`" % (show(review["head"]), review["headSha"][:12]),
-             "- **Base:** `%s` at `%s`" % (show(review["base"]), review["baseSha"][:12]),
+             "- **Repository:** %s" % show(review["repo"]),
+             "- **Head:** %s at `%s`" % (show(review["head"]), review["headSha"][:12]),
+             "- **Base:** %s at `%s`" % (show(review["base"]), review["baseSha"][:12]),
              "- **Merge-base:** `%s`" % review["mergeBase"][:12]]
-    if pr:
-        lines.append("- **Pull request:** [%s](%s)" % (pr, pr))
+    if pr:  # an http(s) link; the target is percent-encoded so it cannot end the link early
+        lines.append("- **Pull request:** [%s](%s)" % (show(pr), urllib.parse.quote(pr, safe="/:?#[]@!$&+,;=%~")))
     added = sum(f["added"] or 0 for f in files)
     removed = sum(f["removed"] or 0 for f in files)
     lines += ["", "%d file%s changed, +%d −%d lines." % (
@@ -253,9 +269,9 @@ def summary_md(title, review, files, commits):
     if files:
         lines += ["## Files", "", "| Status | File | Added | Removed |", "| --- | --- | --- | --- |"]
         for f in files:
-            name = "`%s`" % show(f["path"])
+            name = show(f["path"])
             if f["status"] == "R":
-                name = "`%s` → `%s`" % (show(f["old"]), show(f["path"]))
+                name = "%s → %s" % (show(f["old"]), show(f["path"]))
             if f["binary"]:
                 lines.append("| %s, binary | %s | – | – |" % (f["status"], name))
             else:
@@ -294,6 +310,91 @@ def refuse_existing(plan_dir):
                        "the old folder away." % plan_dir)
 
 
+def _unquote_c(line):
+    """A double-quoted alternates line, unquoted as git does (C-style escapes)."""
+    esc = {b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"v": b"\v"}
+    return re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m.group(1), 8) & 0xff]) if len(m.group(1)) == 3
+                  else esc.get(m.group(1), m.group(1)), line[1:-1])
+
+
+def git_storage(repo):
+    """Refuse a shallow repository or one with a grafts file, then return the
+    real paths of the repository's git storage: its git directory, common
+    directory, object directory and every alternate object directory (followed
+    as git follows them, up to five levels)."""
+    out = git(repo, "rev-parse", "--is-shallow-repository", "--absolute-git-dir", "--git-common-dir",
+              "--git-path", "objects", "--git-path", "info/grafts", binary=True).split(b"\n")
+    if len(out) != 6 or out[5]:
+        raise ReviewError("could not read the git directories of %s" % repo)
+    git_dir, common, objects, grafts = (os.path.realpath(os.path.join(repo, os.fsdecode(p))) for p in out[1:5])
+    if out[0] == b"true":
+        raise ReviewError("%s is a shallow repository: its history is cut short, so the merge-base and the "
+                          "before files could be wrong. Fetch the full history first (for example git -C %s "
+                          "fetch --unshallow) and run again." % (repo, repo))
+    if os.path.lexists(grafts):
+        raise ReviewError("%s has a grafts file, %s, which rewrites history, so the merge-base and the "
+                          "before files could be wrong. Review from a clone without one, or remove the "
+                          "grafts file if it is yours, and run again." % (repo, grafts))
+    dirs, todo = [git_dir, common, objects], [(objects, 0)]
+    while todo:
+        obj, depth = todo.pop()
+        try:
+            with open(os.path.join(obj, "info", "alternates"), "rb") as f:
+                lines = f.read().split(b"\n")
+        except OSError:
+            continue
+        for line in lines:
+            if not line or line.startswith(b"#"):
+                continue
+            if line.startswith(b'"') and line.endswith(b'"'):
+                line = _unquote_c(line)
+            alt = os.path.realpath(os.path.join(obj, os.fsdecode(line)))
+            if alt not in dirs:
+                dirs.append(alt)
+                if depth < 4:
+                    todo.append((alt, depth + 1))
+    return dirs
+
+
+def check_destination(parent, storage):
+    """Refuse a plans folder (already a real path) at or inside any of the
+    storage folders. Compared by file identity, so a case variant on a
+    case-insensitive file system is caught too."""
+    stats = [os.stat(d) for d in storage if os.path.isdir(d)]
+    p = parent
+    while True:
+        if os.path.isdir(p) and any(os.path.samestat(os.stat(p), st) for st in stats):
+            raise ReviewError("refusing to write the plan under %s: %s is inside the repository's git "
+                              "storage. Use a --plans folder outside it, such as review-hub/plans in the "
+                              "work tree." % (parent, p))
+        up = os.path.dirname(p)
+        if up == p:
+            return
+        p = up
+
+
+def publish(tmp, final):
+    """Move the finished tmp file to final without ever replacing a file
+    there: a hard link, then the temp name is removed."""
+    try:
+        os.link(tmp, final)
+    except FileExistsError:
+        raise ReviewError("%s appeared while the run was writing it and was left untouched. The "
+                          "generated plan is in %s. Use a new --id, or move the folder aside." % (final, tmp))
+    except OSError as exc:
+        if os.name != "nt":
+            raise ReviewError("cannot publish %s without risking replacing a file there: hard links "
+                              "failed (%s). The generated plan is in %s." % (final, exc, tmp))
+        try:  # on Windows os.rename never replaces an existing file
+            os.rename(tmp, final)
+        except FileExistsError:
+            raise ReviewError("%s appeared while the run was writing it and was left untouched. The "
+                              "generated plan is in %s. Use a new --id, or move the folder aside."
+                              % (final, tmp))
+        return
+    os.unlink(tmp)
+
+
 def write_new(path, data):
     """Create path and write data. Never opens a file that already exists."""
     with open(path, "xb") as f:
@@ -307,9 +408,11 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
     plan_id = plan_id or slug(head)
     if not _ID.match(plan_id):
         raise ReviewError("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % plan_id)
-    plan_dir = os.path.join(os.path.abspath(plans), plan_id)
+    plans = os.path.realpath(plans)  # resolved before anything is created; written only through it
+    plan_dir = os.path.join(plans, plan_id)
     if os.path.lexists(plan_dir):
         raise refuse_existing(plan_dir)
+    check_destination(plans, git_storage(repo))
     head_sha = resolve(repo, head)
     base_sha = resolve(repo, base)
     try:
@@ -346,7 +449,7 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
         raise ReviewError("%s\nIf %s is a partial clone, an object this review needs is missing from "
                           "the partial clone. Nothing is fetched, so fetch it first (for example "
                           "git -C %s fetch origin %s) and run again." % (exc, repo, repo, head))
-    commits = [tuple(l.split("\0", 1)) for l in log.splitlines() if "\0" in l]
+    commits = [tuple(l.split("\0", 1)) for l in log.split("\n") if "\0" in l]  # LF only: %s has none
 
     review = {"repo": top, "base": base, "baseSha": base_sha, "head": head,
               "headSha": head_sha, "mergeBase": merge_base, "pr": pr}
@@ -375,7 +478,7 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
             "docs": ["summary.md"] + entries, "decisions": []}
     outputs["summary.md"] = summary_md(plan["title"], review, files, commits).encode("utf-8")
 
-    os.makedirs(os.path.dirname(plan_dir), exist_ok=True)
+    os.makedirs(plans, exist_ok=True)
     try:
         os.mkdir(plan_dir)  # fails if anything is there now, even an empty folder
     except FileExistsError:
@@ -388,10 +491,10 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
         # plan.json last: until it is in place the hub ignores the folder
         tmp = os.path.join(plan_dir, "plan.json.tmp")
         write_new(tmp, (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
-        os.replace(tmp, os.path.join(plan_dir, "plan.json"))
+        publish(tmp, os.path.join(plan_dir, "plan.json"))
     except OSError as exc:
         raise ReviewError("%s\nThe run stopped part way and left %s without a plan.json, so the hub "
-                          "ignores it. Remove it, or use a new --id." % (exc, plan_dir))
+                          "ignores it. Use a new --id, or move the folder aside." % (exc, plan_dir))
     return plan_dir
 
 

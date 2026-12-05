@@ -11,6 +11,7 @@ import io
 import json
 import ntpath
 import os
+import posixpath
 import random
 import re
 import shutil
@@ -26,14 +27,15 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from prh import diff, loader  # noqa: E402
+from prh import diff, loader, markdown  # noqa: E402
 import review_branch  # noqa: E402
 
 PERF_BUDGET_MS = 150   # plan 04 budget for a 1,000-line resume diff on 3.9
 
 # Runs build_review and exits with status 9, as a kill would, right after
 # file-system step number argv[2]: a folder made (os.mkdir, also inside
-# os.makedirs), a file written (write_new) or the rename of plan.json.
+# os.makedirs), a file written (write_new), or plan.json's publish (os.link,
+# then os.unlink of the temp file).
 KILL_CHILD = r"""
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -50,7 +52,8 @@ def counted(real):
     return call
 
 os.mkdir = counted(os.mkdir)
-os.replace = counted(os.replace)
+os.link = counted(os.link)
+os.unlink = counted(os.unlink)
 review_branch.write_new = counted(review_branch.write_new)
 review_branch.build_review(*json.loads(sys.argv[3]))
 """
@@ -629,7 +632,7 @@ REFUSED = "already exists. Refresh isn't supported yet: use a new --id, or move 
 
 class GeneratorTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="prh-review-test-")
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="prh-review-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.repo = os.path.join(self.tmp, "repo")
         self.plans = os.path.join(self.tmp, "plans")
@@ -711,7 +714,7 @@ class GeneratorTests(unittest.TestCase):
         """Every file under root, by "/"-separated path, with its bytes."""
         return {k.replace(os.sep, "/"): v[2] for k, v in self.tree(root).items() if stat.S_ISREG(v[0])}
 
-    def plumbing_commit(self, ref, entries, parent="main"):
+    def plumbing_commit(self, ref, entries, parent="main", msg="plumbing"):
         """Commit parent's tree with top-level entries [(mode, type, data or sha,
         name bytes)] added or replaced (mode None removes name), built with git plumbing so names the file
         system would reject still work."""
@@ -725,7 +728,7 @@ class GeneratorTests(unittest.TestCase):
             sha = data if kind != "blob" else run_git(self.repo, "hash-object", "-w", "--stdin", input=data).strip()
             rows[name] = b"%s %s %s\t%s" % (mode, kind.encode(), sha.encode(), name)
         tree = run_git(self.repo, "mktree", "-z", input=b"".join(r + b"\0" for r in rows.values())).strip()
-        sha = run_git(self.repo, "commit-tree", tree, "-p", parent, "-m", "plumbing").strip()
+        sha = run_git(self.repo, "commit-tree", tree, "-p", parent, "-m", msg).strip()
         run_git(self.repo, "update-ref", "refs/heads/" + ref, sha)
         return sha
 
@@ -775,8 +778,8 @@ class GeneratorTests(unittest.TestCase):
             "no binary snapshots, no leftover temp files")
         summary = self.read(plan_dir, "summary.md")
         self.assertIn("feature work", summary)
-        self.assertIn("| M, binary | `img.bin` | – | – |", summary)
-        self.assertIn("`docs/old-name.md` → `notes/new-name.md`", summary)
+        self.assertIn("| M, binary | img.bin | – | – |", summary)
+        self.assertIn("| R | docs/old-name.md → notes/new-name.md | +0 | −0 |", summary)
 
     def test_refuses_path_escape(self):
         # A crafted tree with a ".." directory: git diff reports "../escape.md".
@@ -801,20 +804,22 @@ class GeneratorTests(unittest.TestCase):
         for bad in ("", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a\\..\\b", "a\0b", "a/"):
             with self.assertRaises(review_branch.ReviewError):
                 review_branch.safe_target(root, bad)
-        for good in ("a.md", "docs/a b.md", "..hidden", "a/..b/c", "ünï/çødé.md",
-                     # legal on macOS and Linux, refused only with Windows rules below
-                     "CON", "con.txt", "a:b.md", "trail.", "trail ", "q?.md"):
+        for good in ("a.md", "docs/a b.md", "..hidden", "a/..b/c", "ünï/çødé.md"):
             self.assertEqual(review_branch.safe_target(root, good), os.path.join(root, *good.split("/")))
+        # legal with POSIX paths, refused only with the Windows rules below
+        for good in ("CON", "con.txt", "COM¹", "a:b.md", "trail.", "trail ", "q?.md"):
+            self.assertEqual(review_branch.safe_target("/plans/p", good, posixpath), "/plans/p/" + good)
 
     def test_windows_rules_via_ntpath(self):
         root = "C:\\plans\\t3-feature"
         for bad in ("a:b.md", "C:x.md", "notes.md:stream", "x\\y.md", "CON", "con.txt", "Com1.tar.gz",
                     "lpt9", "AUX .md", "nul", "dir/PRN/x.md", "trail.", "trail ", "dir./x.md", "dir /x.md",
-                    "a<b.md", "q?.md", "pipe|.md", "tab\there.md", "../x", "a/../../x"):
+                    "a<b.md", "q?.md", "pipe|.md", "tab\there.md", "../x", "a/../../x",
+                    "COM¹", "com².txt", "LPT³", "lpt¹.md", "dir/Com³/x.md"):
             with self.assertRaises(review_branch.ReviewError, msg=bad):
                 review_branch.safe_target(root, bad, ntpath)
         for good in ("console.md", "COM10.md", "com0", "lpt.md", "CONx", ".hidden", "a.b.c", "naïve.md",
-                     "docs/a b.md", "x.CON"):
+                     "docs/a b.md", "x.CON", "COM⁴", "LPT²x"):
             self.assertEqual(review_branch.safe_target(root, good, ntpath),
                              ntpath.join(root, *good.split("/")), good)
         # containment alone: without the Windows rules, a drive-relative
@@ -927,7 +932,8 @@ class GeneratorTests(unittest.TestCase):
             self.assertIn(REFUSED, str(cm.exception), where)
             self.assertEqual(self.tree(self.plans), state, where)
         self.assertGreater(kill_at, 12)
-        self.assertEqual(finished, [kill_at - 1], "plan.json appeared before the last step")
+        # plan.json appears at the link, the last step but one; the last removes the temp name
+        self.assertEqual(finished, [kill_at - 2, kill_at - 1], "plan.json appeared before the link")
         got = self.files(plan_dir)
         plan = json.loads(got.pop("plan.json"))
         plan.pop("generatedAt")
@@ -936,10 +942,12 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual([p["id"] for p in loader._load_generic(self.plans)], ["t3-feature"])
         # a write that fails part way says what is left and how to go on
         shutil.rmtree(self.plans)
-        with mock.patch("os.replace", side_effect=OSError("disk full")), \
+        with mock.patch.object(review_branch, "write_new", side_effect=OSError("disk full")), \
                 self.assertRaises(review_branch.ReviewError) as cm:
             self.build()
-        self.assertIn("without a plan.json, so the hub ignores it", str(cm.exception))
+        self.assertIn("without a plan.json, so the hub ignores it. Use a new --id, or move the folder aside.",
+                      str(cm.exception))
+        self.assertNotIn("remove", str(cm.exception).lower())
         self.assertFalse(os.path.exists(os.path.join(plan_dir, "plan.json")))
 
     def test_hostile_repo_config_changes_nothing(self):
@@ -1111,7 +1119,7 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(entries["tab\there.md"]["status"], "A")
         self.assertEqual(self.snap(plan_dir, "tab\there.md"), "# Tab\n\ntext\n")
         summary = self.read(plan_dir, "summary.md")
-        self.assertIn("`tab\\x09here.md`", summary)
+        self.assertIn("| A | tab\\x09here.md |", summary)
         self.assertNotIn("\t", summary)
         # names that would land on one file on APFS are refused
         nfc, nfd = "café.md".encode(), "cafe\u0301.md".encode()
@@ -1168,6 +1176,193 @@ class GeneratorTests(unittest.TestCase):
                       ["--head", "t3/feature", "--title", "Gone"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 review_branch.main(["--repo", self.repo, "--base", "main", "--plans", self.plans] + extra)
+
+
+    # ─── final fix list (items 1–6) ──────────────────────────────────────────
+
+    def other_repo(self):
+        """A second repository with the same branch names and different content."""
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        run_git(other, "init", "-q", "-b", "main")
+        for msg, data in (("other base", "other\n"), ("other feature", "other, edited\n")):
+            with open(os.path.join(other, "edit.md"), "w") as f:
+                f.write(data)
+            run_git(other, "add", "-A")
+            run_git(other, "commit", "-q", "-m", msg)
+            if msg == "other base":
+                run_git(other, "checkout", "-q", "-b", "t3/feature")
+        return other
+
+    def test_inherited_git_environment_is_ignored(self):
+        other = self.other_repo()
+        git_dir = os.path.join(other, ".git")
+        hostile = {"GIT_DIR": git_dir, "GIT_WORK_TREE": other, "GIT_INDEX_FILE": os.path.join(git_dir, "index"),
+                   "GIT_OBJECT_DIRECTORY": os.path.join(git_dir, "objects"), "GIT_COMMON_DIR": git_dir,
+                   "GIT_NAMESPACE": "elsewhere", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.relative",
+                   "GIT_CONFIG_VALUE_0": "true"}
+        mine = run_git(self.repo, "rev-parse", "t3/feature").strip()
+        # positive control: plain git in --repo with this environment reads the other repository
+        theirs = subprocess.run(["git", "-C", self.repo, "rev-parse", "t3/feature"], capture_output=True,
+                                env=dict(os.environ, **hostile)).stdout.decode().strip()
+        self.assertNotEqual(theirs, mine)
+        with mock.patch.dict(os.environ, hostile):
+            plan_dir = self.build()
+        plan = self.load(plan_dir)
+        self.assertEqual((plan["review"]["headSha"], plan["review"]["repo"]), (mine, self.repo))
+        self.assertEqual(self.snap(plan_dir, "edit.md"), "# Edit\n\n- one\n- two, edited\n")
+        self.assertEqual(len(plan["docs"]), 6)
+
+    def test_tracing_never_writes_into_the_repository(self):
+        git_dir = os.path.join(self.repo, ".git")
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(home, "xdg"))
+        with open(os.path.join(home, ".gitconfig"), "w") as f:
+            f.write("[trace2]\n\tnormalTarget = %s\n\tperfTarget = %s\n\teventTarget = %s\n" % tuple(
+                os.path.join(git_dir, n) for n in ("t2-normal.log", "t2-perf.log", "t2-event.log")))
+        env = {"HOME": home, "XDG_CONFIG_HOME": os.path.join(home, "xdg"),
+               "GIT_TRACE": os.path.join(git_dir, "trace.log"),
+               "GIT_TRACE_PERFORMANCE": os.path.join(git_dir, "perf.log")}
+        names = lambda: sorted(os.listdir(git_dir))
+        before = names()
+        # positive control: plain git with this environment and global config writes every log
+        subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, check=True,
+                       env=dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **env))
+        logs = sorted(set(names()) - set(before))
+        self.assertEqual(logs, ["perf.log", "t2-event.log", "t2-normal.log", "t2-perf.log", "trace.log"])
+        for name in logs:
+            os.unlink(os.path.join(git_dir, name))
+        with mock.patch.dict(os.environ, env):
+            self.build()
+        self.assertEqual(names(), before, "the generator wrote a trace log inside .git")
+
+    def test_shallow_or_grafted_history_is_refused(self):
+        # a grafts file makes the feature commit a child of main's tip, which
+        # moves the merge-base and the before bytes; replace refs are off, grafts are not
+        feature = run_git(self.repo, "rev-parse", "t3/feature").strip()
+        grafts = os.path.join(self.repo, ".git", "info", "grafts")
+        with open(grafts, "w") as f:
+            f.write("%s %s\n" % (feature, run_git(self.repo, "rev-parse", "main").strip()))
+        plain = subprocess.run(["git", "-C", self.repo, "--no-replace-objects", "merge-base", "main", "t3/feature"],
+                               capture_output=True).stdout.decode().strip()
+        self.assertEqual(plain, run_git(self.repo, "rev-parse", "main").strip(), "the grafts file is live")
+        state = self.tree(os.path.join(self.repo, ".git"))
+        with self.assertRaises(review_branch.ReviewError) as cm:
+            self.build()
+        self.assertIn("grafts file", str(cm.exception))
+        self.assertIn(grafts, str(cm.exception))
+        self.assertFalse(os.path.lexists(self.plans))
+        self.assertEqual(self.tree(os.path.join(self.repo, ".git")), state)
+        os.unlink(grafts)
+        # a shallow clone: its history is cut short
+        clone = os.path.join(self.tmp, "shallow")
+        run_git(self.tmp, "clone", "-q", "--depth", "1", "--no-single-branch", "--no-checkout",
+                "file://" + self.repo, clone)
+        with self.assertRaises(review_branch.ReviewError) as cm:
+            self.build(repo=clone, base="origin/main", head="origin/t3/feature")
+        self.assertIn("shallow repository", str(cm.exception))
+        self.assertIn("fetch --unshallow", str(cm.exception))
+        self.assertFalse(os.path.lexists(self.plans))
+
+    def test_plans_inside_git_storage_is_refused(self):
+        git_dir = os.path.join(self.repo, ".git")
+        objects = os.path.join(git_dir, "objects")
+        alt = os.path.join(self.tmp, "alt.git")
+        alt2 = os.path.join(self.tmp, "alt2.git")
+        for bare in (alt, alt2):
+            run_git(self.tmp, "init", "-q", "--bare", bare)
+        with open(os.path.join(objects, "info", "alternates"), "w") as f:  # relative to objects/
+            f.write("# alternates\n%s\n" % os.path.relpath(os.path.join(alt, "objects"), objects))
+        with open(os.path.join(alt, "objects", "info", "alternates"), "w") as f:  # nested, quoted
+            f.write('"%s"\n' % os.path.join(alt2, "objects"))
+        links = {}
+        for name, target in (("to-objects", objects), ("to-git", git_dir), ("to-alt", os.path.join(alt, "objects")),
+                             ("to-alt2-pack", os.path.join(alt2, "objects", "pack"))):
+            links[name] = os.path.join(self.tmp, name)
+            os.symlink(target, links[name])
+        cases = [links["to-objects"], os.path.join(links["to-objects"], "new", "deeper"), links["to-git"],
+                 os.path.join(git_dir, "plans"), links["to-alt"], links["to-alt2-pack"]]
+        if os.path.isdir(os.path.join(self.repo, ".GIT")):  # a case-insensitive file system
+            cases.append(os.path.join(self.repo, ".GIT", "objects"))
+        state = {d: self.tree(d) for d in (git_dir, alt, alt2)}
+        for plans in cases:
+            with self.assertRaises(review_branch.ReviewError, msg=plans) as cm:
+                self.build(plans=plans)
+            self.assertIn("inside the repository's git storage", str(cm.exception))
+            self.assertEqual({d: self.tree(d) for d in state}, state, plans)
+        # the work tree outside .git is fine, the usual review-hub/plans
+        plan_dir = self.build(plans=os.path.join(self.repo, "review-hub", "plans"))
+        self.assertTrue(os.path.isfile(os.path.join(plan_dir, "plan.json")))
+
+    def test_plan_json_that_appears_during_the_run_is_never_replaced(self):
+        plan_dir = os.path.join(self.plans, "t3-feature")
+        theirs = b'{"id": "t3-feature", "title": "Hand-written", "docs": []}\n'
+        real = review_branch.write_new
+
+        def racing(path, data):
+            real(path, data)
+            if path.endswith("plan.json.tmp"):
+                with open(os.path.join(plan_dir, "plan.json"), "xb") as f:
+                    f.write(theirs)
+
+        with mock.patch.object(review_branch, "write_new", racing), \
+                self.assertRaises(review_branch.ReviewError) as cm:
+            self.build()
+        msg = str(cm.exception)
+        tmp = os.path.join(plan_dir, "plan.json.tmp")
+        self.assertIn("left untouched", msg)
+        self.assertIn(tmp, msg)
+        self.assertIn("Use a new --id", msg)
+        self.assertNotIn("remove", msg.lower())
+        self.assertNotIn("delete", msg.lower())
+        self.assertEqual(self.read(plan_dir, "plan.json", "rb"), theirs)
+        self.assertEqual(json.loads(self.read(plan_dir, "plan.json.tmp"))["kind"], "review")
+        # where hard links fail (outside Windows), the run refuses rather than replace
+        if os.name != "nt":
+            shutil.rmtree(self.plans)
+            with mock.patch("os.link", side_effect=OSError(1, "Operation not permitted")), \
+                    self.assertRaises(review_branch.ReviewError) as cm:
+                self.build()
+            self.assertIn("hard links failed", str(cm.exception))
+            self.assertIn(tmp, str(cm.exception))
+            self.assertFalse(os.path.lexists(os.path.join(plan_dir, "plan.json")))
+            self.assertTrue(os.path.isfile(tmp))
+
+    def test_branch_text_in_summary_renders_literally(self):
+        names = [b"[l](javascript:alert(1)).md", b"![i](https:x.png).md", b"**b** `c` <i>.md", b"a|b.md"]
+        subject = ("[x](javascript:alert(1)) ![i](https://e.test/i.png) **bold** `code` <b>x</b> | \\*lit\\* "
+                   "\u2028- after sep")
+        sha = self.plumbing_commit("t3/<a>|`c`!", [(b"100644", "blob", b"x\n", n) for n in names], msg=subject)
+        pr = "https://x.test/p)[y](javascript:alert(1))"
+        plan_dir = self.build(head="t3/<a>|`c`!", pr=pr, plan_id="hostile")
+        summary = self.read(plan_dir, "summary.md")
+        self.assertEqual(self.load(plan_dir)["review"]["headSha"], sha)
+        page = markdown.md_to_html(summary)
+        self.assertEqual(re.findall(r"<a [^>]*>", page),
+                         ['<a href="https://x.test/p%29[y]%28javascript:alert%281%29%29" target="_blank" '
+                          'rel="noopener">'])
+        self.assertNotIn("<img", page)
+        self.assertNotIn("<em>", page)
+        self.assertNotIn("<code>c</code>", page)
+        self.assertNotIn("<strong>b</strong>", page)
+        self.assertNotIn("<strong>bold</strong>", page)
+        self.assertNotIn("<i>", page)
+        text = html_text(page)
+        self.assertIn("[x](javascript:alert(1)) ![i](https://e.test/i.png) **bold** `code` <b>x</b> | \\*lit\\* "
+                      "\\u2028- after sep", text, "the whole subject, as written")
+        for n in names:
+            self.assertIn(n.decode(), text)
+        self.assertIn("Review: t3/<a>|`c`!", text)
+        self.assertIn(pr, text)
+        rows = re.findall(r"<tr>.*?</tr>", page)
+        self.assertEqual(len(rows), 1 + len(names))
+        self.assertTrue(all(r.count("<td>") == 4 for r in rows[1:]), rows)
+
+
+def html_text(page):
+    """page with its tags removed and entities decoded."""
+    import html
+    return html.unescape(re.sub(r"<[^>]+>", "", page))
 
 
 if __name__ == "__main__":

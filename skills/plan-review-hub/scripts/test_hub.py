@@ -165,21 +165,45 @@ class MarkdownGoldens(ProjectCase):
                    "<pre class='code-block'><code>&lt;b&gt; **x**\n  - y</code></pre>\n<p>after</p>")
 
     def test_links(self):
-        self.check("[rel](docs/a.md) [file](file:///tmp/a.md) [ext](https://example.com/a)",
-                   '<p><a href="docs/a.md">rel</a> <a href="file:///tmp/a.md">file</a> '
+        self.check("[rel](docs/a.md) [frag](#top) [mail](mailto:a@example.com) [ext](https://example.com/a)",
+                   '<p><a href="docs/a.md">rel</a> <a href="#top">frag</a> '
+                   '<a href="mailto:a@example.com">mail</a> '
                    '<a href="https://example.com/a" target="_blank" rel="noopener">ext</a></p>')
         self.assertEqual(serve.inline_md("[text](https://example.com)", links=False), "text")
 
+    def test_link_schemes_other_than_http_https_mailto_stay_text(self):
+        for url in ("javascript:alert(1)", "JavaScript:alert(1)", "java\tscript:alert(1)",
+                    " javascript:alert(1)", "java\x01script:alert(1)", "java\x7fscript:x",
+                    "data:text/html,hi", "vbscript:msgbox(1)", "VBScript:x", "file:///etc/passwd",
+                    "x:y"):
+            with self.subTest(url=url):
+                out = serve.inline_md(f"[t]({url})")
+                self.assertNotIn("<a", out)
+                self.assertTrue(out.startswith("[t]("), out)
+        # entities in the source are escaped, so the browser sees them literally: no scheme
+        self.assertEqual(serve.inline_md("[t](javascript&#58;x)"), '<a href="javascript&amp;#58;x">t</a>')
+
     def test_accepted_images(self):
-        for src in ("/hub-assets/a.png", "https://example.com/a.png", "data:image/png;base64,AAAA"):
+        for src in ("/hub-assets/a.png", "https://example.com/a.png", "http://example.com/a.png",
+                    "relative.png", "#frag"):
             with self.subTest(src=src):
                 self.check(f"see ![a *b*]({src})",
                            f'<p>see <img class="md-img" src="{src}" alt="a *b*" loading="lazy"></p>')
 
     def test_rejected_images_stay_text(self):
-        for src in ("javascript:alert(1)", "data:text/html,hi", "relative.png"):
+        for src in ("javascript:alert(1)", "data:text/html,hi", "data:image/png;base64,AAAA",
+                    "mailto:a@example.com", "file:///tmp/a.png", "JAVASCRIPT:x", "java\tscript:x"):
             with self.subTest(src=src):
-                self.check(f"![alt]({src})", f"<p>![alt]({src})</p>")
+                self.assertNotIn("<img", serve.md_to_html(f"![alt]({src})"))
+                if "\t" not in src:
+                    self.check(f"![alt]({src})", f"<p>![alt]({src})</p>")
+
+    def test_backslash_escapes_are_literal(self):
+        self.check("\\[x\\](javascript:y) \\*\\*b\\*\\* \\`c\\` \\![i\\](https://e/i.png) `a\\*b`",
+                   "<p>[x](javascript:y) **b** `c` ![i](https://e/i.png) <code>a\\*b</code></p>")
+        self.check("| A | B |\n|---|---|\n| a\\|b | c |",
+                   "<table class='md-table'><thead><tr><th>A</th><th>B</th></tr></thead><tbody>"
+                   "<tr><td>a|b</td><td>c</td></tr></tbody></table>")
 
     def test_html_is_escaped(self):
         self.check("# <i>\n\n<script>alert('x')</script> & \"q\"",
