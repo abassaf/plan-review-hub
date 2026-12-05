@@ -365,37 +365,45 @@ def inline_md(s, links=True):
     """Render inline markdown (bold, italic, code, links) to HTML. Escapes HTML first.
     Pass links=False to collapse [text](url) to just the text — use inside <a> containers
     to avoid invalid nested anchors."""
-    s = html.escape(s)
+    s = html.escape(s.replace("\0", ""))
+
+    # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
+    # http(s), or data:image). A rejected one stays literal text, never a link.
+    # Both are held aside so later rules cannot add markup to alt or src, or turn
+    # a rejected image into a link.
+    held = []
+
+    def hold(m):
+        alt, src = m.group(1), m.group(2)
+        if re.fullmatch(r"(?:/|https?://|data:image/)[^\s]+", src):
+            held.append(f'<img class="md-img" src="{src}" alt="{alt}" loading="lazy">')
+        else:
+            held.append(m.group(0))
+        return f"\0{len(held) - 1}\0"
+
+    s = re.sub(r"!\[([^\]]*)\]\(([^)\0]*)\)", hold, s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     # italics: a single * pair, not part of a ** run, wrapping non-space text
     s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
-    # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
-    # http(s), or data:image). alt is already html-escaped above. Runs before the link
-    # rules so the leading ! is consumed instead of leaving a stray link.
-    s = re.sub(
-        r"!\[([^\]]*)\]\((/[^)\s]+|https?://[^)\s]+|data:image/[^)\s]+)\)",
-        r'<img class="md-img" src="\2" alt="\1" loading="lazy">',
-        s,
-    )
     # markdown links [text](url)
     if links:
         # absolute http/https links — open in a new tab
         s = re.sub(
-            r"\[([^\]]+)\]\((https?://[^)]+)\)",
+            r"\[([^\]]+)\]\((https?://[^)\0]+)\)",
             r'<a href="\2" target="_blank" rel="noopener">\1</a>',
             s,
         )
         # relative paths and file:// links — local resources, open in the same tab
         s = re.sub(
-            r"\[([^\]]+)\]\(((?!https?://)[^)]+)\)",
+            r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)",
             r'<a href="\2">\1</a>',
             s,
         )
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    return s
+    return re.sub(r"\0(\d+)\0", lambda m: held[int(m.group(1))], s)
 
 
 def contained_file(root, rel):
