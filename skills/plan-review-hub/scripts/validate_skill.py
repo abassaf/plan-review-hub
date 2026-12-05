@@ -237,7 +237,7 @@ def smoke_server() -> None:
             raise CheckError(f"Smoke {probe} did not return 404 (path traversal)")
         with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
             sock.sendall(b"GET /assets/x\x00y HTTP/1.1\r\nHost: x\r\n\r\n")
-            if not re.match(rb"HTTP/1\.[01] 404 ", sock.recv(64)):
+            if not re.match(rb"HTTP/1\.[01] 404 ", sock.makefile("rb").readline()):
                 raise CheckError("Smoke /assets/ path with a NUL did not return 404")
         if "Plan Review Hub" not in index:
             raise CheckError("Smoke index did not render Plan Review Hub")
