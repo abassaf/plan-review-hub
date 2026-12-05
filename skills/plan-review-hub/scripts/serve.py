@@ -7,6 +7,7 @@ collecting structured feedback, and tracking implementation progress.
 
 GET  /                  hub index (all plans + status)
 GET  /plan/<id>         single plan page (summary + docs + feedback form)
+GET  /mock/<plan>/-/<f> UI mockup file from that plan's folder (sandboxed iframe)
 GET  /assets/<path>     theme CSS and any other static assets
 GET  /feedback          JSON dump of all collected feedback
 GET  /healthz           200 {"status":"ok"}
@@ -368,6 +369,14 @@ def inline_md(s, links=True):
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     # italics: a single * pair, not part of a ** run, wrapping non-space text
     s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
+    # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
+    # http(s), or data:image). alt is already html-escaped above. Runs before the link
+    # rules so the leading ! is consumed instead of leaving a stray link.
+    s = re.sub(
+        r"!\[([^\]]*)\]\((/[^)\s]+|https?://[^)\s]+|data:image/[^)\s]+)\)",
+        r'<img class="md-img" src="\2" alt="\1" loading="lazy">',
+        s,
+    )
     # markdown links [text](url)
     if links:
         # absolute http/https links — open in a new tab
@@ -386,6 +395,32 @@ def inline_md(s, links=True):
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     return s
+
+
+def inline_svg_asset(name):
+    """Read a self-authored .svg from the hub assets dir and return its raw markup
+    for INLINE injection (so it inherits page CSS / theme via currentColor).
+    Same containment as _serve_hub_asset: <plansDir>/../assets only, realpath-contained,
+    .svg only, no traversal. Returns '' if anything is off — never raw arbitrary HTML."""
+    base = os.path.realpath(os.path.join(os.path.dirname(_abs(CFG["plansDir"])), "assets"))
+    rel = re.sub(r"\.\./", "", (name or "")).lstrip("/")
+    full = os.path.realpath(os.path.join(base, rel))
+    if (not full.startswith(base + os.sep) or not full.lower().endswith(".svg")
+            or not os.path.isfile(full)):
+        return ""
+    try:
+        svg = open(full, encoding="utf-8").read()
+    except Exception:
+        return ""
+    # must be a plain <svg> document; strip anything before the root <svg tag
+    m = re.search(r"<svg[\s>]", svg)
+    if not m:
+        return ""
+    svg = svg[m.start():]
+    # defence in depth: these self-authored diagrams never contain scripts/handlers
+    if re.search(r"<script|\son\w+\s*=|javascript:", svg, re.I):
+        return ""
+    return svg
 
 
 def md_to_html(text):
@@ -542,6 +577,19 @@ def md_to_html(text):
             )
             out.append(f"<table class='md-table'><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>")
             continue
+
+        # contained inline SVG: a standalone image line pointing at a hub-assets .svg
+        # with an ?inline flag renders the SVG markup inline (so it inherits the page
+        # theme via currentColor) instead of an escaped <img>. Assets-only, .svg-only.
+        m_isvg = re.match(
+            r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$", stripped)
+        if m_isvg:
+            svg = inline_svg_asset(m_isvg.group(2))
+            if svg:
+                out.append(f"<figure class='md-svg'>{svg}</figure>")
+                i += 1
+                continue
+            # fall through to normal handling if the asset is missing/invalid
 
         # paragraph: reflow wrapped lines until a blank line or a new block
         parts = []
@@ -1154,6 +1202,8 @@ def load_removed(key):
 ANNO_CSS = """
 /* ── annotation / review layer (themed to hub vars) ── */
 .anno-content{-webkit-user-select:text;user-select:text}
+.md-img{max-width:min(520px,100%);height:auto;border-radius:12px;display:block;margin:16px 0;border:1px solid var(--line,#e4e1d9)}
+.md-svg{max-width:min(560px,100%);margin:16px 0}.md-svg svg{width:100%;height:auto;display:block}
 .anno{border-radius:2px;cursor:help}
 .anno.anno-fb{background:var(--blue-bg,#dbeafe);box-shadow:inset 0 -2px 0 var(--blue,#2563eb)}
 .anno.anno-cut{background:var(--red-bg,#fee2e2);text-decoration:line-through;text-decoration-color:var(--red,#dc2626);box-shadow:inset 0 0 0 1px var(--red,#dc2626)}
@@ -1823,6 +1873,17 @@ textarea.dec-note{{min-height:0;height:auto;margin:2px 0 4px;padding:8px 10px;fo
   background:var(--surface-warm,transparent);border-style:dashed;color:var(--ink-700)}}
 textarea.dec-note::placeholder{{color:var(--ink-500);opacity:.85}}
 textarea.dec-note:focus{{border-style:solid;background:var(--surface)}}
+/* ── UI mockups: sandboxed iframe previews for decision options + plan screens ── */
+.mock-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;margin:8px 0 12px}}
+.mock-cell{{min-width:0}}
+.mock-cell .opt{{margin:0 0 7px}}
+.mock-title{{font:700 12.5px/1.2 var(--font-display);margin:0 0 6px}}
+.mock-frame{{position:relative}}
+.mock-frame iframe{{display:block;width:100%;border:1px solid var(--line);border-radius:var(--radius);background:#fff}}
+.mock-open{{position:absolute;right:8px;bottom:8px;font-size:11px;padding:3px 8px;border-radius:var(--radius-pill);
+  background:var(--surface);border:1px solid var(--line);color:var(--ink-500);text-decoration:none;opacity:.9}}
+.mock-open:hover{{color:var(--accent);border-color:var(--accent);text-decoration:none;opacity:1}}
+.mock-cap{{font-size:12px;color:var(--ink-500);margin:6px 2px 0}}
 .field-row{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}}
 @media(max-width:540px){{.field-row{{grid-template-columns:1fr}}}}
 .field-row input{{width:100%;border:1px solid var(--line);border-radius:var(--radius);padding:9px 11px;font-family:var(--font-body);font-size:13.5px;color:var(--ink-900)}}
@@ -2095,6 +2156,80 @@ def render_index(plans, theme_css, segments=()):
     return page_shell(shell_title, crumbs, body, theme_css)
 
 
+# ─── UI mockups ────────────────────────────────────────────────────────────────
+# A mockup is a self-contained HTML file inside a plan folder, rendered in a
+# sandboxed iframe so the reviewer SEES the UI a decision is choosing between
+# instead of reading a description of it. Attach one to a decision option
+# (option.preview) and/or list them under plan.mockups. Files are served from
+# the plan folder only.
+#
+# URL: /mock/<scoped-key>/-/<relpath>. The '/-/' separates the (slash-bearing)
+# plan key from the (slash-bearing) file path, and keeps relative refs inside a
+# mockup resolving to its sibling files.
+
+MOCK_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css":  "text/css; charset=utf-8",
+    ".svg":  "image/svg+xml",
+    ".png":  "image/png",
+    ".jpg":  "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif":  "image/gif",
+}
+
+
+def mock_url(key, rel):
+    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"))
+
+
+def resolve_mock_path(plan_dir, rel):
+    """Absolute path of a mockup file, or None if it is missing, of a disallowed
+    type, or resolves outside the plan folder (traversal / symlink escape)."""
+    if not plan_dir or not rel:
+        return None
+    base = os.path.realpath(plan_dir)
+    full = os.path.realpath(os.path.join(base, str(rel).lstrip("/")))
+    if full != base and not full.startswith(base + os.sep):
+        return None
+    if os.path.splitext(full)[1].lower() not in MOCK_TYPES:
+        return None
+    return full if os.path.isfile(full) else None
+
+
+def render_mock_frame(key, rel, label="", height=320):
+    """Sandboxed iframe tile for one mockup file.
+
+    sandbox='allow-scripts' ONLY — never add allow-same-origin next to it, or
+    mockup JS runs in the hub's origin and can read its cookies and state.
+    """
+    src = html.escape(mock_url(key, rel))
+    return (
+        "<div class='mock-frame'>"
+        f"<iframe src='{src}' sandbox='allow-scripts' loading='lazy' "
+        f"title='{html.escape(label or str(rel))} mockup' style='height:{int(height)}px'></iframe>"
+        f"<a class='mock-open' href='{src}' target='_blank' rel='noopener'>Open full &#8599;</a>"
+        "</div>"
+    )
+
+
+def render_mockups_card(key, mockups):
+    """'Proposed UI' card for plan-level mockups (screens with no decision fork)."""
+    cells = []
+    for m in mockups or []:
+        rel = m.get("file") if isinstance(m, dict) else m
+        if not rel:
+            continue
+        title = (m.get("title") or "") if isinstance(m, dict) else ""
+        caption = (m.get("caption") or "") if isinstance(m, dict) else ""
+        head = f"<div class='mock-title'>{html.escape(title)}</div>" if title else ""
+        cap = f"<div class='mock-cap'>{html.escape(caption)}</div>" if caption else ""
+        cells.append(f"<div class='mock-cell'>{head}{render_mock_frame(key, rel, title, 420)}{cap}</div>")
+    if not cells:
+        return ""
+    return f"<div class='card'><h2>Proposed UI</h2><div class='mock-grid'>{''.join(cells)}</div></div>"
+
+
 def render_plan(plan, plans, theme_css, segments=()):
     """Render a leaf plan. segments is the hub path it lives under; () = root hub,
     which keeps the original bare-id state keys and /plan/<id> links."""
@@ -2120,6 +2255,8 @@ def render_plan(plan, plans, theme_css, segments=()):
     for d in plan.get("decisions", []):
         saved = (fb.get("decisions") or {}).get(d["id"], d.get("default"))
         dec_id = html.escape(d["id"])
+        # any option carrying a mockup turns the whole question into a visual grid
+        visual = any(o.get("preview") for o in d.get("options", []))
         opts_html = []
         for o in d.get("options", []):
             opt_val = o.get("v") or o.get("value", "")
@@ -2128,11 +2265,17 @@ def render_plan(plan, plans, theme_css, segments=()):
             checked = "checked" if is_sel else ""
             rec_badge = " <span style='font-size:10.5px;color:var(--green);font-weight:700'>recommended</span>" if o.get("recommended") else ""
             opt_v = html.escape(opt_val)
-            opts_html.append(
+            opt_html = (
                 f"<label class='opt{sel_cls}'>"
                 f"<input type='radio' name='dec__{dec_id}' value='{opt_v}' {checked}>"
                 f"<span>{html.escape(o['label'])}{rec_badge}</span></label>"
             )
+            if visual:
+                frame = render_mock_frame(key, o["preview"], o.get("label", "")) if o.get("preview") else ""
+                opt_html = f"<div class='mock-cell'>{opt_html}{frame}</div>"
+            opts_html.append(opt_html)
+        if visual:
+            opts_html = [f"<div class='mock-grid'>{''.join(opts_html)}</div>"]
         d_question = d.get("q") or d.get("question", "")
         # optional per-decision note, scoped to this plan's feedback under decisionNotes
         dnotes = fb.get("decisionNotes")
@@ -2195,6 +2338,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         headline_html = f"<div class='card'><h2>Overview</h2><div class='headline-box'>{plan['headline']}</div></div>"
 
     progress_card = render_progress_card(key, progress)
+    mockups_card = render_mockups_card(key, plan.get("mockups"))
 
     # audits linked to this plan (root-level artefacts, as on the index)
     linked_audits = [a for a in load_audits() if a.get("planId") == pid] if not segments else []
@@ -2227,6 +2371,7 @@ def render_plan(plan, plans, theme_css, segments=()):
   <div class='two-col'>
     <div class='main-col'>
       {headline_html}
+      {mockups_card}
       {progress_card}
       {audits_card}
       <div class='anno-content' data-srckey='{html.escape(key)}' data-srclabel='{html.escape(plan['title'])}'>{''.join(doc_sections)}</div>
@@ -2627,8 +2772,32 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, render_index(load_plans(segs), theme_css, segments=segs),
                               extra_headers=extra_headers)
 
+        # ── UI mockups: /mock/<scoped-plan-key>/-/<file inside the plan folder> ──
+        if path.startswith("/mock/"):
+            rest = urllib.parse.unquote(path[len("/mock/"):])
+            if "/-/" not in rest:
+                return self._404("Malformed mockup URL (expected /mock/<plan>/-/<file>)")
+            key_raw, rel = rest.split("/-/", 1)
+            segs, leaf = split_scoped_key(key_raw)
+            if leaf is None or (segs and parse_hub_segments("/".join(segs)) is None):
+                return self._404(f"Unknown plan '{key_raw}'")
+            here = plans if not segs else (load_plans(segs) if hub_exists(segs) else [])
+            plan = {p["id"]: p for p in here}.get(leaf)
+            if not plan:
+                return self._404(f"Unknown plan '{key_raw}'")
+            full = resolve_mock_path(plan.get("_dir"), rel)
+            if not full:
+                return self._404(f"No mockup '{rel}' in plan '{key_raw}'")
+            with open(full, "rb") as f:
+                body = f.read()
+            ctype = MOCK_TYPES[os.path.splitext(full)[1].lower()]
+            return self._send(200, body, ctype, {"X-Content-Type-Options": "nosniff"})
+
         if path.startswith("/assets/"):
             return self._serve_asset(path[len("/assets/"):], extra_headers)
+
+        if path.startswith("/hub-assets/"):
+            return self._serve_hub_asset(path[len("/hub-assets/"):], extra_headers)
 
         return self._404()
 
@@ -2653,6 +2822,26 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "max-age=3600")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_hub_asset(self, rel, extra_headers=None):
+        # image assets from <plansDir>/../assets only; realpath-contained, ext-whitelisted
+        base = os.path.realpath(os.path.join(os.path.dirname(_abs(CFG["plansDir"])), "assets"))
+        full = os.path.realpath(os.path.join(base, re.sub(r"\.\./", "", rel).lstrip("/")))
+        ext = os.path.splitext(full)[1].lower()
+        if not full.startswith(base + os.sep) or ext not in MOCK_TYPES or not os.path.isfile(full):
+            return self._send(404, "not found", "text/plain")
+        with open(full, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", MOCK_TYPES[ext])
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         if extra_headers:
             for k, v in extra_headers.items():

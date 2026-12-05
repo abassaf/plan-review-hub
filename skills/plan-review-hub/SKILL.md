@@ -31,6 +31,8 @@ existing set of changes):
 3. Use clear, URL-safe IDs (`api-versioning`, `dark-mode`, `rate-limiting`).
 4. Keep plans independent where possible; note explicit dependencies in `proposal.md`.
 5. Populate `decisions` in `plan.json` for any fork-in-the-road choices the reviewer must make.
+6. If a decision is about **what the UI looks like**, attach a mockup to each option so the
+   reviewer compares designs instead of descriptions — see §8.
 
 **From OpenSpec changes (auto-detected):**
 If `openspec/changes/` exists and no `plans/` directory is present, the hub auto-detects
@@ -345,6 +347,48 @@ step produced; it never runs analysis on its own, and never posts to any externa
 
 To preview the bundled example: `python3 scripts/serve.py --audits examples/audits`
 (or `--state examples` if you keep audits under a state dir).
+
+---
+
+## 8. UI mockups (visualise the UI decisions in a plan)
+
+A reviewer cannot judge "filters in a sidebar vs a top bar" from prose. A **mockup** is a
+self-contained HTML file in the plan folder that the hub renders in a sandboxed iframe, so
+the reviewer *sees* the design and picks it with the same radio button that records the
+decision. Two places to attach one:
+
+- **`options[].preview`** — one mockup per option of a decision question. If any option in a
+  question has one, the whole question renders as a side-by-side grid of frames.
+- **`plan.mockups[]`** — a "Proposed UI" card for screens the plan introduces or redraws
+  when there is no fork to choose between.
+
+**Create mockups when** the plan changes a user-visible screen *and* either the reviewer must
+choose between layouts/flows, or the screen is new or substantially redrawn. **Do not** create
+them for backend/API/schema/infra decisions, copy tweaks, a single colour or spacing value, or
+a change that alters no visible layout. When in doubt, skip it — a wrong mockup is worse than
+none, because the reviewer approves the picture, not the plan.
+
+**Steps:**
+
+1. Write one file per option under `plans/<id>/mockups/<name>.html`. Rules:
+   - **Self-contained**: inline `<style>`, no CDN, no external fonts, no fetch — the frame has
+     no network access and anything remote silently fails to load.
+   - **Real content**: the actual field labels, statuses, and copy the plan specifies. Never
+     lorem ipsum, never invented data that the plan does not describe.
+   - **Wireframe fidelity is enough** — boxes, type scale, and layout. It communicates the
+     decision; it is not a design deliverable and not production code.
+   - **Readable at 320px** and inside a ~300px-wide frame; the reviewer is often on a phone.
+   - **JS is allowed** for demonstrating an interaction (a toggle, tabs, a hover state), but
+     keep it under ~30 lines, no frameworks, no build step. Scripts run in an opaque origin.
+2. Register them in `plan.json` (`preview` per option and/or `mockups`) — see
+   `docs/plan-format.md`. Nothing renders until they are listed.
+3. **Keep them honest**: when the plan's UI changes, update the mockup in the same edit. A
+   mockup that no longer matches the plan is worse than no mockup. When a decision is settled,
+   delete the losing option's file. Mockups are throwaway review artefacts — never port one
+   into the application.
+
+To preview the bundled example: `python3 scripts/serve.py --plans examples/plans` and open
+the `dark-mode` plan (toggle placement, two live mockups + a "Proposed UI" card).
 
 ---
 
