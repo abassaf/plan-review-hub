@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -169,12 +170,6 @@ def run_test_suite() -> None:
     run_checked([sys.executable, "scripts/test_hub.py"])
 
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def fetch_json(url: str) -> object:
     with urllib.request.urlopen(url, timeout=3) as response:
         return json.loads(response.read().decode("utf-8"))
@@ -186,43 +181,41 @@ def fetch_text(url: str) -> str:
 
 
 def smoke_server() -> None:
-    port = free_port()
+    work = Path(tempfile.mkdtemp(prefix="prh-smoke-"))
+    log_path = work / "server.log"
     cmd = [
         sys.executable,
-        "scripts/serve.py",
+        str(ROOT / "scripts" / "serve.py"),
         "--host",
         "127.0.0.1",
         "--port",
-        str(port),
+        "0",
         "--plans",
-        "examples/plans",
+        str(ROOT / "examples" / "plans"),
         "--audits",
-        "examples/audits",
+        str(ROOT / "examples" / "audits"),
         "--state",
-        ".planning-hub/validate-smoke",
+        str(work / "state"),
     ]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=ROOT,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    # the live hub's settings (token, port, title...) must not leak into the smoke run
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+    proc = None
     try:
-        base = f"http://127.0.0.1:{port}"
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.time() + 5
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                output = proc.stdout.read() if proc.stdout else ""
-                raise CheckError(f"Smoke server exited early:\n{output.strip()}")
-            try:
-                if fetch_json(f"{base}/healthz").get("status") == "ok":
-                    break
-            except Exception:
-                time.sleep(0.1)
-        else:
-            raise CheckError("Smoke server did not become healthy")
+        while True:
+            output = log_path.read_text(encoding="utf-8", errors="replace")
+            listening = re.search(r"running on 127\.0\.0\.1:(\d+)\n", output)
+            if listening:
+                break
+            if proc.poll() is not None or time.time() > deadline:
+                raise CheckError(f"Smoke server did not start:\n{output.strip()}")
+            time.sleep(0.02)
 
+        base = f"http://127.0.0.1:{listening.group(1)}"
+        if fetch_json(f"{base}/healthz").get("status") != "ok":
+            raise CheckError("Smoke server did not become healthy")
         index = fetch_text(f"{base}/")
         plan = fetch_text(f"{base}/plan/api-versioning")
         audit = fetch_text(f"{base}/audit/operator-precedence-sweep")
@@ -233,13 +226,14 @@ def smoke_server() -> None:
         if "Findings audit" not in audit or "Needs fixing" not in audit:
             raise CheckError("Smoke audit page did not render the example findings audit")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=3)
-        shutil.rmtree(ROOT / ".planning-hub" / "validate-smoke", ignore_errors=True)
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def check_provider_wording() -> None:

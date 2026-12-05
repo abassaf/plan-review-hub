@@ -1137,21 +1137,25 @@ def _owns_record(rec, key):
 
 def _owned_lines(lines, key):
     """The lines of a shared log (a bare key's file, or the legacy flattened one a
-    nested key falls back to) that belong to key. Notes and cut adds are owned by
-    their srckey, and count as the bare plan's without one; a cut's undo and edit
-    events follow the cut."""
+    nested key falls back to) that belong to key. Records are owned by their
+    srckey, and count as the bare plan's without one; an older cut undo or edit
+    event without one follows the nearest add of that id before it."""
     owners = (key,) if "/" in str(key) else (key, None, "")
-    recs = []
+    owned, cuts = [], {}
     for line in lines:
         try:
             rec = json.loads(line)
         except ValueError:
             rec = None
-        recs.append(rec if isinstance(rec, dict) else {})
-    cuts = {str(r.get("id")): r.get("srckey") for r in recs if r.get("op") == "add"}
-    return [line for line, r in zip(lines, recs)
-            if (cuts.get(str(r.get("id"))) if r.get("op") in ("remove", "edit")
-                else r.get("srckey")) in owners]
+        rec = rec if isinstance(rec, dict) else {}
+        owner = rec.get("srckey")
+        if rec.get("op") == "add":
+            cuts[str(rec.get("id"))] = owner
+        elif rec.get("op") in ("remove", "edit") and "srckey" not in rec:
+            owner = cuts.get(str(rec.get("id")))
+        if owner in owners:
+            owned.append(line)
+    return owned
 
 
 def _open_jsonl(path, key, rewrite=False):
@@ -1308,6 +1312,8 @@ def _append_removed_event(key, ev):
     """Append-only event log for removed/cut passages (add / remove-undo), per page.
     Returns the event written, or None for an undo or edit of another owner's cut."""
     ev = dict(ev)
+    if ev.get("op") != "add":
+        ev["srckey"] = key  # ids can collide in a shared log, so record the owner
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     with _removed_lock:
         path = removed_path(key)
@@ -3206,6 +3212,7 @@ def main():
 
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer((host, port), HubHandler) as httpd:
+        port = httpd.server_address[1]  # the real port when started with --port 0
         plans = load_plans()
         audits = load_audits()
         ips = local_ips()
@@ -3225,7 +3232,7 @@ def main():
                 print(f"    audit  http://{ip}:{port}/audit/{urllib.parse.quote(a['id'])}")
         if not plans:
             print(f"  (no plans found — see examples/plans/ for sample plans)")
-        print()
+        print(flush=True)  # a parent reading a pipe or file needs the port now
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

@@ -16,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -375,14 +374,53 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual(serve.load_annotations("a/leaf"), [])
         self.assertEqual([n["id"] for n in serve.load_annotations("a_leaf")], ["b", "u"])
 
+    def test_colliding_cut_ids_in_a_legacy_log_stay_with_their_owner(self):
+        bare = {"op": "add", "id": "c", "srckey": "a_leaf", "text": "bare", "reason": "b"}
+        nested = {"op": "add", "id": "c", "srckey": "a/leaf", "text": "nested", "reason": "n"}
+
+        def cuts(key):
+            return [(c["text"], c["reason"]) for c in serve.load_removed(key)]
+
+        for order in ((bare, nested), (nested, bare)):
+            with self.subTest(first=order[0]["text"]):
+                shutil.rmtree(self.state, True)
+                self.state_file("annotations-removed/a_leaf.jsonl", jsonl(*order))
+                serve._append_removed_event("a_leaf", {"op": "edit", "id": "c", "reason": "changed"})
+                self.assertEqual(cuts("a_leaf"), [("bare", "changed")])
+                self.assertEqual(cuts("a/leaf"), [("nested", "n")])
+                serve._append_removed_event("a_leaf", {"op": "remove", "id": "c"})
+                self.assertEqual(cuts("a_leaf"), [])
+                self.assertEqual(cuts("a/leaf"), [("nested", "n")])
+
+    def test_ownerless_cut_events_follow_the_preceding_add(self):
+        def add(key):
+            return {"op": "add", "id": "c", "srckey": key, "text": key}
+
+        def edit(reason):
+            return {"op": "edit", "id": "c", "reason": reason}
+
+        for first, second in (("a_leaf", "a/leaf"), ("a/leaf", "a_leaf")):
+            with self.subTest(first=first):
+                self.state_file("annotations-removed/a_leaf.jsonl", jsonl(
+                    add(first), edit("one"), add(second), edit("two")))
+                self.assertEqual([c["reason"] for c in serve.load_removed(first)], ["one"])
+                self.assertEqual([c["reason"] for c in serve.load_removed(second)], ["two"])
+                self.state_file("annotations-removed/a_leaf.jsonl", jsonl(
+                    add(first), {"op": "remove", "id": "c"}, add(second)))
+                self.assertEqual(serve.load_removed(first), [])
+                self.assertEqual([c["text"] for c in serve.load_removed(second)], [second])
+
+    def test_colliding_note_ids_in_a_legacy_log_stay_with_their_owner(self):
+        # notes are rewritten in place, record by record, so there is no event to attribute
+        self.state_file("annotations/a_leaf.jsonl", jsonl(
+            {"id": "n", "srckey": "a_leaf", "text": "bare"},
+            {"id": "n", "srckey": "a/leaf", "text": "nested"}))
+        self.assertEqual(serve.edit_annotation("a_leaf", "n", "changed"), 1)
+        self.assertEqual(serve.remove_annotation("a_leaf", "n"), 1)
+        self.assertEqual([n["text"] for n in serve.load_annotations("a/leaf")], ["nested"])
+
 
 # ─── HTTP ────────────────────────────────────────────────────────────────────
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
 
 class HttpSmoke(unittest.TestCase):
     def setUp(self):
@@ -391,22 +429,21 @@ class HttpSmoke(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
         build_project(self.root)
         self.state = os.path.join(self.root, "state")
-        self.port = free_port()
         env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
         self.log = os.path.join(self.root, "server.log")
         with open(self.log, "wb") as log:
             self.proc = subprocess.Popen(
-                [sys.executable, SERVE, "--host", "127.0.0.1", "--port", str(self.port),
+                [sys.executable, SERVE, "--host", "127.0.0.1", "--port", "0",
                  "--plans", os.path.join(self.root, "plans"), "--state", self.state,
                  "--source", "generic", "--token", TOKEN],
                 env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.time() + 5
         while True:
-            try:
-                if self.get("/healthz")[0] == 200:
-                    break
-            except OSError:
-                pass
+            # the server picks its port and prints it once it is listening
+            listening = re.search(r"running on 127\.0\.0\.1:(\d+)\n", read(self.log))
+            if listening:
+                self.port = int(listening.group(1))
+                break
             if self.proc.poll() is not None or time.time() > deadline:
                 output = read(self.log)
                 self.tearDown()
@@ -476,6 +513,21 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("B reads better</textarea>", self.page("/plan/alpha"))
         self.assertIn("chip chip-approve", self.page("/"))
         self.assertEqual(self.submit({"planId": "team/deep/core", "verdict": "hold"})[0], 200)
+
+    def test_submit_mirrors_the_verdict_into_progress(self):
+        path = os.path.join(self.state, "progress.json")
+        for seeded in (("alpha", "team/leaf"), ("team/leaf", "alpha")):
+            fresh, started = seeded
+            with self.subTest(not_started=fresh, in_progress=started):
+                write(self.state, "progress.json", {fresh: {"state": "not_started"},
+                                                    started: {"state": "in_progress"}})
+                for key in seeded:
+                    self.assertEqual(self.submit({"planId": key, "verdict": "approve"})[0], 200)
+                progress = json.loads(read(path))
+                self.assertEqual(progress[fresh], {
+                    "state": "approve", "verdict": "approve", "label": "Approve",
+                    "done": [], "remaining": []})
+                self.assertEqual(progress[started], {"state": "in_progress", "verdict": "approve"})
 
     def test_submit_rejects(self):
         cases = [({"planId": "nope"}, 400), ({}, 400), ({"planId": ".."}, 400),
