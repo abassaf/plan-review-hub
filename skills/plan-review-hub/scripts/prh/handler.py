@@ -324,7 +324,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, _json_text(data, indent=2), "application/json", extra_headers=extra_headers)
 
         if path == "/anno-feedback":
-            key = params.get("page", [""])[0].strip()  # as every save reads it
+            key = params.get("page", [""])[0]
             anns = [{
                 "id": n["id"], "kind": n.get("kind", ""),
                 "srckey": n.get("srckey", ""), "srclabel": n.get("srclabel", ""),
@@ -335,7 +335,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, _json_text({"items": anns}), "application/json", extra_headers=extra_headers)
 
         if path == "/anno-removed":
-            key = params.get("page", [""])[0].strip()  # as every save reads it
+            key = params.get("page", [""])[0]
             return self._send(200, _json_text({"items": load_removed(key)}), "application/json", extra_headers=extra_headers)
 
         if path.startswith("/docs/"):
@@ -474,7 +474,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             cid = f("cid")
 
             if path == "/anno-feedback-add":
-                page = f("page").strip()
+                page = f("page")
                 selection = f("text")
                 comment = f("comment").strip()
                 if not comment and not selection.strip():
@@ -485,7 +485,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "id": f"fb_{cid}" if re.fullmatch(r"[0-9a-f]{24}", cid) else new_anno_id(),
                     "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "kind": "selection",
-                    "srckey": f("srckey").strip(),
+                    "srckey": f("srckey"),
                     "srclabel": f("srclabel").strip(),
                     "selection": selection,
                     "text": comment,
@@ -500,7 +500,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, dict({"ok": True, "id": saved["id"]}, **(GONE_ADD if saved.get("deleted") else {})))
 
             if path == "/anno-feedback-remove":
-                page = f("page").strip()
+                page = f("page")
                 rid = f("id").strip()
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
@@ -508,7 +508,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._changed(removed is not None, removed=removed or 0)
 
             if path == "/anno-feedback-edit":
-                page = f("page").strip()
+                page = f("page")
                 rid = f("id").strip()
                 text = f("text")
                 if not rid:
@@ -518,14 +518,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._changed(edited > 0, edited=edited)
 
             if path == "/anno-removed-add":
-                page = f("page").strip()
+                page = f("page")
                 i = f("id").strip()
                 text = f("text")
                 if not i or not text.strip():
                     return self._send(400, json.dumps({"ok": False, "error": "missing id or text"}), "application/json")
                 item = {
                     "id": i,
-                    "srckey": f("srckey").strip(),
+                    "srckey": f("srckey"),
                     "srclabel": f("srclabel").strip(),
                     "text": text,
                     "gstart": _to_int(f("gstart")),
@@ -540,7 +540,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, dict(item, ts=ev.get("ts", ""), **({} if live else GONE_ADD)))
 
             if path == "/anno-removed-undo":
-                page = f("page").strip()
+                page = f("page")
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
@@ -548,7 +548,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._changed(ev is not None)
 
             if path == "/anno-removed-edit":
-                page = f("page").strip()
+                page = f("page")
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")

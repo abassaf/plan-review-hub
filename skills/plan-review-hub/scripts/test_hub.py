@@ -1227,7 +1227,7 @@ class StateRoundTrips(ProjectCase):
 
         def half_open(file, mode="r", *args, **kwargs):
             fh = real_open(file, mode, *args, **kwargs)
-            return HalfWritten(fh) if "w" in mode else fh
+            return HalfWritten(fh) if "w" in mode or "x" in mode else fh
 
         own = {"op": "add", "id": "c1", "srckey": "a/leaf", "text": "c1"}
         for folder, name, call, load in (
@@ -1247,7 +1247,7 @@ class StateRoundTrips(ProjectCase):
     def test_an_add_is_saved_exactly_when_its_page_shows_it(self):
         # over page keys plain, unsafe, cut short and nested, each with a legacy log
         # under its safe name, and srckeys of every owner: an add that is not refused
-        # shows on its page, and a refused one writes nothing
+        # shows on its page, and a refused one writes no note or cut file
         state = sys.modules["prh.state"]
         keys = ["x", "p_q", "p+q", "", "general", "y" * 121, "team/leaf", "team_leaf"]
         for key in keys:
@@ -1278,6 +1278,29 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual(state.save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
         self.assertEqual(serve.get_feedback("x")["verdict"], "hold")
         self.assertRegex(state.hub_id(), "^[0-9a-f]{16}$")
+
+    def test_a_write_stopped_before_it_starts_leaves_nothing_behind(self):
+        # an interrupt as the temporary file is made: the old file stands, and no
+        # temporary file or open descriptor is left
+        state = sys.modules["prh.state"]
+        real_open = open
+        path = self.write_lines(serve.annotation_path("x"), json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        before = self.raw(path)
+
+        def interrupted(file, mode="r", *args, **kwargs):
+            if "w" in mode or "x" in mode:
+                raise KeyboardInterrupt()
+            return real_open(file, mode, *args, **kwargs)
+
+        fds = lambda: len(os.listdir("/dev/fd"))
+        if not os.path.isdir("/dev/fd"):
+            raise unittest.SkipTest("needs /dev/fd")
+        open_before = fds()
+        with mock.patch.object(state, "open", interrupted, create=True), self.assertRaises(KeyboardInterrupt):
+            serve.edit_annotation("x", "n1", "changed")
+        self.assertEqual(fds(), open_before)
+        self.assertEqual(self.raw(path), before)
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["x.jsonl"])
 
     def test_a_rewrite_gives_the_mode_a_new_file_gets(self):
         # as at 60a802e: a rewritten log or review is not made owner-only
@@ -2754,12 +2777,20 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual((status, reply["ok"]), (200, True))
         self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=team/leaf")["items"]], ["old", "new"])
 
-    def test_every_route_reads_the_page_key_the_same_way(self):
-        # a save strips the page key, so the page's GET with the same spelling shows it
-        self.assertEqual(self.form("/anno-feedback-add", page=" alpha ", srckey="alpha", comment="note")[0], 200)
-        self.assertEqual(self.form("/anno-removed-add", page=" alpha ", srckey="alpha", id="r_1", text="cut")[0], 200)
-        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=%20alpha%20")["items"]], ["note"])
-        self.assertEqual([c["text"] for c in self.get_json("/anno-removed?page=%20alpha%20")["items"]], ["cut"])
+    def test_no_route_trims_the_page_key(self):
+        # the browser sends its page's own key as it is: a padded key saves and reads
+        # under that key, and a log saved before under either spelling stays where it was
+        for folder, record in (("annotations", {"id": "n0"}), ("annotations-removed", {"op": "add", "id": "n0"})):
+            write(self.state, f"{folder}/alpha_.jsonl", jsonl(dict(record, srckey="alpha ", text="padded")))
+            write(self.state, f"{folder}/alpha.jsonl", jsonl(dict(record, srckey="alpha", text="plain")))
+        texts = lambda route, q: [r["text"] for r in self.get_json(route + "?page=" + q)["items"]]
+        for route in ("/anno-feedback", "/anno-removed"):
+            self.assertEqual((texts(route, "alpha%20"), texts(route, "alpha")), (["padded"], ["plain"]))
+        self.assertEqual(self.form("/anno-feedback-add", page=" b ", srckey=" b ", comment="note")[0], 200)
+        status, reply = self.form("/anno-removed-add", page=" b ", srckey=" b ", id="r_1", text="cut")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        for route, text in (("/anno-feedback", "note"), ("/anno-removed", "cut")):
+            self.assertEqual((texts(route, "%20b%20"), texts(route, "b")), ([text], []))
 
     def test_an_add_its_page_would_not_show_is_refused_unwritten(self):
         # a bare page shows only its own records and unowned ones: a note or cut
@@ -2792,6 +2823,36 @@ class HttpSmoke(unittest.TestCase):
                 query = "?page=" + urllib.parse.quote(page)
                 self.assertEqual([n["text"] for n in self.get_json("/anno-feedback" + query)["items"]], ["note"])
                 self.assertEqual([c["text"] for c in self.get_json("/anno-removed" + query)["items"]], ["cut"])
+
+    def test_a_retried_add_answers_as_its_first_save_did(self):
+        # a resend with the same client id is looked up before the owner check, so it
+        # is answered from the stored note or cut, as at 60a802e, whatever its srckey
+        cid = "e" * 24
+        note = dict(page="alpha", srckey="alpha", comment="note", cid=cid)
+        cut = dict(page="alpha", srckey="alpha", id="r_1", text="cut", cid="c1")
+        self.assertEqual(self.form("/anno-feedback-add", **note)[0], 200)
+        self.assertEqual(self.form("/anno-removed-add", **cut)[0], 200)
+        resend = lambda path, fields: self.form(path, **dict(fields, srckey="team/leaf"))
+        self.assertEqual(resend("/anno-feedback-add", note), (200, {"ok": True, "id": "fb_" + cid}))
+        status, reply = resend("/anno-removed-add", cut)
+        self.assertEqual((status, reply["id"], reply.get("deleted")), (200, "r_1", None))
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[0], 200)
+        self.assertEqual(self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")[0], 200)
+        self.assertEqual(resend("/anno-feedback-add", note), (200, {"ok": True, "id": "fb_" + cid, "deleted": True}))
+        status, reply = resend("/anno-removed-add", cut)
+        self.assertEqual((status, reply["id"], reply.get("deleted")), (200, "r_1", True))
+
+    def test_a_plan_id_near_the_name_limit_saves_its_review(self):
+        # a bare id keeps its exact review filename: the temporary name must not add to it
+        pid = "p" * 214
+        write(self.root, f"plans/{pid}/plan.json", {"title": "Long id"})
+        status, body = self.submit({"planId": pid, "verdict": "hold"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.get_json("/feedback")[pid]["verdict"], "hold")
+        self.assertEqual(self.form("/anno-feedback-add", page=pid, srckey=pid, comment="one", cid="f" * 24)[0], 200)
+        self.assertEqual(self.form("/anno-feedback-edit", page=pid, id="fb_" + "f" * 24, text="two")[1],
+                         {"ok": True, "edited": 1})
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=" + pid)["items"]], ["two"])
 
     def test_page_keys_sharing_a_safe_name_keep_their_own_records(self):
         # p+q and p_q were both stored in p_q.jsonl, each seeing the other's unowned records

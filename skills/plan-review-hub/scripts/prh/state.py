@@ -1,5 +1,6 @@
 """Reviewer state under stateDir: feedback, progress (with the verdict mirror), and
 the per-page annotation and removed-cut logs, including their legacy file names."""
+import contextlib
 import datetime
 import hashlib
 import io
@@ -95,15 +96,16 @@ def _replace_file(path, text, encoding="utf-8"):
     and a write cut short leaves the old one as it was. The temporary file has a name
     of its own, so a stray folder or another writer cannot block it. Bytes a log was
     read with as surrogate escapes go back as they were."""
-    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
-    # made as open() makes a file (0666 less the umask), not owner-only as mkstemp does
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+    # a fixed length whatever path's name, so a name near the limit still fits;
+    # "x" makes it as open() makes any file (0666 less the umask), only if new
+    tmp = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.tmp")
     try:
-        with open(fd, "w", encoding=encoding, errors="surrogateescape") as fh:
+        with open(tmp, "x", encoding=encoding, errors="surrogateescape") as fh:
             fh.write(text)
         os.replace(tmp, path)
     except BaseException:
-        os.unlink(tmp)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
         raise
 
 
@@ -413,11 +415,11 @@ def append_annotation(key, rec, cid=""):
     browser's client ids for it in "cids", so a retried add returns the note it
     made the first time instead of adding another, even once the note is deleted."""
     with _anno_lock:
-        if not _owns_record(rec, key):  # its page would not show it
-            return None
         for note in load_annotations(key, tombstones=True) if cid else ():
             if cid in note.get("cids", ()):
                 return note
+        if not _owns_record(rec, key):  # its page would not show it
+            return None
         if cid:
             rec = dict(rec, cids=[cid])
         _carry_legacy_log(annotation_path(key), key)
@@ -502,8 +504,6 @@ def _append_removed_event(key, ev):
         ev["srckey"] = key  # ids can collide in a shared log, so record the owner
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     with _removed_lock:
-        if ev.get("op") == "add" and not _owns_record(ev, key):
-            return None
         path = removed_path(key)
         _carry_legacy_log(path, key)
         if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
@@ -512,6 +512,8 @@ def _append_removed_event(key, ev):
             for old in _records(fh) if ev.get("cid") else ():
                 if old.get("cid") == ev["cid"]:
                     return old
+        if ev.get("op") == "add" and not _owns_record(ev, key):  # its page would not show it
+            return None
         if ev.get("op") == "edit" and not any(str(c["id"]) == str(ev.get("id")) for c in load_removed(key)):
             return None
         _append_line(path, json.dumps(ev))
