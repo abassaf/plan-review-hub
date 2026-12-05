@@ -22,7 +22,7 @@ from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import crumbs, load_theme_css, page_shell
-from .state import (UnreadableReview, _append_removed_event, append_annotation,
+from .state import (UnreadableReview, _append_removed_event, _shallow, append_annotation,
                     edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
                     new_anno_id, remove_annotation, save_feedback)
 from .styleguide import render_styleguide
@@ -106,6 +106,16 @@ def nested_feedback(plans, segments=(), seen=()):
         if real not in seen:  # a symlink back to an ancestor would never end
             data.update(nested_feedback(load_plans(segs), segs, seen + (real,)))
     return data
+
+
+def _json_text(data, **kw):
+    """data as JSON. A hand-edited state file can hold NaN, Infinity or a number too
+    big for a float (1e400), which Python reads as infinity; JSON.parse refuses all
+    three, so each goes out as null."""
+    try:
+        return json.dumps(data, allow_nan=False, **kw)
+    except ValueError:
+        return json.dumps(json.loads(json.dumps(data), parse_constant=lambda _: None), **kw)
 
 
 def _to_int(s):
@@ -203,7 +213,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         No body holds the hub token (it only travels in the Set-Cookie header), so
         compression cannot leak it."""
         if isinstance(body, str):
-            body = body.encode("utf-8")
+            try:
+                body = body.encode("utf-8")
+            except UnicodeEncodeError:  # a lone surrogate, say "\ud800" in a plan's JSON
+                body = re.sub("[\ud800-\udfff]", "\ufffd", body).encode("utf-8")
         headers = {"Content-Type": ctype, "Cache-Control": cache}
         headers.update(extra_headers or {})
         text = ctype.startswith(TEXT_TYPES)
@@ -233,7 +246,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body[i:i + 65536])
 
     def _json(self, code, data, extra_headers=None):
-        self._send(code, json.dumps(data), "application/json", extra_headers)
+        self._send(code, _json_text(data), "application/json", extra_headers)
 
     def _changed(self, ok, **reply):
         """The reply to a change of an existing note or cut."""
@@ -304,11 +317,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             # a sub-hub must not be dispatched
             data = {p["id"]: get_feedback(p["id"]) for p in plans if not p.get("_is_hub")}
             data.update(nested_feedback(plans))
-            return self._send(200, json.dumps(data, indent=2), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text(data, indent=2), "application/json", extra_headers=extra_headers)
 
         if path == "/audits":
             data = {a["id"]: a for a in load_audits()}
-            return self._send(200, json.dumps(data, indent=2), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text(data, indent=2), "application/json", extra_headers=extra_headers)
 
         if path == "/anno-feedback":
             key = params.get("page", [""])[0]
@@ -319,11 +332,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "selection": n.get("selection", ""), "text": n.get("text", ""),
                 "ts": n.get("ts", ""),
             } for n in load_annotations(key)]
-            return self._send(200, json.dumps({"items": anns}), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text({"items": anns}), "application/json", extra_headers=extra_headers)
 
         if path == "/anno-removed":
             key = params.get("page", [""])[0]
-            return self._send(200, json.dumps({"items": load_removed(key)}), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text({"items": load_removed(key)}), "application/json", extra_headers=extra_headers)
 
         if path.startswith("/docs/"):
             did = path[len("/docs/"):].strip("/")
@@ -520,7 +533,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
                 live = any(c["id"] == i for c in _stored(load_removed, page))  # not when undone since
                 print(f"  [removed] {len(text)} chars")
-                return self._json(200, dict(item, ts=ev["ts"], **({} if live else GONE_ADD)))
+                return self._json(200, dict(item, ts=ev.get("ts", ""), **({} if live else GONE_ADD)))
 
             if path == "/anno-removed-undo":
                 page = f("page").strip()
@@ -564,6 +577,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
+            if not _shallow(data):  # get_feedback could not read it back
+                raise ValueError("the review is nested too deep")
             # sent by the plan page, and not part of the saved review
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
