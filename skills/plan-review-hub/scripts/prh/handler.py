@@ -493,6 +493,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gend": _to_int(f("gend")),
                 }
                 saved = _stored(append_annotation, page, rec, cid)
+                if saved is None:  # its page would not show it: nothing was written
+                    raise _NotSaved()
                 print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
                 # a retried add whose note was deleted since: settled, but not saved
                 return self._json(200, dict({"ok": True, "id": saved["id"]}, **(GONE_ADD if saved.get("deleted") else {})))
@@ -531,6 +533,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "reason": f("reason"),
                 }
                 ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
+                if ev is None:  # its page would not show it: nothing was written
+                    raise _NotSaved()
                 live = any(c["id"] == i for c in _stored(load_removed, page))  # not when undone since
                 print(f"  [removed] {len(text)} chars")
                 return self._json(200, dict(item, ts=ev.get("ts", ""), **({} if live else GONE_ADD)))
