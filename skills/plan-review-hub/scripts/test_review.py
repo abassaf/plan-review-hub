@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+"""Tests for review mode: the diff engine (prh/diff.py) and review_branch.py.
+
+Standard library only. Run: python3 -m unittest skills/plan-review-hub/scripts/test_review.py
+"""
+
+import contextlib
+import difflib
+import io
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from prh import diff  # noqa: E402
+import review_branch  # noqa: E402
+
+PERF_BUDGET_MS = 150   # plan 04 budget for a 1,000-line resume diff on 3.9
+PERF_SLACK = 3         # the assertion allows this multiple for slow or busy machines
+
+
+def changed(ops):
+    return [o for o in ops if o["op"] != "equal"]
+
+
+def tags(tokens):
+    return {t for t, _ in tokens}
+
+
+# ─── markdown blocks ──────────────────────────────────────────────────────────
+
+class ParseBlocksTests(unittest.TestCase):
+    def test_block_types_and_wrapping(self):
+        md = ("# Title\n\nFirst line of a paragraph\nwrapped onto two lines.\n\n"
+              "- item one\n  continues here\n  - nested item\n3. third\n\n"
+              "| a | b |\n|---|:-:|\n| 1 | 2 \\| x |\n\n```py title\ncode()\n```\n\n> quoted\n> more\n\n---\n")
+        blocks = diff.parse_blocks(md)
+        self.assertEqual([b["type"] for b in blocks],
+                         ["heading", "paragraph", "list_item", "list_item", "list_item",
+                          "table_row", "table_row", "table_row", "fence", "quote", "hr"])
+        h, p, li, nested, num = blocks[:5]
+        self.assertEqual((h["level"], h["content"]), (1, "Title"))
+        self.assertEqual(p["content"], "First line of a paragraph wrapped onto two lines.")
+        self.assertEqual((p["line"], p["end"]), (3, 4))
+        self.assertEqual(li["content"], "item one continues here")
+        self.assertEqual((nested["indent"], nested["ordered"]), (2, False))
+        self.assertEqual((num["ordered"], num["start"], num["marker"]), (True, 3, "3."))
+        self.assertTrue(blocks[6]["separator"])
+        self.assertEqual(blocks[7]["cells"], ["1", "2 \\| x"])
+        self.assertEqual((blocks[8]["lang"], blocks[8]["content"], blocks[8]["closed"]), ("py", "code()", True))
+        self.assertEqual(blocks[9]["content"], "quoted more")
+        # text is the exact source of each block
+        lines = md.split("\n")
+        for b in blocks:
+            self.assertEqual(b["text"], "\n".join(lines[b["line"] - 1:b["end"]]))
+
+    def test_unclosed_fence_runs_to_end(self):
+        blocks = diff.parse_blocks("text\n\n~~~\nnot closed\n# not a heading\n")
+        self.assertEqual(blocks[-1]["type"], "fence")
+        self.assertFalse(blocks[-1]["closed"])
+        self.assertEqual(blocks[-1]["content"], "not closed\n# not a heading")
+
+    def test_frontmatter_block(self):
+        blocks = diff.parse_blocks("---\ntitle: X\n---\n\nBody\n")
+        self.assertEqual(blocks[0]["type"], "frontmatter")
+        self.assertEqual(blocks[0]["pairs"], [("title", "X")])
+        self.assertEqual(blocks[1]["content"], "Body")
+
+
+class FrontmatterTests(unittest.TestCase):
+    def test_simple_yaml(self):
+        md = ('---\ntitle: "When your coding agent says it cost $0"\n'
+              "date: 2026-12-03\ndraft: true\nsummary: 'It''s not free'\n"
+              'tags: [agents, "cost, tracking", t3]\nauthors:\n  - Anthony\n  - "Claude"\n'
+              "empty:\nurl: https://example.com/a:b # comment\n---\n# Body\n")
+        pairs, body = diff.parse_frontmatter(md)
+        self.assertEqual(pairs, [
+            ("title", "When your coding agent says it cost $0"),
+            ("date", "2026-12-03"), ("draft", "true"), ("summary", "It's not free"),
+            ("tags", ["agents", "cost, tracking", "t3"]),
+            ("authors", ["Anthony", "Claude"]), ("empty", ""),
+            ("url", "https://example.com/a:b"),
+        ])
+        self.assertEqual(body, "# Body\n")
+
+    def test_unknown_constructs_come_back_raw(self):
+        md = "---\nnested:\n  a: 1\nblock: |\n  line\n# a comment\nflow: {a: 1}\n---\nx"
+        pairs, body = diff.parse_frontmatter(md)
+        self.assertEqual([k for k, _ in pairs], ["nested", "block", None, "flow"])
+        for _, v in pairs:
+            self.assertIsInstance(v, diff.RawText)
+        self.assertEqual(pairs[0][1], "nested:\n  a: 1")
+        self.assertEqual(body, "x")
+
+    def test_no_frontmatter(self):
+        for md in ("# Title\n", "---\nno closing line\n", ""):
+            self.assertEqual(diff.parse_frontmatter(md), ([], md))
+
+
+# ─── alignment goldens ────────────────────────────────────────────────────────
+
+BULLETS = ["Led the %s migration across %d services with zero downtime" % (w, n)
+           for w, n in zip(["auth", "billing", "search", "mobile", "payments", "reporting",
+                            "inventory", "shipping", "identity", "analytics", "pricing", "support"],
+                           range(3, 15))]
+
+
+class AlignTests(unittest.TestCase):
+    def test_one_edited_bullet_is_one_replace(self):
+        before = "## Experience\n\n" + "\n".join("- " + b for b in BULLETS) + "\n"
+        edited = list(BULLETS)
+        edited[6] = "Led the inventory rebuild across 9 services with zero downtime and no rollbacks"
+        after = "## Experience\n\n" + "\n".join("- " + b for b in edited) + "\n"
+        r = diff.diff_markdown(before, after)
+        ops = r["ops"]
+        self.assertEqual(len(ops), 13)
+        self.assertEqual([(o["op"], o["a"], o["b"]) for o in changed(ops)], [("replace", 7, 7)])
+        self.assertEqual(sum(1 for o in ops if o["op"] == "equal" and r["after"][o["b"]]["type"] == "list_item"), 11)
+        words = changed(ops)[0]["words"]
+        self.assertEqual(tags(words), {"equal", "del", "ins"})
+        self.assertIn(("del", "migration"), words)
+        self.assertIn(("ins", "rebuild"), words)
+        self.assertIn(("ins", " and no rollbacks"), words)
+
+    def test_reordered_list_is_moves(self):
+        before = "\n".join("- " + b for b in BULLETS[:6]) + "\n"
+        order = [0, 4, 1, 2, 5, 3]
+        after = "\n".join("- " + BULLETS[i] for i in order) + "\n"
+        r = diff.diff_markdown(before, after)
+        kinds = [o["op"] for o in r["ops"]]
+        self.assertNotIn("insert", kinds)
+        self.assertNotIn("delete", kinds)
+        self.assertNotIn("replace", kinds)
+        moves = [o for o in r["ops"] if o["op"] == "move"]
+        self.assertTrue(moves)
+        for o in moves:
+            self.assertEqual(o["score"], 1.0)
+            self.assertEqual(r["before"][o["a"]]["content"], r["after"][o["b"]]["content"])
+        # every after block appears exactly once, in order
+        self.assertEqual([o["b"] for o in r["ops"]], list(range(6)))
+
+    def test_moved_and_edited_paragraph(self):
+        p1 = "The hub serves plans over the LAN with a token in every link."
+        p2 = "Reviewers pick a verdict and answer each decision on the plan page."
+        p3 = "Agents read feedback files and open one worktree per approved plan."
+        before = "\n\n".join([p1, p2, p3]) + "\n"
+        after = "\n\n".join([p3.replace("one worktree", "an isolated worktree"), p1, p2]) + "\n"
+        ops = diff.diff_markdown(before, after)["ops"]
+        self.assertEqual([o["op"] for o in ops], ["move", "equal", "equal"])
+        self.assertLess(ops[0]["score"], 1.0)
+        self.assertIn(("ins", "an isolated"), ops[0]["words"])
+
+    def test_inserted_heading(self):
+        before = "# Plan\n\nIntro text.\n\n## Risks\n\nNone.\n"
+        after = "# Plan\n\nIntro text.\n\n## Rollout\n\n## Risks\n\nNone.\n"
+        r = diff.diff_markdown(before, after)
+        self.assertEqual([(o["op"], o["a"], o["b"]) for o in changed(r["ops"])], [("insert", None, 2)])
+        self.assertEqual(r["after"][2]["type"], "heading")
+        self.assertEqual(r["after"][2]["level"], 2)
+
+    def test_changed_table_row(self):
+        before = "| Item | Cost |\n| --- | --- |\n| Hosting | $20 |\n| Domain | $15 |\n| Email | $6 |\n"
+        after = before.replace("| Domain | $15 |", "| Domain | $18 |")
+        r = diff.diff_markdown(before, after)
+        ch = changed(r["ops"])
+        self.assertEqual([(o["op"], o["a"], o["b"]) for o in ch], [("replace", 3, 3)])
+        self.assertEqual(r["after"][3]["type"], "table_row")
+        self.assertEqual(r["after"][3]["cells"], ["Domain", "$18"])
+        self.assertIn(("del", "15"), ch[0]["words"])
+        self.assertIn(("ins", "18"), ch[0]["words"])
+
+    def test_changed_fence(self):
+        before = "Run it:\n\n```bash\npython3 serve.py --port 8770\necho done\n```\n"
+        after = before.replace("--port 8770", "--port 8790 --host 127.0.0.1")
+        r = diff.diff_markdown(before, after)
+        ch = changed(r["ops"])
+        self.assertEqual([(o["op"], o["a"], o["b"]) for o in ch], [("replace", 1, 1)])
+        code = ch[0]["code"]
+        self.assertEqual((code["added"], code["removed"]), (1, 1))
+        lines = code["hunks"][0]["lines"]
+        self.assertEqual([l["tag"] for l in lines], ["-", "+", " "])
+        self.assertTrue(lines[1]["words"])
+        self.assertNotIn("words", ch[0])
+
+    def test_deleted_block_and_renumbered_list(self):
+        before = "1. one\n2. two\n3. three\n\nGone paragraph.\n"
+        after = "1. one\n3. two\n4. three\n"
+        ops = diff.diff_markdown(before, after)["ops"]
+        self.assertEqual([o["op"] for o in ops], ["equal", "equal", "equal", "delete"])
+
+    def test_identical_and_empty(self):
+        self.assertEqual(changed(diff.diff_markdown("# A\n\ntext\n", "# A\n\ntext\n")["ops"]), [])
+        self.assertEqual(diff.diff_markdown("", "")["ops"], [])
+        self.assertEqual([o["op"] for o in diff.diff_markdown("", "new\n")["ops"]], ["insert"])
+
+
+# ─── words ────────────────────────────────────────────────────────────────────
+
+class WordDiffTests(unittest.TestCase):
+    def test_round_trip(self):
+        rng = random.Random(4)
+        words = ["the", "agent", "cost", "$0", "—", "isn't", "450,000+", "  ", "\t", "\n",
+                 "**bold**", "`code`", "naïve", "über", "日本語", "🙂", "a.b", "(x)", "", " "]
+        samples = ["", " ", "same", "trailing space ", " leading", "a  b\n\nc",
+                   "Hello, world!", "x" * 50]
+        for _ in range(300):
+            samples.append(" ".join(rng.choice(words) for _ in range(rng.randint(0, 25))))
+        for a in samples:
+            for b in (a, rng.choice(samples), a.replace("the", "a"), a + " more", a[: len(a) // 2],
+                      "".join(rng.sample(a, len(a)))):
+                out = diff.word_diff(a, b)
+                self.assertEqual("".join(t for g, t in out if g != "ins"), a, (a, b, out))
+                self.assertEqual("".join(t for g, t in out if g != "del"), b, (a, b, out))
+                for i in range(1, len(out)):
+                    self.assertNotEqual(out[i - 1][0], out[i][0])
+                self.assertTrue(all(t for _, t in out))
+
+    def test_change_reads_as_phrase(self):
+        self.assertEqual(diff.word_diff("the quick brown fox", "a slow brown fox!"),
+                         [("del", "the quick"), ("ins", "a slow"), ("equal", " brown fox"), ("ins", "!")])
+
+
+# ─── code ─────────────────────────────────────────────────────────────────────
+
+def render_hunks(result):
+    out = []
+    for h in result["hunks"]:
+        out.append(h["header"])
+        out.extend(l["tag"] + l["text"] for l in h["lines"])
+    return out
+
+
+class CodeDiffTests(unittest.TestCase):
+    def test_matches_difflib_unified(self):
+        rng = random.Random(7)
+        base = ["line %d: %s" % (i, rng.choice(["alpha", "beta", "gamma"])) for i in range(120)]
+        for trial in range(40):
+            a = list(base)
+            b = list(base)
+            for _ in range(rng.randint(0, 8)):
+                k = rng.randrange(len(b))
+                choice = rng.random()
+                if choice < 0.4:
+                    b[k] = b[k] + " changed"
+                elif choice < 0.7:
+                    b.insert(k, "inserted %d" % trial)
+                else:
+                    del b[k]
+            ta, tb = "\n".join(a) + "\n", "\n".join(b) + "\n"
+            for ctx in (0, 1, 3, 5):
+                expected = [l.rstrip("\n") for l in difflib.unified_diff(
+                    ta.splitlines(True), tb.splitlines(True), n=ctx)][2:]
+                result = diff.code_diff(ta, tb, context=ctx)
+                self.assertEqual(render_hunks(result), expected)
+                # line numbers count up through each hunk on both sides
+                shown = 0
+                for h in result["hunks"]:
+                    o, n = h["old_start"], h["new_start"]
+                    shown += h["hidden_before"]
+                    self.assertEqual(o, shown + 1)
+                    for l in h["lines"]:
+                        if l["tag"] != "+":
+                            self.assertEqual(l["old"], o)
+                            o += 1
+                        if l["tag"] != "-":
+                            self.assertEqual(l["new"], n)
+                            n += 1
+                    self.assertEqual(o - h["old_start"], h["old_count"])
+                    self.assertEqual(n - h["new_start"], h["new_count"])
+                    shown = o - 1
+                self.assertEqual(shown + result["hidden_after"], len(a))
+
+    def test_collapsed_context_and_words(self):
+        a = "".join("line %d\n" % i for i in range(1, 41))
+        b = a.replace("line 20\n", "line twenty\n")
+        r = diff.code_diff(a, b)
+        self.assertEqual(len(r["hunks"]), 1)
+        h = r["hunks"][0]
+        self.assertEqual(h["header"], "@@ -17,7 +17,7 @@")
+        self.assertEqual((h["hidden_before"], r["hidden_after"]), (16, 17))
+        minus = [l for l in h["lines"] if l["tag"] == "-"][0]
+        plus = [l for l in h["lines"] if l["tag"] == "+"][0]
+        self.assertEqual(minus["text"][slice(*minus["words"][0])], "20")
+        self.assertEqual(plus["text"][slice(*plus["words"][0])], "twenty")
+
+    def test_reindented_block_pairs_line_for_line(self):
+        r = diff.code_diff("x = 1\n  a()\n  b()\ny = 2\n", "x = 1\nif ok:\n    a()\n    b()\ny = 2\n")
+        lines = r["hunks"][0]["lines"]
+        self.assertEqual([(l["tag"], l["text"], l["words"]) for l in lines[1:-1]], [
+            ("-", "  a()", [[0, 2]]), ("-", "  b()", [[0, 2]]),
+            ("+", "if ok:", None), ("+", "    a()", [[0, 4]]), ("+", "    b()", [[0, 4]])])
+
+    def test_unrelated_lines_get_no_word_ranges(self):
+        r = diff.code_diff("import os\n", "completely different words here\n")
+        self.assertEqual([l["words"] for l in r["hunks"][0]["lines"]], [None, None])
+
+    def test_missing_final_newline(self):
+        r = diff.code_diff("a\nb\n", "a\nb")
+        lines = r["hunks"][0]["lines"]
+        self.assertEqual([(l["tag"], l["text"], l["noeol"]) for l in lines if l["tag"] != " "],
+                         [("-", "b", False), ("+", "b", True)])
+
+    def test_new_and_deleted_files(self):
+        r = diff.code_diff("", "x\ny\n")
+        self.assertEqual(r["hunks"][0]["header"], "@@ -0,0 +1,2 @@")
+        r = diff.code_diff("x\n", "")
+        self.assertEqual(r["hunks"][0]["header"], "@@ -1 +0,0 @@")
+        r = diff.code_diff("same\n", "same\n")
+        self.assertEqual((r["hunks"], r["hidden_after"]), ([], 1))
+
+    def test_too_large_falls_back(self):
+        a = "".join("old %d\n" % i for i in range(3000))
+        b = "".join("new %d\n" % i for i in range(3000))
+        r = diff.code_diff(a, b)
+        self.assertTrue(r["too_large"])
+        self.assertEqual(r["hunks"], [])
+        self.assertEqual((r["added"], r["removed"]), (3000, 3000))
+        self.assertTrue(r["unified"].startswith("--- before\n+++ after\n@@ -1,3000 +1,3000 @@\n"))
+        m = diff.diff_markdown(a, b)
+        self.assertTrue(m["too_large"])
+        self.assertEqual(m["ops"], [])
+        self.assertIn("+new 2999\n", m["unified"])
+        # 5,000 exactly is still structured
+        small = diff.code_diff(a, a[: -len("old 2999\n")] + "".join("x %d\n" % i for i in range(4999)))
+        self.assertEqual(small["added"] + small["removed"], 5000)
+        self.assertFalse(small["too_large"])
+
+
+# ─── performance ──────────────────────────────────────────────────────────────
+
+def resume_pair(n_lines=1000, seed=11):
+    """A generated ~1,000-line resume and an edited copy (bullets reworded,
+    inserted, deleted and moved; a table cell and a fence changed)."""
+    rng = random.Random(seed)
+    verbs = ["Led", "Built", "Shipped", "Designed", "Migrated", "Automated", "Mentored", "Reduced"]
+    things = ["the billing platform", "a React Native app", "CI pipelines", "the data warehouse",
+              "an agent orchestration layer", "on-call tooling", "the design system"]
+    out = ["---", "title: Resume", "date: 2026-12-01", "tags: [resume, engineering]", "---", "",
+           "# Anthony Example", "", "AI enablement specialist and full-stack developer.", ""]
+    job = 0
+    while len(out) < n_lines:
+        job += 1
+        out += ["## Role %d at Company %d" % (job, job), "",
+                "Worked across product and platform teams on %s, with a focus on reliability"
+                " and developer experience." % rng.choice(things), "wrapped second line of the intro.", ""]
+        for _ in range(rng.randint(8, 14)):
+            out.append("- %s %s for %d teams, cutting costs by %d%%." % (
+                rng.choice(verbs), rng.choice(things), rng.randint(2, 40), rng.randint(5, 60)))
+        out += ["", "| Year | Impact |", "| --- | --- |", "| 20%d | %d users |" % (job % 30, rng.randint(100, 9000)), ""]
+        if job % 5 == 0:
+            out += ["```bash", "make deploy ENV=prod", "```", ""]
+    before = out[:n_lines]
+    after = list(before)
+    for k in range(len(after)):
+        if after[k].startswith("- ") and rng.random() < 0.08:
+            after[k] = after[k].replace("teams", "squads").replace("cutting", "trimming")
+        elif after[k].startswith("| 20") and rng.random() < 0.3:
+            after[k] = after[k].replace("users", "active users")
+    for _ in range(10):
+        k = rng.randrange(len(after))
+        if after[k].startswith("- "):
+            after.insert(k, "- Added a new bullet about %s." % rng.choice(things))
+    for _ in range(8):
+        k = rng.randrange(len(after))
+        if after[k].startswith("- "):
+            del after[k]
+    bullets = [k for k, l in enumerate(after) if l.startswith("- ")]
+    a, b = bullets[10], bullets[-10]
+    after[a], after[b] = after[b], after[a]
+    after = [l.replace("make deploy ENV=prod", "make deploy ENV=production") for l in after]
+    return "\n".join(before) + "\n", "\n".join(after) + "\n"
+
+
+class PerformanceTests(unittest.TestCase):
+    def test_resume_diff_budget(self):
+        before, after = resume_pair()
+        self.assertGreaterEqual(before.count("\n"), 1000)
+        runs = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            ba, bb = diff.parse_blocks(before), diff.parse_blocks(after)
+            ops = diff.align(ba, bb)
+            for o in ops:
+                if o["op"] in ("replace", "move"):
+                    diff.word_diff(ba[o["a"]]["content"], bb[o["b"]]["content"])
+            runs.append((time.perf_counter() - t0) * 1000)
+        t0 = time.perf_counter()
+        full = diff.diff_markdown(before, after)
+        full_ms = (time.perf_counter() - t0) * 1000
+        best = min(runs)
+        counts = {}
+        for o in ops:
+            counts[o["op"]] = counts.get(o["op"], 0) + 1
+        sys.stderr.write("\n[perf] Python %s: 1,000-line resume parse+align+word_diff best %.1f ms, "
+                         "median %.1f ms; diff_markdown %.1f ms; ops %s\n" % (
+                             sys.version.split()[0], best, sorted(runs)[2], full_ms,
+                             json.dumps(counts, sort_keys=True)))
+        self.assertGreater(counts.get("replace", 0), 5)
+        self.assertGreater(counts.get("move", 0), 0)
+        self.assertFalse(full["too_large"])
+        self.assertLess(best, PERF_BUDGET_MS * PERF_SLACK)
+
+
+# ─── generator ────────────────────────────────────────────────────────────────
+
+def run_git(repo, *args, input=None):
+    env = dict(os.environ, GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.com",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    return subprocess.run(["git", "-C", repo, *args], input=input, capture_output=True,
+                          check=True, env=env).stdout.decode()
+
+
+RENAMED = "".join("Line %d of a long document that keeps its content when renamed.\n" % i for i in range(30))
+
+
+class GeneratorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="prh-review-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.repo = os.path.join(self.tmp, "repo")
+        self.plans = os.path.join(self.tmp, "plans")
+        os.makedirs(self.repo)
+        run_git(self.repo, "init", "-q", "-b", "main")
+        self.write("keep.md", "# Keep\n")
+        self.write("edit.md", "# Edit\n\n- one\n- two\n")
+        self.write("gone.md", "bye\n")
+        self.write("docs/old-name.md", RENAMED)
+        self.write("img.bin", b"\x89PNG\x00\x01\x02")
+        self.commit("base")
+        run_git(self.repo, "checkout", "-q", "-b", "t3/feature")
+        self.write("edit.md", "# Edit\n\n- one\n- two, edited\n")
+        os.remove(os.path.join(self.repo, "gone.md"))
+        os.makedirs(os.path.join(self.repo, "notes"))
+        os.rename(os.path.join(self.repo, "docs/old-name.md"), os.path.join(self.repo, "notes/new-name.md"))
+        self.write("added.md", "new file\n")
+        self.write("img.bin", b"\x89PNG\x00\x09")
+        self.commit("feature work")
+        run_git(self.repo, "checkout", "-q", "main")
+        self.write("keep.md", "# Keep\n\nmain moved on\n")
+        self.commit("main moves")
+
+    def write(self, rel, data):
+        path = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mode = "wb" if isinstance(data, bytes) else "w"
+        with open(path, mode) as f:
+            f.write(data)
+
+    def commit(self, msg):
+        run_git(self.repo, "add", "-A")
+        run_git(self.repo, "commit", "-q", "-m", msg)
+
+    def repo_state(self):
+        files = sorted(os.path.relpath(os.path.join(d, f), self.repo)
+                       for d, dirs, fs in os.walk(self.repo) if ".git" not in d.split(os.sep) for f in fs)
+        return (run_git(self.repo, "rev-parse", "HEAD"), run_git(self.repo, "for-each-ref"),
+                run_git(self.repo, "status", "--porcelain", "--ignored"),
+                run_git(self.repo, "stash", "list"), files)
+
+    def build(self, **kw):
+        args = dict(repo=self.repo, base="main", head="t3/feature", pr="https://github.com/o/r/pull/17",
+                    plans=self.plans)
+        args.update(kw)
+        return review_branch.build_review(args.pop("repo"), args.pop("base"), args.pop("head"),
+                                          args.pop("pr"), args.pop("plans"), **args)
+
+    def load(self, plan_dir):
+        with open(os.path.join(plan_dir, "plan.json")) as f:
+            return json.load(f)
+
+    def read(self, plan_dir, rel, mode="r"):
+        with open(os.path.join(plan_dir, rel), mode) as f:
+            return f.read()
+
+    def test_statuses_snapshots_and_contract(self):
+        state = self.repo_state()
+        plan_dir = self.build()
+        self.assertEqual(state, self.repo_state(), "the repository must be left untouched")
+        self.assertEqual(os.path.basename(plan_dir), "t3-feature")
+        plan = self.load(plan_dir)
+        self.assertEqual(plan["kind"], "review")
+        self.assertEqual(plan["id"], "t3-feature")
+        self.assertEqual(plan["decisions"], [])
+        self.assertTrue(plan["title"] and plan["tagline"])
+        rv = plan["review"]
+        self.assertEqual(rv["headSha"], run_git(self.repo, "rev-parse", "t3/feature").strip())
+        self.assertEqual(rv["baseSha"], run_git(self.repo, "rev-parse", "main").strip())
+        self.assertEqual(rv["mergeBase"], run_git(self.repo, "merge-base", "main", "t3/feature").strip())
+        self.assertEqual((rv["base"], rv["head"], rv["pr"]), ("main", "t3/feature", "https://github.com/o/r/pull/17"))
+        self.assertEqual(rv["repo"], os.path.abspath(self.repo))
+        self.assertEqual(plan["docs"][0], "summary.md")
+        entries = {e["path"]: e for e in plan["docs"][1:]}
+        self.assertEqual(entries["added.md"], {"path": "added.md", "status": "A", "before": None,
+                                               "after": "after/added.md", "added": 1, "removed": 0})
+        self.assertEqual(entries["edit.md"]["status"], "M")
+        self.assertEqual(entries["gone.md"], {"path": "gone.md", "status": "D", "before": "before/gone.md",
+                                              "after": None, "added": 0, "removed": 1})
+        ren = entries["notes/new-name.md"]
+        self.assertEqual((ren["status"], ren["old"], ren["before"], ren["after"]),
+                         ("R", "docs/old-name.md", "before/docs/old-name.md", "after/notes/new-name.md"))
+        self.assertEqual(entries["img.bin"], {"path": "img.bin", "status": "binary", "change": "M",
+                                              "before": None, "after": None})
+        self.assertNotIn("keep.md", entries, "changes on main after the merge-base are not part of the review")
+        # snapshots are exact
+        self.assertEqual(self.read(plan_dir, "before/edit.md"), "# Edit\n\n- one\n- two\n")
+        self.assertEqual(self.read(plan_dir, "after/edit.md"), "# Edit\n\n- one\n- two, edited\n")
+        self.assertEqual(self.read(plan_dir, "after/notes/new-name.md"), RENAMED)
+        self.assertFalse(os.path.exists(os.path.join(plan_dir, "after/img.bin")))
+        self.assertFalse(os.path.exists(os.path.join(plan_dir, "before/img.bin")))
+        summary = self.read(plan_dir, "summary.md")
+        self.assertIn("feature work", summary)
+        self.assertIn("| M, binary | `img.bin` | – | – |", summary)
+        self.assertIn("`docs/old-name.md` → `notes/new-name.md`", summary)
+        self.assertEqual([n for n in os.listdir(plan_dir) if n.startswith(".")], [])
+
+    def test_rerun_keeps_id_and_removes_stale_snapshots(self):
+        plan_dir = self.build(title="Feature review")
+        plan = self.load(plan_dir)
+        plan["num"] = "07"
+        plan["decisions"] = [{"id": "merge", "q": "Merge?", "options": [{"v": "yes", "label": "Yes"}]}]
+        plan["docs"].insert(1, "notes.md")
+        with open(os.path.join(plan_dir, "plan.json"), "w") as f:
+            json.dump(plan, f)
+        with open(os.path.join(plan_dir, "notes.md"), "w") as f:
+            f.write("my notes\n")
+        # the branch drops added.md and edits edit.md again
+        run_git(self.repo, "checkout", "-q", "t3/feature")
+        os.remove(os.path.join(self.repo, "added.md"))
+        self.write("edit.md", "# Edit\n\n- one\n- two, edited twice\n")
+        self.commit("second pass")
+        run_git(self.repo, "checkout", "-q", "main")
+        state = self.repo_state()
+        again = self.build(pr=None)
+        self.assertEqual(state, self.repo_state())
+        self.assertEqual(again, plan_dir)
+        plan2 = self.load(again)
+        self.assertEqual((plan2["id"], plan2["num"], plan2["title"]), ("t3-feature", "07", "Feature review"))
+        self.assertEqual(plan2["decisions"][0]["id"], "merge")
+        self.assertEqual(plan2["docs"][:2], ["summary.md", "notes.md"])
+        self.assertIsNone(plan2["review"]["pr"])
+        self.assertNotEqual(plan2["review"]["headSha"], plan["review"]["headSha"])
+        self.assertNotIn("added.md", [e["path"] for e in plan2["docs"][2:]])
+        self.assertFalse(os.path.exists(os.path.join(again, "after/added.md")), "stale snapshot left behind")
+        self.assertEqual(self.read(again, "after/edit.md"), "# Edit\n\n- one\n- two, edited twice\n")
+        self.assertEqual(self.read(again, "notes.md"), "my notes\n")
+        self.assertIn("second pass", self.read(again, "summary.md"))
+
+    def test_refuses_path_escape(self):
+        # A crafted tree with a ".." directory: git diff reports "../escape.md".
+        blob = run_git(self.repo, "hash-object", "-w", "--stdin", input=b"pwned\n").strip()
+        inner = run_git(self.repo, "mktree", input=("100644 blob %s\tescape.md\n" % blob).encode()).strip()
+        base_tree = run_git(self.repo, "rev-parse", "main^{tree}").strip()
+        listing = run_git(self.repo, "ls-tree", base_tree)
+        tree = run_git(self.repo, "mktree", input=(listing + "040000 tree %s\t..\n" % inner).encode()).strip()
+        evil = run_git(self.repo, "commit-tree", tree, "-p", "main", "-m", "evil").strip()
+        run_git(self.repo, "update-ref", "refs/heads/evil", evil)
+        state = self.repo_state()
+        with self.assertRaises(review_branch.ReviewError) as cm:
+            self.build(head="evil")
+        self.assertIn("escape", str(cm.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "escape.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.plans, "escape.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.plans, "evil")))
+        self.assertEqual(state, self.repo_state())
+
+    def test_safe_rel_path(self):
+        for bad in ("", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a\\..\\b", "a\0b", "a/"):
+            with self.assertRaises(review_branch.ReviewError):
+                review_branch.safe_rel_path(bad)
+        for good in ("a.md", "docs/a b.md", "..hidden", "a/..b/c", "ünï/çødé.md"):
+            self.assertEqual(review_branch.safe_rel_path(good), good)
+
+    def test_refuses_to_overwrite_other_plans(self):
+        os.makedirs(os.path.join(self.plans, "t3-feature"))
+        with open(os.path.join(self.plans, "t3-feature", "plan.json"), "w") as f:
+            json.dump({"id": "t3-feature", "title": "Hand-written plan", "docs": []}, f)
+        with self.assertRaises(review_branch.ReviewError):
+            self.build()
+
+    def test_cli_heads_branches_file_and_id(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self._cli_checks()
+        self.assertIn("site-refresh", out.getvalue())
+        self.assertIn("'nope' is not a commit", err.getvalue())
+
+    def _cli_checks(self):
+        branches = os.path.join(self.tmp, "branches.txt")
+        with open(branches, "w") as f:
+            f.write("# heads\nt3/feature https://github.com/o/r/pull/9\n\n")
+        rc = review_branch.main(["--repo", self.repo, "--base", "main", "--branches", branches,
+                                 "--plans", self.plans])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.load(os.path.join(self.plans, "t3-feature"))["review"]["pr"],
+                         "https://github.com/o/r/pull/9")
+        rc = review_branch.main(["--repo", self.repo, "--base", "main", "--head",
+                                 "t3/feature=https://github.com/o/r/pull/10", "--plans", self.plans,
+                                 "--id", "site-refresh", "--title", "Site refresh"])
+        self.assertEqual(rc, 0)
+        plan = self.load(os.path.join(self.plans, "site-refresh"))
+        self.assertEqual((plan["id"], plan["title"], plan["review"]["pr"]),
+                         ("site-refresh", "Site refresh", "https://github.com/o/r/pull/10"))
+        self.assertEqual(review_branch.main(["--repo", self.repo, "--base", "main", "--head", "nope",
+                                             "--plans", self.plans]), 1)
+        self.assertEqual(review_branch.parse_head("a=b=https://x/y"), ("a=b", "https://x/y"))
+        self.assertEqual(review_branch.parse_head("weird=name"), ("weird=name", None))
+
+
+if __name__ == "__main__":
+    unittest.main()
