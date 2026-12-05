@@ -38,6 +38,7 @@ import threading
 import uuid
 import hashlib
 import shutil
+import xml.etree.ElementTree as ET
 
 # ─── configuration ────────────────────────────────────────────────────────────
 
@@ -418,27 +419,90 @@ def hub_asset_file(rel):
     return contained_file(root, rel)
 
 
+_SVG_NS = "{http://www.w3.org/2000/svg}"
+_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+_SVG_ELEMENTS = frozenset(
+    "svg g path rect circle ellipse line polyline polygon text tspan title desc defs "
+    "linearGradient radialGradient stop clipPath mask marker symbol use pattern".split())
+# geometry and presentation only: no on*, class, or anything that loads a resource
+_SVG_ATTRS = frozenset(
+    "id version viewBox preserveAspectRatio width height x y x1 y1 x2 y2 cx cy r rx ry "
+    "fx fy fr d points dx dy rotate textLength lengthAdjust pathLength transform "
+    "gradientUnits gradientTransform spreadMethod offset patternUnits patternContentUnits "
+    "patternTransform clipPathUnits maskUnits maskContentUnits markerUnits markerWidth "
+    "markerHeight refX refY orient role aria-label aria-labelledby aria-describedby "
+    "aria-hidden style color fill fill-opacity fill-rule stroke stroke-width "
+    "stroke-linecap stroke-linejoin stroke-miterlimit stroke-dasharray stroke-dashoffset "
+    "stroke-opacity opacity stop-color stop-opacity clip-path clip-rule mask mask-type "
+    "marker-start marker-mid marker-end font-family font-size font-style font-weight "
+    "font-variant letter-spacing word-spacing text-anchor text-decoration "
+    "dominant-baseline alignment-baseline baseline-shift vector-effect shape-rendering "
+    "text-rendering paint-order visibility display overflow".split())
+_CSS_LOCAL_URL = re.compile(r"""url\(\s*(["']?)#[\w.:-]+\1\s*\)""", re.I)
+_CSS_UNSAFE = re.compile(r"url\(|src\(|image\(|image-set\(|expression|@import|\\", re.I)
+
+
+def _svg_name(tag):
+    """Local name of an SVG (or un-namespaced) element, else None."""
+    if tag.startswith(_SVG_NS):
+        tag = tag[len(_SVG_NS):]
+    return tag if tag in _SVG_ELEMENTS else None
+
+
+def _clean_svg_element(el, name):
+    """Copy of el holding only allowlisted attributes and descendants."""
+    out = ET.Element(name)
+    for key, value in el.attrib.items():
+        if key in ("href", _XLINK_HREF):
+            if re.fullmatch(r"#[\w.:-]+", value):
+                out.set("href", value)
+        elif key in _SVG_ATTRS and not _CSS_UNSAFE.search(_CSS_LOCAL_URL.sub(" ", value)):
+            out.set(key, value)
+    out.text = el.text
+    last = None
+    for child in el:
+        child_name = _svg_name(child.tag)
+        # <title>/<desc> are HTML integration points once inlined: text only
+        if child_name and name not in ("title", "desc"):
+            last = _clean_svg_element(child, child_name)
+            last.tail = child.tail
+            out.append(last)
+        elif child.tail:  # drop the element and its subtree, keep the text after it
+            if last is None:
+                out.text = (out.text or "") + child.tail
+            else:
+                last.tail = (last.tail or "") + child.tail
+    return out
+
+
+def sanitise_svg(source):
+    """Rebuild SVG markup from an allowlist. Returns '' if it cannot be trusted:
+    declares a DTD or entities, does not parse, or its root is not <svg>."""
+    if re.search(r"<!(DOCTYPE|ENTITY)", source, re.I):
+        return ""
+    try:
+        root = ET.fromstring(source)
+        if _svg_name(root.tag) != "svg":
+            return ""
+        clean = _clean_svg_element(root, "svg")
+        clean.set("xmlns", _SVG_NS[1:-1])
+        return ET.tostring(clean, encoding="unicode")
+    except (ET.ParseError, ValueError, RecursionError):
+        return ""
+
+
 def inline_svg_asset(name):
-    """Read a self-authored .svg from the hub assets dir and return its raw markup
-    for INLINE injection (so it inherits page CSS / theme via currentColor).
-    Same containment as _serve_hub_asset, .svg only. Returns '' if anything is
-    off — never raw arbitrary HTML."""
+    """Sanitised markup of a .svg from the hub assets dir, for INLINE injection
+    (so it inherits page CSS / theme via currentColor). Same containment as
+    _serve_hub_asset. Returns '' if anything is off — never raw file content."""
     full = hub_asset_file(name)
     if not full or not full.lower().endswith(".svg"):
         return ""
     try:
-        svg = open(full, encoding="utf-8").read()
-    except Exception:
+        with open(full, encoding="utf-8-sig") as f:
+            return sanitise_svg(f.read())
+    except (OSError, UnicodeError):
         return ""
-    # must be a plain <svg> document; strip anything before the root <svg tag
-    m = re.search(r"<svg[\s>]", svg)
-    if not m:
-        return ""
-    svg = svg[m.start():]
-    # defence in depth: these self-authored diagrams never contain scripts/handlers
-    if re.search(r"<script|\son\w+\s*=|javascript:", svg, re.I):
-        return ""
-    return svg
 
 
 def md_to_html(text):
