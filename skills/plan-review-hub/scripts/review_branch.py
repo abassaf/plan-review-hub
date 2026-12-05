@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """Turn a git branch into a review-mode plan folder for plan-review-hub.
 
-For each head branch it writes <plans>/<id>/:
+For each head branch it creates a new folder <plans>/<id>/ holding:
 
-    plan.json         kind "review", the SHAs, the PR link and one docs entry
-                      per changed file
-    summary.md        commits and per-file line counts
-    snapshots/<run>/  one complete snapshot per run: before/<path> and
-                      after/<path> per changed text file, and a manifest
+    before/<path>   each changed text file at the merge-base
+    after/<path>    each changed text file at the head
+    summary.md      commits and per-file line counts
+    plan.json       kind "review", the SHAs, the PR link and one docs entry
+                    per changed file; written last
 
 The repository is only read: rev-parse, merge-base, diff, cat-file and log on
 refs and objects that already exist. Nothing is fetched (every git transport
 is switched off), checked out or written inside it.
 
-A re-run writes a new snapshot folder, switches plan.json to it by atomic
-rename and removes the run folders it no longer references. It keeps the id,
-title, decisions, your fields and docs entries, and every file outside
-snapshots/ except plan.json and summary.md.
+First run only: an existing <plans>/<id>/ is refused, whatever it holds.
+Refreshing a plan is not supported yet.
 
 The contract is documented in references/review-mode.md.
 """
@@ -24,9 +22,9 @@ The contract is documented in references/review-mode.md.
 import argparse
 import datetime
 import json
+import ntpath
 import os
 import re
-import stat
 import subprocess
 import sys
 import unicodedata
@@ -36,11 +34,10 @@ import unicodedata
 # no transport at all, so older gits cannot fetch either.
 GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
            "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
-LOCK = ".review-lock"          # held while a run writes the plan folder
-SNAPSHOTS = "snapshots"        # one folder per run, all the generator's
-MANIFEST = ".prh-snapshot"     # in each run folder: every file the run wrote there
 _PR_SUFFIX = re.compile(r"^(.+?)=(https?://\S+)$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_WIN_CHARS = re.compile(r'[<>:"|?*\\\x00-\x1f]')
+_WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {"%s%d" % (d, n) for d in ("COM", "LPT") for n in range(1, 10)}
 
 
 class ReviewError(Exception):
@@ -52,8 +49,12 @@ class GitError(ReviewError):
 
 
 def git(repo, *args, binary=False):
-    """Run a read-only git command in repo and return its stdout."""
-    cmd = ["git", "-C", repo, "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", *args]
+    """Run a read-only git command in repo and return its stdout. No pager,
+    and replace refs are ignored, so the review shows the commits as stored;
+    the per-command flags that neutralise repository config are in _DIFF and
+    the log call."""
+    cmd = ["git", "--no-pager", "--no-replace-objects", "-C", repo, "-c", "core.fsmonitor=false",
+           "-c", "core.quotepath=off", "-c", "core.bigFileThreshold=512m", *args]
     env = dict(os.environ, **GIT_ENV)
     proc = subprocess.run(cmd, capture_output=True, env=env)
     if proc.returncode != 0:
@@ -69,17 +70,30 @@ def slug(text):
     return s
 
 
-def safe_rel_path(path):
-    """Return path if it stays inside a folder when joined to it, else raise.
+def safe_target(root, rel, path=os.path):
+    """The file rel (a "/"-separated git path) names inside root; raises when
+    it could land elsewhere.
 
     Refuses empty and absolute paths, "." and ".." segments, backslashes and
-    NUL, so before/<path> and after/<path> can never land outside the plan.
-    """
-    parts = path.split("/")
-    if (not path or path.startswith("/") or "\\" in path or "\0" in path
-            or any(p in ("", ".", "..") for p in parts)):
-        raise ReviewError("refusing unsafe path %r: it would escape the plan folder" % path)
-    return path
+    NUL. With Windows paths (ntpath, the default on Windows) it also refuses
+    drive or stream syntax (":"), characters Windows forbids, device names
+    such as CON or com1.txt, and segments ending in a dot or space. The
+    joined path must stay inside root, checked on every platform."""
+    parts = rel.split("/")
+    bad = (not rel or rel.startswith("/") or "\\" in rel or "\0" in rel
+           or any(p in ("", ".", "..") for p in parts))
+    if path is ntpath:
+        bad = bad or any(_WIN_CHARS.search(p) or p.endswith((".", " "))
+                         or p.split(".")[0].rstrip(" ").upper() in _WIN_DEVICES for p in parts)
+    root = path.normpath(path.abspath(root))
+    target = path.normpath(path.join(root, *parts))
+    try:
+        inside = path.normcase(path.commonpath([root, target])) == path.normcase(root)
+    except ValueError:  # another drive
+        inside = False
+    if bad or not inside:
+        raise ReviewError("refusing unsafe path %r: it would escape the plan folder" % rel)
+    return target
 
 
 def alias_key(path):
@@ -156,8 +170,12 @@ def decode_paths(out):
                           "support such names, rename the file" % out[max(0, exc.start - 20):exc.end + 20])
 
 
-_DIFF = ("diff", "-z", "-M", "--no-color", "--no-ext-diff", "--no-textconv",
-         "--ignore-submodules=none")
+# Each flag pins what a repository's config could otherwise change: rename
+# detection and its limit, diff.relative, colour, external diff and textconv
+# programs, diff.ignoreSubmodules, diff.algorithm (it changes line counts)
+# and diff.orderFile. -z output is never quoted and has no a/ b/ prefixes.
+_DIFF = ("diff", "-z", "-M", "-l1000", "--no-relative", "--no-color", "--no-ext-diff",
+         "--no-textconv", "--ignore-submodules=none", "--diff-algorithm=myers", "-O/dev/null")
 
 
 def changed_files(repo, merge_base, head):
@@ -217,46 +235,6 @@ def blob(repo, sha):
     return git(repo, "cat-file", "blob", sha, binary=True)
 
 
-def load_existing(plan_dir):
-    """The plan folder's plan.json, or None for a new plan. Refuses a folder
-    that holds anything but a well-formed review plan of this layout."""
-    pj = os.path.join(plan_dir, "plan.json")
-    snaps = os.path.join(plan_dir, SNAPSHOTS)
-    if os.path.islink(snaps) or (os.path.lexists(snaps) and not os.path.isdir(snaps)):
-        raise ReviewError("%s is not a plain folder; refusing to write there" % snaps)
-    if not os.path.isfile(pj):
-        if set(os.listdir(plan_dir)) - {LOCK, SNAPSHOTS}:
-            raise ReviewError("%s exists without a plan.json; refusing to write there" % plan_dir)
-        return None
-    try:
-        with open(pj, encoding="utf-8") as f:
-            data = json.load(f)
-    except ValueError as exc:
-        raise ReviewError("%s is not valid JSON (%s); fix it or move it away" % (pj, exc))
-    if not isinstance(data, dict) or data.get("kind") != "review":
-        raise ReviewError("%s is not a review plan; refusing to overwrite it" % plan_dir)
-    review = data.get("review", {})
-    problems = []
-    if not isinstance(data.get("docs", []), list):
-        problems.append("docs is not a list")
-    elif not all(isinstance(d, (str, dict)) for d in data.get("docs", [])):
-        problems.append("a docs entry is neither a string nor an object")
-    if not isinstance(data.get("decisions", []), list):
-        problems.append("decisions is not a list")
-    if not isinstance(review, dict):
-        problems.append("review is not an object")
-    else:
-        for k in ("repo", "head"):  # the plan's identity
-            if not isinstance(review.get(k), str):
-                problems.append("review.%s is missing or not a string" % k)
-    if problems:
-        raise ReviewError("%s: %s; fix it by hand, nothing was changed" % (pj, "; ".join(problems)))
-    if not isinstance(review.get("snapshot"), str):
-        raise ReviewError("%s was written by an earlier version of review_branch.py (it has no "
-                          "review.snapshot); delete it or use a new --id" % plan_dir)
-    return data
-
-
 def summary_md(title, review, files, commits):
     pr = review["pr"]
     lines = ["# %s" % show(title), "",
@@ -311,19 +289,9 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def take_lock(plan_dir):
-    """Create the plan folder's lock file, or refuse when it exists."""
-    path = os.path.join(plan_dir, LOCK)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    except FileExistsError:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            holder = f.read().strip()
-        raise ReviewError("%s is locked by another run (%s); delete %s if no run is active"
-                          % (plan_dir, holder, path))
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("pid %d, started %s\n" % (os.getpid(), _now()))
-    return path
+def refuse_existing(plan_dir):
+    return ReviewError("%s already exists. Refresh isn't supported yet: use a new --id, or move "
+                       "the old folder away." % plan_dir)
 
 
 def write_new(path, data):
@@ -332,79 +300,16 @@ def write_new(path, data):
         f.write(data)
 
 
-def remove_snapshot(folder):
-    """Delete a run folder the generator wrote; True when it is gone.
-
-    Only regular files its manifest lists are unlinked, and only through real
-    folders inside it (checked by real path). Folders are removed only when
-    empty, and the manifest goes last, so a run that stops here is finished
-    by the next one. A folder without a manifest is left alone unless it is
-    empty (a run that stopped before writing one, or after removing it)."""
-    if os.path.islink(folder):
-        return False
-    manifest = os.path.join(folder, MANIFEST)
-    try:
-        if os.path.islink(manifest):
-            raise OSError
-        with open(manifest, encoding="utf-8") as f:
-            listed = json.load(f)
-    except (OSError, ValueError):
-        listed = None
-    if not isinstance(listed, list):
-        return _rmdir(folder)
-    root = os.path.realpath(folder)
-    dirs = set()
-    for rel in listed:
-        try:
-            parts = safe_rel_path(rel).split("/")
-        except (ReviewError, AttributeError):
-            continue
-        path = os.path.join(folder, *parts)
-        if os.path.realpath(os.path.dirname(path)) != os.path.join(root, *parts[:-1]):
-            continue  # reached through a link
-        if os.path.isfile(path) and not os.path.islink(path):
-            os.unlink(path)
-        dirs.update("/".join(parts[:n]) for n in range(1, len(parts)))
-    for rel in sorted(dirs, key=lambda d: -d.count("/")):
-        path = os.path.join(folder, *rel.split("/"))
-        if not os.path.islink(path):
-            _rmdir(path)
-    os.unlink(manifest)
-    return _rmdir(folder)
-
-
-def _rmdir(path):
-    """Remove path if it is an empty folder; True when it is gone."""
-    try:
-        os.rmdir(path)
-        return True
-    except OSError:
-        return False
-
-
-def clean_snapshots(plan_dir, keep):
-    """Remove every run folder under snapshots/ not named in keep. Anything
-    else there is left alone and listed in a warning."""
-    snaps = os.path.join(plan_dir, SNAPSHOTS)
-    with os.scandir(snaps) as it:
-        names = sorted(e.name for e in it)
-    left = [n for n in names if n not in keep and not remove_snapshot(os.path.join(snaps, n))]
-    if left:
-        print("review_branch: warning: left alone in %s (not written by review_branch.py, or "
-              "holding files it did not write): %s" % (snaps, ", ".join(left)), file=sys.stderr)
-
-
-def referenced(plan):
-    """Names of the run folders plan.json points at."""
-    refs = [plan["review"].get("snapshot")]
-    for d in plan["docs"]:
-        refs += [d.get("before"), d.get("after")] if isinstance(d, dict) else [d]
-    return {r.split("/")[1] for r in refs if isinstance(r, str) and r.startswith(SNAPSHOTS + "/")}
-
-
 def build_review(repo, base, head, pr, plans, plan_id=None):
-    """Write or refresh one review plan folder and return its path."""
+    """Create one review plan folder and return its path. An existing folder
+    is refused and never read or changed."""
     repo = os.path.abspath(repo)
+    plan_id = plan_id or slug(head)
+    if not _ID.match(plan_id):
+        raise ReviewError("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % plan_id)
+    plan_dir = os.path.join(os.path.abspath(plans), plan_id)
+    if os.path.lexists(plan_dir):
+        raise refuse_existing(plan_dir)
     head_sha = resolve(repo, head)
     base_sha = resolve(repo, base)
     try:
@@ -412,17 +317,14 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
     except ReviewError:
         raise ReviewError("%s and %s share no history" % (base, head))
     top = repo_top(repo)
-    plan_id = plan_id or slug(head)
-    if not _ID.match(plan_id):
-        raise ReviewError("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % plan_id)
 
     try:
         files = changed_files(repo, merge_base, head_sha)
         for f in files:  # validate every path before anything is read or written
-            safe_rel_path(f["path"])
-            safe_rel_path(f["old"])
+            safe_target(plan_dir, "before/" + f["old"])
+            safe_target(plan_dir, "after/" + f["path"])
         check_aliases(files)
-        outputs = {}  # run-folder-relative path -> bytes
+        outputs = {}  # plan-folder-relative path -> bytes
         for f in files:
             gitlink = "160000" in (f["old_mode"], f["new_mode"])
             # git's numstat "-" already says binary: do not read those blobs
@@ -438,85 +340,58 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
                 outputs["before/" + f["old"]] = before
             if after is not None:
                 outputs["after/" + f["path"]] = after
-        log = git(repo, "log", "--no-color", "--format=%H%x00%s", "%s..%s" % (merge_base, head_sha))
+        log = git(repo, "log", "--no-color", "--no-show-signature", "--encoding=UTF-8",
+                  "--format=%H%x00%s", "%s..%s" % (merge_base, head_sha))
     except GitError as exc:
         raise ReviewError("%s\nIf %s is a partial clone, an object this review needs is missing from "
                           "the partial clone. Nothing is fetched, so fetch it first (for example "
                           "git -C %s fetch origin %s) and run again." % (exc, repo, repo, head))
     commits = [tuple(l.split("\0", 1)) for l in log.splitlines() if "\0" in l]
 
-    plan_dir = os.path.join(os.path.abspath(plans), plan_id)
-    if os.path.islink(plan_dir) or (os.path.lexists(plan_dir) and not os.path.isdir(plan_dir)):
-        raise ReviewError("%s is not a plain folder; refusing to write there" % plan_dir)
-    os.makedirs(plan_dir, exist_ok=True)
-    lock = take_lock(plan_dir)
+    review = {"repo": top, "base": base, "baseSha": base_sha, "head": head,
+              "headSha": head_sha, "mergeBase": merge_base, "pr": pr}
+    added = sum(f["added"] or 0 for f in files)
+    removed = sum(f["removed"] or 0 for f in files)
+    entries = []
+    for f in files:
+        e = {"path": f["path"], "status": "binary" if f["binary"] else f["status"]}
+        if f["binary"]:
+            e["change"] = f["status"]
+            e["before"] = e["after"] = None
+        else:
+            e["before"] = None if f["status"] == "A" else "before/" + f["old"]
+            e["after"] = None if f["status"] == "D" else "after/" + f["path"]
+            e["added"], e["removed"] = f["added"], f["removed"]
+        if f["status"] == "R":
+            e["old"] = f["old"]
+        e["oldMode"] = None if f["old_mode"] == "000000" else f["old_mode"]
+        e["newMode"] = None if f["new_mode"] == "000000" else f["new_mode"]
+        e["generated"] = True
+        entries.append(e)
+    plan = {"id": plan_id, "kind": "review", "title": "Review: %s" % head,
+            "tagline": "%d file%s changed, +%d −%d, %s against %s." % (
+                len(files), "" if len(files) == 1 else "s", added, removed, head, base),
+            "branch": head, "review": review, "generatedAt": _now(),
+            "docs": ["summary.md"] + entries, "decisions": []}
+    outputs["summary.md"] = summary_md(plan["title"], review, files, commits).encode("utf-8")
+
+    os.makedirs(os.path.dirname(plan_dir), exist_ok=True)
     try:
-        existing = load_existing(plan_dir)
-        old_review = (existing or {}).get("review", {})
-        for key, now in (("repo", top), ("head", head)):
-            if key in old_review and old_review[key] != now:
-                raise ReviewError("%s was generated for %s %r, not %r; pass --id to make a distinct plan"
-                                  % (plan_dir, key, old_review[key], now))
-        run = "%s-%s" % (_now().replace(":", "").replace("-", ""), os.urandom(4).hex())
-        snap = SNAPSHOTS + "/" + run
-
-        review = dict(old_review)  # keeps fields added by hand
-        review.update({"repo": top, "base": base, "baseSha": base_sha, "head": head,
-                       "headSha": head_sha, "mergeBase": merge_base, "pr": pr, "snapshot": snap})
-        plan = dict(existing or {})
-        plan["id"] = plan_id
-        plan["kind"] = "review"
-        plan["title"] = plan.get("title") or "Review: %s" % head
-        added = sum(f["added"] or 0 for f in files)
-        removed = sum(f["removed"] or 0 for f in files)
-        plan["tagline"] = "%d file%s changed, +%d −%d, %s against %s." % (
-            len(files), "" if len(files) == 1 else "s", added, removed, head, base)
-        plan["branch"] = head
-        plan["review"] = review
-        plan["generatedAt"] = _now()
-        kept = [d for d in plan.get("docs", [])
-                if d != "summary.md" and not (isinstance(d, dict) and d.get("generated") is True)]
-        entries = []
-        for f in files:
-            e = {"path": f["path"], "status": "binary" if f["binary"] else f["status"]}
-            if f["binary"]:
-                e["change"] = f["status"]
-                e["before"] = e["after"] = None
-            else:
-                e["before"] = None if f["status"] == "A" else "%s/before/%s" % (snap, f["old"])
-                e["after"] = None if f["status"] == "D" else "%s/after/%s" % (snap, f["path"])
-                e["added"], e["removed"] = f["added"], f["removed"]
-            if f["status"] == "R":
-                e["old"] = f["old"]
-            e["oldMode"] = None if f["old_mode"] == "000000" else f["old_mode"]
-            e["newMode"] = None if f["new_mode"] == "000000" else f["new_mode"]
-            e["generated"] = True
-            entries.append(e)
-        plan["docs"] = ["summary.md"] + kept + entries
-        plan.setdefault("decisions", [])
-
-        # plan.json and summary.md are written in the new run folder too, then
-        # renamed into place: plan.json last, the switch to the new snapshot.
-        outputs["summary.md.tmp"] = summary_md(plan["title"], review, files, commits).encode("utf-8")
-        outputs["plan.json.tmp"] = (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        run_dir = os.path.join(plan_dir, SNAPSHOTS, run)
-        try:
-            os.makedirs(os.path.dirname(run_dir), exist_ok=True)
-            os.mkdir(run_dir)
-            # the manifest first, so it covers everything a stopped run leaves
-            write_new(os.path.join(run_dir, MANIFEST), json.dumps(sorted(outputs)).encode("utf-8"))
-            for rel in sorted(outputs):
-                path = os.path.join(run_dir, *rel.split("/"))
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                write_new(path, outputs[rel])
-            os.replace(os.path.join(run_dir, "summary.md.tmp"), os.path.join(plan_dir, "summary.md"))
-            os.replace(os.path.join(run_dir, "plan.json.tmp"), os.path.join(plan_dir, "plan.json"))
-            clean_snapshots(plan_dir, referenced(plan))
-        except OSError as exc:
-            raise ReviewError("%s\nThe refresh of %s stopped; plan.json still points at a complete "
-                              "snapshot. Run the same command again." % (exc, plan_dir))
-    finally:
-        os.unlink(lock)
+        os.mkdir(plan_dir)  # fails if anything is there now, even an empty folder
+    except FileExistsError:
+        raise refuse_existing(plan_dir)
+    try:
+        for rel in sorted(outputs):
+            path = os.path.join(plan_dir, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_new(path, outputs[rel])
+        # plan.json last: until it is in place the hub ignores the folder
+        tmp = os.path.join(plan_dir, "plan.json.tmp")
+        write_new(tmp, (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+        os.replace(tmp, os.path.join(plan_dir, "plan.json"))
+    except OSError as exc:
+        raise ReviewError("%s\nThe run stopped part way and left %s without a plan.json, so the hub "
+                          "ignores it. Remove it, or use a new --id." % (exc, plan_dir))
     return plan_dir
 
 

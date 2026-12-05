@@ -9,29 +9,31 @@ import copy
 import difflib
 import io
 import json
+import ntpath
 import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from prh import diff  # noqa: E402
+from prh import diff, loader  # noqa: E402
 import review_branch  # noqa: E402
 
 PERF_BUDGET_MS = 150   # plan 04 budget for a 1,000-line resume diff on 3.9
 
 # Runs build_review and exits with status 9, as a kill would, right after
-# file-system step number argv[2]: taking the lock (os.open), a folder made,
-# the manifest or a file written (write_new), a rename, or a cleanup unlink
-# or rmdir.
+# file-system step number argv[2]: a folder made (os.mkdir, also inside
+# os.makedirs), a file written (write_new) or the rename of plan.json.
 KILL_CHILD = r"""
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -47,31 +49,10 @@ def counted(real):
         return out
     return call
 
-for name in ("open", "mkdir", "replace", "unlink", "rmdir"):
-    setattr(os, name, counted(getattr(os, name)))
-if hasattr(review_branch, "write_new"):
-    review_branch.write_new = counted(review_branch.write_new)
+os.mkdir = counted(os.mkdir)
+os.replace = counted(os.replace)
+review_branch.write_new = counted(review_branch.write_new)
 review_branch.build_review(*json.loads(sys.argv[3]))
-"""
-
-# Runs build_review but stops at its first write (write_new, or os.replace
-# in older code), prints "ready" and waits for a line on stdin.
-PAUSE_CHILD = r"""
-import json, os, sys
-sys.path.insert(0, sys.argv[1])
-import review_branch
-name = "write_new" if hasattr(review_branch, "write_new") else "replace"
-owner = review_branch if name == "write_new" else os
-real = getattr(owner, name)
-
-def paused(*a, **kw):
-    setattr(owner, name, real)
-    print("ready", flush=True)
-    sys.stdin.readline()
-    return real(*a, **kw)
-
-setattr(owner, name, paused)
-review_branch.build_review(*json.loads(sys.argv[2]))
 """
 
 
@@ -643,6 +624,7 @@ def run_git(repo, *args, input=None):
 
 
 RENAMED = "".join("Line %d of a long document that keeps its content when renamed.\n" % i for i in range(30))
+REFUSED = "already exists. Refresh isn't supported yet: use a new --id, or move the old folder away."
 
 
 class GeneratorTests(unittest.TestCase):
@@ -709,43 +691,76 @@ class GeneratorTests(unittest.TestCase):
         entry = [e for e in self.load(plan_dir)["docs"] if isinstance(e, dict) and e["path"] == path][0]
         return self.read(plan_dir, entry[side])
 
+    def tree(self, root):
+        """root and everything under it, links not followed: mode, mtime in
+        ns, and the bytes of each file (the target of each link)."""
+        out = {}
+        paths = [root] + [os.path.join(d, n) for d, dirs, fs in os.walk(root) for n in dirs + fs]
+        for path in paths:
+            st = os.lstat(path)
+            data = None
+            if stat.S_ISREG(st.st_mode):
+                with open(path, "rb") as f:
+                    data = f.read()
+            elif stat.S_ISLNK(st.st_mode):
+                data = os.readlink(path)
+            out[os.path.relpath(path, root)] = (st.st_mode, st.st_mtime_ns, data)
+        return out
+
+    def files(self, root):
+        """Every file under root, by "/"-separated path, with its bytes."""
+        return {k.replace(os.sep, "/"): v[2] for k, v in self.tree(root).items() if stat.S_ISREG(v[0])}
+
+    def plumbing_commit(self, ref, entries, parent="main"):
+        """Commit parent's tree with top-level entries [(mode, type, data or sha,
+        name bytes)] added or replaced (mode None removes name), built with git plumbing so names the file
+        system would reject still work."""
+        listing = subprocess.run(["git", "-C", self.repo, "ls-tree", "-z", parent],
+                                 capture_output=True, check=True).stdout
+        rows = {r.split(b"\t", 1)[1]: r for r in listing.split(b"\0") if r}
+        for mode, kind, data, name in entries:
+            if mode is None:
+                del rows[name]
+                continue
+            sha = data if kind != "blob" else run_git(self.repo, "hash-object", "-w", "--stdin", input=data).strip()
+            rows[name] = b"%s %s %s\t%s" % (mode, kind.encode(), sha.encode(), name)
+        tree = run_git(self.repo, "mktree", "-z", input=b"".join(r + b"\0" for r in rows.values())).strip()
+        sha = run_git(self.repo, "commit-tree", tree, "-p", parent, "-m", "plumbing").strip()
+        run_git(self.repo, "update-ref", "refs/heads/" + ref, sha)
+        return sha
+
     def test_statuses_snapshots_and_contract(self):
         state = self.repo_state()
         plan_dir = self.build()
         self.assertEqual(state, self.repo_state(), "the repository must be left untouched")
         self.assertEqual(os.path.basename(plan_dir), "t3-feature")
         plan = self.load(plan_dir)
+        self.assertEqual(list(plan), ["id", "kind", "title", "tagline", "branch", "review", "generatedAt",
+                                      "docs", "decisions"])
         self.assertEqual(plan["kind"], "review")
         self.assertEqual(plan["id"], "t3-feature")
         self.assertEqual(plan["decisions"], [])
-        self.assertTrue(plan["title"] and plan["tagline"])
+        self.assertEqual(plan["title"], "Review: t3/feature")
+        self.assertEqual(plan["tagline"], "5 files changed, +2 −2, t3/feature against main.")
         rv = plan["review"]
         self.assertEqual(rv["headSha"], run_git(self.repo, "rev-parse", "t3/feature").strip())
         self.assertEqual(rv["baseSha"], run_git(self.repo, "rev-parse", "main").strip())
         self.assertEqual(rv["mergeBase"], run_git(self.repo, "merge-base", "main", "t3/feature").strip())
         self.assertEqual((rv["base"], rv["head"], rv["pr"]), ("main", "t3/feature", "https://github.com/o/r/pull/17"))
         self.assertEqual(rv["repo"], os.path.realpath(self.repo))
-        snap = rv["snapshot"]
-        self.assertRegex(snap, r"^snapshots/[0-9TZ]+-[0-9a-f]{8}$")
-        self.assertEqual(os.listdir(os.path.join(plan_dir, "snapshots")), [snap.split("/")[1]])
-        with open(os.path.join(plan_dir, snap, ".prh-snapshot")) as f:
-            self.assertEqual(json.load(f), sorted([
-                "before/edit.md", "after/edit.md", "before/gone.md", "after/added.md",
-                "before/docs/old-name.md", "after/notes/new-name.md", "plan.json.tmp", "summary.md.tmp"]))
+        self.assertEqual(sorted(rv), ["base", "baseSha", "head", "headSha", "mergeBase", "pr", "repo"])
         self.assertEqual(plan["docs"][0], "summary.md")
         entries = {e["path"]: e for e in plan["docs"][1:]}
         self.assertEqual(entries["added.md"], {"path": "added.md", "status": "A", "before": None,
-                                               "after": snap + "/after/added.md", "added": 1, "removed": 0,
+                                               "after": "after/added.md", "added": 1, "removed": 0,
                                                "oldMode": None, "newMode": "100644", "generated": True})
         self.assertEqual(entries["edit.md"]["status"], "M")
-        self.assertEqual(entries["gone.md"], {"path": "gone.md", "status": "D",
-                                              "before": snap + "/before/gone.md",
+        self.assertEqual(entries["gone.md"], {"path": "gone.md", "status": "D", "before": "before/gone.md",
                                               "after": None, "added": 0, "removed": 1,
                                               "oldMode": "100644", "newMode": None, "generated": True})
         ren = entries["notes/new-name.md"]
         self.assertEqual((ren["status"], ren["old"], ren["before"], ren["after"]),
-                         ("R", "docs/old-name.md", snap + "/before/docs/old-name.md",
-                          snap + "/after/notes/new-name.md"))
+                         ("R", "docs/old-name.md", "before/docs/old-name.md", "after/notes/new-name.md"))
         self.assertEqual(entries["img.bin"], {"path": "img.bin", "status": "binary", "change": "M",
                                               "before": None, "after": None, "oldMode": "100644",
                                               "newMode": "100644", "generated": True})
@@ -754,49 +769,14 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(self.snap(plan_dir, "edit.md", "before"), "# Edit\n\n- one\n- two\n")
         self.assertEqual(self.snap(plan_dir, "edit.md"), "# Edit\n\n- one\n- two, edited\n")
         self.assertEqual(self.snap(plan_dir, "notes/new-name.md"), RENAMED)
-        self.assertEqual(sorted(self.tree(os.path.join(plan_dir, snap))), sorted([
-            ".prh-snapshot", "before", "after", "before/edit.md", "after/edit.md", "before/gone.md",
-            "after/added.md", "before/docs", "before/docs/old-name.md", "after/notes",
-            "after/notes/new-name.md"]), "no binary snapshots, no leftover temp files")
+        self.assertEqual(sorted(self.files(plan_dir)), sorted([
+            "plan.json", "summary.md", "before/edit.md", "after/edit.md", "before/gone.md",
+            "after/added.md", "before/docs/old-name.md", "after/notes/new-name.md"]),
+            "no binary snapshots, no leftover temp files")
         summary = self.read(plan_dir, "summary.md")
         self.assertIn("feature work", summary)
         self.assertIn("| M, binary | `img.bin` | – | – |", summary)
         self.assertIn("`docs/old-name.md` → `notes/new-name.md`", summary)
-        self.assertEqual([n for n in os.listdir(plan_dir) if n.startswith(".")], [])
-
-    def test_rerun_keeps_id_and_removes_stale_snapshots(self):
-        plan_dir = self.build()
-        plan = self.load(plan_dir)
-        plan["title"] = "Feature review"
-        plan["num"] = "07"
-        plan["decisions"] = [{"id": "merge", "q": "Merge?", "options": [{"v": "yes", "label": "Yes"}]}]
-        plan["docs"].insert(1, "notes.md")
-        with open(os.path.join(plan_dir, "plan.json"), "w") as f:
-            json.dump(plan, f)
-        with open(os.path.join(plan_dir, "notes.md"), "w") as f:
-            f.write("my notes\n")
-        # the branch drops added.md and edits edit.md again
-        run_git(self.repo, "checkout", "-q", "t3/feature")
-        os.remove(os.path.join(self.repo, "added.md"))
-        self.write("edit.md", "# Edit\n\n- one\n- two, edited twice\n")
-        self.commit("second pass")
-        run_git(self.repo, "checkout", "-q", "main")
-        state = self.repo_state()
-        again = self.build(pr=None)
-        self.assertEqual(state, self.repo_state())
-        self.assertEqual(again, plan_dir)
-        plan2 = self.load(again)
-        self.assertEqual((plan2["id"], plan2["num"], plan2["title"]), ("t3-feature", "07", "Feature review"))
-        self.assertEqual(plan2["decisions"][0]["id"], "merge")
-        self.assertEqual(plan2["docs"][:2], ["summary.md", "notes.md"])
-        self.assertIsNone(plan2["review"]["pr"])
-        self.assertNotEqual(plan2["review"]["headSha"], plan["review"]["headSha"])
-        self.assertNotIn("added.md", [e["path"] for e in plan2["docs"][2:]])
-        self.assertEqual(os.listdir(os.path.join(again, "snapshots")),
-                         [plan2["review"]["snapshot"].split("/")[1]], "stale snapshot left behind")
-        self.assertEqual(self.snap(again, "edit.md"), "# Edit\n\n- one\n- two, edited twice\n")
-        self.assertEqual(self.read(again, "notes.md"), "my notes\n")
-        self.assertIn("second pass", self.read(again, "summary.md"))
 
     def test_refuses_path_escape(self):
         # A crafted tree with a ".." directory: git diff reports "../escape.md".
@@ -816,19 +796,235 @@ class GeneratorTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.plans, "evil")))
         self.assertEqual(state, self.repo_state())
 
-    def test_safe_rel_path(self):
+    def test_safe_target(self):
+        root = os.path.join(self.tmp, "plan")
         for bad in ("", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a\\..\\b", "a\0b", "a/"):
             with self.assertRaises(review_branch.ReviewError):
-                review_branch.safe_rel_path(bad)
-        for good in ("a.md", "docs/a b.md", "..hidden", "a/..b/c", "ünï/çødé.md"):
-            self.assertEqual(review_branch.safe_rel_path(good), good)
+                review_branch.safe_target(root, bad)
+        for good in ("a.md", "docs/a b.md", "..hidden", "a/..b/c", "ünï/çødé.md",
+                     # legal on macOS and Linux, refused only with Windows rules below
+                     "CON", "con.txt", "a:b.md", "trail.", "trail ", "q?.md"):
+            self.assertEqual(review_branch.safe_target(root, good), os.path.join(root, *good.split("/")))
 
-    def test_refuses_to_overwrite_other_plans(self):
-        os.makedirs(os.path.join(self.plans, "t3-feature"))
-        with open(os.path.join(self.plans, "t3-feature", "plan.json"), "w") as f:
-            json.dump({"id": "t3-feature", "title": "Hand-written plan", "docs": []}, f)
+    def test_windows_rules_via_ntpath(self):
+        root = "C:\\plans\\t3-feature"
+        for bad in ("a:b.md", "C:x.md", "notes.md:stream", "x\\y.md", "CON", "con.txt", "Com1.tar.gz",
+                    "lpt9", "AUX .md", "nul", "dir/PRN/x.md", "trail.", "trail ", "dir./x.md", "dir /x.md",
+                    "a<b.md", "q?.md", "pipe|.md", "tab\there.md", "../x", "a/../../x"):
+            with self.assertRaises(review_branch.ReviewError, msg=bad):
+                review_branch.safe_target(root, bad, ntpath)
+        for good in ("console.md", "COM10.md", "com0", "lpt.md", "CONx", ".hidden", "a.b.c", "naïve.md",
+                     "docs/a b.md", "x.CON"):
+            self.assertEqual(review_branch.safe_target(root, good, ntpath),
+                             ntpath.join(root, *good.split("/")), good)
+        # containment alone: without the Windows rules, a drive-relative
+        # segment would join onto another drive
+        bare = types.SimpleNamespace(**{k: getattr(ntpath, k) for k in dir(ntpath) if not k.startswith("__")})
+        self.assertEqual(bare.join(root, "before", "D:evil.md"), "D:evil.md")
         with self.assertRaises(review_branch.ReviewError):
+            review_branch.safe_target(root, "D:evil.md", bare)
+        self.assertEqual(review_branch.safe_target(root, "ok.md", bare), root + "\\ok.md")
+
+    def test_names_windows_reserves_still_work_here(self):
+        if os.name == "nt":
+            self.skipTest("these names are refused on Windows")
+        self.plumbing_commit("win", [(b"100644", "blob", b"device\n", b"con.txt"),
+                                     (b"100644", "blob", b"dot\n", b"trail."),
+                                     (b"100644", "blob", b"colon\n", b"a:b.md")])
+        plan_dir = self.build(head="win")
+        self.assertEqual([self.snap(plan_dir, n) for n in ("con.txt", "trail.", "a:b.md")],
+                         ["device\n", "dot\n", "colon\n"])
+
+    def test_existing_destination_is_refused_untouched(self):
+        plan_dir = os.path.join(self.plans, "t3-feature")
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+
+        def empty():
+            os.makedirs(plan_dir)
+
+        def hand_written():
+            for rel, data in (("plan.json", b'{"id": "t3-feature", "title": "Mine", "docs": []}'),
+                              ("notes.md", b"mine\n"), ("before/edit.md", b"by hand\n"),
+                              ("after/deep/x.md", b"x\n")):
+                path = os.path.join(plan_dir, *rel.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(data)
+            os.symlink(outside, os.path.join(plan_dir, "link"))
+
+        def partial():  # what a killed first run leaves: no plan.json
+            for rel in ("before/edit.md", "after/edit.md", "summary.md", "plan.json.tmp"):
+                path = os.path.join(plan_dir, *rel.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write("old run\n")
+
+        def a_file():
+            os.makedirs(self.plans)
+            with open(plan_dir, "w") as f:
+                f.write("a file\n")
+
+        def dangling_link():
+            os.makedirs(self.plans)
+            os.symlink(os.path.join(self.tmp, "missing"), plan_dir)
+
+        for make in (empty, hand_written, partial, a_file, dangling_link):
+            shutil.rmtree(self.plans, ignore_errors=True)
+            make()
+            os.utime(plan_dir, ns=(1, 1), follow_symlinks=False)  # an mtime any write would change
+            state = self.tree(self.plans)
+            with mock.patch.object(review_branch, "git", side_effect=AssertionError("git ran")), \
+                    self.assertRaises(review_branch.ReviewError, msg=make.__name__) as cm:
+                self.build()
+            self.assertEqual(str(cm.exception), plan_dir + " " + REFUSED)
+            self.assertEqual(self.tree(self.plans), state, make.__name__)
+            # the same answer when the folder appears after the first check
+            with mock.patch.object(review_branch.os.path, "lexists", return_value=False), \
+                    self.assertRaises(review_branch.ReviewError, msg=make.__name__) as cm:
+                self.build()
+            self.assertIn(REFUSED, str(cm.exception))
+            self.assertEqual(self.tree(self.plans), state, make.__name__)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(review_branch.main(["--repo", self.repo, "--base", "main", "--head", "t3/feature",
+                                                 "--plans", self.plans]), 1)
+        self.assertEqual(err.getvalue(), "review_branch: %s %s\n" % (plan_dir, REFUSED))
+        self.assertNotIn("delete", err.getvalue().lower())
+
+    def test_killed_first_run_has_no_plan_json_until_the_last_step(self):
+        ref_dir = self.build(plans=os.path.join(self.tmp, "plans-ref"))
+        expected = self.files(ref_dir)
+        expected_plan = json.loads(expected.pop("plan.json"))
+        expected_plan.pop("generatedAt")
+        plan_dir = os.path.join(self.plans, "t3-feature")
+        args = json.dumps([self.repo, "main", "t3/feature", "https://github.com/o/r/pull/17", self.plans])
+        finished = []
+        for kill_at in range(1, 100):
+            where = "killed after step %d" % kill_at
+            shutil.rmtree(self.plans, ignore_errors=True)
+            proc = subprocess.run([sys.executable, "-c", KILL_CHILD, HERE, str(kill_at), args],
+                                  capture_output=True)
+            if proc.returncode == 0:
+                break
+            self.assertEqual(proc.returncode, 9, proc.stderr.decode())
+            if os.path.exists(os.path.join(plan_dir, "plan.json")):
+                finished.append(kill_at)
+                continue
+            with mock.patch.dict(loader.CFG, {"plansDir": self.plans}):
+                self.assertEqual(loader._load_generic(self.plans), [], where)
+            if not os.path.lexists(plan_dir):  # killed after making plans/
+                continue
+            got = self.files(plan_dir)
+            for rel, data in got.items():  # every file written so far is complete
+                if rel == "plan.json.tmp":
+                    rel, data = "plan.json", json.loads(data)
+                    data.pop("generatedAt")
+                self.assertEqual(data, expected_plan if rel == "plan.json" else expected[rel], where)
+            state = self.tree(self.plans)
+            with self.assertRaises(review_branch.ReviewError) as cm:
+                self.build()
+            self.assertIn(REFUSED, str(cm.exception), where)
+            self.assertEqual(self.tree(self.plans), state, where)
+        self.assertGreater(kill_at, 12)
+        self.assertEqual(finished, [kill_at - 1], "plan.json appeared before the last step")
+        got = self.files(plan_dir)
+        plan = json.loads(got.pop("plan.json"))
+        plan.pop("generatedAt")
+        self.assertEqual((got, plan), (expected, expected_plan))
+        with mock.patch.dict(loader.CFG, {"plansDir": self.plans}):
+            self.assertEqual([p["id"] for p in loader._load_generic(self.plans)], ["t3-feature"])
+        # a write that fails part way says what is left and how to go on
+        shutil.rmtree(self.plans)
+        with mock.patch("os.replace", side_effect=OSError("disk full")), \
+                self.assertRaises(review_branch.ReviewError) as cm:
             self.build()
+        self.assertIn("without a plan.json, so the hub ignores it", str(cm.exception))
+        self.assertFalse(os.path.exists(os.path.join(plan_dir, "plan.json")))
+
+    def test_hostile_repo_config_changes_nothing(self):
+        if os.name == "nt":
+            self.skipTest("the recording programs are shell scripts")
+        # two edited renames (inexact, so diff.renameLimit matters), a file
+        # patience diffs as -4 +4 where myers gives -2 +2, then a signed head
+        # commit with a non-ASCII subject
+        doc = lambda tag: "".join("%s line %d of a renamed file\n" % (tag, i) for i in range(20)).encode()
+        self.plumbing_commit("cfg-base", [(b"100644", "blob", doc(b"a"), b"a1.md"),
+                                          (b"100644", "blob", doc(b"b"), b"b1.md"),
+                                          (b"100644", "blob", b"u1\nc\nc\nc\nu2\n", b"algo.md")])
+        parent = self.plumbing_commit("cfg-head", [
+            (None, None, None, b"a1.md"), (None, None, None, b"b1.md"),
+            (b"100644", "blob", doc(b"a") + b"edited\n", b"a2.md"),
+            (b"100644", "blob", doc(b"b") + b"edited\n", b"b2.md"),
+            (b"100644", "blob", b"u2\nc\nc\nc\nu1\n", b"algo.md")], parent="cfg-base")
+        tree = run_git(self.repo, "rev-parse", "cfg-head^{tree}").strip()
+        signed = run_git(self.repo, "hash-object", "-t", "commit", "-w", "--stdin", input=(
+            "tree %s\nparent %s\nauthor T <t@example.com> 1700000000 +0000\n"
+            "committer T <t@example.com> 1700000000 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n \n ZmFrZQ==\n -----END PGP SIGNATURE-----\n\n"
+            "signed café work\n" % (tree, parent)).encode()).strip()
+        run_git(self.repo, "update-ref", "refs/heads/cfg-head", signed)
+        build = lambda **kw: self.files(self.build(base="cfg-base", head="cfg-head", **kw))
+        clean = build(plans=os.path.join(self.tmp, "plans-ref"))
+        entries = {e["path"]: e for e in json.loads(clean["plan.json"])["docs"][1:]}
+        self.assertEqual([(p, e["status"], e["added"], e["removed"]) for p, e in sorted(entries.items())],
+                         [("a2.md", "R", 1, 0), ("algo.md", "M", 2, 2), ("b2.md", "R", 1, 0)])
+
+        marker = os.path.join(self.tmp, "ran.txt")
+        tool = os.path.join(self.tmp, "tool.sh")
+        with open(tool, "w") as f:
+            f.write('#!/bin/sh\necho "$0 $*" >> "%s"\nexit 0\n' % marker)
+        os.chmod(tool, 0o755)
+        order = os.path.join(self.tmp, "order.txt")
+        with open(order, "w") as f:
+            f.write("b*\n")
+        with open(os.path.join(self.repo, ".git", "info", "attributes"), "w") as f:
+            f.write("* diff=fake\n")
+        edited = run_git(self.repo, "rev-parse", "cfg-head:a2.md").strip()
+        other = run_git(self.repo, "hash-object", "-w", "--stdin", input=b"replaced\n").strip()
+        run_git(self.repo, "replace", edited, other)
+        for key, value in (("diff.relative", "true"), ("log.showSignature", "true"), ("gpg.program", tool),
+                           ("diff.external", tool), ("diff.fake.textconv", tool), ("diff.fake.command", tool),
+                           ("diff.renames", "false"), ("diff.renameLimit", "1"), ("diff.noprefix", "true"),
+                           ("diff.mnemonicPrefix", "true"), ("diff.srcPrefix", "SRC/"),
+                           ("diff.dstPrefix", "DST/"), ("color.ui", "always"), ("color.diff", "always"),
+                           ("core.quotePath", "true"), ("diff.algorithm", "patience"),
+                           ("diff.orderFile", order), ("i18n.logOutputEncoding", "ISO-8859-1"),
+                           ("core.bigFileThreshold", "1"), ("diff.ignoreSubmodules", "all"),
+                           ("core.pager", tool), ("pager.log", tool), ("pager.diff", tool)):
+            run_git(self.repo, "config", key, value)
+
+        sub = os.path.join(self.repo, "docs")  # --repo at a subfolder, where diff.relative bites
+        plain = lambda *a: subprocess.run(["git", "-C", sub, *a], capture_output=True,
+                                          env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull,
+                                                   GIT_CONFIG_NOSYSTEM="1")).stdout
+        # the config is live: plain git shows it and runs the programs
+        self.assertEqual(plain("diff", "--name-only", "cfg-base", "cfg-head"), b"")
+        self.assertIn(b"\xe9", plain("log", "-1", "--no-show-signature", "--format=%s", "cfg-head"))
+        self.assertEqual(plain("cat-file", "blob", edited), b"replaced\n")
+        self.assertEqual(plain("diff", "--numstat", "--relative=", "cfg-base", "cfg-head").split(b"\n")[:2],
+                         [b"-\t-\tb1.md", b"-\t-\tb2.md"])
+        if os.path.exists(marker):
+            os.unlink(marker)
+        plain("log", "-1", "cfg-head")
+        plain("diff", "--relative=", "cfg-base", "cfg-head")
+        plain("diff", "--relative=", "--no-ext-diff", "cfg-base", "cfg-head")
+        with open(marker) as f:
+            ran = f.read()
+        self.assertIn("--verify", ran)
+        self.assertIn("algo.md", ran)  # the external diff and textconv
+        os.unlink(marker)
+
+        state = self.repo_state()
+        hostile = build(repo=sub)
+        self.assertEqual(state, self.repo_state())
+        self.assertFalse(os.path.exists(marker), "the generator ran a configured program")
+        for files in (clean, hostile):
+            plan = json.loads(files["plan.json"])
+            plan.pop("generatedAt")
+            files["plan.json"] = plan
+        self.assertEqual(hostile, clean)
+        self.assertIn("signed café work", hostile["summary.md"].decode())
 
     def test_cli_heads_branches_file_and_id(self):
         out, err = io.StringIO(), io.StringIO()
@@ -858,402 +1054,8 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(review_branch.parse_head("a=b=https://x/y"), ("a=b", "https://x/y"))
         self.assertEqual(review_branch.parse_head("weird=name"), ("weird=name", None))
 
-    # ─── review cycle 1 regressions (generator) ──────────────────────────────
-
-    def tree(self, root):
-        """Every file and folder under root, with file bytes."""
-        out = {}
-        for d, dirs, fs in os.walk(root):
-            for name in dirs + fs:
-                path = os.path.join(d, name)
-                rel = os.path.relpath(path, root)
-                if os.path.isdir(path):
-                    out[rel] = None
-                else:
-                    with open(path, "rb") as f:
-                        out[rel] = f.read()
-        return out
-
-    def save(self, plan_dir, plan):
-        with open(os.path.join(plan_dir, "plan.json"), "w") as f:
-            json.dump(plan, f)
-
-    def on_feature(self, files, msg="more work"):
-        run_git(self.repo, "checkout", "-q", "t3/feature")
-        for rel, data in files.items():
-            if data is None:
-                os.remove(os.path.join(self.repo, rel))
-            else:
-                self.write(rel, data)
-        self.commit(msg)
-        run_git(self.repo, "checkout", "-q", "main")
-
-    def plumbing_commit(self, ref, entries, parent="main"):
-        """Commit parent's tree with top-level entries [(mode, type, data or sha,
-        name bytes)] added or replaced (mode None removes name), built with git plumbing so names the file
-        system would reject still work."""
-        listing = subprocess.run(["git", "-C", self.repo, "ls-tree", "-z", parent],
-                                 capture_output=True, check=True).stdout
-        rows = {r.split(b"\t", 1)[1]: r for r in listing.split(b"\0") if r}
-        for mode, kind, data, name in entries:
-            if mode is None:
-                del rows[name]
-                continue
-            sha = data if kind != "blob" else run_git(self.repo, "hash-object", "-w", "--stdin", input=data).strip()
-            rows[name] = b"%s %s %s\t%s" % (mode, kind.encode(), sha.encode(), name)
-        tree = run_git(self.repo, "mktree", "-z", input=b"".join(r + b"\0" for r in rows.values())).strip()
-        sha = run_git(self.repo, "commit-tree", tree, "-p", parent, "-m", "plumbing").strip()
-        run_git(self.repo, "update-ref", "refs/heads/" + ref, sha)
-        return sha
-
-    def test_refresh_keeps_hand_written_work(self):
-        plan_dir = self.build()
-        os.makedirs(os.path.join(plan_dir, "before"))
-        with open(os.path.join(plan_dir, "before", "manual.md"), "w") as f:
-            f.write("written by hand\n")
-        manual = {"path": "manual.md", "before": "before/manual.md", "after": None}
-        plan = self.load(plan_dir)
-        plan["docs"].append(manual)
-        plan["review"]["notes"] = {"by": "reviewer", "tags": ["copy"]}
-        self.save(plan_dir, plan)
-        self.on_feature({"added.md": None})
-        again = self.load(self.build())
-        self.assertEqual(self.read(plan_dir, "before/manual.md"), "written by hand\n")
-        self.assertIn(manual, again["docs"])
-        self.assertEqual(again["review"]["notes"], {"by": "reviewer", "tags": ["copy"]})
-        self.assertEqual(again["docs"].count("summary.md"), 1)
-        generated = [d["path"] for d in again["docs"] if isinstance(d, dict) and d.get("generated")]
-        self.assertEqual(sorted(generated), ["edit.md", "gone.md", "img.bin", "notes/new-name.md"])
-
-    def test_hand_entry_keeps_the_snapshot_it_points_at(self):
-        plan_dir = self.build()
-        plan = self.load(plan_dir)
-        first = plan["review"]["snapshot"]
-        mine = {"path": "edit.md", "before": first + "/before/edit.md", "after": first + "/after/edit.md"}
-        plan["docs"].append(mine)
-        self.save(plan_dir, plan)
-        self.on_feature({"edit.md": "# Edit\n\n- later\n"})
-        again = self.load(self.build())
-        self.assertIn(mine, again["docs"])
-        self.assertEqual(self.read(plan_dir, mine["after"]), "# Edit\n\n- one\n- two, edited\n")
-        self.assertEqual(sorted(os.listdir(os.path.join(plan_dir, "snapshots"))),
-                         sorted(s.split("/")[1] for s in (first, again["review"]["snapshot"])))
-
-    def test_malformed_plan_json_refuses_with_nothing_changed(self):
-        plan_dir = self.build()
-        good = self.load(plan_dir)
-        self.on_feature({"edit.md": "# Edit\n\n- one\n- changed again\n"})
-        bad_plans = [dict(good, docs=None), dict(good, decisions={}), dict(good, review=[]),
-                     dict(good, review=dict(good["review"], snapshot=5)),
-                     dict(good, docs=[42])]
-        for bad in bad_plans + ["{not json"]:
-            with open(os.path.join(plan_dir, "plan.json"), "w") as f:
-                f.write(bad if isinstance(bad, str) else json.dumps(bad))
-            state = self.tree(plan_dir)
-            with self.assertRaises(review_branch.ReviewError, msg=str(bad)[:60]):
-                self.build()
-            self.assertEqual(self.tree(plan_dir), state)
-
-    def test_plan_from_an_earlier_layout_is_refused(self):
-        plan_dir = self.build()
-        plan = self.load(plan_dir)
-        del plan["review"]["snapshot"]
-        plan["review"]["written"] = ["summary.md"]
-        self.save(plan_dir, plan)
-        state = self.tree(plan_dir)
-        with self.assertRaises(review_branch.ReviewError) as cm:
-            self.build()
-        self.assertIn("delete it or use a new --id", str(cm.exception))
-        self.assertEqual(self.tree(plan_dir), state)
-
-    # ─── refresh redesign: snapshot folders, lock, cleanup ───────────────────
-
-    def hand_files(self, plan_dir):
-        """Everything in the plan folder that is not the generator's."""
-        return {k: v for k, v in self.tree(plan_dir).items()
-                if k.split(os.sep)[0] not in ("snapshots", "plan.json", "summary.md", ".review-lock")}
-
-    def snapshot_problem(self, plan_dir):
-        """None when plan.json points at a run folder holding every file it
-        lists and every generated entry names, else what is wrong."""
-        plan = self.load(plan_dir)
-        snap = plan["review"].get("snapshot")
-        if not snap:
-            return "plan.json names no snapshot"
-        run_dir = os.path.join(plan_dir, snap)
-        try:
-            with open(os.path.join(run_dir, ".prh-snapshot")) as f:
-                listed = json.load(f)
-        except OSError:
-            return "no manifest in " + snap
-        missing = [r for r in listed if not r.endswith(".tmp") and not os.path.isfile(os.path.join(run_dir, r))]
-        missing += [e[side] for e in plan["docs"] if isinstance(e, dict) and e.get("generated")
-                    for side in ("before", "after")
-                    if e[side] and not os.path.isfile(os.path.join(plan_dir, e[side]))]
-        return "missing: %s" % missing if missing else None
-
-    def comparable(self, plan_dir):
-        """The folder with the run folder's random name and generatedAt taken
-        out. The current run folder must be the only one."""
-        snap = self.load(plan_dir)["review"]["snapshot"]
-        out = {}
-        for rel, data in self.tree(plan_dir).items():
-            rel = rel.replace(os.sep, "/")
-            if rel.startswith("snapshots/"):
-                self.assertTrue(rel.startswith(snap), "another run folder is left: " + rel)
-                rel = "snapshots/RUN" + rel[len(snap):]
-            out[rel] = data
-        plan = json.loads(out.pop("plan.json").decode().replace(snap, "snapshots/RUN"))
-        plan.pop("generatedAt")
-        return out, plan
-
-    def swap_scenario(self):
-        """A built plan with a hand-written file, then a branch update that
-        turns folder flip/ into a file, file swap into a folder, drops
-        added.md, edits edit.md and adds a deep new file."""
-        self.on_feature({"flip/child.md": "child\n", "swap": "a file\n"})
-        plan_dir = self.build()
-        os.makedirs(os.path.join(plan_dir, "before"), exist_ok=True)
-        with open(os.path.join(plan_dir, "before", "manual.md"), "w") as f:
-            f.write("by hand\n")
-        run_git(self.repo, "checkout", "-q", "t3/feature")
-        for rel in ("flip/child.md", "swap", "added.md"):
-            os.remove(os.path.join(self.repo, rel))
-        os.rmdir(os.path.join(self.repo, "flip"))
-        self.write("flip", "now a file\n")
-        self.write("swap/inner.md", "now a folder\n")
-        self.write("edit.md", "# Edit\n\n- three\n")
-        self.write("deep/new/file.md", "x\n")
-        self.commit("swap places")
-        run_git(self.repo, "checkout", "-q", "main")
-        return plan_dir
-
-    def test_folder_and_file_swap_places(self):
-        plan_dir = self.swap_scenario()
-        self.build()
-        self.assertEqual(self.snap(plan_dir, "flip"), "now a file\n")
-        self.assertEqual(self.snap(plan_dir, "swap/inner.md"), "now a folder\n")
-        self.assertEqual(self.read(plan_dir, "before/manual.md"), "by hand\n")
-        self.assertIsNone(self.snapshot_problem(plan_dir))
-
-    def test_hardlinked_note_survives_a_refresh_that_adds_its_name(self):
-        # Sol's finding 1: a hand-written note hardlinked to a generated
-        # snapshot, at a name the branch then adds.
-        plan_dir = self.build()
-        entry = [e for e in self.load(plan_dir)["docs"] if isinstance(e, dict) and e["path"] == "edit.md"][0]
-        note = os.path.join(plan_dir, "after", "later.md")
-        os.makedirs(os.path.dirname(note), exist_ok=True)
-        os.link(os.path.join(plan_dir, entry["after"]), note)
-        with open(note, "rb") as f:
-            kept = f.read()
-        hand = self.hand_files(plan_dir)
-        self.on_feature({"later.md": "theirs\n", "edit.md": "# Edit\n\n- rewritten\n"})
-        self.build()
-        with open(note, "rb") as f:
-            self.assertEqual(f.read(), kept, "the hand-written note was overwritten")
-        self.assertEqual(self.hand_files(plan_dir), hand)
-        self.assertEqual(self.snap(plan_dir, "later.md"), "theirs\n")
-        self.assertEqual(self.snap(plan_dir, "edit.md"), "# Edit\n\n- rewritten\n")
-
-    def test_hand_written_files_outside_snapshots_are_never_touched(self):
-        # Sol's finding 4: an old run's .review-staging/ cleanup deleted
-        # whatever was in it.
-        plan_dir = self.build()
-        for rel, data in (("notes.md", b"mine\n"), ("before/manual.md", b"by hand\n"),
-                          ("deep/x/y.md", b"y\n"), (".review-staging/junk.bin", b"\0junk")):
-            path = os.path.join(plan_dir, *rel.split("/"))
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(data)
-        hand = self.hand_files(plan_dir)
-        self.on_feature({"manual.md": "theirs\n", "notes.md": "theirs too\n", "added.md": None})
-        self.build()
-        self.assertEqual(self.hand_files(plan_dir), hand)
-        self.assertEqual(self.snap(plan_dir, "manual.md"), "theirs\n")
-
-    def test_unknown_things_under_snapshots_are_left_alone_with_a_warning(self):
-        plan_dir = self.build()
-        snaps = os.path.join(plan_dir, "snapshots")
-        old_run = self.load(plan_dir)["review"]["snapshot"].split("/")[1]
-        outside = os.path.join(self.tmp, "outside")
-        os.makedirs(outside)
-        mine = {os.path.join(outside, "keep.md"): "outside\n", os.path.join(snaps, "mine", "x.md"): "x\n",
-                os.path.join(snaps, "loose.md"): "loose\n",
-                os.path.join(snaps, old_run, "after", "extra.md"): "extra\n"}
-        for path, text in mine.items():
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w") as f:
-                f.write(text)
-        os.symlink(outside, os.path.join(snaps, "link"))
-        for run in range(2):  # every later run leaves them too, and says so again
-            self.on_feature({"edit.md": "# Edit\n\n- pass %d\n" % run})
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.build()
-            for path, text in mine.items():
-                self.assertEqual(self.read(plan_dir, path), text)
-            self.assertTrue(os.path.islink(os.path.join(snaps, "link")))
-            self.assertEqual(os.listdir(os.path.join(snaps, old_run)), ["after"], "its own files are gone")
-            self.assertEqual(os.listdir(os.path.join(snaps, old_run, "after")), ["extra.md"])
-            for name in ("mine", "loose.md", "link", old_run):
-                self.assertIn(name, err.getvalue())
-            self.assertIsNone(self.snapshot_problem(plan_dir))
-
-    def test_a_manifest_never_reaches_outside_its_folder(self):
-        plan_dir = self.build()
-        snaps = os.path.join(plan_dir, "snapshots")
-        outside = os.path.join(self.tmp, "outside")
-        os.makedirs(outside)
-        keep = {os.path.join(outside, "target.md"): "outside\n", os.path.join(plan_dir, "hand.md"): "hand\n",
-                os.path.join(outside, "listed.json"): json.dumps(["x.md"])}
-        for path, text in keep.items():
-            with open(path, "w") as f:
-                f.write(text)
-        evil = os.path.join(snaps, "evil")
-        os.makedirs(evil)
-        os.symlink(outside, os.path.join(evil, "via"))
-        with open(os.path.join(evil, "ok.md"), "w") as f:
-            f.write("listed and inside\n")
-        with open(os.path.join(evil, ".prh-snapshot"), "w") as f:
-            json.dump(["../../hand.md", "../../../outside/target.md", "via/target.md", "via",
-                       os.path.join(outside, "target.md"), "ok.md", 5, None, "a\\..\\b"], f)
-        # a manifest that is itself a link is not a manifest
-        linked = os.path.join(snaps, "linked")
-        os.makedirs(linked)
-        os.symlink(os.path.join(outside, "listed.json"), os.path.join(linked, ".prh-snapshot"))
-        with open(os.path.join(linked, "x.md"), "w") as f:
-            f.write("x\n")
-        self.on_feature({"edit.md": "# Edit\n\n- again\n"})
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.build()
-        for path, text in keep.items():
-            self.assertEqual(self.read(plan_dir, path), text)
-        self.assertTrue(os.path.islink(os.path.join(evil, "via")))
-        self.assertEqual(sorted(os.listdir(evil)), ["via"], "only the listed file inside goes")
-        self.assertEqual(sorted(os.listdir(linked)), [".prh-snapshot", "x.md"])
-        self.assertIn("evil", err.getvalue())
-        self.assertIn("linked", err.getvalue())
-
-    def test_killed_refresh_leaves_a_complete_snapshot_and_the_next_run_finishes(self):
-        # Sol's findings 2 and 3 and partial crash recovery: kill the run
-        # right after each file-system step, then check plan.json, the
-        # hand-written files, and that the next run gives the clean result.
-        plan_dir = self.swap_scenario()
-        saved = os.path.join(self.tmp, "saved")
-        shutil.copytree(plan_dir, saved)
-        ref_plans = os.path.join(self.tmp, "plans-ref")
-        shutil.copytree(saved, os.path.join(ref_plans, "t3-feature"))
-        ref_dir = self.build(plans=ref_plans)
-        hand = self.hand_files(saved)
-        args = json.dumps([self.repo, "main", "t3/feature", "https://github.com/o/r/pull/17", self.plans])
-        lock = os.path.join(plan_dir, ".review-lock")
-        late = ["after", "deep", "new", "file.md"]  # a name the branch adds
-        for kill_at in range(1, 400):
-            where = "killed after step %d" % kill_at
-            shutil.rmtree(plan_dir)
-            shutil.copytree(saved, plan_dir)
-            proc = subprocess.run([sys.executable, "-c", KILL_CHILD, HERE, str(kill_at), args],
-                                  capture_output=True)
-            if proc.returncode == 0:
-                break
-            self.assertEqual(proc.returncode, 9, proc.stderr.decode())
-            self.assertEqual(self.hand_files(plan_dir), hand, where)
-            problem = self.snapshot_problem(plan_dir)
-            # a hand-written file put, after the kill, at a name the killed
-            # run meant to write (Sol's finding 2: the retry overwrote it)
-            top = next((n for n in range(1, len(late) + 1)
-                        if not os.path.lexists(os.path.join(plan_dir, *late[:n]))), None)
-            if top:
-                os.makedirs(os.path.join(plan_dir, *late[:-1]), exist_ok=True)
-                with open(os.path.join(plan_dir, *late), "w") as f:
-                    f.write("by hand\n")
-            if os.path.exists(lock):
-                with self.assertRaises(review_branch.ReviewError) as cm:
-                    self.build()
-                self.assertIn("if no run is active", str(cm.exception))
-                os.unlink(lock)
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.build()
-            if top:
-                self.assertEqual(self.read(plan_dir, os.path.join(*late)), "by hand\n", where)
-                if top < len(late):
-                    shutil.rmtree(os.path.join(plan_dir, *late[:top]))
-                else:
-                    os.unlink(os.path.join(plan_dir, *late))
-            self.assertIsNone(problem, where)
-            self.assertEqual(err.getvalue(), "", where)
-            self.assertEqual(self.comparable(plan_dir), self.comparable(ref_dir), where)
-        self.assertGreater(kill_at, 30)
-        expected = self.comparable(ref_dir)
-        self.assertEqual(self.comparable(plan_dir), expected)
-        # a failure part way says to run again, and the next run finishes
-        shutil.rmtree(plan_dir)
-        shutil.copytree(saved, plan_dir)
-        with mock.patch("os.replace", side_effect=OSError("disk full")), \
-                self.assertRaises(review_branch.ReviewError) as cm:
-            self.build()
-        self.assertIn("Run the same command again", str(cm.exception))
-        self.assertIsNone(self.snapshot_problem(plan_dir))
-        self.assertEqual(self.hand_files(plan_dir), hand)
-        self.build()
-        self.assertEqual(self.comparable(plan_dir), expected)
-
-    def test_a_second_run_is_refused_while_the_first_holds_the_lock(self):
-        # Sol's finding 3: two refreshes at once used to share .review-staging/.
-        plan_dir = self.build()
-        self.on_feature({"edit.md": "# Edit\n\n- first run\n"})
-        args = json.dumps([self.repo, "main", "t3/feature", None, self.plans])
-        proc = subprocess.Popen([sys.executable, "-c", PAUSE_CHILD, HERE, args], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            self.assertEqual(proc.stdout.readline().strip(), b"ready")
-            state = self.tree(plan_dir)
-            with self.assertRaises(review_branch.ReviewError) as cm:
-                self.build()
-            self.assertIn("locked by another run (pid %d, started " % proc.pid, str(cm.exception))
-            self.assertIn("if no run is active", str(cm.exception))
-            self.assertEqual(self.tree(plan_dir), state, "the refused run changed the folder")
-            _, err = proc.communicate(b"\n", timeout=120)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.communicate()
-        self.assertEqual(proc.returncode, 0, err.decode())
-        self.assertIsNone(self.snapshot_problem(plan_dir))
-        self.assertEqual(self.snap(plan_dir, "edit.md"), "# Edit\n\n- first run\n")
-        self.assertEqual(len(os.listdir(os.path.join(plan_dir, "snapshots"))), 1)
-        self.assertFalse(os.path.exists(os.path.join(plan_dir, ".review-lock")))
-        self.build()  # the lock is gone, so the next run goes ahead
-        self.assertIsNone(self.snapshot_problem(plan_dir))
-
-    def test_repo_identity_is_exact(self):
-        plan_dir = self.build()
-        spaced = self.repo + " "   # another repository, one space longer
-        run_git(self.tmp, "clone", "-q", self.repo, spaced)
-        run_git(spaced, "branch", "t3/feature", "origin/t3/feature")
-        state = self.tree(plan_dir)
-        with self.assertRaises(review_branch.ReviewError) as cm:
-            self.build(repo=spaced, base="origin/main")
-        self.assertIn("--id", str(cm.exception))
-        self.assertEqual(self.tree(plan_dir), state)
-        # a plan whose identity is missing is refused, not adopted
-        good = self.load(plan_dir)
-        for key in ("repo", "head"):
-            plan = copy.deepcopy(good)
-            del plan["review"][key]
-            self.save(plan_dir, plan)
-            state = self.tree(plan_dir)
-            with self.assertRaises(review_branch.ReviewError) as cm:
-                self.build()
-            self.assertIn("review.%s is missing" % key, str(cm.exception))
-            self.assertEqual(self.tree(plan_dir), state)
-
     def test_repo_path_that_is_not_utf8_is_refused(self):
-        # Sol's finding 5: the path was decoded with replacement characters,
-        # so two such repositories could share one identity. APFS will not
-        # create such a folder, so git's answer is replaced with one.
+        # git's answer is replaced, because APFS will not create such a folder
         real_run = subprocess.run
 
         def fake(cmd, **kw):
@@ -1277,29 +1079,6 @@ class GeneratorTests(unittest.TestCase):
             self.build(base="nu-base", head="nu-head")
         self.assertIn("not valid UTF-8", str(cm.exception))
         self.assertFalse(os.path.exists(os.path.join(self.plans, "nu-head")))
-
-    def test_distinct_heads_never_share_a_plan(self):
-        run_git(self.repo, "branch", "notes/new", "t3/feature")
-        run_git(self.repo, "branch", "notes-new", "main")
-        first = self.build(head="notes/new")
-        plan = self.load(first)
-        plan["title"] = "Notes rewrite"
-        plan["decisions"] = [{"id": "merge"}]
-        self.save(first, plan)
-        state = self.tree(first)
-        with self.assertRaises(review_branch.ReviewError) as cm:
-            self.build(head="notes-new")
-        self.assertIn("--id", str(cm.exception))
-        self.assertEqual(self.tree(first), state)
-        other = self.load(self.build(head="notes-new", plan_id="notes-new-2"))
-        self.assertEqual((other["title"], other["decisions"]), ("Review: notes-new", []))
-        # the same head in another repository is a different plan too
-        clone = os.path.join(self.tmp, "clone")
-        run_git(self.tmp, "clone", "-q", self.repo, clone)
-        run_git(clone, "branch", "notes/new", "origin/notes/new")
-        with self.assertRaises(review_branch.ReviewError):
-            self.build(repo=clone, base="origin/main", head="notes/new")
-        self.assertEqual(self.tree(first), state)
 
     def test_partial_clone_is_never_fetched_from(self):
         run_git(self.repo, "config", "uploadpack.allowFilter", "true")
