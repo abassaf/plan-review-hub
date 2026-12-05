@@ -8,7 +8,7 @@ from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audit
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
 from .markdown import inline_md, md_file_to_html
 from .mockups import render_mock_frame, render_mockups_card
-from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, hub_crumbs, page_shell,
+from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, page_shell,
                     render_progress_card)
 from .state import _IMPLEMENTATION_STATES, get_feedback, get_progress, review_rev
 
@@ -30,24 +30,24 @@ def render_index(plans, theme_css, segments=()):
     if not plans:
         if segments:
             body = f"""
-<div class='wrap'>
+<main id='main' class='page wide'>
   <div class='empty-state'>
     <h2>No plans in this sub-hub</h2>
     <p>Add plan subfolders under <code>{html.escape(os.path.relpath(hub_plans_dir(segments), _abs(CFG['plansDir'])))}/</code> inside the plans directory.</p>
     <p><a href='{html.escape(hub_url(segments[:-1]))}'>&larr; Back up a level</a></p>
   </div>
-</div>"""
+</main>"""
             return page_shell(f"{this_title} — Plan Review Hub", hub_crumbs(segments), body, theme_css)
         body = """
-<div class='wrap'>
+<main id='main' class='page wide'>
   <div class='empty-state'>
     <h2>No plans found</h2>
     <p>Create a <code>plans/</code> directory with plan subfolders, or point the server at an existing directory:<br>
     <code>python3 scripts/serve.py --plans path/to/plans</code></p>
     <p>See <code>examples/plans/</code> for sample plans and <code>docs/plan-format.md</code> for the schema.</p>
   </div>
-</div>"""
-        return page_shell(CFG.get('title') or 'Plan Review Hub', "Hub", body, theme_css)
+</main>"""
+        return page_shell(CFG.get('title') or 'Plan Review Hub', crumbs(("Hub", None)), body, theme_css)
 
     rows = []
     for p in plans:
@@ -193,7 +193,7 @@ def render_index(plans, theme_css, segments=()):
   """
 
     body = f"""
-<div class='wrap'>
+<main id='main' class='page wide'>
   <div class='hero'>
     <div class='eyebrow'>{eyebrow}</div>
     <h1 class='page-title'>{html.escape(this_title)}</h1>
@@ -204,10 +204,10 @@ def render_index(plans, theme_css, segments=()):
   {audits_section}
   {research_section}
   {how_card}<div class='footer'>plan-review-hub · state in <code>.planning-hub/</code> · <a href='/feedback'>view raw feedback JSON</a></div>
-</div>"""
-    crumbs = hub_crumbs(segments) if segments else "Hub"
+</main>"""
+    trail = hub_crumbs(segments) if segments else crumbs(("Hub", None))
     shell_title = f"{this_title} — Plan Review Hub" if segments else "Plan Review Hub"
-    return page_shell(shell_title, crumbs, body, theme_css)
+    return page_shell(shell_title, trail, body, theme_css)
 
 
 def render_plan(plan, plans, theme_css, segments=()):
@@ -344,7 +344,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     saved_assignee = html.escape(fb.get("assignee", ""))
 
     body = f"""
-<div class='wrap'>
+<main id='main' class='page wide'>
   <div class='hero'>
     <div class='eyebrow'>Plan {html.escape(plan['num'])}</div>
     <h1 class='page-title'>{html.escape(plan['title'])}</h1>
@@ -382,7 +382,7 @@ def render_plan(plan, plans, theme_css, segments=()):
           </div>
           <div style='margin-top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap'>
             <button class='btn' type='submit' disabled>Submit feedback</button>
-            <a class='btn ghost' href='/'>All plans</a>
+            <a class='btn btn-ghost' href='/'>All plans</a>
           </div>
           <div id='receipt' class='receipt'></div>
         </form>
@@ -396,11 +396,11 @@ def render_plan(plan, plans, theme_css, segments=()):
     </div>
   </div>
   <div class='footer'>plan-review-hub · <a href='/'>hub</a> · <a href='/feedback'>feedback JSON</a></div>
-</div>"""
+</main>"""
 
-    crumbs = (hub_crumbs(segments, leaf_label=f"Plan {plan['num']}") if segments
-              else f"<a href='/'>Hub</a> &nbsp;/&nbsp; Plan {html.escape(plan['num'])}")
-    return page_shell(f"{plan['title']} — Plan Review Hub", crumbs, body, theme_css, page_key=key)
+    trail = (hub_crumbs(segments, leaf_label=f"Plan {plan['num']}") if segments
+             else crumbs(("Hub", "/"), (f"Plan {plan['num']}", None)))
+    return page_shell(f"{plan['title']} — Plan Review Hub", trail, body, theme_css, page_key=key)
 
 
 AUDIT_BADGE = {
@@ -522,7 +522,7 @@ def render_audit(audit, theme_css):
         plan_link = f"<div class='kv'>Plan<b><a href='/plan/{html.escape(audit['planId'])}'>{html.escape(audit['planId'])}</a></b></div>"
 
     body = f"""
-<div class='wrap'>
+<main id='main' class='page wide'>
   <div class='hero'>
     <div class='eyebrow'>Findings audit</div>
     <h1 class='page-title'>{html.escape(audit['title'])}</h1>
@@ -536,16 +536,15 @@ def render_audit(audit, theme_css):
   {why_html}
   <div class='anno-content' data-srckey='{html.escape(aid)}' data-srclabel='{html.escape(audit['title'])}'>{''.join(sections_html) or "<div class='empty-state'><h2>No findings</h2><p>This audit has no findings yet.</p></div>"}</div>
   <div class='footer'>Generated {today} · audit <code>{html.escape(aid)}</code> · {summary}</div>
-</div>"""
+</main>"""
 
-    crumbs = f"<a href='/'>Hub</a> &nbsp;/&nbsp; Audit"
-    return page_shell(f"{audit['title']} — Findings audit", crumbs, body, theme_css, page_key=aid)
+    return page_shell(f"{audit['title']} — Findings audit", crumbs(("Hub", "/"), ("Audit", None)), body,
+                      theme_css, page_key=aid)
 
 
 def render_doc(doc, theme_css):
-    crumb = f"<a href='/'>Hub</a> › <span>Research</span>"
     body = f"""
-<div class='wrap'>
+<main id='main' class='page wide'>
   <div class='with-sidebar'>
     <div class='sidebar'>
       <div class='eyebrow' style='margin-bottom:8px'>Research &amp; References</div>
@@ -565,6 +564,7 @@ def render_doc(doc, theme_css):
     </div>
   </div>
   <div class='footer'>{html.escape(CFG.get('title') or 'Plan Review Hub')} · <a href='/'>hub</a></div>
-</div>"""
+</main>"""
     # decision: scope_pages = plus_docs; note: research docs are feedback-only (no remove)
-    return page_shell(doc['title'], crumb, body, theme_css, page_key=doc['id'], anno_mode="feedback-only")
+    return page_shell(doc['title'], crumbs(("Hub", "/"), ("Research", None)), body, theme_css,
+                      page_key=doc['id'], anno_mode="feedback-only")

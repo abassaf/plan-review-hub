@@ -117,6 +117,132 @@ class ProjectCase(unittest.TestCase):
         return write(self.state, rel, content)
 
 
+# ─── design system ───────────────────────────────────────────────────────────
+
+ASSETS = os.path.join(serve.REPO, "assets")
+
+# WCAG 2 AA: 4.5:1 for text on its surface, 3:1 for the edge of a control or a focus ring
+TEXT_PAIRS = [(fg, bg) for fg, surfaces in (
+    ("foreground", ("background", "card", "popover", "secondary", "muted",
+                    "success-soft", "warning-soft", "destructive-soft", "info-soft")),
+    ("muted-foreground", ("background", "card", "popover", "secondary", "muted")),
+    ("primary-foreground", ("primary",)),
+    ("background", ("foreground", "destructive")),  # tooltip, destructive button
+    ("success", ("success-soft", "background", "card")),
+    ("warning", ("warning-soft", "background", "card", "popover")),
+    ("destructive", ("destructive-soft", "background", "card", "popover")),
+    ("info", ("info-soft", "background", "card", "popover")),
+) for bg in surfaces]
+UI_PAIRS = [(fg, bg) for fg, surfaces in (
+    ("input", ("background", "card", "popover")),     # field and filter borders, the read tick
+    ("ring", ("background", "card", "popover", "muted")),
+    ("primary", ("background", "card", "muted")),     # checked radio, progress bar, active tab
+    ("success", ("muted",)),                           # review progress on its track
+) for bg in surfaces]
+# --border and --secondary only separate or tint surfaces; no text or control depends on them alone
+OLD_TOKENS = """bg surface surface-warm line line-2 ink-900 ink-700 ink-500 accent accent-soft accent-dark
+    green green-bg yellow yellow-bg red red-bg blue blue-bg diff-removed-bg diff-removed-ink
+    diff-added-bg diff-added-ink font-body font-display radius-pill""".split()
+
+
+def css_blocks(name):
+    """[(selector, {token: value})] for a stylesheet, comments and @media wrappers dropped."""
+    text = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, name)), flags=re.S)
+    text = re.sub(r"@media[^{]*\{", "", text)
+    return [(" ".join(sel.split()), dict(re.findall(r"--([\w-]+)\s*:\s*([^;}]+?)\s*[;}]", body + "}")))
+            for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text)]
+
+
+def luminance(colour):
+    digits = colour.lstrip("#")
+    digits = "".join(c * 2 for c in digits) if len(digits) == 3 else digits
+    channels = [int(digits[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    r, g, b = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class DesignSystem(unittest.TestCase):
+    def setUp(self):
+        self.theme = dict(css_blocks("themes/default.css"))
+        self.light = self.theme[":root, [data-theme=light]"]
+        self.dark = self.theme["[data-theme=dark]"]
+
+    def test_token_contrast_in_both_themes(self):
+        self.assertEqual(contrast("#000", "#fff"), 21)
+        self.assertAlmostEqual(contrast("#777", "#ffffff"), 4.48, places=2)
+        for theme, tokens in (("light", self.light), ("dark", self.dark)):
+            for pairs, needed in ((TEXT_PAIRS, 4.5), (UI_PAIRS, 3)):
+                for fg, bg in pairs:
+                    with self.subTest(theme=theme, fg=fg, bg=bg):
+                        self.assertGreaterEqual(contrast(tokens[fg], tokens[bg]), needed)
+
+    def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
+        checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}
+        colours = {name for name, value in self.light.items() if value.startswith("#")}
+        self.assertEqual(colours, checked)
+        self.assertEqual(colours, {name for name, value in self.dark.items() if value.startswith("#")})
+        # the system's dark and the toggle's dark are the same palette
+        self.assertEqual(self.theme[":root:not([data-theme=light])"], self.dark)
+        # native scrollbars and form controls follow each palette
+        text = read(os.path.join(ASSETS, "themes/default.css"))
+        self.assertEqual(re.findall(r"(?<![\w-])color-scheme:\s*(\w+)", text), ["light", "dark", "dark"])
+
+    def test_the_built_in_palette_is_the_theme_s_light_palette(self):
+        """assets/hub.css stands alone: with no theme, or one written for an earlier
+        version, every token it uses still has a value."""
+        blocks = css_blocks("hub.css")
+        built_in = dict(blocks)["html"]
+        for name, value in self.light.items():
+            if value.startswith("#"):
+                with self.subTest(token=name):
+                    self.assertEqual(re.findall(r"#[0-9a-f]{3,6}", built_in[name])[-1], value)
+        css = read(os.path.join(ASSETS, "hub.css"))
+        used = set(re.findall(r"var\(--([\w-]+)", css.split("/* ── base ── */")[1]))
+        self.assertEqual(used - set(built_in), {"theme-toggle"})  # set only by a theme with a dark palette
+        # an earlier version's theme: its names are read by the built-in palette...
+        old_names = set(re.findall(r"var\(--([\w-]+)", css.split("/* ── base ── */")[0]))
+        self.assertLessEqual(old_names, set(OLD_TOKENS))
+        self.assertGreaterEqual(old_names, {"bg", "surface", "ink-900", "ink-700", "accent", "line",
+                                            "green", "yellow", "red", "blue", "font-body"})
+        # ...and the default theme still defines every one of them, for plan content
+        aliases = [tokens for sel, tokens in css_blocks("themes/default.css") if sel == ":root"][-1]
+        self.assertLessEqual(set(OLD_TOKENS), set(aliases))
+        # an alias must not point back at a token that reads it (a cycle makes both invalid)
+        for name in old_names:
+            target = re.fullmatch(r"var\(--([\w-]+)\)", aliases[name]).group(1)
+            self.assertTrue(target in self.light or target in aliases, name)
+
+    def test_css_and_js_stay_under_60_kb(self):
+        sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
+                 for name in ("hub.css", "hub.js", "themes/default.css")}
+        self.assertLess(sum(sizes.values()), 60000, sizes)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
+
+    def test_the_theme_is_applied_before_the_first_paint(self):
+        page = serve.render_index([], "")
+        head = page.split("</head>")[0]
+        scripts = re.findall(r"<script>.*?</script>", head, flags=re.S)
+        self.assertEqual(len(scripts), 1)
+        self.assertLess(len(scripts[0]), 400)
+        self.assertLess(head.index(scripts[0]), head.index("<style>"))
+        self.assertIn('localStorage.getItem("prh-theme")', scripts[0])
+        self.assertIn("try{", scripts[0])
+        # earlier builds' outbox keys start "prh:"; nothing reads or writes them
+        for source in (scripts[0], read(os.path.join(ASSETS, "hub.js"))):
+            self.assertNotIn("prh:", source)
+        self.assertEqual(sorted(re.findall(r"[\"'](prh-[\w-]+)", read(os.path.join(ASSETS, "hub.js")))),
+                         ["prh-reload", "prh-theme", "prh-theme"])
+
+    def test_a_missing_theme_file_falls_back_to_the_built_in_palette(self):
+        with mock.patch.dict(serve.CFG, themePath=os.path.join(ASSETS, "themes", "nope.css")):
+            self.assertEqual(sys.modules[serve.HubHandler.__module__].load_theme_css(), "")
+
+
 # ─── markdown ────────────────────────────────────────────────────────────────
 
 class MarkdownGoldens(ProjectCase):
@@ -662,7 +788,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_token(self):
         for path in ("/", "/feedback", "/?token=wrong", "/plan/alpha", "/assets/hub.css",
-                     "/healthz/x", "/healthzz"):
+                     "/_styleguide", "/healthz/x", "/healthzz"):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path, auth=False)[0], 401)
         self.assertEqual(self.submit({"planId": "alpha"}, auth=False)[0], 401)
@@ -1041,6 +1167,23 @@ class HttpSmoke(unittest.TestCase):
             conn.sock.sendall(b"GET /assets/hub.css\x00x HTTP/1.1\r\nHost: x\r\n"
                               b"Cookie: prh_token=" + TOKEN.encode() + b"\r\n\r\n")
             self.assertRegex(conn.sock.makefile("rb").readline(), rb"^HTTP/1\.[01] 404 ")
+
+    def test_styleguide_shows_every_component_in_both_themes(self):
+        self.assertEqual(self.get("/_styleguide", auth=False)[0], 401)
+        page = self.page("/_styleguide")
+        for theme in ("light", "dark"):
+            self.assertEqual(page.count(f"data-theme='{theme}'"), 1)
+        for component in ("btn btn-secondary", "btn btn-outline", "btn btn-ghost", "btn btn-destructive",
+                          "btn-icon", "badge badge-success", "class='card'", "class='input'", "<textarea",
+                          "class='opt sel'", "class='seg'", "class='tabs'", "sheet-head", "class='popover'",
+                          "popover toast", "<kbd>", "class='tooltip'", "alert alert-warning",
+                          "class='breadcrumb'", "class='skeleton'", "class='sep'", "<progress"):
+            with self.subTest(component=component):
+                self.assertEqual(page.count(component) % 2, 0)
+                self.assertIn(component, page)
+        icons = re.findall(r"<symbol id='i-([a-z]+)'", page)
+        self.assertGreaterEqual(len(icons), 15)
+        self.assertEqual(set(re.findall(r"href='#i-([a-z]+)'", page)), set(icons))
 
     def test_research_docs(self):
         self.assertIn("href='/docs/notes'", self.page("/"))

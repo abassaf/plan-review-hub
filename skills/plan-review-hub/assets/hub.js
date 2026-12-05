@@ -1,4 +1,4 @@
-/* Plan review hub page script, loaded on plan, research-doc and audit pages.
+/* Plan review hub page script, loaded on every page.
 
    Every save is sent at once. One that fails says why, keeps what was typed and is
    never shown as saved; nothing is kept in the browser's storage. The hub is plain
@@ -29,6 +29,44 @@ function problem(status, reply) {
 const unsent = [];
 window.addEventListener('beforeunload', e => {
   if (unsent.some(f => f())) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// Theme: Light and Dark are kept in this browser, and System forgets the choice.
+// A snippet in the page head applies a kept choice before the first paint.
+const ROOT = document.documentElement;
+document.querySelectorAll('input[name=theme]').forEach(r => {
+  r.checked = r.value === (ROOT.dataset.theme || '');
+  r.addEventListener('change', () => {
+    try {
+      if (r.value) { ROOT.dataset.theme = r.value; localStorage.setItem('prh-theme', r.value); }
+      else { delete ROOT.dataset.theme; localStorage.removeItem('prh-theme'); }
+    } catch (e) {}
+  });
+});
+
+// Sheets: the notes on any screen, and the outline and review panel on a small one.
+// One is open at a time. Its button, the Read tab or Escape closes it.
+let opener = null;
+function sheet(id) {
+  let open = null;
+  document.querySelectorAll('.sheet').forEach(s => { if (s.classList.toggle('open', !!id && s.id === id)) open = s; });
+  document.body.classList.toggle('sheet-open', !!open);
+  document.querySelectorAll('[data-sheet][aria-pressed]').forEach(b => b.setAttribute('aria-pressed', b.dataset.sheet === (open ? id : '')));
+  return open;
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-sheet]');
+  if (!b) return;
+  const s = sheet(b.getAttribute('aria-pressed') === 'true' ? '' : b.dataset.sheet);
+  opener = s && b;
+  if (s) s.focus();
+});
+document.addEventListener('keydown', e => {
+  // an open popup, editor or dialog takes Escape first
+  if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('#keep-pop:not([hidden]), dialog[open]')) return;
+  sheet('');
+  if (opener) opener.focus();
+  opener = null;
 });
 
 // Feedback form (plan pages only). Sent once, with every field frozen until the reply.
@@ -152,9 +190,9 @@ if (document.getElementById('fbform')) {
 
   const el = (tag, cls, text) => { const e = document.createElement(tag); e.className = cls || ''; if (text) e.textContent = text; return e; };
   const btn = (text, cls, fn) => { const b = el('button', cls, text); b.type = 'button'; b.addEventListener('click', fn); return b; };
-  const toasts = el('div', 'sync-toasts'), card = el('div', 'sync-toast sync-update'), acts = el('span', 'sync-acts');
+  const toasts = el('div', 'toasts'), card = el('div', 'popover toast'), acts = el('span', 'spacer');
   card.hidden = true; card.setAttribute('role', 'status');
-  acts.append(btn('Reload', 'sync-btn sync-primary', reload), btn('Later', 'sync-btn', () => { card.hidden = true; }));
+  acts.append(btn('Reload', 'btn btn-sm', reload), ' ', btn('Later', 'btn btn-sm btn-outline', () => { card.hidden = true; }));
   card.append(el('span', '', 'This plan was updated by the agent'), acts, el('small', '', 'Reload keeps your scroll position.'));
   toasts.appendChild(card); document.body.appendChild(toasts);
   const plan = field.form.elements.planId.value;
@@ -180,8 +218,6 @@ if (document.getElementById('fbform')) {
 (function(){
   var POP = document.getElementById('keep-pop');
   if(!POP){ return; }
-  var TRAY = document.getElementById('cut-tray');
-  var TOGGLE = document.getElementById('cut-toggle');
   var state = { feedback: [], removed: [] };
   var snap = null;
   var FB = POP.querySelector('.kp-feedback');
@@ -239,23 +275,15 @@ if (document.getElementById('fbform')) {
     }
   }
   function marked(id){ return document.querySelector('span.anno[data-anno-id="'+CSS.escape(id)+'"]'); }
-  function applyFeedbackHighlight(item){
+  // a note quotes its selection and a cut its text; the saved offsets are used while they still match it
+  function applyHighlight(item, cut){
     var c=containerByKey(item.srckey); if(!c||marked(item.id)){ return; }
-    var txt=c.textContent, gs=item.gstart, ge=item.gend, sel=item.selection||'';
+    var txt=c.textContent, gs=item.gstart, ge=item.gend, sel=(cut?item.text:item.selection)||'';
     if(gs==null||ge==null||txt.substring(gs,ge)!==sel){
       var idx = sel ? txt.indexOf(sel) : -1;
       if(idx>=0){ gs=idx; ge=idx+sel.length; } else { return; }
     }
-    highlightRange(c, gs, ge, item.id, 'anno-fb', 'Feedback', item.text||'');
-  }
-  function applyRemovedHighlight(item){
-    var c=containerByKey(item.srckey); if(!c||marked(item.id)){ return; }
-    var txt=c.textContent, gs=item.gstart, ge=item.gend, sel=item.text||'';
-    if(gs==null||ge==null||txt.substring(gs,ge)!==sel){
-      var idx = sel ? txt.indexOf(sel) : -1;
-      if(idx>=0){ gs=idx; ge=idx+sel.length; } else { return; }
-    }
-    highlightRange(c, gs, ge, item.id, 'anno-cut', 'Removed/Cut', item.reason||'');
+    highlightRange(c, gs, ge, item.id, cut?'anno-cut':'anno-fb', cut?'Removed/Cut':'Feedback', (cut?item.reason:item.text)||'');
   }
   function unhighlight(id){
     document.querySelectorAll('span.anno[data-anno-id="'+id+'"]').forEach(function(sp){
@@ -287,7 +315,7 @@ if (document.getElementById('fbform')) {
   // selectionchange so the popup reliably appears on phones.
   function evaluateSelection(evTarget){
     // clicks in the popup, or on the update toast, leave an open popup alone
-    if(evTarget && (POP.contains(evTarget) || (evTarget.closest && evTarget.closest('.sync-toasts')))){ return; }
+    if(evTarget && (POP.contains(evTarget) || (evTarget.closest && evTarget.closest('.toasts')))){ return; }
     var ae=document.activeElement;
     if(ae && ae.closest && (ae.closest('#keep-pop') || ae.closest('#cut-tray'))){ return; }
     var sel=window.getSelection();
@@ -356,7 +384,7 @@ if (document.getElementById('fbform')) {
     Object.keys(all).forEach(function(k){ form.append(k, all[k]==null?'':all[k]); });
     return send(url, 'application/x-www-form-urlencoded', form.toString());
   }
-  function rerender(){ renderFeedbackList(); renderRemoved(); }
+  function rerender(){ render(false); render(true); }
   // an add's client id is its record id without the prefix, so Retry is harmless
   function sendAdd(item){
     var cut=item.id.indexOf('r_')===0;
@@ -386,13 +414,13 @@ if (document.getElementById('fbform')) {
   function saveFeedback(s, comment){
     var item={id:'fb_'+newId(), kind:'selection', srckey:s.srckey, srclabel:s.srclabel,
       gstart:s.gstart, gend:s.gend, selection:s.text, text:comment||''};
-    state.feedback.push(item); applyFeedbackHighlight(item);
+    state.feedback.push(item); applyHighlight(item);
     sendAdd(item);
   }
   function recordCut(s, reason){
     var item={id:'r_'+newId(), srckey:s.srckey, srclabel:s.srclabel, text:s.text,
       gstart:s.gstart, gend:s.gend, reason:reason||''};
-    state.removed.push(item); applyRemovedHighlight(item); openTray(); showTab('removed');
+    state.removed.push(item); applyHighlight(item, true); openTray(); showTab('removed');
     sendAdd(item);
   }
   function forget(id){
@@ -400,7 +428,6 @@ if (document.getElementById('fbform')) {
     state.removed=state.removed.filter(function(x){ return x.id!==id; });
     unhighlight(id); rerender();
   }
-  function undoCut(item){ change(item, '/anno-removed-undo', {}, function(){ forget(item.id); }); }
 
   // ---- edit-in-place helpers (shared by feedback notes and removed reasons) ----
   function updateAnnoNote(id, note){
@@ -411,8 +438,8 @@ if (document.getElementById('fbform')) {
     var ta=el('textarea','anno-edit'); ta.value=item._draft!=null?item._draft:(current||'');
     ta.addEventListener('input', function(){ item._draft=ta.value; });
     var row=el('div','anno-edit-row');
-    var save=el('button','anno-edit-save'); save.type='button'; save.textContent='Save';
-    var cancel=el('button','anno-edit-cancel'); cancel.type='button'; cancel.textContent='Cancel';
+    var save=el('button','btn btn-sm anno-edit-save'); save.type='button'; save.textContent='Save';
+    var cancel=el('button','btn btn-outline btn-sm anno-edit-cancel'); cancel.type='button'; cancel.textContent='Cancel';
     save.addEventListener('click', function(){ onSave(ta.value); });
     cancel.addEventListener('click', function(){ onCancel(); });
     ta.addEventListener('keydown', function(e){
@@ -426,14 +453,10 @@ if (document.getElementById('fbform')) {
   }
   function stopEditing(item){ delete item._editing; delete item._draft; delete item._why; }
   // a failed edit keeps its editor open with the text in it
-  function editFeedback(item, newText){
-    change(item, '/anno-feedback-edit', {text:newText}, function(){
-      item.text=newText; stopEditing(item); updateAnnoNote(item.id, newText);
-    });
-  }
-  function editCut(item, newReason){
-    change(item, '/anno-removed-edit', {reason:newReason}, function(){
-      item.reason=newReason; stopEditing(item); updateAnnoNote(item.id, newReason);
+  function edit(item, cut, val){
+    change(item, cut?'/anno-removed-edit':'/anno-feedback-edit', cut?{reason:val}:{text:val}, function(){
+      if(cut){ item.reason=val; } else { item.text=val; }
+      stopEditing(item); updateAnnoNote(item.id, val);
     });
   }
   // Edit and remove for a saved record; Retry and Discard for an add that was not saved
@@ -441,7 +464,7 @@ if (document.getElementById('fbform')) {
     var acts=el('span', cls);
     if(item._sync==='failed'){
       [['Retry', function(){ sendAdd(item); }], ['Discard', function(){ forget(item.id); }]].forEach(function(a){
-        var b=el('button','sync-btn'); b.type='button'; b.textContent=a[0]; b.addEventListener('click', a[1]); acts.appendChild(b);
+        var b=el('button','btn btn-outline btn-sm'); b.type='button'; b.textContent=a[0]; b.addEventListener('click', a[1]); acts.appendChild(b);
       });
     } else if(!item._sync){ acts.appendChild(edit); acts.appendChild(remove); }
     return acts;
@@ -451,74 +474,43 @@ if (document.getElementById('fbform')) {
     if(item._why){ var w=el('div','anno-why'); w.textContent=item._why; it.appendChild(w); }
   }
 
-  // ---- removed / cut panel rendering ----
-  function buildCutItem(item){
-    var it=el('div','cut-item'); it.setAttribute('data-id', item.id);
-    var top=el('div','ci-top');
-    var src=el('span','ci-src'); src.textContent=item.srclabel||item.srckey||'source';
+  // ---- the lists in the notes sheet ----
+  // an item: its source, the quoted text, then the note (a cut's reason) or its editor
+  function buildItem(item, cut){
+    var p=cut?'ci':'fi', it=el('div',cut?'cut-item':'fb-item'); it.setAttribute('data-id', item.id);
+    var top=el('div',p+'-top');
+    var src=el('span',p+'-src'); src.textContent=item.srclabel||item.srckey||(cut?'source':'general');
     top.appendChild(src);
-    var ed=el('button','ci-edit'); ed.type='button'; ed.textContent='Edit'; ed.title='Edit the reason';
-    ed.addEventListener('click', function(){ item._editing=true; renderRemoved(); });
-    var undo=el('button','ci-undo'); undo.type='button'; undo.textContent='Undo';
-    undo.addEventListener('click', function(){ undoCut(item); });
-    top.appendChild(actions(item, 'ci-actions', ed, undo));
-    var tx=el('div','ci-text'); tx.textContent=item.text;
-    it.appendChild(top); it.appendChild(tx);
-    if(item._editing){
-      it.appendChild(buildEditor(item, item.reason,
-        function(val){ editCut(item, val); },
-        function(){ stopEditing(item); renderRemoved(); }));
-    } else if(item.reason){
-      var rs=el('div','ci-reason'); rs.textContent='Reason: '+item.reason; it.appendChild(rs);
-    }
-    why(it, item);
-    return it;
-  }
-  function renderRemoved(){
-    document.querySelectorAll('.cut-list').forEach(function(listEl){
-      listEl.innerHTML='';
-      state.removed.forEach(function(item){ listEl.appendChild(buildCutItem(item)); });
+    var ed=el('button','btn btn-ghost btn-sm '+p+'-edit'); ed.type='button'; ed.textContent='Edit';
+    ed.addEventListener('click', function(){ item._editing=true; render(cut); });
+    var rm=el('button','btn btn-ghost btn-sm '+(cut?'ci-undo':'fi-remove')); rm.type='button'; rm.textContent=cut?'Undo':'Remove';
+    rm.addEventListener('click', function(){
+      change(item, cut?'/anno-removed-undo':'/anno-feedback-remove', {}, function(){ forget(item.id); });
     });
-    document.querySelectorAll('.cut-empty').forEach(function(e){ e.style.display = state.removed.length ? 'none' : 'block'; });
-    document.querySelectorAll('.cut-count').forEach(function(e){ e.textContent=state.removed.length; });
-    updateTotal(); paint();
-  }
-
-  // ---- feedback panel rendering ----
-  function removeFeedback(item){ change(item, '/anno-feedback-remove', {}, function(){ forget(item.id); }); }
-  function buildFeedbackItem(item){
-    var it=el('div','fb-item'); it.setAttribute('data-id', item.id);
-    var top=el('div','fi-top');
-    var src=el('span','fi-src'); src.textContent=item.srclabel||item.srckey||'general';
-    top.appendChild(src);
-    var ed=el('button','fi-edit'); ed.type='button'; ed.textContent='Edit'; ed.title='Edit this note';
-    ed.addEventListener('click', function(){ item._editing=true; renderFeedbackList(); });
-    var rm=el('button','fi-remove'); rm.type='button'; rm.textContent='\u00d7'; rm.title='Remove this feedback';
-    rm.addEventListener('click', function(){ removeFeedback(item); });
-    top.appendChild(actions(item, 'fi-actions', ed, rm));
+    top.appendChild(actions(item, p+'-actions', ed, rm));
     it.appendChild(top);
-    if(item.selection){ var sl=el('div','fi-sel'); sl.textContent=item.selection; it.appendChild(sl); }
+    var quote=cut?item.text:item.selection, note=cut?item.reason:item.text;
+    if(cut||quote){ var q=el('div',cut?'ci-text':'fi-sel'); q.textContent=quote; it.appendChild(q); }
     if(item._editing){
-      it.appendChild(buildEditor(item, item.text,
-        function(val){ editFeedback(item, val); },
-        function(){ stopEditing(item); renderFeedbackList(); }));
-    } else {
-      var nt=el('div','fi-note'); nt.textContent=item.text||'(no note)'; it.appendChild(nt);
+      it.appendChild(buildEditor(item, note,
+        function(val){ edit(item, cut, val); },
+        function(){ stopEditing(item); render(cut); }));
+    } else if(!cut||note){
+      var nt=el('div',cut?'ci-reason':'fi-note'); nt.textContent=cut?'Reason: '+note:(note||'(no note)'); it.appendChild(nt);
     }
     why(it, item);
     return it;
   }
-  function renderFeedbackList(){
-    document.querySelectorAll('.fb-list').forEach(function(listEl){
-      listEl.innerHTML='';
-      state.feedback.forEach(function(item){ listEl.appendChild(buildFeedbackItem(item)); });
+  function render(cut){
+    var items=cut?state.removed:state.feedback, name=cut?'.cut':'.fb';
+    document.querySelectorAll(name+'-list').forEach(function(listEl){
+      listEl.textContent='';
+      items.forEach(function(item){ listEl.appendChild(buildItem(item, cut)); });
     });
-    document.querySelectorAll('.fb-empty').forEach(function(e){ e.style.display = state.feedback.length ? 'none' : 'block'; });
-    document.querySelectorAll('.fb-count').forEach(function(e){ e.textContent=state.feedback.length; });
-    updateTotal(); paint();
-  }
-  function updateTotal(){
+    document.querySelectorAll(name+'-empty').forEach(function(e){ e.hidden=items.length>0; });
+    document.querySelectorAll(name+'-count').forEach(function(e){ e.textContent=items.length; });
     document.querySelectorAll('.anno-total').forEach(function(e){ e.textContent=state.feedback.length+state.removed.length; });
+    paint();
   }
   // mark the highlights of adds the hub does not have
   function paint(){
@@ -534,11 +526,8 @@ if (document.getElementById('fbform')) {
       state.feedback.concat(state.removed).some(function(x){ return x._sync || x._draft!=null; });
   });
 
-  // ---- tray toggle + tabs ----
-  function openTray(){ if(TRAY){ TRAY.removeAttribute('hidden'); } }
-  function closeTray(){ if(TRAY){ TRAY.setAttribute('hidden',''); } }
-  if(TOGGLE){ TOGGLE.addEventListener('click', function(){ if(TRAY.hasAttribute('hidden')){ openTray(); } else { closeTray(); } }); }
-  var trayClose=document.querySelector('.keep-tray-close'); if(trayClose){ trayClose.addEventListener('click', closeTray); }
+  // ---- the notes sheet and its tabs ----
+  function openTray(){ sheet('cut-tray'); }
   function showTab(name){
     document.querySelectorAll('.anno-tab').forEach(function(t){ t.classList.toggle('on', t.getAttribute('data-tab')===name); });
     document.querySelectorAll('.anno-pane').forEach(function(p){
@@ -549,8 +538,8 @@ if (document.getElementById('fbform')) {
     t.addEventListener('click', function(){ showTab(t.getAttribute('data-tab')); });
   });
 
-  // ---- annotation hover tooltip (feedback + removed; shows kind + note) ----
-  var TIP=document.getElementById('anno-tip'), tipSig='';
+  // ---- a highlight's kind and note, shown under it on hover or a tap ----
+  var TIP=document.getElementById('anno-tip'), tipFor=null;
   function annosAt(node){
     var out=[], seen={}, n=(node&&node.nodeType===3)?node.parentNode:node;
     while(n && n!==document.body){
@@ -562,43 +551,24 @@ if (document.getElementById('fbform')) {
     }
     return out;
   }
-  function buildTip(annos){
-    if(!TIP){ return; }
-    TIP.innerHTML='';
+  function tip(e){
+    var annos=annosAt(e.target);
+    if(!annos.length){ TIP.hidden=true; tipFor=null; return; }
+    if(tipFor===e.target){ return; }
+    tipFor=e.target; TIP.textContent='';
     annos.forEach(function(a){
       var row=el('div','anno-tip-row');
-      var k=el('span','anno-tip-kind k-'+(a.kind||'').toLowerCase().replace(/[^a-z]+/g,'-')); k.textContent=a.kind;
-      var t=el('span','anno-tip-note'); t.textContent=a.note?a.note:'(no note)';
+      var k=el('span','anno-tip-kind'); k.textContent=a.kind;
+      var t=el('span','anno-tip-note'); t.textContent=a.note||'(no note)';
       row.appendChild(k); row.appendChild(t); TIP.appendChild(row);
     });
-    TIP.removeAttribute('hidden');
-  }
-  function positionTip(x,y){
-    if(!TIP){ return; }
-    var left=x+window.scrollX+12, top=y+window.scrollY+16;
+    TIP.hidden=false;
+    var rc=e.target.getBoundingClientRect(), left=rc.left+window.scrollX;
     var maxL=window.scrollX+document.documentElement.clientWidth-TIP.offsetWidth-10;
-    if(left>maxL){ left=maxL; } if(left<window.scrollX+8){ left=window.scrollX+8; }
-    TIP.style.left=left+'px'; TIP.style.top=top+'px';
+    TIP.style.left=Math.max(window.scrollX+8, Math.min(left, maxL))+'px'; TIP.style.top=rc.bottom+window.scrollY+6+'px';
   }
-  if(TIP){
-    document.addEventListener('mousemove', function(e){
-      var a=annosAt(e.target);
-      if(!a.length){ if(tipSig){ TIP.setAttribute('hidden',''); tipSig=''; } return; }
-      var sig=a.map(function(x){ return x.kind+':'+x.note; }).join('|');
-      if(sig!==tipSig){ buildTip(a); tipSig=sig; }
-      positionTip(e.clientX, e.clientY);
-    });
-    // Touch equivalent (no hover on phones): tap a highlight to reveal its note; tap
-    // elsewhere to dismiss. Notes are also always visible in the Feedback/Removed panel.
-    document.addEventListener('click', function(e){
-      var a=annosAt(e.target);
-      if(a.length){
-        buildTip(a); tipSig=a.map(function(x){ return x.kind+':'+x.note; }).join('|');
-        var rc=(e.target.getBoundingClientRect ? e.target.getBoundingClientRect() : {left:(e.clientX||0),bottom:(e.clientY||0)});
-        positionTip(rc.left||e.clientX||0, rc.bottom||e.clientY||0);
-      } else if(tipSig){ TIP.setAttribute('hidden',''); tipSig=''; }
-    });
-  }
+  document.addEventListener('mouseover', tip);
+  document.addEventListener('click', tip);
 
   // ---- init: load feedback annotations + removed, render, re-highlight ----
   function load(url){
@@ -612,8 +582,8 @@ if (document.getElementById('fbform')) {
   Promise.all([load('/anno-feedback'), load('/anno-removed')]).then(function(lists){
     state.feedback=merge(lists[0], state.feedback);
     state.removed=merge(lists[1], state.removed);
-    state.feedback.forEach(applyFeedbackHighlight);
-    state.removed.forEach(applyRemovedHighlight);
-    renderFeedbackList(); renderRemoved();
+    state.feedback.forEach(function(x){ applyHighlight(x); });
+    state.removed.forEach(function(x){ applyHighlight(x, true); });
+    rerender();
   });
 })();
