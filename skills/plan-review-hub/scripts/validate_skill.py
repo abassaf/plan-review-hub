@@ -177,7 +177,10 @@ def check_hub_assets() -> None:
 
 
 def check_server_syntax() -> None:
-    run_checked([sys.executable, "-m", "py_compile", "scripts/serve.py"])
+    files = sorted(rel(p) for d in ("scripts", "scripts/prh") for p in (ROOT / d).glob("*.py"))
+    if "scripts/prh/handler.py" not in files:
+        raise CheckError("Missing required package: scripts/prh/")
+    run_checked([sys.executable, "-m", "py_compile", *files])
 
 
 def run_test_suite() -> None:

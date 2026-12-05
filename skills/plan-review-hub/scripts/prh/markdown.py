@@ -1,0 +1,386 @@
+"""Markdown to HTML, the SVG sanitiser, and the contained file lookups they rely on."""
+import hashlib
+import html
+import os
+import re
+import xml.etree.ElementTree as ET
+
+from .config import CFG, _abs
+
+
+# ─── markdown renderer ─────────────────────────────────────────────────────────
+
+def inline_md(s, links=True):
+    """Render inline markdown (bold, italic, code, links) to HTML. Escapes HTML first.
+    Pass links=False to collapse [text](url) to just the text — use inside <a> containers
+    to avoid invalid nested anchors."""
+    s = html.escape(s.replace("\0", ""))
+
+    # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
+    # http(s), or data:image). A rejected one stays literal text, never a link.
+    # Both are held aside so later rules cannot add markup to alt or src, or turn
+    # a rejected image into a link.
+    held = []
+
+    def hold(m):
+        alt, src = m.group(1), m.group(2)
+        if re.fullmatch(r"(?:/|https?://|data:image/)[^\s]+", src):
+            held.append(f'<img class="md-img" src="{src}" alt="{alt}" loading="lazy">')
+        else:
+            held.append(m.group(0))
+        return f"\0{len(held) - 1}\0"
+
+    s = re.sub(r"!\[([^\]]*)\]\(([^)\0]*)\)", hold, s)
+    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+    # italics: a single * pair, not part of a ** run, wrapping non-space text
+    s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
+    # markdown links [text](url)
+    if links:
+        # absolute http/https links — open in a new tab
+        s = re.sub(
+            r"\[([^\]]+)\]\((https?://[^)\0]+)\)",
+            r'<a href="\2" target="_blank" rel="noopener">\1</a>',
+            s,
+        )
+        # relative paths and file:// links — local resources, open in the same tab
+        s = re.sub(
+            r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)",
+            r'<a href="\2">\1</a>',
+            s,
+        )
+    else:
+        # collapse any [text](url) — absolute or relative — to just the link text
+        s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    return re.sub(r"\0(\d+)\0", lambda m: held[int(m.group(1))], s)
+
+
+def contained_file(root, rel):
+    """Realpath of the file rel (already URL-decoded once) under the resolved
+    directory root, or None if rel is unsafe, missing, or resolves outside it."""
+    if (not rel or rel.startswith("/") or "\\" in rel or "\0" in rel
+            or ".." in rel.split("/")):
+        return None
+    full = os.path.realpath(os.path.join(root, rel))
+    if not full.startswith(root + os.sep) or not os.path.isfile(full):
+        return None
+    return full
+
+
+def hub_asset_file(rel):
+    """File under <plansDir>/../assets, or None. The assets directory itself must
+    not be a symlink to somewhere else."""
+    root = os.path.join(os.path.realpath(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep))), "assets")
+    if os.path.realpath(root) != root:
+        return None
+    return contained_file(root, rel)
+
+
+_SVG_NS = "{http://www.w3.org/2000/svg}"
+_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+
+
+_SVG_ELEMENTS = frozenset(
+    "svg g path rect circle ellipse line polyline polygon text tspan title desc defs "
+    "linearGradient radialGradient stop clipPath mask marker symbol use pattern".split())
+
+
+# geometry and presentation only: no on*, class, or anything that loads a resource
+_SVG_ATTRS = frozenset(
+    "id version viewBox preserveAspectRatio width height x y x1 y1 x2 y2 cx cy r rx ry "
+    "fx fy fr d points dx dy rotate textLength lengthAdjust pathLength transform "
+    "gradientUnits gradientTransform spreadMethod offset patternUnits patternContentUnits "
+    "patternTransform clipPathUnits maskUnits maskContentUnits markerUnits markerWidth "
+    "markerHeight refX refY orient role aria-label aria-labelledby aria-describedby "
+    "aria-hidden style color fill fill-opacity fill-rule stroke stroke-width "
+    "stroke-linecap stroke-linejoin stroke-miterlimit stroke-dasharray stroke-dashoffset "
+    "stroke-opacity opacity stop-color stop-opacity clip-path clip-rule mask mask-type "
+    "marker-start marker-mid marker-end font-family font-size font-style font-weight "
+    "font-variant letter-spacing word-spacing text-anchor text-decoration "
+    "dominant-baseline alignment-baseline baseline-shift vector-effect shape-rendering "
+    "text-rendering paint-order visibility display overflow".split())
+
+
+# inline style: presentation properties only, nothing that positions, sizes or layers
+_SVG_STYLE_PROPS = frozenset(
+    "color fill fill-opacity fill-rule stroke stroke-width stroke-linecap stroke-linejoin "
+    "stroke-miterlimit stroke-dasharray stroke-dashoffset stroke-opacity opacity stop-color "
+    "stop-opacity clip-path clip-rule mask marker-start marker-mid marker-end font-family "
+    "font-size font-style font-weight font-variant letter-spacing word-spacing text-anchor "
+    "text-decoration dominant-baseline alignment-baseline baseline-shift vector-effect "
+    "shape-rendering text-rendering paint-order visibility".split())
+
+
+_CSS_LOCAL_URL = re.compile(r"""url\(\s*(["']?)#([\w.:-]+)\1\s*\)""", re.I)
+_CSS_UNSAFE = re.compile(r"url\(|src\(|image\(|image-set\(|expression|@import|\\", re.I)
+
+
+class _SvgNeedsImg(Exception):
+    """The SVG relies on something the allowlist would strip; show it as <img>."""
+
+
+def _svg_name(tag):
+    """Local name of an SVG (or un-namespaced) element, else None."""
+    if tag.startswith(_SVG_NS):
+        tag = tag[len(_SVG_NS):]
+    return tag if tag in _SVG_ELEMENTS else None
+
+
+def _clean_svg_element(el, name, ids, prefix):
+    """Copy of el holding only allowlisted attributes and descendants. ids are
+    prefixed so they cannot clash with (and clobber) the hub page's own ids, and
+    references to ids outside this SVG are dropped."""
+    out = ET.Element(name)
+    for key, value in el.attrib.items():
+        if key in ("href", _XLINK_HREF):
+            m = re.fullmatch(r"#([\w.:-]+)", value)
+            if m and m.group(1) in ids:
+                out.set("href", "#" + prefix + m.group(1))
+            continue
+        if key not in _SVG_ATTRS or _CSS_UNSAFE.search(_CSS_LOCAL_URL.sub(" ", value)):
+            continue
+        if key == "id":
+            value = prefix + value
+        elif key in ("aria-labelledby", "aria-describedby"):
+            value = " ".join(prefix + t for t in value.split() if t in ids)
+        else:
+            if key == "style" and any(
+                    d.strip() and d.split(":", 1)[0].strip().lower() not in _SVG_STYLE_PROPS
+                    for d in value.split(";")):
+                raise _SvgNeedsImg()
+            if any(m.group(2) not in ids for m in _CSS_LOCAL_URL.finditer(value)):
+                continue
+            value = _CSS_LOCAL_URL.sub(lambda m: "url(#" + prefix + m.group(2) + ")", value)
+        if value:
+            out.set(key, value)
+    out.text = el.text
+    last = None
+    for child in el:
+        child_name = _svg_name(child.tag)
+        # <title>/<desc> are HTML integration points once inlined: text only
+        if child_name and name not in ("title", "desc"):
+            last = _clean_svg_element(child, child_name, ids, prefix)
+            last.tail = child.tail
+            out.append(last)
+        elif child.tail:  # drop the element and its subtree, keep the text after it
+            if last is None:
+                out.text = (out.text or "") + child.tail
+            else:
+                last.tail = (last.tail or "") + child.tail
+    return out
+
+
+def sanitise_svg(source):
+    """Rebuild SVG markup from an allowlist. Returns '' if it cannot be trusted:
+    declares a DTD or entities, does not parse, or its root is not <svg>. Also
+    returns '' for SVG styled with <style>, class or non-presentation inline CSS,
+    which the allowlist would strip; the caller then shows it as an <img>, which
+    keeps its look."""
+    if re.search(r"<!(DOCTYPE|ENTITY)", source, re.I):
+        return ""
+    try:
+        root = ET.fromstring(source)
+        if _svg_name(root.tag) != "svg":
+            return ""
+        if any(el.tag.rsplit("}", 1)[-1] == "style" or "class" in el.attrib
+               for el in root.iter()):
+            return ""
+        ids = {el.get("id") for el in root.iter() if el.get("id")}
+        prefix = "svg" + hashlib.sha1(source.encode("utf-8")).hexdigest()[:8] + "-"
+        clean = _clean_svg_element(root, "svg", ids, prefix)
+        clean.set("xmlns", _SVG_NS[1:-1])
+        return ET.tostring(clean, encoding="unicode")
+    except (ET.ParseError, ValueError, RecursionError, _SvgNeedsImg):
+        return ""
+
+
+def inline_svg_asset(name):
+    """Sanitised markup of a .svg from the hub assets dir, for INLINE injection
+    (so it inherits page CSS / theme via currentColor). Same containment as
+    _serve_hub_asset. Returns '' if anything is off — never raw file content."""
+    full = hub_asset_file(name)
+    if not full or not full.lower().endswith(".svg"):
+        return ""
+    try:
+        with open(full, encoding="utf-8-sig") as f:
+            return sanitise_svg(f.read())
+    except (OSError, UnicodeError):
+        return ""
+
+
+def md_to_html(text):
+    """
+    Minimal Markdown → HTML.
+    Block-level: ATX headings (#–####), bullet lists (- / *) with wrapped
+    continuation lines, blockquotes (>), fenced code blocks, and paragraphs.
+    Soft-wrapped source lines within a block are reflowed into one element, so
+    hard-wrapped Markdown renders as continuous prose instead of one <p> per
+    source line.
+    Inline: **bold**, *italic*, `code`.
+    Checkboxes: [ ] → ☐  [x]/[X] → ☑  (rendered AFTER html.escape so the
+    span is never escaped).
+    """
+    def inline(s):
+        return inline_md(s)
+
+    def checkbox(rendered):
+        # html.escape has already run; inject the span safely
+        return re.sub(
+            r"^\[([xX ])\]\s*",
+            lambda mm: (
+                "<span class='chk chk-done'>&#9745;</span> "
+                if mm.group(1) in "xX"
+                else "<span class='chk'>&#9744;</span> "
+            ),
+            rendered,
+        )
+
+    lines = text.splitlines()
+    n = len(lines)
+    out = []
+    i = 0
+
+    is_heading = lambda s: re.match(r"^#{1,4}\s+", s)
+    is_bullet = lambda s: re.match(r"^\s*[-*]\s+", s)
+    is_olist = lambda s: re.match(r"^\s*\d+\.\s+", s)
+    is_quote = lambda s: s.lstrip().startswith(">")
+    is_fence = lambda s: s.lstrip().startswith("```")
+    is_table_row = lambda s: s.strip().startswith("|") and s.strip().endswith("|")
+    is_table_sep = lambda s: bool(re.match(r"^\s*\|[\s\|\-:]+\|\s*$", s))
+    is_hr = lambda s: bool(re.match(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$", s))
+    # GFM table support — see references/provider-notes.md (GitHub Copilot CLI section)
+
+    def block_starts(raw_line):
+        cs = raw_line.strip()
+        return (is_bullet(raw_line) or is_olist(raw_line) or is_heading(cs)
+                or is_quote(raw_line) or is_fence(raw_line) or is_table_row(raw_line)
+                or is_hr(raw_line))
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        # blank line → block separator
+        if not stripped:
+            i += 1
+            continue
+
+        # fenced code block (verbatim until the closing fence)
+        if is_fence(line):
+            i += 1
+            code = []
+            while i < n and not is_fence(lines[i]):
+                code.append(html.escape(lines[i]))
+                i += 1
+            i += 1  # consume the closing fence if present
+            out.append(
+                "<pre class='code-block'><code>" + "\n".join(code) + "</code></pre>"
+            )
+            continue
+
+        # heading (single line)
+        m = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if m:
+            lvl = min(len(m.group(1)) + 2, 6)
+            out.append(f"<h{lvl} class='md-h'>{inline(m.group(2))}</h{lvl}>")
+            i += 1
+            continue
+
+        # blockquote: gather consecutive '>' lines, strip the marker, then render
+        # the de-quoted content recursively so nested block structures (GFM
+        # tables, lists, headings, fenced code) inside the quote are parsed
+        # instead of being flattened into prose paragraphs. Plain prose still
+        # reflows correctly because the recursive paragraph handler reflows
+        # soft-wrapped lines the same way.
+        if is_quote(line):
+            q_lines = []
+            while i < n and is_quote(lines[i]):
+                q_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                i += 1
+            inner = md_to_html("\n".join(q_lines))
+            out.append(f"<blockquote class='md-quote'>{inner}</blockquote>")
+            continue
+
+        # bullet list: each item may wrap across indented continuation lines
+        if is_bullet(line):
+            out.append("<ul class='md-ul'>")
+            while i < n:
+                cur = lines[i]
+                if not cur.strip():
+                    break
+                mm = re.match(r"^\s*[-*]\s+(.*)$", cur)
+                if not mm:
+                    break
+                parts = [mm.group(1).strip()]
+                i += 1
+                while i < n and lines[i].strip() and not block_starts(lines[i]):
+                    parts.append(lines[i].strip())
+                    i += 1
+                out.append(f"<li>{checkbox(inline(' '.join(parts)))}</li>")
+            out.append("</ul>")
+            continue
+
+        # ordered list: "1. ", "2. " … each item may wrap across lines
+        if is_olist(line):
+            out.append("<ol class='md-ol'>")
+            while i < n:
+                cur = lines[i]
+                if not cur.strip():
+                    break
+                mm = re.match(r"^\s*\d+\.\s+(.*)$", cur)
+                if not mm:
+                    break
+                parts = [mm.group(1).strip()]
+                i += 1
+                while i < n and lines[i].strip() and not block_starts(lines[i]):
+                    parts.append(lines[i].strip())
+                    i += 1
+                out.append(f"<li>{inline(' '.join(parts))}</li>")
+            out.append("</ol>")
+            continue
+
+        # horizontal rule: ---, ***, ___
+        if is_hr(line):
+            out.append("<hr class='md-hr'>")
+            i += 1
+            continue
+
+        # GFM table: header row | separator row | data rows
+        if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
+            def split_row(r):
+                return [c.strip() for c in r.strip().strip("|").split("|")]
+            headers = split_row(lines[i])
+            i += 2  # skip header + separator
+            cells = []
+            while i < n and is_table_row(lines[i]):
+                cells.append(split_row(lines[i]))
+                i += 1
+            thead = "".join(f"<th>{inline(h)}</th>" for h in headers)
+            tbody = "".join(
+                "<tr>" + "".join(f"<td>{inline(c)}</td>" for c in row) + "</tr>"
+                for row in cells
+            )
+            out.append(f"<table class='md-table'><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>")
+            continue
+
+        # contained inline SVG: a standalone image line pointing at a hub-assets .svg
+        # with an ?inline flag renders the SVG markup inline (so it inherits the page
+        # theme via currentColor) instead of an escaped <img>. Assets-only, .svg-only.
+        m_isvg = re.match(
+            r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$", stripped)
+        if m_isvg:
+            svg = inline_svg_asset(m_isvg.group(2))
+            if svg:
+                out.append(f"<figure class='md-svg'>{svg}</figure>")
+                i += 1
+                continue
+            # fall through to normal handling if the asset is missing/invalid
+
+        # paragraph: reflow wrapped lines until a blank line or a new block
+        parts = []
+        while i < n and lines[i].strip() and not block_starts(lines[i]):
+            parts.append(lines[i].strip())
+            i += 1
+        out.append(f"<p>{inline(' '.join(parts))}</p>")
+
+    return "\n".join(out)
