@@ -2164,8 +2164,7 @@ def render_index(plans, theme_css, segments=()):
 # the plan folder only.
 #
 # URL: /mock/<scoped-key>/-/<relpath>. The '/-/' separates the (slash-bearing)
-# plan key from the (slash-bearing) file path, and keeps relative refs inside a
-# mockup resolving to its sibling files.
+# plan key from the (slash-bearing) file path.
 
 MOCK_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -2177,6 +2176,24 @@ MOCK_TYPES = {
     ".webp": "image/webp",
     ".gif":  "image/gif",
 }
+# /hub-assets/ serves images and stylesheets only, never documents
+HUB_ASSET_TYPES = {k: v for k, v in MOCK_TYPES.items() if k != ".html"}
+
+# The iframe sandbox attribute does not apply when a file is opened directly
+# ("Open full", or an SVG's own URL), so active types carry the sandbox as a
+# response header too: without it their scripts would run in the hub's origin.
+_ACTIVE_CSP = {
+    ".html": "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+             "style-src 'unsafe-inline'; img-src data:; font-src data:",
+    ".svg":  "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+}
+
+
+def file_security_headers(ext):
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if ext in _ACTIVE_CSP:
+        headers["Content-Security-Policy"] = _ACTIVE_CSP[ext]
+    return headers
 
 
 def mock_url(key, rel):
@@ -2790,8 +2807,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._404(f"No mockup '{rel}' in plan '{key_raw}'")
             with open(full, "rb") as f:
                 body = f.read()
-            ctype = MOCK_TYPES[os.path.splitext(full)[1].lower()]
-            return self._send(200, body, ctype, {"X-Content-Type-Options": "nosniff"})
+            ext = os.path.splitext(full)[1].lower()
+            return self._send(200, body, MOCK_TYPES[ext], file_security_headers(ext))
 
         if path.startswith("/assets/"):
             return self._serve_asset(path[len("/assets/"):], extra_headers)
@@ -2834,14 +2851,15 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         base = os.path.realpath(os.path.join(os.path.dirname(_abs(CFG["plansDir"])), "assets"))
         full = os.path.realpath(os.path.join(base, re.sub(r"\.\./", "", rel).lstrip("/")))
         ext = os.path.splitext(full)[1].lower()
-        if not full.startswith(base + os.sep) or ext not in MOCK_TYPES or not os.path.isfile(full):
+        if not full.startswith(base + os.sep) or ext not in HUB_ASSET_TYPES or not os.path.isfile(full):
             return self._send(404, "not found", "text/plain")
         with open(full, "rb") as f:
             body = f.read()
         self.send_response(200)
-        self.send_header("Content-Type", MOCK_TYPES[ext])
+        self.send_header("Content-Type", HUB_ASSET_TYPES[ext])
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in file_security_headers(ext).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         if extra_headers:
             for k, v in extra_headers.items():
