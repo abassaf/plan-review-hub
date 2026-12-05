@@ -7,7 +7,7 @@ import re
 import sys
 
 from .config import CFG, REPO, _abs, read_text
-from .markdown import file_version, md_file_to_html
+from .markdown import md_file_to_html
 from .state import state_dir
 
 
@@ -277,6 +277,14 @@ def find_plan(key, root_plans):
     if segs is None:
         return None
     return leaf_plans(load_plans(segs) if segs else root_plans).get(leaf)
+
+
+def file_version(st):
+    """What tells one version of a file from the next without reading it: a file
+    replaced with text of the same size and its old mtime has a new inode, and one
+    rewritten in place and given its old mtime back has a new ctime (not on Windows,
+    where ctime is when the file was made)."""
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
 
 
 def plan_version(plan_dir):

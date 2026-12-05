@@ -55,10 +55,13 @@ metadata.
    Claude Code users can also say:
    > "Read SKILL.md and create plans for [your work]"
 
-2. **Start the hub** from your project folder. Set `SKILL` to the folder the skill was
-   installed into:
+2. **Start the hub** from your project folder. The first line finds the folder the skill
+   was installed into:
    ```bash
-   SKILL=.claude/skills/plan-review-hub
+   for SKILL in .claude/skills/plan-review-hub .agents/skills/plan-review-hub \
+       "$HOME/.claude/skills/plan-review-hub" "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"; do
+     [ -d "$SKILL" ] && break
+   done
    python3 "$SKILL/scripts/hubctl.py" start --plans "$PWD/plans" --state "$PWD/.planning-hub"
    python3 "$SKILL/scripts/hubctl.py" url --state "$PWD/.planning-hub"
    ```
@@ -67,7 +70,10 @@ metadata.
    `hubctl.py` runs on macOS and Linux. On Windows, run the server itself, which listens
    on this computer only, and open `http://127.0.0.1:8770/`. In PowerShell:
    ```powershell
-   python .claude\skills\plan-review-hub\scripts\serve.py --plans "$PWD\plans" --state "$PWD\.planning-hub"
+   $SKILL = ".claude\skills\plan-review-hub", ".agents\skills\plan-review-hub",
+     "$HOME\.claude\skills\plan-review-hub", "$HOME\.codex\skills\plan-review-hub" |
+     Where-Object { Test-Path $_ } | Select-Object -First 1
+   python "$SKILL\scripts\serve.py" --plans "$PWD\plans" --state "$PWD\.planning-hub"
    ```
    The server reads a relative path from the skill folder, so give it absolute paths.
 
@@ -215,12 +221,15 @@ See `skills/plan-review-hub/assets/themes/README.md` for a description of every 
 
 ## State
 
-Feedback, progress and the access token are written to `.planning-hub/`. The hub gives
-that folder its own `.gitignore`, so git leaves it out of your commits:
+Feedback, progress and the access token are written to `.planning-hub/`. When the hub
+makes a token, it adds `/token` to `.planning-hub/.gitignore` (making that file if needed),
+so git leaves the token out of your commits. To keep the reviews out too, add
+`.planning-hub/` to your project's `.gitignore`.
 
 ```
 .planning-hub/
-├── .gitignore          # "*", written by the hub unless the folder already has one
+├── .gitignore          # "/token", added when the hub makes a token
+├── token               # the access token (0600), when the hub uses one
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json

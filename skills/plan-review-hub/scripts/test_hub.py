@@ -556,6 +556,17 @@ class RenderCache(ProjectCase):
         write(self.plans, "x/a.md", "second, longer words")
         self.assertIn("<p>second, longer words</p>", self.page())
 
+    def test_an_edit_stat_cannot_see_renders_again(self):
+        # on Windows ctime is when a file was made, so an edit in place that keeps the
+        # size and puts the old mtime back changes nothing os.stat shows
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        path = write(self.plans, "x/a.md", "Alpha words")
+        self.assertIn("<p>Alpha words</p>", self.page())
+        same = os.stat(path)
+        write(self.plans, "x/a.md", "Bravo words")
+        with mock.patch("os.stat", return_value=same):
+            self.assertIn("<p>Bravo words</p>", sys.modules["prh.markdown"].md_file_to_html(path))
+
     def test_an_inline_svg_is_never_stale(self):
         write(self.plans, "x/plan.json", {"docs": ["a.md"]})
         write(self.plans, "x/a.md", "![d](/hub-assets/diagram.svg?inline)")
@@ -1334,6 +1345,18 @@ class StateRoundTrips(ProjectCase):
                 with self.subTest(mode=oct(mode), path=p):
                     self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), mode)
             self.assertEqual([c[0][2] for c in made.call_args_list], [mode, mode])
+
+    def test_on_windows_a_rewrite_leaves_the_read_only_flag_behind(self):
+        # Windows has no mode but a read-only flag: on the temporary file it would stop
+        # both the replace and the cleanup, and leave the pending write on disk
+        state = sys.modules["prh.state"]
+        path = write(self.root, "state.jsonl", "old\n")
+        os.chmod(path, 0o444)
+        with mock.patch.object(state.os, "name", "nt"), mock.patch("os.open", wraps=os.open) as made, \
+                mock.patch("os.chmod") as chmod:
+            state._replace_file(path, "new\n")
+        self.assertEqual(made.call_args[0][2], 0o666)
+        chmod.assert_not_called()
 
     def test_a_rewrite_never_removes_a_temporary_file_it_did_not_make(self):
         # another writer's file at the same temporary name: the exclusive create
@@ -3153,6 +3176,21 @@ class BindDefault(unittest.TestCase):
     def test_an_explicit_host_wins(self):
         _, _, log = launch(self, self.root, "--token", TOKEN, env_extra={"PLAN_HUB_HOST": "127.0.0.1"})
         self.assertIn("running on 127.0.0.1:", read(log))
+
+    def test_a_read_only_state_folder_still_serves_without_a_token(self):
+        # as at a4f3562: a hub with no token writes nothing new to a used state on start
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores the folder's mode")
+        proc, port, _ = launch(self, self.root)
+        self.assertEqual(fetch(port, "/")[0], 200)  # makes hub-id
+        proc.kill()
+        proc.wait(timeout=3)
+        with contextlib.suppress(FileNotFoundError):  # as a state an older hub used
+            os.remove(os.path.join(self.state, ".gitignore"))
+        os.chmod(self.state, 0o555)
+        self.addCleanup(os.chmod, self.state, 0o755)
+        _, port, _ = launch(self, self.root)
+        self.assertEqual(fetch(port, "/")[0], 200)
 
     def test_healthz_without_a_token_gives_no_details(self):
         _, port, _ = launch(self, self.root)

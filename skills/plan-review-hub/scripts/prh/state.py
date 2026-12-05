@@ -98,10 +98,10 @@ def _replace_file(path, text, encoding="utf-8"):
     of its own, so a stray folder or another writer cannot block it. Bytes a log was
     read with as surrogate escapes go back as they were. A file that exists keeps its
     mode, as an in-place write keeps it, so a private review stays private."""
-    try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
-    except FileNotFoundError:
-        mode = None  # made as open() makes any file: 0666 less the umask
+    mode = None  # made as open() makes any file: 0666 less the umask
+    if os.name != "nt":  # Windows has only a read-only flag, which would block the replace
+        with contextlib.suppress(FileNotFoundError):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
     # a fixed length whatever path's name, so a name near the limit still fits;
     # "x" makes it only if new, never wider than the file it replaces
     tmp = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.tmp")

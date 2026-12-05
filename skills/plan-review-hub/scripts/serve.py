@@ -131,7 +131,6 @@ def main():
 
     # ensure state dir
     os.makedirs(state_dir(), exist_ok=True)
-    hubctl.keep_out_of_git(state_dir())
     os.makedirs(feedback_dir(), exist_ok=True)
 
     with HubServer((host, port), HubHandler) as httpd:

@@ -166,17 +166,23 @@ def mark_made_for(state, name):
         f.write(os.path.realpath(state) + "\n")
 
 
-def keep_out_of_git(state):
-    """Give <state> a .gitignore of "*", so git leaves the token, logs and reviews out
-    of the project's commits. A folder with a .gitignore, or a repository's own root,
-    is left as it is."""
-    if os.path.lexists(os.path.join(state, ".git")):
-        return
+def keep_token_out_of_git(state):
+    """Add /token to <state>/.gitignore, making the file if it is missing, so git leaves
+    the access token out of a project's commits. Nothing else in the folder is ignored."""
+    path = os.path.join(state, ".gitignore")
     try:
-        with open(os.path.join(state, ".gitignore"), "x", encoding="utf-8") as f:
-            f.write("# written by plan-review-hub: git leaves this state folder out\n*\n")
-    except FileExistsError:
-        pass
+        with open(path, "rb") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = None
+    if text is not None and b"/token" in (line.strip() for line in text.splitlines()):
+        return
+    with open(path, "ab") as f:
+        if text is None:
+            f.write(b"# added by plan-review-hub: git leaves its access token out\n")
+        elif text and not text.endswith(b"\n"):
+            f.write(b"\n")
+        f.write(b"/token\n")
 
 
 def ensure_token(state, fresh=False):
@@ -184,13 +190,14 @@ def ensure_token(state, fresh=False):
     directory would also open that hub, so it is replaced: when fresh (a foreign
     server.json was found) or when <state>/token.for names another directory.
     Returns True if an existing token was replaced."""
-    keep_out_of_git(state)
     path = state_file(state, "token")
     # a token from before token.for existed has no record: adopt it
     fresh = fresh or made_for(state, "token") not in (None, os.path.realpath(state))
     replaced = fresh and os.path.exists(path)
     if replaced:
         os.remove(path)
+    if not os.path.exists(path):
+        keep_token_out_of_git(state)  # first, so a token is never made where git would take it
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:

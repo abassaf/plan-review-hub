@@ -116,7 +116,7 @@ def main():
             return render_plan(plans[0], plans, load_theme_css())
 
         def cold_plan_page():
-            markdown._render_version.cache_clear()
+            markdown._render_text.cache_clear()
             plan_page()
 
         with open(os.path.join(root, "plans/plan-00/changes.md"), encoding="utf-8") as fh:
