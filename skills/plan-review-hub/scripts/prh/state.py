@@ -504,13 +504,15 @@ def _replay_removed(key, rid=None, cid=None):
     alike: the page's current ordered set of cuts, and where the log leaves the add
     of cut rid with client id cid. That is "live" while the add is the cut's current
     record, so the cut is in the set; "undone" once an undo of the cut follows it;
-    else None (the page's log does not hold that add, or a later add of the same id
-    has replaced it). Matching the add itself, not any live cut with that id, so a
-    reply never speaks for another."""
-    items, state = {}, None  # a dict keeps insertion order: a re-add of a live cut keeps its place
+    else None (the page's log does not hold that add, a later add of the same id has
+    replaced it, or more than one record holds cid, so it names no single add).
+    Matching the add itself, not any live cut with that id, so a reply never speaks
+    for another."""
+    items, state, holders = {}, None, 0  # a dict keeps insertion order: a re-add of a live cut keeps its place
     with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
         for ev in _records(fh):
             op, i = ev.get("op"), ev.get("id")
+            holders += bool(cid) and ev.get("cid") == cid  # the append writes none twice; a hand edit can
             try:
                 hash(i)
             except TypeError:
@@ -534,4 +536,4 @@ def _replay_removed(key, rid=None, cid=None):
                 items.pop(i, None)
             elif op == "edit" and i in items:
                 items[i]["reason"] = ev.get("reason", "")
-    return list(items.values()), state
+    return list(items.values()), (state if holders < 2 else None)

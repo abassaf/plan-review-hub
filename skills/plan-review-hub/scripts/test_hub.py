@@ -803,10 +803,12 @@ class StateRoundTrips(ProjectCase):
 
     def test_the_cut_replay_matches_the_reference_read_back(self):
         # the page's GET and a save's read-back are one replay. Over seeded logs it
-        # never raises, gives 693a280's cut_state for every log, and its load_removed
-        # wherever that runs; and it only calls an add live while the GET lists it
+        # never raises, gives 693a280's cut_state wherever at most one record holds
+        # the client id (as in every log the hub writes) and None where more do, and
+        # 693a280's load_removed wherever that runs; it only calls an add live while
+        # the GET lists it
         replay, path = sys.modules["prh.state"]._replay_removed, serve.removed_path("x")
-        rng, compared = random.Random(20), 0
+        rng, compared, single = random.Random(20), 0, 0
         for _ in range(20000):
             # half the logs hold ids that cannot be a key, which 693a280's load_removed broke
             # on; the ids and client ids asked about come up most, so the states vary
@@ -826,10 +828,14 @@ class StateRoundTrips(ProjectCase):
                 reference = None
             listed = [c["id"] for c in serve.load_removed("x")]
             adds = [(e["id"], e.get("cid")) for e in events if isinstance(e, dict) and e["op"] == "add"]
+            with _open_jsonl(path, "x") as fh:
+                held = [r.get("cid") for r in _records(fh)]
             for rid in ("a", "b"):
                 for cid in ("x", "y"):
                     items, got = replay("x", rid, cid)
-                    self.assertEqual(got, cut_state("x", cid, rid), (events, rid, cid))
+                    once = held.count(cid) < 2
+                    self.assertEqual(got, cut_state("x", cid, rid) if once else None, (events, rid, cid))
+                    single += once
                     if reference is not None:
                         self.assertEqual(items, reference, events)
                     if got == "live":
@@ -838,6 +844,7 @@ class StateRoundTrips(ProjectCase):
                         self.assertIn((rid, cid), adds, events)
             compared += reference is not None
         self.assertGreater(compared, 10000)  # most logs are compared, not only checked
+        self.assertGreater(single, 30000)  # and most read-backs against cut_state
 
     def test_legacy_bare_id_state_loads_unchanged(self):
         review = {"verdict": "approve", "notes": "old"}  # no planId, no decisionNotes
@@ -2138,6 +2145,21 @@ class HttpSmoke(unittest.TestCase):
                     self.assertEqual(self.form("/anno-removed-add", page="alpha", id="b", srckey="alpha", text="new", cid="c"),
                                      (500, {"ok": False, "error": "could not save"}))
                     self.assertEqual(self.get_json("/anno-removed?page=alpha"), before)
+
+    def test_a_client_id_two_adds_hold_is_never_read_back(self):
+        # the hub never writes a client id twice, but a hand-edited log can hold c on
+        # two adds of one cut: c names no single add, so a retry is not answered
+        # for the first add while the page shows the second, nor as undone after
+        for undone in (False, True):
+            with self.subTest(undone=undone):
+                log = [{"op": "add", "id": "a", "cid": "c", "srckey": "alpha", "ts": "A", "text": "first"},
+                       {"op": "add", "id": "a", "cid": "c", "srckey": "alpha", "ts": "B", "text": "second"}]
+                log += [{"op": "remove", "id": "a", "srckey": "alpha", "ts": "R"}] if undone else []
+                write(self.state, "annotations-removed/alpha.jsonl", jsonl(*log))
+                before = self.get_json("/anno-removed?page=alpha")
+                self.assertEqual(self.form("/anno-removed-add", page="alpha", id="a", srckey="alpha", text="first", cid="c"),
+                                 (500, {"ok": False, "error": "could not save"}))
+                self.assertEqual(self.get_json("/anno-removed?page=alpha"), before)
 
     def test_a_retry_of_a_cut_re_added_after_its_undo_and_replaced_is_not_saved(self):
         # the add with client id c1 is undone, the same add comes again, then another
