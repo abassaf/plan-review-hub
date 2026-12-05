@@ -154,10 +154,7 @@ def check_json_files() -> None:
         load_json(progress_path)
 
 
-def run_checked(cmd: list[str], *, optional: bool = False) -> None:
-    if optional and not shutil.which(cmd[0]):
-        print(f"skip: {cmd[0]} not found")
-        return
+def run_checked(cmd: list[str]) -> None:
     result = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
@@ -166,7 +163,6 @@ def run_checked(cmd: list[str], *, optional: bool = False) -> None:
 
 def check_server_syntax() -> None:
     run_checked([sys.executable, "-m", "py_compile", "scripts/serve.py"])
-    run_checked(["node", "--check", "scripts/serve.mjs"], optional=True)
 
 
 def run_test_suite() -> None:

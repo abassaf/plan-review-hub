@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-plan-review-hub — Python stdlib server (zero dependencies beyond Python 3.8+).
+plan-review-hub — Python stdlib server (zero dependencies beyond Python 3.9+).
 
 Serves a styled LAN hub for reviewing and approving multi-step work plans,
 collecting structured feedback, and tracking implementation progress.
