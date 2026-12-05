@@ -5,8 +5,6 @@ To re-skin the hub, copy `default.css`, change the values, and launch with:
 
 ```
 python3 scripts/serve.py --theme path/to/my-theme.css
-# or
-node scripts/serve.mjs --theme path/to/my-theme.css
 # or env var:
 PLAN_HUB_THEME=path/to/my-theme.css python3 scripts/serve.py
 ```
