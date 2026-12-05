@@ -24,6 +24,17 @@ python3 scripts/hubctl.py url --state /abs/.planning-hub
 followed by the same `/?token=<token>`. Leave out `--host` if people on your LAN
 should also reach the hub directly.
 
+Running `scripts/serve.py` yourself instead? Pass `--token auto` or
+`--token-file /abs/path/to/token`, never `--token <secret>`, which shows in `ps`.
+
+What the hub does with the token:
+
+- The first visit stores it in an `HttpOnly; SameSite=Strict` cookie and redirects
+  to the same address without it. The cookie is also `Secure` when the tunnel sends
+  `X-Forwarded-Proto: https`.
+- Every response sends `Referrer-Policy: no-referrer`.
+- Only `/healthz` answers without the token, with `{"status":"ok"}` and nothing else.
+
 ## 1. Tailscale Serve (preferred: private)
 
 Only devices on your tailnet can connect, so the reviewer's phone needs
@@ -123,13 +134,12 @@ run `cloudflared tunnel delete <tunnel>`, then delete the Access application.
 ## Phone checklist
 
 1. Open the token link once. A cookie keeps that browser signed in.
-2. Check that the plans load and that a test note saves.
-3. Add the hub to the Home Screen. If the Home Screen copy asks for
-   authorisation, open the token link inside it once.
-
-For now the token stays in the address bar after the first visit, so do not
-screenshot or forward it. A planned hub change (plan 06, part b) redirects to a
-clean address so the token drops out of the address bar automatically.
+2. Check that the token has gone from the address bar. If you tapped the link
+   inside a web page (webmail, a web chat) and see "401", tap **Continue to the
+   hub** on that page.
+3. Check that the plans load and that a test note saves.
+4. Add the hub to the Home Screen. If it later asks for authorisation, open the
+   token link again.
 
 ## Rotating the token
 
@@ -141,8 +151,10 @@ python3 scripts/hubctl.py restart --state /abs/.planning-hub
 python3 scripts/hubctl.py url --state /abs/.planning-hub
 ```
 
-Old links and cookies stop working; send the new link. `server.log` records
-requested paths without their query strings, so tokens stay out of it. A log
+Old links and cookies stop working; send the new link. (A hub run directly with
+`serve.py --token auto` rotates the same way: delete the file and run it again.)
+`server.log` records requested paths without their query strings, so tokens stay
+out of it. A log
 written by an older hub may still hold token links, so keep it private
 (`hubctl.py logs` hides the tokens).
 

@@ -11,27 +11,21 @@ The hub has one server, `scripts/serve.py`. It needs Python 3.9 or newer and not
   Manual fallback: clone or copy into `${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub`.
 - Codex reads `SKILL.md` frontmatter for trigger metadata and can also use
   `agents/openai.yaml` for UI-facing metadata.
-- Detach the hub from the agent lifecycle (session-tied background tasks die with the
-  agent; the reviewer then gets "could not save"). Absolute paths; log under state dir:
+- Serve with `scripts/hubctl.py`, so the hub outlives the agent session (SKILL.md §2).
+  Absolute paths:
 
   ```bash
-  STATE_DIR=/abs/path/to/project/.planning-hub
-  mkdir -p "$STATE_DIR"
-  nohup python3 /abs/path/to/skills/plan-review-hub/scripts/serve.py \
-    --plans /abs/path/to/project/plans \
-    --state "$STATE_DIR" \
-    --port 8770 \
-    > "$STATE_DIR/server.log" 2>&1 & disown
-  lsof -nP -iTCP:8770 -sTCP:LISTEN
+  HUBCTL=/abs/path/to/skills/plan-review-hub/scripts/hubctl.py
+  STATE=/abs/path/to/project/.planning-hub
+  python3 "$HUBCTL" start --plans /abs/path/to/project/plans --state "$STATE" --port 8770
+  python3 "$HUBCTL" status --state "$STATE"   # must report "health:     ok"
+  python3 "$HUBCTL" url --state "$STATE"      # give the reviewer this link
   ```
 
 - Annotation POST endpoints (`/anno-feedback-add`, etc.) take **form-encoded** bodies, not
   JSON (`400 {"error": "empty feedback"}` on JSON is a body-format miss, not a dead server).
-  Smoke test: `curl -s -X POST http://localhost:8770/anno-feedback-add --data-urlencode
-  'page=<plan-id>' --data-urlencode 'text=q' --data-urlencode 'comment=smoke'` then
-  `/anno-feedback-remove` with `page` + returned `id`.
-- If the reviewer reports "could not save", check `lsof -nP -iTCP:<port> -sTCP:LISTEN`
-  first — usual cause is a dead server; restart detached.
+  The smoke test, with the token, is in SKILL.md §2.
+- If the reviewer reports "could not save", run `hubctl status` first, then `hubctl restart`.
 - When background agent tools are available and explicitly permitted, assign one approved
   plan per worktree. If not, implement manually in the approved worktree and keep
   `.planning-hub/progress.json` current.
@@ -39,8 +33,9 @@ The hub has one server, `scripts/serve.py`. It needs Python 3.9 or newer and not
 ## Claude Code
 
 - Install with `npx skills add abassaf/plan-review-hub --copy`.
-- Use the same plan files, detached server launch (`nohup … & disown`), feedback files, and
-  progress state as Codex. Verify with `lsof -nP -iTCP:<port> -sTCP:LISTEN`.
+- Use the same plan files, `hubctl start` → `status` → `url` flow, feedback files, and
+  progress state as Codex. Do not run the hub as a harness background task: it ends with
+  the session.
 - When launching Claude Code subagents, keep one approved plan per worktree and include the
   plan folder plus feedback file in the prompt.
 
@@ -62,65 +57,46 @@ git clone https://github.com/abassaf/plan-review-hub.git \
   "$HOME/.agents/skills/plan-review-hub"
 ```
 
-### Starting the server — critical differences from other providers
+### Serving the hub
 
-Copilot CLI runs each `bash` tool call in a **fresh process**. Background processes started
-with `&` inside a sync shell call are killed the moment that shell exits — even with `nohup`.
-The only reliable way to keep the server alive across turns is to use the `bash` tool with
-**`mode="async"` and `detach=true`**:
+Use the same flow as the other providers, in ordinary `bash` calls. **Always use absolute
+paths:** each call starts in a fresh shell.
 
 ```python
-bash(
-    command='python3 /absolute/path/to/serve.py '
-            '--plans /absolute/path/to/plans '
-            '--state /absolute/path/to/.planning-hub '
-            '--port 8770',
-    mode='async',
-    detach=True,
-    shellId='plan-hub',
-    initial_wait=5,
-)
+bash(command='python3 /abs/skills/plan-review-hub/scripts/hubctl.py start '
+             '--plans /abs/project/plans --state /abs/project/.planning-hub --port 8770')
+bash(command='python3 /abs/skills/plan-review-hub/scripts/hubctl.py status '
+             '--state /abs/project/.planning-hub')   # must report "health:     ok"
+bash(command='python3 /abs/skills/plan-review-hub/scripts/hubctl.py url '
+             '--state /abs/project/.planning-hub')   # local and LAN links, with the token
 ```
 
-**Always use absolute paths** for `--plans` and `--state`. Each bash call starts in a fresh
-shell; relative paths like `plans/` resolve against whatever the OS picks as the working
-directory, not the project root. Use `os.path.abspath` or hard-code the full path.
+Stop the hub with `hubctl.py stop --state /abs/project/.planning-hub` (no `pkill` or
+`lsof` needed).
 
-### Verifying the server is running
+### If the pidfile hub does not survive
 
-After the detached launch, verify in a follow-up sync bash call (listener first — a dead
-server is the usual "could not save" cause):
+Copilot CLI ends processes a `bash` call leaves behind. A launchd or systemd hub does not
+belong to that call. If `status` shows `supervisor: pidfile` and the hub is gone in the next
+call, run `hubctl.py stop` to clear its record, then run `serve.py` itself in a `bash` call
+with `mode="async"` and `detach=true`. This flow has not been tried inside Copilot CLI.
 
 ```python
-bash(command='lsof -nP -iTCP:8770 -sTCP:LISTEN')
-bash(command='sleep 3 && curl -s http://localhost:8770/ | grep -o "[0-9]* plans\\|No plans"')
+bash(command='python3 /abs/skills/plan-review-hub/scripts/serve.py '
+             '--plans /abs/project/plans --state /abs/project/.planning-hub '
+             '--port 8770 --token auto', mode="async", detach=True)
 ```
 
-Smoke-test annotations with **form-encoded** bodies (JSON → `400 empty feedback`):
+This hub has a separate lifecycle. It writes no `server.json` and no launchd, systemd or
+pidfile job, so `hubctl.py stop`, `status` and `url` cannot operate it:
 
-```python
-bash(command="curl -s -X POST http://localhost:8770/anno-feedback-add "
-             "--data-urlencode 'page=<plan-id>' "
-             "--data-urlencode 'text=q' "
-             "--data-urlencode 'comment=smoke'")
-# then /anno-feedback-remove with page + returned id
-```
-
-### Getting the LAN IP (to share with reviewers)
-
-```python
-bash(command='ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null')
-```
-
-### Stopping the server
-
-The `pkill` command is not available in the Copilot CLI environment. Find the PID first,
-then kill by PID:
-
-```python
-bash(command='lsof -i :8770 | grep LISTEN | awk \'{print $2}\'')
-bash(command='kill <PID>')
-```
+- **Status:** `curl -s http://127.0.0.1:8770/healthz` shows that something is answering. To
+  check that it is this hub, send the token as the `auth` function in SKILL.md §2 does: only
+  the right token adds the version, uptime and plan count.
+- **Link:** take an address from the start-up output and add `?token=` followed by the
+  contents of `/abs/project/.planning-hub/token`. Send it privately.
+- **Stop:** find the process with `ps -ax -ww -o pid=,args=` (look for `serve.py` with this
+  `--state`), then run `kill <PID>`.
 
 ### Plan ordering
 

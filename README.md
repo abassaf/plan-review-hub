@@ -54,9 +54,10 @@ metadata.
 
 2. **Start the hub:**
    ```bash
-   python3 skills/plan-review-hub/scripts/serve.py --plans plans
+   python3 skills/plan-review-hub/scripts/hubctl.py start --plans "$PWD/plans" --state "$PWD/.planning-hub"
+   python3 skills/plan-review-hub/scripts/hubctl.py url --state "$PWD/.planning-hub"
    ```
-   Open the printed URL in your browser.
+   Open a printed link. It carries the access token, so treat it as a password.
 
 3. **Review each plan**, answer the decision questions, set a verdict, submit.
 
@@ -124,7 +125,7 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 ```json
 {
   "port":      8770,
-  "host":      "0.0.0.0",
+  "host":      null,
   "plansDir":  "plans",
   "source":    "auto",
   "themePath": "assets/themes/default.css",
@@ -139,25 +140,27 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 | Env var | Description |
 |---------|-------------|
 | `PLAN_HUB_PORT` | TCP port (default: `8770`) |
-| `PLAN_HUB_HOST` | Bind address (default: `0.0.0.0`) |
+| `PLAN_HUB_HOST` | Bind address (default: `0.0.0.0` with a token or `--lan`, else `127.0.0.1`) |
 | `PLAN_HUB_PLANS_DIR` | Plans directory path |
 | `PLAN_HUB_SOURCE` | `auto` / `generic` / `openspec` |
 | `PLAN_HUB_THEME` | Path to CSS theme file |
 | `PLAN_HUB_STATE_DIR` | Feedback + progress state dir (default: `.planning-hub`) |
 | `PLAN_HUB_AUDITS_DIR` | Findings-audit JSON dir (default: `<state>/audits`) |
-| `PLAN_HUB_TOKEN` | Optional shared-secret access token |
+| `PLAN_HUB_TOKEN` | Shared-secret access token (`auto` keeps a generated one in `<state>/token`) |
 
 **CLI flags:**
 
 ```
 --port    TCP port
 --host    Bind address
+--lan     Listen on all interfaces, even without a token
 --plans   Plans directory
 --source  auto | generic | openspec
 --theme   CSS theme file path
 --state   State directory path
 --audits  Findings-audit JSON directory
---token   Shared-secret token
+--token   Shared-secret token, or auto to generate one into <state>/token
+--token-file  Read the token from a file, keeping it out of process arguments
 ```
 
 ## Theming
@@ -195,7 +198,7 @@ Update `progress.json` manually or have the implementing agent update it as plan
 | `/feedback` | JSON dump of all collected feedback |
 | `/audits` | JSON dump of all findings audits |
 | `/assets/...` | Theme CSS and static assets |
-| `/healthz` | Health check — returns `{"status":"ok"}` |
+| `/healthz` | Health check — `{"status":"ok"}`; with the token, also version, uptime and plan count |
 
 ## Validation
 
@@ -206,8 +209,8 @@ python3 skills/plan-review-hub/scripts/validate_skill.py --smoke
 ```
 
 The validator checks skill metadata, Codex UI metadata, JSON plan files and server syntax.
-With `--smoke` it also starts the server for a smoke test and runs the test suite
-(`scripts/test_hub.py`, standard library only).
+With `--smoke` it also starts the server for a smoke test and runs the test suites
+(`scripts/test_hub.py` and `scripts/test_hubctl.py`, standard library only).
 
 ## Provider notes
 
@@ -227,13 +230,14 @@ Each submitted plan captures:
 
 ## Security
 
-> **The hub binds to `0.0.0.0` by default — it is reachable by everyone on your LAN.**
-> It is designed for a **trusted LAN** (home or office network) only.
-> **Never expose it to the public internet** without a reverse proxy, TLS, and proper
-> authentication.
+> **Without a token the hub listens on `127.0.0.1` only.** `hubctl start` creates a token
+> and listens on your network. Traffic is plain HTTP, so use it directly only on a
+> **trusted LAN** (home or office). **Never expose it to the public internet** without the
+> token and a TLS-terminating tunnel or reverse proxy.
 
-Use `--token mysecret` for light access control within a shared LAN. The first request
-must include `?token=mysecret`; subsequent requests use a session cookie.
+The first request carries `?token=<secret>`; the hub stores it in a cookie and redirects to
+the address without it. See `skills/plan-review-hub/references/remote-review.md` for review
+from a phone or another network.
 
 ## License
 
