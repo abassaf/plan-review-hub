@@ -357,7 +357,7 @@ def render_plan(plan, plans, theme_css, segments=()):
       <div class='anno-content' data-srckey='{html.escape(key)}' data-srclabel='{html.escape(plan['title'])}'>{''.join(doc_sections)}</div>
       <div class='card fb'>
         <h2>Your feedback</h2>
-        <form id='fbform'>
+        <form id='fbform' method='post'>
           <input type='hidden' name='planId' value='{html.escape(key)}'>
           <input type='hidden' name='title' value='{html.escape(plan['title'])}'>
           <label class='q'>Verdict</label>
@@ -376,7 +376,7 @@ def render_plan(plan, plans, theme_css, segments=()):
             </div>
           </div>
           <div style='margin-top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap'>
-            <button class='btn' type='submit'>Submit feedback</button>
+            <button class='btn' type='submit' disabled>Submit feedback</button>
             <a class='btn ghost' href='/'>All plans</a>
           </div>
           <div id='receipt' class='receipt'></div>

@@ -238,9 +238,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def _serve_asset(self, rel, extra_headers=None):
-        # realpath containment: no "..", absolute path or symlink may leave assets/
+        # realpath containment: no "..", absolute path or symlink may leave assets/.
+        # NUL, backslashes and drive colons are refused before they reach the filesystem.
         base = os.path.realpath(os.path.join(REPO, "assets"))
-        full = os.path.realpath(os.path.join(base, rel.lstrip("/")))
+        rel = rel.lstrip("/")
+        full = "" if re.search(r"[\x00\\:]", rel) else os.path.realpath(os.path.join(base, rel))
         if not full.startswith(base + os.sep) or not os.path.isfile(full):
             return self._send(404, "not found", "text/plain")
         ctype = ASSET_TYPES.get(os.path.splitext(full)[1], "application/octet-stream")
@@ -309,7 +311,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gend": _to_int(f("gend")),
                 }
                 append_annotation(page, rec)
-                print(f"  [annotation] {page}: {len(comment)} chars")  # never log submitted text: it can hold a pasted ?token= link
+                print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
                 return self._send(200, json.dumps({"ok": True, "id": rec["id"]}), "application/json")
 
             if path == "/anno-feedback-remove":
@@ -327,7 +329,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
                 edited = edit_annotation(page, rid, text)
-                print(f"  [annotation-edit] {page}/{rid}: {len(text)} chars")
+                print(f"  [annotation-edit] {len(text)} chars")
                 return self._send(200, json.dumps({"ok": edited > 0, "edited": edited}), "application/json")
 
             if path == "/anno-removed-add":
@@ -347,7 +349,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 }
                 ev = _append_removed_event(page, {"op": "add", **item})
                 item["ts"] = ev["ts"]
-                print(f"  [removed] {page}: {len(text)} chars")
+                print(f"  [removed] {len(text)} chars")
                 return self._send(200, json.dumps(item), "application/json")
 
             if path == "/anno-removed-undo":
@@ -364,7 +366,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
                 ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
-                print(f"  [removed-edit] {page}/{i}")
+                print("  [removed-edit]")
                 return self._send(200, json.dumps({"ok": ev is not None}), "application/json")
 
         if path != "/submit":

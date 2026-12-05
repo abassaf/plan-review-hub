@@ -48,6 +48,8 @@ if (document.getElementById('fbform')) {
       receipt.textContent = 'Network error: ' + err;
     }
   });
+  // the button ships disabled so a native submit can't run before this handler exists
+  document.querySelector('#fbform button[type=submit]').disabled = false;
 }
 
 // Annotation layer. Selection -> char offsets over a [data-srckey] container ->
