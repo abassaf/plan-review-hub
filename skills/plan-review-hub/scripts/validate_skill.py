@@ -155,8 +155,17 @@ def check_json_files() -> None:
         load_json(progress_path)
 
 
+def child_env() -> dict:
+    """Environment for child processes: the live hub's settings (token, port,
+    title...) must not leak in, and output must decode as UTF-8."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def run_checked(cmd: list[str]) -> None:
-    result = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+    result = subprocess.run(cmd, cwd=ROOT, env=child_env(), encoding="utf-8",
+                            errors="replace", capture_output=True)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise CheckError(f"Command failed: {' '.join(cmd)}\n{detail}")
@@ -197,8 +206,7 @@ def smoke_server() -> None:
         "--state",
         str(work / "state"),
     ]
-    # the live hub's settings (token, port, title...) must not leak into the smoke run
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+    env = child_env()
     proc = None
     try:
         with log_path.open("wb") as log:

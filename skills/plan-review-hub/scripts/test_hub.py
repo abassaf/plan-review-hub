@@ -430,6 +430,7 @@ class HttpSmoke(unittest.TestCase):
         build_project(self.root)
         self.state = os.path.join(self.root, "state")
         env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+        env["PYTHONIOENCODING"] = "utf-8"
         self.log = os.path.join(self.root, "server.log")
         with open(self.log, "wb") as log:
             self.proc = subprocess.Popen(
