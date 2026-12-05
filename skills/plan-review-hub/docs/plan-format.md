@@ -92,7 +92,8 @@ trust, such as a branch, an issue or a pasted brief.
   noframes plaintext select`. Comments, doctypes, processing instructions and CDATA
   sections are dropped too.
 - Character references such as `&amp;` and `&lt;` are decoded once and escaped again, so
-  they show as written. Unclosed tags are closed and stray end tags dropped.
+  they show as written. A link is decoded as a browser decodes it, so `?a=1&copy=2` keeps
+  its `&copy`. Unclosed tags are closed and stray end tags dropped.
 
 ### Markdown documents
 
