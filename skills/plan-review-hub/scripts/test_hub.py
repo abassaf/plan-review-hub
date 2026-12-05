@@ -1601,12 +1601,13 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='verdict' ", form)), 4)
         self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='dec__d1' ", form)), 2)
         self.assertIn("<div id='receipt' class='receipt' role='status'>", form)
-        # a decision with mockups links to them in the document column: the link is a
-        # button, 44 px tall on a small screen, and its card can take the focus
-        self.assertIn("<div class='help-text'></div><a class='btn btn-outline btn-sm' href='#prev-0'>"
-                      "Compare the mockups</a><label class='opt'>", form)
-        self.assertIn("<div class='card' id='prev-0' tabindex='-1'><h2>Which layout?</h2>",
+        # a decision with mockups says in words where they are, in the document
+        # column: no link, so no id that headline HTML or a fragment could match
+        self.assertIn("<div class='help-text'></div><div class='help-text'>Its mockups are near the top of the plan."
+                      "</div><label class='opt'>", form)
+        self.assertIn("<div class='card'><h2>Which layout?</h2><div class='mock-grid'>",
                       page[:page.index("<form id='fbform'")])
+        self.assertNotIn("prev-", page)
         # hub.js closes the sheet a link is in, then focuses and scrolls to its target
         script = read(os.path.join(ASSETS, "hub.js"))
         self.assertIn("all('.sheet a[href^=\"#\"]')", script)

@@ -242,12 +242,12 @@ def render_plan(plan, plans, theme_css, segments=()):
         )
 
     # decisions: radio cards in the review panel. One whose options carry mockups
-    # also gets a card in the document column, where the frames have room. The card
-    # is named by its place, not the decision id: a URL fragment percent-encodes an
-    # id, and a browser can then match another card whose id is that encoding.
+    # also gets a card in the document column, where the frames have room. The
+    # decision says where they are in words: a link to the card needs an id, and
+    # headline HTML or an encoded fragment could match another element first.
     dec_blocks = []
     preview_cards = []
-    for n, d in enumerate(plan.get("decisions", [])):
+    for d in plan.get("decisions", []):
         saved = (fb.get("decisions") or {}).get(d["id"], d.get("default"))
         dec_id = html.escape(d["id"])
         d_question = html.escape(d.get("q") or d.get("question", ""))
@@ -265,10 +265,10 @@ def render_plan(plan, plans, theme_css, segments=()):
             if o.get("preview"):
                 frames.append(f"<div class='mock-cell'><div class='mock-title'>{html.escape(o['label'])}</div>"
                               f"{render_mock_frame(key, o['preview'], o.get('label', ''))}</div>")
-        compare = ""
+        mocks_at = ""
         if frames:
-            compare = f"<a class='btn btn-outline btn-sm' href='#prev-{n}'>Compare the mockups</a>"
-            preview_cards.append(f"<div class='card' id='prev-{n}' tabindex='-1'><h2>{d_question}</h2>"
+            mocks_at = "<div class='help-text'>Its mockups are near the top of the plan.</div>"
+            preview_cards.append(f"<div class='card'><h2>{d_question}</h2>"
                                  f"<div class='mock-grid'>{''.join(frames)}</div></div>")
         # optional per-decision note, scoped to this plan's feedback under decisionNotes
         dnotes = fb.get("decisionNotes")
@@ -277,7 +277,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         dnote_ph = html.escape(d.get("notePlaceholder") or "Why this choice / notes on this decision (optional)")
         dec_blocks.append(
             f"<fieldset class='fs dec'><legend class='q'>{d_question}</legend>"
-            f"<div class='help-text'>{html.escape(d.get('help',''))}</div>{compare}"
+            f"<div class='help-text'>{html.escape(d.get('help',''))}</div>{mocks_at}"
             + "".join(opts_html)
             + f"<textarea class='dec-note' name='decnote__{dec_id}' rows='2' "
               f"aria-label='Note on this decision' placeholder='{dnote_ph}'>{saved_dnote}</textarea></fieldset>"
