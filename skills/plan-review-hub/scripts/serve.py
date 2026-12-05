@@ -3032,7 +3032,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 _carry_legacy_log(annotation_path(page), page)
                 with _anno_lock, open(annotation_path(page), "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(rec) + "\n")
-                print(f"  [annotation] {page}/{rec['srclabel']}: {comment[:60]!r}")
+                print(f"  [annotation] {page}: {len(comment)} chars")  # never log submitted text: it can hold a pasted ?token= link
                 return self._send(200, json.dumps({"ok": True, "id": rec["id"]}), "application/json")
 
             if path == "/anno-feedback-remove":
@@ -3050,7 +3050,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
                 edited = edit_annotation(page, rid, text)
-                print(f"  [annotation-edit] {page}/{rid}: {text[:60]!r}")
+                print(f"  [annotation-edit] {page}/{rid}: {len(text)} chars")
                 return self._send(200, json.dumps({"ok": edited > 0, "edited": edited}), "application/json")
 
             if path == "/anno-removed-add":
@@ -3070,7 +3070,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 }
                 ev = _append_removed_event(page, {"op": "add", **item})
                 item["ts"] = ev["ts"]
-                print(f"  [removed] {page}/{item['srclabel']}: {text[:60]!r}")
+                print(f"  [removed] {page}: {len(text)} chars")
                 return self._send(200, json.dumps(item), "application/json")
 
             if path == "/anno-removed-undo":
@@ -3087,7 +3087,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
                 _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
-                print(f"  [removed-edit] {page}/{i}: {f('reason')[:60]!r}")
+                print(f"  [removed-edit] {page}/{i}")
                 return self._send(200, json.dumps({"ok": True}), "application/json")
 
         if path != "/submit":
@@ -3126,7 +3126,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         # Keep hub index badge in sync: progress.json is what the badge prefers
         # once any entry exists (e.g. agent-seeded not_started). Mirror verdict now.
         apply_verdict_to_progress(pid, data.get("verdict"))
-        print(f"  [feedback] {pid}: verdict={data.get('verdict')} priority={data.get('priority')} assignee={data.get('assignee')}")
+        print(f"  [feedback] {pid}: verdict={str(data.get('verdict'))[:20]}")
         return self._send(200, json.dumps({"ok": True, "planId": pid}), "application/json")
 
     # Query strings can carry ?token=, so none reaches the log. log_request strips

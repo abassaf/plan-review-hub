@@ -8,6 +8,8 @@ import http.server
 import io
 import json
 import os
+import http.client
+import urllib.parse
 import plistlib
 import re
 import shutil
@@ -226,7 +228,9 @@ class CommandTests(Case):
         self.assertFalse([c for c in runner.commands if c[0] == "kill"])
 
     def test_pidfile_checks_the_start_time_before_signalling(self):
-        for later, killed in (("Sun Dec  6 02:00:00 2026", False), ("", True), (None, True)):
+        # "" = the start time can no longer be read (the process may have exited and
+        # its pid been reused): never signal. None = unchanged: signal.
+        for later, killed in (("Sun Dec  6 02:00:00 2026", False), ("", False), (None, True)):
             with self.subTest(later=later):
                 host, runner = self.host("freebsd")
                 self.assertEqual(self.start(host)[0], 0)
@@ -457,6 +461,10 @@ class LifecycleTests(Case):
         self.assertNotIn(label, " ".join(map(" ".join, second.commands)))
         self.assertEqual(self.info()["label"], hubctl.label_for(self.state, "launchd"))
         self.assertIsNotNone(runner.argv)
+        # the copy's token would also open the original hub, so it is replaced
+        self.assertIn("new token for this copied state directory", out)
+        with open(os.path.join(original, "token"), encoding="utf-8") as f:
+            self.assertNotEqual(self.token(), f.read().strip())
 
     def test_a_foreign_label_is_refused(self):
         host, runner = self.host()
@@ -545,10 +553,23 @@ class ServeLogTests(Case):
             with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
                 sock.sendall((line + "\r\nConnection: close\r\n\r\n").encode("ascii"))
                 self.assertIn(status, b"".join(iter(lambda: sock.recv(65536), b"")))
+        # A reviewer pastes a review link into notes: the submitted text is never logged.
+        pasted = "see http://hub/?token=x"
+        for path, form in (("/anno-feedback-add", {"page": "p", "comment": pasted}),
+                           ("/anno-removed-add", {"page": "p", "id": "r_1", "text": pasted,
+                                                  "reason": pasted}),
+                           ("/anno-removed-edit", {"page": "p", "id": "r_1", "reason": pasted})):
+            body = urllib.parse.urlencode(form).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request("POST", path, body, {"Cookie": "prh_token=x",
+                                              "Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(conn.getresponse().status, 200, path)
+            conn.close()
         proc.kill()
         proc.wait()
         with open(log, encoding="utf-8") as f:
             text = f.read()
+        self.assertIn("[annotation] p:", text)
         self.assertIn('"GET / HTTP/1.1" 200', text)
         self.assertIn("code 400", text)
         self.assertNotIn("token=", text)

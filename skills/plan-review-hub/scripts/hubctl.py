@@ -134,8 +134,12 @@ def read_token(state):
         return ""
 
 
-def ensure_token(state):
+def ensure_token(state, fresh=False):
+    """Create <state>/token (0600) if missing. fresh: replace it, for a state
+    directory copied from another hub, whose token would also open that hub."""
     path = state_file(state, "token")
+    if fresh and os.path.exists(path):
+        os.remove(path)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -287,10 +291,12 @@ def current_pid(host, info):
     # Pids get reused: only claim (and later kill) a process that is this hub.
     result = host.run(["ps", "-ww", "-o", "args=", "-p", str(pid)])
     ours = SERVE in (result.stdout or "") and "--state=%s --port=" % state in result.stdout
-    if ours and info.get("pid") == pid and info.get("pid_started"):
-        # Another start of the same command line can get this pid; its start time differs.
-        started = start_time(host, pid)
-        ours = started is None or started == info["pid_started"]
+    # Another start of the same command line can get this pid; its start time differs.
+    # The recorded pid must match, and so must the start time whenever one was
+    # recorded: an unreadable one now (e.g. the process just exited) is a mismatch.
+    recorded = info.get("pid_started")
+    ours = (ours and info.get("pid") == pid
+            and (start_time(host, pid) == recorded if recorded else True))
     return pid if ours else None
 
 
@@ -413,6 +419,7 @@ def start(host, opts, force=False):
         raise HubError("plans directory not found: %s" % opts["plans"])
     os.makedirs(state, exist_ok=True)
     previous = load_info(state, ignore_foreign=True)
+    copied = previous is None and os.path.exists(state_file(state, "server.json"))
     if previous and not force:
         pid, problem = health(host, previous)
         if problem is None:
@@ -433,7 +440,9 @@ def start(host, opts, force=False):
     teardown(host, old, remove_unit=True)
     require_free_port(opts, host.timeout / 2)
     if opts["token"]:
-        ensure_token(state)
+        ensure_token(state, fresh=copied)
+        if copied:
+            print("note: new token for this copied state directory (the old one opens the original hub)")
     log = state_file(state, "server.log")
     os.close(os.open(log, os.O_WRONLY | os.O_CREAT, 0o600))
     os.chmod(log, 0o600)  # logs written by an older serve.py can hold ?token= links
