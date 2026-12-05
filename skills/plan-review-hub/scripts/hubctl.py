@@ -166,11 +166,25 @@ def mark_made_for(state, name):
         f.write(os.path.realpath(state) + "\n")
 
 
+def keep_out_of_git(state):
+    """Give <state> a .gitignore of "*", so git leaves the token, logs and reviews out
+    of the project's commits. A folder with a .gitignore, or a repository's own root,
+    is left as it is."""
+    if os.path.lexists(os.path.join(state, ".git")):
+        return
+    try:
+        with open(os.path.join(state, ".gitignore"), "x", encoding="utf-8") as f:
+            f.write("# written by plan-review-hub: git leaves this state folder out\n*\n")
+    except FileExistsError:
+        pass
+
+
 def ensure_token(state, fresh=False):
     """Create <state>/token (0600) if missing. A token copied from another state
     directory would also open that hub, so it is replaced: when fresh (a foreign
     server.json was found) or when <state>/token.for names another directory.
     Returns True if an existing token was replaced."""
+    keep_out_of_git(state)
     path = state_file(state, "token")
     # a token from before token.for existed has no record: adopt it
     fresh = fresh or made_for(state, "token") not in (None, os.path.realpath(state))
@@ -625,8 +639,8 @@ def main(argv=None, host=None):
         args = parse_args(argv)
         host = host or Host()
         if host.platform == "win32":
-            raise HubError("hubctl runs on macOS and Linux. On Windows, run the server "
-                           "itself: python serve.py --plans <plans> --state <state>")
+            raise HubError("hubctl runs on macOS and Linux. On Windows, run the server itself, "
+                           "with absolute paths: python serve.py --plans <plans> --state <state>")
         # serve.py resolves relative paths against the skill folder, so make them absolute.
         state = os.path.realpath(args.state)
         if args.command == "start":

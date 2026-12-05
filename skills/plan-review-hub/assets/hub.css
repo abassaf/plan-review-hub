@@ -271,6 +271,7 @@ pre code{padding:0;background:0 0;font-size:inherit;overflow-wrap:normal}
 
 /* ── annotations ── */
 .anno-content{-webkit-user-select:text;user-select:text}
+.anno-content,.lead{overflow-wrap:break-word}
 .anno{border-radius:2px;cursor:help}
 .anno-fb{background:var(--info-soft);box-shadow:inset 0 -2px 0 var(--info)}
 .anno-cut{background:var(--destructive-soft);box-shadow:inset 0 0 0 1px var(--destructive);text-decoration:line-through var(--destructive)}

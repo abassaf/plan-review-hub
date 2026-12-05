@@ -308,6 +308,9 @@ class DesignSystem(unittest.TestCase):
         self.assertRegex(small, r",#notes-label\{display:none\}")
         self.assertNotIn("#notes-label", wide)
         self.assertIn(".topbar{gap:2px;padding:0 6px}", small.split("@media (max-width:640px){")[1])
+        # a long id or URL in a document, or its lead, wraps at any width (a4f3562 wrapped
+        # on a phone and had a wider column); a wide table still scrolls in its own box
+        self.assertIn(".anno-content,.lead{overflow-wrap:break-word}", wide)
 
     def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
         checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}

@@ -315,6 +315,30 @@ class TokenTests(Case):
         self.assertEqual(self.token(), token)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
+    def test_the_state_folder_keeps_itself_out_of_git(self):
+        # the token is a credential: a project that commits everything must not commit it
+        os.makedirs(self.state)
+        hubctl.ensure_token(self.state)
+        ignore = os.path.join(self.state, ".gitignore")
+        with open(ignore, encoding="utf-8") as f:
+            self.assertEqual(f.read().splitlines()[-1], "*")
+        if shutil.which("git"):
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            subprocess.run(["git", "init", "-q", self.root], check=True, env=env)
+            checked = subprocess.run(["git", "-C", self.root, "check-ignore", "-q",
+                                      os.path.join(self.state, "token")], env=env)
+            self.assertEqual(checked.returncode, 0)
+        # one the owner wrote is kept, and a repository's root is never given one
+        with open(ignore, "w", encoding="utf-8") as f:
+            f.write("token\n")
+        hubctl.ensure_token(self.state)
+        with open(ignore, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "token\n")
+        repo = os.path.join(self.root, "repo")
+        os.makedirs(os.path.join(repo, ".git"))
+        hubctl.keep_out_of_git(repo)
+        self.assertFalse(os.path.exists(os.path.join(repo, ".gitignore")))
+
     def test_empty_token_file_refused(self):
         os.makedirs(self.state)
         open(os.path.join(self.state, "token"), "w").close()

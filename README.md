@@ -25,20 +25,23 @@ provider). The `--copy` flag copies the files so you can edit them locally.
 
 ### Manual install (fallback)
 
-If `npx skills` is not available, install directly into the provider's skills directory:
+If `npx skills` is not available, clone the repository anywhere and copy its
+`skills/plan-review-hub` folder into the provider's skills directory:
+
+```bash
+git clone https://github.com/abassaf/plan-review-hub.git /tmp/plan-review-hub
+```
 
 **Codex:**
 ```bash
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
-git clone https://github.com/abassaf/plan-review-hub.git \
-  "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"
+cp -R /tmp/plan-review-hub/skills/plan-review-hub "${CODEX_HOME:-$HOME/.codex}/skills/"
 ```
 
 **Claude Code:**
 ```bash
 mkdir -p .claude/skills
-git clone https://github.com/abassaf/plan-review-hub.git \
-  .claude/skills/plan-review-hub
+cp -R /tmp/plan-review-hub/skills/plan-review-hub .claude/skills/
 ```
 
 Codex reads `SKILL.md` for trigger metadata and `agents/openai.yaml` for optional UI
@@ -52,18 +55,21 @@ metadata.
    Claude Code users can also say:
    > "Read SKILL.md and create plans for [your work]"
 
-2. **Start the hub:**
+2. **Start the hub** from your project folder. Set `SKILL` to the folder the skill was
+   installed into:
    ```bash
-   python3 skills/plan-review-hub/scripts/hubctl.py start --plans "$PWD/plans" --state "$PWD/.planning-hub"
-   python3 skills/plan-review-hub/scripts/hubctl.py url --state "$PWD/.planning-hub"
+   SKILL=.claude/skills/plan-review-hub
+   python3 "$SKILL/scripts/hubctl.py" start --plans "$PWD/plans" --state "$PWD/.planning-hub"
+   python3 "$SKILL/scripts/hubctl.py" url --state "$PWD/.planning-hub"
    ```
    Open a printed link. It carries the access token, so treat it as a password.
 
    `hubctl.py` runs on macOS and Linux. On Windows, run the server itself, which listens
-   on this computer only, and open `http://127.0.0.1:8770/`:
-   ```bash
-   python skills/plan-review-hub/scripts/serve.py --plans plans --state .planning-hub
+   on this computer only, and open `http://127.0.0.1:8770/`. In PowerShell:
+   ```powershell
+   python .claude\skills\plan-review-hub\scripts\serve.py --plans "$PWD\plans" --state "$PWD\.planning-hub"
    ```
+   The server reads a relative path from the skill folder, so give it absolute paths.
 
 3. **Review each plan**, answer the decision questions, set a verdict, submit.
 
@@ -99,15 +105,16 @@ The `skills/plan-review-hub/examples/plans/` directory contains 3 realistic plan
 rate limiting) that render out-of-the-box:
 
 ```bash
-python3 skills/plan-review-hub/scripts/serve.py --plans skills/plan-review-hub/examples/plans --port 8770
+python3 skills/plan-review-hub/scripts/serve.py --plans examples/plans --port 8770
 # open http://localhost:8770/
 ```
 
-The `skills/plan-review-hub/examples/audits/` directory contains a sample findings audit that renders at
-`/audit/<id>`:
+The server reads a relative path from the skill folder, so `examples/plans` works from any
+folder. The `skills/plan-review-hub/examples/audits/` directory contains a sample findings
+audit that renders at `/audit/<id>`:
 
 ```bash
-python3 skills/plan-review-hub/scripts/serve.py --audits skills/plan-review-hub/examples/audits --port 8770
+python3 skills/plan-review-hub/scripts/serve.py --audits examples/audits --port 8770
 # open http://localhost:8770/audit/operator-precedence-sweep
 ```
 
@@ -208,10 +215,12 @@ See `skills/plan-review-hub/assets/themes/README.md` for a description of every 
 
 ## State
 
-Feedback and progress are written to `.planning-hub/` (gitignored by default):
+Feedback, progress and the access token are written to `.planning-hub/`. The hub gives
+that folder its own `.gitignore`, so git leaves it out of your commits:
 
 ```
 .planning-hub/
+├── .gitignore          # "*", written by the hub unless the folder already has one
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
