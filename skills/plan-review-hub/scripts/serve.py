@@ -421,7 +421,7 @@ def contained_file(root, rel):
 def hub_asset_file(rel):
     """File under <plansDir>/../assets, or None. The assets directory itself must
     not be a symlink to somewhere else."""
-    root = os.path.join(os.path.realpath(os.path.dirname(_abs(CFG["plansDir"]).rstrip(os.sep))), "assets")
+    root = os.path.join(os.path.realpath(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep))), "assets")
     if os.path.realpath(root) != root:
         return None
     return contained_file(root, rel)
@@ -928,7 +928,7 @@ def audit_counts(audit):
 # as styled reference pages at /docs/<id> and linked from the hub index.
 
 def research_dir():
-    candidate = os.path.join(os.path.dirname(_abs(CFG["plansDir"]).rstrip(os.sep)), "research")
+    candidate = os.path.join(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep)), "research")
     if os.path.isdir(candidate):
         return candidate
     return os.path.join(state_dir(), "research")
