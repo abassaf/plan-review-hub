@@ -1313,6 +1313,17 @@ class StateRoundTrips(ProjectCase):
         for p in (path, serve.feedback_file_path("x")):
             self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), stat.S_IMODE(os.stat(probe).st_mode), p)
 
+    def test_a_rewrite_never_removes_a_temporary_file_it_did_not_make(self):
+        # another writer's file at the same temporary name: the exclusive create
+        # fails, and both that file and the destination stay as they were
+        state = sys.modules["prh.state"]
+        fixed = state.uuid.UUID(int=int("2" * 32, 16))
+        path = write(self.root, "state.jsonl", "old\n")
+        other = write(self.root, f".{fixed.hex}.tmp", "other write")
+        with mock.patch.object(state.uuid, "uuid4", return_value=fixed), self.assertRaises(FileExistsError):
+            state._replace_file(path, "new\n")
+        self.assertEqual((read(path), read(other)), ("old\n", "other write"))
+
     def test_a_line_nested_too_deep_is_skipped(self):
         # Python 3.9 parses neither line; 3.15 parses the second but cannot write it out again.
         # A record with brackets in its text is not deep.
@@ -2777,20 +2788,27 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual((status, reply["ok"]), (200, True))
         self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=team/leaf")["items"]], ["old", "new"])
 
-    def test_no_route_trims_the_page_key(self):
-        # the browser sends its page's own key as it is: a padded key saves and reads
-        # under that key, and a log saved before under either spelling stays where it was
-        for folder, record in (("annotations", {"id": "n0"}), ("annotations-removed", {"op": "add", "id": "n0"})):
-            write(self.state, f"{folder}/alpha_.jsonl", jsonl(dict(record, srckey="alpha ", text="padded")))
-            write(self.state, f"{folder}/alpha.jsonl", jsonl(dict(record, srckey="alpha", text="plain")))
-        texts = lambda route, q: [r["text"] for r in self.get_json(route + "?page=" + q)["items"]]
+    def test_a_save_trims_its_page_key_as_at_base(self):
+        # every save trims page and srckey, as at 60a802e (a GET does not, a known
+        # limit: no page the hub serves has a padded key). So a padded key's retry
+        # of a deleted note or an undone cut still settles, and a padded srckey saves
+        note = dict(page="alpha ", srckey="alpha ", comment="note", cid="d" * 24)
+        cut = dict(page="alpha ", srckey="alpha ", id="r_1", text="cut", cid="c1")
+        nid = self.form("/anno-feedback-add", **note)[1]["id"]
+        self.assertEqual(self.form("/anno-removed-add", **cut)[0], 200)
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha ", id=nid)[0], 200)
+        self.assertEqual(self.form("/anno-removed-undo", page="alpha ", id="r_1", cid="u1")[0], 200)
+        logs = lambda: {p: read(p) for p in glob.glob(os.path.join(self.state, "annotations*", "*"))}
+        before = logs()
+        for path, fields in (("/anno-feedback-add", note), ("/anno-removed-add", cut)):
+            status, reply = self.form(path, **fields)
+            self.assertEqual((status, reply.get("deleted")), (200, True), path)
+        self.assertEqual(logs(), before)
+        for path, fields in (("/anno-feedback-add", dict(comment="padded", cid="e" * 24)),
+                             ("/anno-removed-add", dict(id="r_2", text="padded", cid="c2"))):
+            self.assertEqual(self.form(path, page="alpha", srckey="alpha ", **fields)[0], 200, path)
         for route in ("/anno-feedback", "/anno-removed"):
-            self.assertEqual((texts(route, "alpha%20"), texts(route, "alpha")), (["padded"], ["plain"]))
-        self.assertEqual(self.form("/anno-feedback-add", page=" b ", srckey=" b ", comment="note")[0], 200)
-        status, reply = self.form("/anno-removed-add", page=" b ", srckey=" b ", id="r_1", text="cut")
-        self.assertEqual((status, reply.get("deleted")), (200, None))
-        for route, text in (("/anno-feedback", "note"), ("/anno-removed", "cut")):
-            self.assertEqual((texts(route, "%20b%20"), texts(route, "b")), ([text], []))
+            self.assertEqual([r["srckey"] for r in self.get_json(route + "?page=alpha")["items"]], ["alpha"])
 
     def test_an_add_its_page_would_not_show_is_refused_unwritten(self):
         # a bare page shows only its own records and unowned ones: a note or cut

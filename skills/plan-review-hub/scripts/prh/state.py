@@ -99,8 +99,9 @@ def _replace_file(path, text, encoding="utf-8"):
     # a fixed length whatever path's name, so a name near the limit still fits;
     # "x" makes it as open() makes any file (0666 less the umask), only if new
     tmp = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.tmp")
+    fh = open(tmp, "x", encoding=encoding, errors="surrogateescape")  # if this fails, tmp is not ours
     try:
-        with open(tmp, "x", encoding=encoding, errors="surrogateescape") as fh:
+        with fh:
             fh.write(text)
         os.replace(tmp, path)
     except BaseException:
