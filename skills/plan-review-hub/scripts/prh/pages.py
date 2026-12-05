@@ -242,10 +242,12 @@ def render_plan(plan, plans, theme_css, segments=()):
         )
 
     # decisions: radio cards in the review panel. One whose options carry mockups
-    # also gets a card in the document column, where the frames have room.
+    # also gets a card in the document column, where the frames have room. The card
+    # is named by its place, not the decision id: a URL fragment percent-encodes an
+    # id, and a browser can then match another card whose id is that encoding.
     dec_blocks = []
     preview_cards = []
-    for d in plan.get("decisions", []):
+    for n, d in enumerate(plan.get("decisions", [])):
         saved = (fb.get("decisions") or {}).get(d["id"], d.get("default"))
         dec_id = html.escape(d["id"])
         d_question = html.escape(d.get("q") or d.get("question", ""))
@@ -265,8 +267,8 @@ def render_plan(plan, plans, theme_css, segments=()):
                               f"{render_mock_frame(key, o['preview'], o.get('label', ''))}</div>")
         compare = ""
         if frames:
-            compare = f"<a class='btn btn-outline btn-sm' href='#prev-{dec_id}'>Compare the mockups</a>"
-            preview_cards.append(f"<div class='card' id='prev-{dec_id}' tabindex='-1'><h2>{d_question}</h2>"
+            compare = f"<a class='btn btn-outline btn-sm' href='#prev-{n}'>Compare the mockups</a>"
+            preview_cards.append(f"<div class='card' id='prev-{n}' tabindex='-1'><h2>{d_question}</h2>"
                                  f"<div class='mock-grid'>{''.join(frames)}</div></div>")
         # optional per-decision note, scoped to this plan's feedback under decisionNotes
         dnotes = fb.get("decisionNotes")

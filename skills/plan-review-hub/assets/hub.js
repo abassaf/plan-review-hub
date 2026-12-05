@@ -95,7 +95,7 @@ if (search) {
 
 // A link in a sheet closes it and opens its target's document: a browser does not scroll to what is hidden.
 all('.sheet a[href^="#"]').forEach(a => a.addEventListener('click', () => {
-  const to = byId(a.getAttribute('href').slice(1)), doc = to.closest('details');
+  const to = byId(a.hash.slice(1)), doc = to.closest('details');
   if (doc) doc.open = true;
   opener = sheet('');
   to.focus();

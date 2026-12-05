@@ -1603,9 +1603,9 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("<div id='receipt' class='receipt' role='status'>", form)
         # a decision with mockups links to them in the document column: the link is a
         # button, 44 px tall on a small screen, and its card can take the focus
-        self.assertIn("<div class='help-text'></div><a class='btn btn-outline btn-sm' href='#prev-d1'>"
+        self.assertIn("<div class='help-text'></div><a class='btn btn-outline btn-sm' href='#prev-0'>"
                       "Compare the mockups</a><label class='opt'>", form)
-        self.assertIn("<div class='card' id='prev-d1' tabindex='-1'><h2>Which layout?</h2>",
+        self.assertIn("<div class='card' id='prev-0' tabindex='-1'><h2>Which layout?</h2>",
                       page[:page.index("<form id='fbform'")])
         # hub.js closes the sheet a link is in, then focuses and scrolls to its target
         script = read(os.path.join(ASSETS, "hub.js"))
