@@ -12,7 +12,7 @@ def load_config():
     """Merge built-in defaults < config file < env vars. CLI flags applied later."""
     defaults = {
         "port":      8770,
-        "host":      "0.0.0.0",
+        "host":      None,  # serve.py picks one: see default_host
         "plansDir":  "plans",
         "source":    "auto",
         "themePath": "assets/themes/default.css",

@@ -14,10 +14,16 @@ GET  /healthz           200 {"status":"ok"}
 POST /submit            write feedback JSON + mirror verdict into progress.json; returns {"ok":true}
 
 Usage:
-  python3 scripts/serve.py [--port 8770] [--host 0.0.0.0]
+  python3 scripts/serve.py [--port 8770] [--host H | --lan]
              [--plans plans] [--source auto|generic|openspec]
              [--theme assets/themes/default.css]
-             [--state .planning-hub] [--token SECRET]
+             [--state .planning-hub] [--token auto|SECRET | --token-file PATH]
+
+With a token, /healthz is the only public route; authorised requests to it also get
+the version, uptime and plan count.
+--token auto keeps a generated token in <state>/token. The hub listens on
+127.0.0.1 unless a token is set or --lan is passed; --host or PLAN_HUB_HOST wins.
+To keep it running after this shell exits, start it with scripts/hubctl.py.
 
 Environment variables override config file; CLI flags override env vars.
 
@@ -36,6 +42,7 @@ _SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import hubctl  # its token file functions: one format, one generator
 # CFG is the package's own dict. The other names that main() does not use are
 # re-exported for code that imports this file, such as test_hub.py.
 from prh.config import CFG, HERE, REPO, _abs, load_config
@@ -62,6 +69,20 @@ def local_ips():
     return ips
 
 
+def default_host(host, token, lan):
+    """An explicit host wins; otherwise loopback unless a token or --lan."""
+    return host or ("0.0.0.0" if token or lan else "127.0.0.1")
+
+
+def access_note(bound):
+    """What the startup message says about who can reach a hub without a token."""
+    if bound.startswith("127."):
+        return ("  access: this machine only. For LAN access restart with --token auto (recommended)\n"
+                "          or --lan (no token); a --host or PLAN_HUB_HOST setting wins over both.")
+    return (f"  WARNING: no token, and listening beyond this machine ({bound}): anyone who can\n"
+            "           reach it can read the plans and change reviews. Use --token auto.")
+
+
 # ─── CLI ───────────────────────────────────────────────────────────────────────
 
 def parse_args():
@@ -73,7 +94,10 @@ def parse_args():
     p.add_argument("--theme",  dest="themePath", default=None)
     p.add_argument("--state",  dest="stateDir", default=None)
     p.add_argument("--audits", dest="auditsDir", default=None)
-    p.add_argument("--token",  default=None)
+    p.add_argument("--lan",    action="store_true", help="listen on all interfaces, even without a token")
+    token = p.add_mutually_exclusive_group()
+    token.add_argument("--token", default=None, help="secret, or 'auto' to keep one in <state>/token")
+    token.add_argument("--token-file", dest="tokenFile", help="read the token from this file")
     p.add_argument("--title",  default=None)
     return p.parse_args()
 
@@ -89,7 +113,20 @@ def main():
         if v is not None:
             CFG[key] = v
 
-    host = CFG["host"]
+    token_kept = None
+    try:
+        if args.tokenFile:
+            CFG["token"] = hubctl.token_from_file(args.tokenFile)
+        elif CFG.get("token") == "auto":
+            os.makedirs(state_dir(), exist_ok=True)
+            if hubctl.ensure_token(state_dir()):
+                print("note: new token for this copied state directory (the old one opens the original hub)")
+            token_kept = os.path.join(state_dir(), "token")
+            CFG["token"] = hubctl.token_from_file(token_kept)
+    except (hubctl.HubError, OSError) as exc:
+        sys.exit(f"plan-review-hub: {exc}")
+
+    host = default_host(CFG["host"], CFG.get("token"), args.lan)
     port = CFG["port"]
 
     # ensure state dir
@@ -101,13 +138,16 @@ def main():
         port = httpd.server_address[1]  # the real port when started with --port 0
         plans = load_plans()
         audits = load_audits()
-        ips = local_ips()
+        bound = httpd.server_address[0]
+        ips = local_ips() if bound == "0.0.0.0" else [bound]
         print(f"\nplan-review-hub running on {host}:{port}")
         print(f"  source: {CFG['source']}  plans: {_abs(CFG['plansDir'])}  state: {state_dir()}")
         if CFG.get("token"):
-            print(f"  token:  set (required)")
+            print(f"  token:  set (required){f', kept in {token_kept}' if token_kept else ''}")
+            print("          reviewers open a URL below once with the token as its 'token' query parameter")
         else:
-            print(f"  token:  not set (open on LAN — see security note in README)")
+            print("  token:  not set")
+            print(access_note(bound))
         print()
         for ip in ips:
             print(f"  HUB    http://{ip}:{port}/")

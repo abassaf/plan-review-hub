@@ -184,7 +184,8 @@ def check_server_syntax() -> None:
 
 
 def run_test_suite() -> None:
-    run_checked([sys.executable, "scripts/test_hub.py"])
+    for suite in ("scripts/test_hub.py", "scripts/test_hubctl.py"):
+        run_checked([sys.executable, suite])
 
 
 def fetch_json(url: str) -> object:

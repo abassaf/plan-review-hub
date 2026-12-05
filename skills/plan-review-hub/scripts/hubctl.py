@@ -28,7 +28,8 @@ import sys
 import time
 import urllib.parse
 
-VERSION = "1.0.0"
+from prh import VERSION
+
 HUBCTL = os.path.abspath(__file__)
 SERVE = os.path.join(os.path.dirname(HUBCTL), "serve.py")
 LOOPBACK = ("127.0.0.1", "localhost")
@@ -129,9 +130,21 @@ def save_info(state, info):
 def read_token(state):
     try:
         with open(state_file(state, "token"), encoding="utf-8") as f:
-            return f.read().rstrip("\n")
+            return f.read().strip()
     except FileNotFoundError:
         return ""
+
+
+def token_from_file(path):
+    """The token in path. Fails closed, so a missing token never yields an open hub."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            token = f.read().strip()
+    except (OSError, ValueError) as exc:
+        raise HubError("cannot read the token file (%s)" % exc)
+    if not token:
+        raise HubError("token file %s is empty" % path)
+    return token
 
 
 def ensure_token(state, fresh=False):
@@ -166,15 +179,11 @@ def ensure_token(state, fresh=False):
 
 def exec_with_token(token_path, command):
     """Internal launcher: read the token into the environment, then become
-    serve.py. Fails closed, so a missing token never yields an open hub."""
+    serve.py."""
     try:
-        with open(token_path, encoding="utf-8") as f:
-            token = f.read().rstrip("\n")
-    except OSError as exc:
-        raise HubError("cannot read the token file (%s); run `hubctl restart`" % exc)
-    if not token.strip():
-        raise HubError("token file %s is empty; delete it and run `hubctl restart`" % token_path)
-    os.environ["PLAN_HUB_TOKEN"] = token
+        os.environ["PLAN_HUB_TOKEN"] = token_from_file(token_path)
+    except HubError as exc:
+        raise HubError("%s; run `hubctl restart` (delete an empty file first)" % exc)
     os.execv(sys.executable, [sys.executable, "-u"] + command)
 
 
@@ -349,8 +358,9 @@ def probe_host(bind):
     return "127.0.0.1" if bind in ("0.0.0.0", "", "localhost") else bind
 
 
-def healthz_problem(address, port, token):
-    """None when GET /healthz answers {"status":"ok"}, otherwise what went wrong."""
+def healthz(address, port, token):
+    """(problem, body) from GET /healthz. problem is None when it answers status
+    ok and, given a token, with the details only that token unlocks."""
     conn = http.client.HTTPConnection(address, port, timeout=3)
     try:
         conn.request("GET", "/healthz",
@@ -358,26 +368,32 @@ def healthz_problem(address, port, token):
         response = conn.getresponse()
         body = response.read(4096)
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        return "healthz unreachable: %s" % exc
+        return "healthz unreachable: %s" % exc, {}
     finally:
         conn.close()
     if response.status != 200:
-        return "healthz returned HTTP %d" % response.status
+        return "healthz returned HTTP %d" % response.status, {}
     try:
-        ok = json.loads(body.decode("utf-8"))["status"] == "ok"
+        data = json.loads(body.decode("utf-8"))
+        ok = data["status"] == "ok"
     except (ValueError, KeyError, TypeError):
         ok = False
-    return None if ok else "healthz did not report status ok"
+    if not ok:
+        return "healthz did not report status ok", {}
+    if token and "version" not in data:
+        return ("healthz gave no details: the hub did not accept the token, or is an "
+                "older version; run `restart`"), {}
+    return None, data
 
 
 def health(host, info):
-    """(pid, problem). A listening port alone never counts as healthy."""
+    """(pid, problem, details). A listening port alone never counts as healthy."""
     opts = info["args"]
     pid = current_pid(host, info)
     if not pid or not alive(pid):
-        return pid, "process is not running"
+        return pid, "process is not running", {}
     token = read_token(opts["state"]) if opts["token"] else ""
-    return pid, healthz_problem(probe_host(opts["host"]), opts["port"], token)
+    return (pid,) + healthz(probe_host(opts["host"]), opts["port"], token)
 
 
 def port_problem(bind, port):
@@ -433,7 +449,7 @@ def start(host, opts, force=False):
     previous = load_info(state, ignore_foreign=True)
     copied = previous is None and os.path.exists(state_file(state, "server.json"))
     if previous and not force:
-        pid, problem = health(host, previous)
+        pid, problem, _ = health(host, previous)
         if problem is None:
             raise HubError("a healthy hub already runs on this state directory: %s (pid %d). "
                            "Use `url` or `restart`, or pass --force." % (previous["url"], pid))
@@ -486,13 +502,16 @@ def status(host, state):
     if not info:
         print("not running: no server.json in %s" % state)
         return 1
-    pid, problem = health(host, info)
+    pid, problem, details = health(host, info)
     unit = unit_path(host, info)
     print("pid:        %s" % (pid or "-"))
     print("supervisor: %s (%s)%s" % (info["supervisor"], info["label"],
                                      ", persisted" if unit and os.path.exists(unit) else ""))
     print("url:        %s" % info["url"])
     print("health:     %s" % ("ok" if problem is None else "FAILED, " + problem))
+    for key, unit_name in (("version", ""), ("uptime", "s"), ("plans", "")):
+        if key in details:
+            print("%-11s %s%s" % (key + ":", details[key], unit_name))
     return 0 if problem is None else 1
 
 
