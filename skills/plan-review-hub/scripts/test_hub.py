@@ -496,28 +496,25 @@ class StateRoundTrips(ProjectCase):
                     "null", "5", "[1]", '"s"', make(2)]) + "\n")
                 self.assertEqual([r["text"] for r in load()], ["1", "2"])
 
-    def test_a_cut_read_back_as_live_is_always_on_the_page(self):
-        # a cut's read-back and the page's GET are one replay: over random logs, with
-        # junk lines and ids no replay can use, neither raises, "live" is listed, and
-        # "undone" only answers for an add of that same cut
+    def test_the_cut_replay_skips_ids_it_cannot_use(self):
+        # over random logs with junk lines and list or object ids, the replay never
+        # raises and lists exactly the usable ids an add left live
         rng = random.Random(19)
-        state = sys.modules["prh.state"]
         ids = ["a", "b", "", None, 7, ["a"], {"a": 1}]
         path = serve.removed_path("x")
         for _ in range(500):
             events = [{"op": rng.choice(["add", "remove", "edit"]), "id": rng.choice(ids),
                        "cid": rng.choice(["x", "y", None, [], {}]), "srckey": "x", "text": "t"}
                       for _ in range(rng.randrange(10))]
-            lines = [rng.choice(["null", "[1]", "{"]) if rng.random() < 0.2 else json.dumps(e) for e in events]
-            write(self.root, path, "".join(line + "\n" for line in lines))
-            shown = [c["id"] for c in serve.load_removed("x")]
-            for rid in ("a", "b"):
-                for cid in ("x", "y"):
-                    got = state.cut_state("x", cid, rid)
-                    if got == "live":
-                        self.assertIn(rid, shown)
-                    elif got == "undone":
-                        self.assertIn({"op": "add", "id": rid, "cid": cid, "srckey": "x", "text": "t"}, events)
+            events = [e if rng.random() < 0.8 else rng.choice(["null", "[1]", "{"]) for e in events]
+            write(self.root, path, "".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in events))
+            live = []
+            for e in (e for e in events if isinstance(e, dict)):
+                if e["id"] in ("a", "b", 7) and e["op"] in ("add", "remove") and e["id"] in live:
+                    live.remove(e["id"])
+                if e["id"] in ("a", "b", 7) and e["op"] == "add":
+                    live.append(e["id"])
+            self.assertEqual(sorted(map(str, (c["id"] for c in serve.load_removed("x")))), sorted(map(str, live)))
 
     def test_legacy_bare_id_state_loads_unchanged(self):
         review = {"verdict": "approve", "notes": "old"}  # no planId, no decisionNotes
@@ -739,32 +736,6 @@ class InProcess(ProjectCase):
         self.assertIn(b"Connection: close", reply)
         self.assertEqual(serve.load_annotations("alpha"), [])
 
-    def test_a_new_cut_that_does_not_read_back_is_not_saved(self):
-        # deleted:true makes the browser drop the cut, so only an undo earns it
-        server = serve.HubServer(("127.0.0.1", 0), type("Quiet", (serve.HubHandler,), {
-            "log_message": lambda *args: None}))
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
-
-        def add(cid):
-            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
-            with contextlib.closing(conn):
-                conn.request("POST", "/anno-removed-add", urllib.parse.urlencode(dict(
-                    page="alpha", id="r_1", srckey="alpha", text="secret words", cid=cid)))
-                resp = conn.getresponse()
-                return resp.status, json.loads(resp.read())
-
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), \
-                mock.patch.object(sys.modules["prh.handler"], "cut_state", return_value=None):
-            for cid in ("c1", ""):
-                with self.subTest(cid=cid):
-                    self.assertEqual(add(cid), (500, {"ok": False, "error": "could not save"}))
-        self.assertNotIn("secret", out.getvalue())
-        self.assertNotIn("r_1", out.getvalue())
-        self.assertIn("[annotation] could not save", out.getvalue())
-
     def serve_in_process(self, handler):
         server = serve.HubServer(("127.0.0.1", 0), handler)
         server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
@@ -792,7 +763,7 @@ class InProcess(ProjectCase):
                   ("/anno-removed-add", "_append_removed_event", dict(id="r_marker", text="marker words")),
                   ("/anno-removed-undo", "_append_removed_event", dict(id="r_marker")),
                   ("/anno-removed-edit", "_append_removed_event", dict(id="r_marker", reason="marker")),
-                  ("/anno-removed-add", "cut_state", dict(id="r_marker2", text="marker words")),
+                  ("/anno-removed-add", "load_removed", dict(id="r_marker2", text="marker words")),
                   ("/anno-feedback-add", "hub_id", dict(comment="marker words")))
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -1591,29 +1562,6 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
         self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
 
-    def test_a_cut_is_acknowledged_by_its_own_add_only(self):
-        # an older cut with the same id is live on the bare page; the new add is
-        # another owner's, so the page's replay leaves it out
-        write(self.state, "annotations-removed/alpha.jsonl",
-              jsonl({"op": "add", "id": "r_1", "srckey": "alpha", "text": "old words", "cid": "c0"}))
-        for cid in ("c1", ""):
-            with self.subTest(cid=cid):
-                self.assertEqual(self.form("/anno-removed-add", page="alpha", id="r_1", srckey="team/leaf",
-                                           text="new words", cid=cid),
-                                 (500, {"ok": False, "error": "could not save"}))
-        self.assertEqual([c["text"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["old words"])
-        # a genuine retry of a saved add is still acknowledged, and an undo still settles it
-        cut = dict(page="alpha", id="r_2", srckey="alpha", text="cut me", cid="c2")
-        first = self.form("/anno-removed-add", **cut)
-        self.assertEqual((first[0], first[1].get("text"), first[1].get("deleted")), (200, "cut me", None))
-        self.assertEqual(self.form("/anno-removed-add", **cut), first)
-        self.form("/anno-removed-undo", page="alpha", id="r_2", cid="u2")
-        self.assertEqual(self.form("/anno-removed-add", **cut), (200, dict(first[1], deleted=True)))
-        # a re-cut of the same id under a new client id is its own add
-        again = self.form("/anno-removed-add", **dict(cut, text="cut again", cid="c3"))
-        self.assertEqual((again[0], again[1].get("deleted")), (200, None))
-        self.assertEqual(self.form("/anno-removed-add", **cut), (200, dict(first[1], deleted=True)))
-
     def test_an_edit_of_a_removed_cut_is_refused(self):
         self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
         edit = dict(page="alpha", id="r_1", reason="first reason", cid="e1")
@@ -1829,23 +1777,6 @@ class HttpSmoke(unittest.TestCase):
         status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
         self.assertEqual((status, reply.get("deleted")), (200, None))
         self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], [7, "r_new"])
-
-    def test_an_undo_answers_only_for_its_own_cut(self):
-        # an undone add whose client id is not text still replays; and an undo of one
-        # cut never answers a save of another that reuses its client id
-        write(self.state, "annotations-removed/alpha.jsonl", jsonl(
-            {"op": "add", "id": "old", "cid": [], "srckey": "alpha", "text": "old"},
-            {"op": "remove", "id": "old", "srckey": "alpha"},
-            {"op": "add", "id": "a", "cid": "c1", "srckey": "alpha", "text": "a"},
-            {"op": "remove", "id": "a", "cid": "c2", "srckey": "alpha"},
-            {"op": "add", "id": "b", "cid": "c3", "srckey": "alpha", "text": "b"}))
-        status, reply = self.form("/anno-removed-add", page="alpha", id="new", srckey="alpha", text="new", cid="c4")
-        self.assertEqual((status, reply.get("deleted")), (200, None))
-        for i in ("b", "missing"):
-            with self.subTest(id=i):
-                self.assertEqual(self.form("/anno-removed-add", page="alpha", id=i, srckey="alpha", text=i, cid="c1"),
-                                 (500, {"ok": False, "error": "could not save"}))
-        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["b", "new"])
 
     def test_the_log_keeps_no_submitted_field(self):
         status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",

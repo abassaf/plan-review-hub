@@ -468,9 +468,7 @@ def _append_removed_event(key, ev):
     An event with a client id ("cid") already in the log is not written again; the
     first one is returned. A new edit needs a live cut, or it returns None too."""
     ev = dict(ev)
-    if ev.get("op") == "add" and not ev.get("cid"):
-        ev["cid"] = uuid.uuid4().hex  # every add is known by its client id (see cut_state)
-    elif not ev.get("cid"):
+    if not ev.get("cid"):
         ev.pop("cid", None)
     if ev.get("op") != "add":
         ev["srckey"] = key  # ids can collide in a shared log, so record the owner
@@ -494,12 +492,9 @@ def _append_removed_event(key, ev):
     return ev
 
 
-def _replay_removed(key):
-    """Replay one page's removed-cut event log: its live cuts in order, the client id
-    of the add behind each live cut, and the (cut id, client id) of each add an undo
-    ended. The page's GET and a cut's read-back share this one replay, so a save is
-    never confirmed as live unless the page shows it."""
-    items, cids, undone = {}, {}, set()  # a dict keeps insertion order: a re-add keeps its place
+def load_removed(key):
+    """Replay one page's removed-cut event log into its current ordered set."""
+    items = {}  # a dict keeps insertion order: a re-add of a live cut keeps its place
     with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
         for ev in _records(fh):
             op, i = ev.get("op"), ev.get("id")
@@ -518,29 +513,8 @@ def _replay_removed(key):
                     "reason": ev.get("reason", ""),
                     "ts": ev.get("ts", ""),
                 }
-                cids[i] = ev.get("cid")
-            elif op == "remove" and i in items:
-                del items[i]
-                c = cids.pop(i)
-                if isinstance(c, str):  # only a text client id can match a request's
-                    undone.add((i, c))
+            elif op == "remove":
+                items.pop(i, None)
             elif op == "edit" and i in items:
                 items[i]["reason"] = ev.get("reason", "")
-    return list(items.values()), cids, undone
-
-
-def cut_state(key, cid, rid):
-    """Where page key's log, read by the page's own replay, leaves the add of cut rid
-    with client id cid: "live" while that add is the cut the page shows, "undone" once
-    an undo of that cut ended it, else None (the log does not hold that add of that cut,
-    or a later add of the same id replaced it). It matches the add itself, so a reply
-    never speaks for another."""
-    _, cids, undone = _replay_removed(key)
-    if cid and cids.get(rid) == cid:
-        return "live"
-    return "undone" if cid and (rid, cid) in undone else None
-
-
-def load_removed(key):
-    """Replay one page's removed-cut event log into its current ordered set."""
-    return _replay_removed(key)[0]
+    return list(items.values())
