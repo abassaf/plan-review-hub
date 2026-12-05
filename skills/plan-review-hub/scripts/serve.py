@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-plan-review-hub — Python stdlib server (zero dependencies beyond Python 3.8+).
+plan-review-hub — Python stdlib server (zero dependencies beyond Python 3.9+).
 
 Serves a styled LAN hub for reviewing and approving multi-step work plans,
 collecting structured feedback, and tracking implementation progress.
@@ -121,6 +121,8 @@ def _infer_title_tagline(text):
 #   plans/<sub>/plans/<leaf>/...      -> sub-hub containing its own plans
 #   plans/<sub>/plan.json             -> optional metadata (title/tagline) for the sub-hub
 #
+# A sub-hub is routed and keyed by its directory name (an `id` in its plan.json is
+# ignored) and never takes part in leaf lookups, so it cannot shadow a leaf plan.
 # This recurses to arbitrary depth. A hub level is addressed by its tuple of
 # directory segments: () is the root hub, ("a","b") is plans/a/plans/b/plans.
 # Routing: /hub/<a>/<b> for a nested index, /hub/<a>/<b>/plan/<leaf> for a leaf.
@@ -228,6 +230,16 @@ def hub_crumbs(segments, leaf_label=None):
     return " &rsaquo; ".join(parts)
 
 
+def leaf_plans(plans):
+    """{id: plan} of a level's reviewable plans, leaving out its sub-hubs."""
+    return {p["id"]: p for p in plans if not p.get("_is_hub")}
+
+
+def is_sub_hub_name(plans, name):
+    """True when this level has a sub-hub in the directory called name."""
+    return any(p.get("_is_hub") and p["id"] == name for p in plans)
+
+
 def load_plans(segments=()):
     """Return ordered list of plan dicts for a hub level.
 
@@ -284,6 +296,8 @@ def _load_generic(plans_dir):
                 if not is_hub:
                     continue
                 p = {}
+        if is_hub:
+            p["id"] = name
         p.setdefault("id", name)
         p.setdefault("num", f"{len(plans)+1:02d}")
         p.setdefault("title", name.replace("-", " ").title())
@@ -1114,23 +1128,34 @@ def _state_name(key):
     return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
 
 
+def _owns_record(rec, key):
+    """Whether a change made on page key may touch rec. A bare key's file is kept
+    whole and can still hold a nested plan's records from the old flattened naming;
+    a nested key only ever rewrites its own."""
+    return "/" in str(key) or rec.get("srckey") in (key, None, "")
+
+
 def _owned_lines(lines, key):
     """The lines of a shared log (a bare key's file, or the legacy flattened one a
-    nested key falls back to) that belong to key. Notes and cut adds are owned by
-    their srckey, and count as the bare plan's without one; a cut's undo and edit
-    events follow the cut."""
+    nested key falls back to) that belong to key. Records are owned by their
+    srckey, and count as the bare plan's without one; an older cut undo or edit
+    event without one follows the nearest add of that id before it."""
     owners = (key,) if "/" in str(key) else (key, None, "")
-    recs = []
+    owned, cuts = [], {}
     for line in lines:
         try:
             rec = json.loads(line)
         except ValueError:
             rec = None
-        recs.append(rec if isinstance(rec, dict) else {})
-    cuts = {str(r.get("id")): r.get("srckey") for r in recs if r.get("op") == "add"}
-    return [line for line, r in zip(lines, recs)
-            if (cuts.get(str(r.get("id"))) if r.get("op") in ("remove", "edit")
-                else r.get("srckey")) in owners]
+        rec = rec if isinstance(rec, dict) else {}
+        owner = rec.get("srckey")
+        if rec.get("op") == "add":
+            cuts[str(rec.get("id"))] = owner
+        elif rec.get("op") in ("remove", "edit") and "srckey" not in rec:
+            owner = cuts.get(str(rec.get("id")))
+        if owner in owners:
+            owned.append(line)
+    return owned
 
 
 def _open_jsonl(path, key, rewrite=False):
@@ -1230,7 +1255,7 @@ def remove_annotation(key, rid):
                 except json.JSONDecodeError:
                     kept.append(s)
                     continue
-                if _anno_id(rec) == rid:
+                if _owns_record(rec, key) and _anno_id(rec) == rid:
                     removed += 1
                     continue
                 kept.append(s)
@@ -1256,7 +1281,7 @@ def edit_annotation(key, rid, new_text):
                 except json.JSONDecodeError:
                     out.append(s)
                     continue
-                if _anno_id(rec) == rid:
+                if _owns_record(rec, key) and _anno_id(rec) == rid:
                     rec["text"] = new_text
                     rec["edited_ts"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     out.append(json.dumps(rec))
@@ -1269,13 +1294,32 @@ def edit_annotation(key, rid, new_text):
     return edited
 
 
+def _is_foreign_cut(path, key, rid):
+    """True when page key's log holds the cut rid only for other owners."""
+    owned = []
+    with _open_jsonl(path, key, rewrite=True) as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("op") == "add" and str(rec.get("id")) == rid:
+                owned.append(_owns_record(rec, key))
+    return bool(owned) and not any(owned)
+
+
 def _append_removed_event(key, ev):
-    """Append-only event log for removed/cut passages (add / remove-undo), per page."""
+    """Append-only event log for removed/cut passages (add / remove-undo), per page.
+    Returns the event written, or None for an undo or edit of another owner's cut."""
     ev = dict(ev)
+    if ev.get("op") != "add":
+        ev["srckey"] = key  # ids can collide in a shared log, so record the owner
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     with _removed_lock:
         path = removed_path(key)
         _carry_legacy_log(path, key)
+        if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
+            return None
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev) + "\n")
     return ev
@@ -2389,7 +2433,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     # side nav (siblings within this hub level only; sub-hubs link to their level)
     nav_items = []
     for p in plans:
-        active = " active" if p["id"] == pid else ""
+        active = " active" if p["id"] == pid and not p.get("_is_hub") else ""
         href = hub_url(segments + (p["id"],)) if p.get("_is_hub") else plan_url(segments, p["id"])
         label = p["title"] + (" /" if p.get("_is_hub") else "")
         nav_items.append(
@@ -2823,7 +2867,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         # reload plans on every request so file changes are picked up without restart
         plans = load_plans()
-        plan_by_id = {p["id"]: p for p in plans}
         theme_css = load_theme_css()
 
         parsed = urllib.parse.urlparse(self.path)
@@ -2888,12 +2931,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         if path.startswith("/plan/"):
             pid = path[len("/plan/"):].strip("/")
-            plan = plan_by_id.get(pid)
+            plan = leaf_plans(plans).get(pid)
             if not plan:
+                # a root entry that is really a sub-hub belongs at its own level
+                if is_sub_hub_name(plans, pid):
+                    return self._redirect(hub_url((pid,)), extra_headers)
                 return self._404(f"Unknown plan '{pid}'")
-            # a root entry that is really a sub-hub belongs at its own level
-            if plan.get("_is_hub"):
-                return self._redirect(hub_url((pid,)), extra_headers)
             return self._send(200, render_plan(plan, plans, theme_css), extra_headers=extra_headers)
 
         # ── nested hubs: /hub/<a>/<b> (level index) and /hub/<a>/<b>/plan/<leaf> ──
@@ -2907,11 +2950,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if segs is None:
                     return self._404(f"Unknown hub '{hub_raw}'")
                 sub_plans = load_plans(segs)
-                sub_plan = {p["id"]: p for p in sub_plans}.get(leaf)
+                sub_plan = leaf_plans(sub_plans).get(leaf)
                 if not sub_plan:
+                    if is_sub_hub_name(sub_plans, leaf):
+                        return self._redirect(hub_url(segs + (leaf,)), extra_headers)
                     return self._404(f"Unknown plan '{leaf}' in hub '{hub_raw}'")
-                if sub_plan.get("_is_hub"):
-                    return self._redirect(hub_url(segs + (leaf,)), extra_headers)
                 return self._send(200, render_plan(sub_plan, sub_plans, theme_css, segments=segs),
                                   extra_headers=extra_headers)
             segs = resolve_hub(rest)
@@ -2930,8 +2973,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             segs = resolve_hub(hub_raw) if sep else ()
             if segs is None or not leaf:
                 return self._404(f"Unknown plan '{key_raw}'")
-            plan = {p["id"]: p for p in (load_plans(segs) if segs else plans)}.get(leaf)
-            if not plan or plan.get("_is_hub"):
+            plan = leaf_plans(load_plans(segs) if segs else plans).get(leaf)
+            if not plan:
                 return self._404(f"Unknown plan '{key_raw}'")
             full = resolve_mock_path(plan.get("_dir"), rel)
             if not full:
@@ -3078,17 +3121,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                _append_removed_event(page, {"op": "remove", "id": i})
-                return self._send(200, json.dumps({"ok": True}), "application/json")
+                ev = _append_removed_event(page, {"op": "remove", "id": i})
+                return self._send(200, json.dumps({"ok": ev is not None}), "application/json")
 
             if path == "/anno-removed-edit":
                 page = f("page").strip()
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
+                ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
                 print(f"  [removed-edit] {page}/{i}")
-                return self._send(200, json.dumps({"ok": True}), "application/json")
+                return self._send(200, json.dumps({"ok": ev is not None}), "application/json")
 
         if path != "/submit":
             return self._send(404, json.dumps({"ok": False, "error": "not found"}), "application/json")
@@ -3108,9 +3151,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if segs is None:
                 status = 404
                 raise ValueError(f"unknown hub for planId '{pid}'")
-            plan_by_id = {p["id"]: p for p in load_plans(segs)}
-            target = plan_by_id.get(leaf)
-            if not target or target.get("_is_hub"):
+            if leaf not in leaf_plans(load_plans(segs)):
                 raise ValueError(f"unknown planId '{pid}'")
             notes = data.get("decisionNotes")
             if notes is not None and not (isinstance(notes, dict)
@@ -3177,6 +3218,7 @@ def main():
 
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer((host, port), HubHandler) as httpd:
+        port = httpd.server_address[1]  # the real port when started with --port 0
         plans = load_plans()
         audits = load_audits()
         ips = local_ips()
@@ -3190,12 +3232,13 @@ def main():
         for ip in ips:
             print(f"  HUB    http://{ip}:{port}/")
             for p in plans:
-                print(f"    {p['num']}  http://{ip}:{port}/plan/{urllib.parse.quote(p['id'])}")
+                url = hub_url((p["id"],)) if p.get("_is_hub") else plan_url((), p["id"])
+                print(f"    {p['num']}  http://{ip}:{port}{urllib.parse.quote(url)}")
             for a in audits:
                 print(f"    audit  http://{ip}:{port}/audit/{urllib.parse.quote(a['id'])}")
         if not plans:
             print(f"  (no plans found — see examples/plans/ for sample plans)")
-        print()
+        print(flush=True)  # a parent reading a pipe or file needs the port now
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

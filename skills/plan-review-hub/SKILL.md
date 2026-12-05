@@ -70,7 +70,7 @@ dies when the agent session/process exits — the reviewer then sees "could not 
 loses typed annotations. Use absolute paths for `--plans` and `--state`:
 
 ```bash
-# Python (recommended — zero dependencies). Detach so the server outlives this session.
+# Needs Python 3.9 or newer (zero dependencies). Detach so the server outlives this session.
 STATE_DIR=/abs/path/to/project/.planning-hub
 mkdir -p "$STATE_DIR"
 nohup python3 /abs/path/to/skills/plan-review-hub/scripts/serve.py \
@@ -78,9 +78,6 @@ nohup python3 /abs/path/to/skills/plan-review-hub/scripts/serve.py \
   --state "$STATE_DIR" \
   --port 8770 \
   > "$STATE_DIR/server.log" 2>&1 & disown
-
-# or Node (built-ins only, no npm needed) — same detach pattern
-# nohup node .../serve.mjs --plans ... --state ... --port 8770 > "$STATE_DIR/server.log" 2>&1 & disown
 ```
 
 Verify the listener (not just a one-shot curl):

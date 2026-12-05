@@ -3,6 +3,8 @@
 Keep the core workflow provider-neutral. Use these notes only when a task requires a
 provider-specific install or dispatch detail.
 
+The hub has one server, `scripts/serve.py`. It needs Python 3.9 or newer and nothing else.
+
 ## Codex
 
 - Install with `npx skills add abassaf/plan-review-hub --copy` (recommended).

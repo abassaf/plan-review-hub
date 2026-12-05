@@ -11,8 +11,8 @@ review, answer the decisions, set a verdict (approve / approve with changes / ho
 reject), and submit. The agent reads the feedback and dispatches each approved plan to its
 own git worktree and implementation agent. Nothing merges to `main` until you say so.
 
-**Zero external dependencies.** The server runs with `python3` (stdlib only) or
-`node` (built-ins only). No npm install. No pip install.
+**Zero external dependencies.** There is one server, and it runs on Python 3.9 or newer
+using only the standard library. No pip install.
 
 ## Install
 
@@ -55,8 +55,6 @@ metadata.
 2. **Start the hub:**
    ```bash
    python3 skills/plan-review-hub/scripts/serve.py --plans plans
-   # or
-   node skills/plan-review-hub/scripts/serve.mjs --plans plans
    ```
    Open the printed URL in your browser.
 
@@ -149,7 +147,7 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 | `PLAN_HUB_AUDITS_DIR` | Findings-audit JSON dir (default: `<state>/audits`) |
 | `PLAN_HUB_TOKEN` | Optional shared-secret access token |
 
-**CLI flags** (both servers support the same flags):
+**CLI flags:**
 
 ```
 --port    TCP port
@@ -207,8 +205,9 @@ Run the repository-local validation script before publishing skill changes:
 python3 skills/plan-review-hub/scripts/validate_skill.py --smoke
 ```
 
-The validator checks skill metadata, Codex UI metadata, JSON plan files, server syntax, and
-an optional Python server smoke test. Node syntax is checked when `node` is installed.
+The validator checks skill metadata, Codex UI metadata, JSON plan files and server syntax.
+With `--smoke` it also starts the server for a smoke test and runs the test suite
+(`scripts/test_hub.py`, standard library only).
 
 ## Provider notes
 

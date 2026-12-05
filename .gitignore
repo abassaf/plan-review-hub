@@ -8,9 +8,6 @@ __pycache__/
 *.pyd
 *.egg-info/
 
-# Node
-node_modules/
-
 # Logs
 *.log
 npm-debug.log*
