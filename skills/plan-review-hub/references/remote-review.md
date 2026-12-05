@@ -48,15 +48,18 @@ token is the minimum; add zrok's sign-in as well. Needs an enabled zrok v2
 environment. Some installs name the binary `zrok2`.
 
 ```bash
-zrok create name <name>        # once; the name survives restarts
-zrok share public --headless -n public:<name> http://127.0.0.1:8770
+zrok create name -n public <name>   # once; the name survives restarts
+zrok share public --headless --force-local -n public:<name> http://127.0.0.1:8770
 ```
+
+Keep `--force-local`: without it, a running zrok agent takes over the share and
+the command exits, so stopping the process or job leaves the share public.
 
 Extra sign-in, added to the `share public` command:
 
-- `--basic-auth-file /abs/path/to/users` (one `username:password` per line, file
-  mode 0600). Prefer this to `--basic-auth <username>:<password>`, which shows
-  the password in `ps`.
+- `--basic-auth-file /abs/path/to/users` (zrok v2.0.10 or newer; one
+  `username:password` per line, file mode 0600). Prefer this to
+  `--basic-auth <username>:<password>`, which shows the password in `ps`.
 - `--oauth-provider <provider> --oauth-email-domain '<email-or-domain-glob>'`
   (the provider must be configured on the zrok frontend).
 
@@ -66,15 +69,17 @@ supervisor as the hub, using absolute paths:
 ```bash
 # macOS
 launchctl submit -l share.<name> -o /abs/share.log -e /abs/share.log -- \
-  "$(command -v zrok)" share public --headless -n public:<name> http://127.0.0.1:8770
+  "$(command -v zrok)" share public --headless --force-local \
+  -n public:<name> http://127.0.0.1:8770
 
 # Linux with systemd (run `loginctl enable-linger` to survive logout)
 systemd-run --user --unit share-<name> -p Restart=on-failure \
-  "$(command -v zrok)" share public --headless -n public:<name> http://127.0.0.1:8770
+  "$(command -v zrok)" share public --headless --force-local \
+  -n public:<name> http://127.0.0.1:8770
 ```
 
 Stop: `launchctl remove share.<name>` or `systemctl --user stop share-<name>`.
-To give up the address too: `zrok delete name <name>`.
+To give up the address too: `zrok delete name -n public <name>`.
 
 ## 3. Cloudflare Tunnel with Cloudflare Access
 
@@ -137,7 +142,8 @@ python3 scripts/hubctl.py url --state /abs/.planning-hub
 ```
 
 Old links and cookies stop working; send the new link. `server.log` records
-requested addresses, including token links, so keep it private
+requested paths without their query strings, so tokens stay out of it. A log
+written by an older hub may still hold token links, so keep it private
 (`hubctl.py logs` hides the tokens).
 
 ## Stopping a share
