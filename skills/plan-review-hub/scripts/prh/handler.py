@@ -22,9 +22,9 @@ from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import crumbs, load_theme_css, page_shell
-from .state import (UnreadableReview, _append_removed_event, append_annotation,
-                    edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
-                    new_anno_id, remove_annotation, save_feedback)
+from .state import (UnreadableReview, _append_removed_event, _replay_removed,
+                    append_annotation, edit_annotation, get_feedback, hub_id,
+                    load_annotations, load_removed, new_anno_id, remove_annotation, save_feedback)
 from .styleguide import render_styleguide
 
 
@@ -518,9 +518,13 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "reason": f("reason"),
                 }
                 ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
-                live = any(c["id"] == i for c in _stored(load_removed, page))  # not when undone since
+                # this add, or the saved one it retries, by its client id: not any cut with that
+                # id. The page's GET lists the cuts from the same replay, so "live" is listed
+                state = _stored(_replay_removed, page, i, ev.get("cid"))[1]
+                if state is None:
+                    raise _NotSaved()  # it does not read back
                 print(f"  [removed] {len(text)} chars")
-                return self._json(200, dict(item, ts=ev["ts"], **({} if live else GONE_ADD)))
+                return self._json(200, dict(item, ts=ev["ts"], **({} if state == "live" else GONE_ADD)))
 
             if path == "/anno-removed-undo":
                 page = f("page").strip()

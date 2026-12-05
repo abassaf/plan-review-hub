@@ -468,7 +468,9 @@ def _append_removed_event(key, ev):
     An event with a client id ("cid") already in the log is not written again; the
     first one is returned. A new edit needs a live cut, or it returns None too."""
     ev = dict(ev)
-    if not ev.get("cid"):
+    if ev.get("op") == "add" and not ev.get("cid"):
+        ev["cid"] = uuid.uuid4().hex  # every add is known by its client id (see _replay_removed)
+    elif not ev.get("cid"):
         ev.pop("cid", None)
     if ev.get("op") != "add":
         ev["srckey"] = key  # ids can collide in a shared log, so record the owner
@@ -494,7 +496,18 @@ def _append_removed_event(key, ev):
 
 def load_removed(key):
     """Replay one page's removed-cut event log into its current ordered set."""
-    items = {}  # a dict keeps insertion order: a re-add of a live cut keeps its place
+    return _replay_removed(key)[0]
+
+
+def _replay_removed(key, rid=None, cid=None):
+    """One replay of page key's removed-cut log, for its GET and a save's read-back
+    alike: the page's current ordered set of cuts, and where the log leaves the add
+    of cut rid with client id cid. That is "live" while the add is the cut's current
+    record, so the cut is in the set; "undone" once an undo of the cut follows it;
+    else None (the page's log does not hold that add, or a later add of the same id
+    has replaced it). Matching the add itself, not any live cut with that id, so a
+    reply never speaks for another."""
+    items, state = {}, None  # a dict keeps insertion order: a re-add of a live cut keeps its place
     with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
         for ev in _records(fh):
             op, i = ev.get("op"), ev.get("id")
@@ -502,6 +515,10 @@ def load_removed(key):
                 hash(i)
             except TypeError:
                 continue  # an id that cannot be a key (a list or an object) names no cut
+            if i == rid and op == "add":
+                state = "live" if cid and ev.get("cid") == cid else (None if state == "live" else state)
+            elif i == rid and op == "remove" and state == "live":
+                state = "undone"
             if op == "add" and i:
                 items[i] = {
                     "id": i,
@@ -517,4 +534,4 @@ def load_removed(key):
                 items.pop(i, None)
             elif op == "edit" and i in items:
                 items[i]["reason"] = ev.get("reason", "")
-    return list(items.values())
+    return list(items.values()), state
