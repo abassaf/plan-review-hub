@@ -1,7 +1,7 @@
 /* Plan review hub page script, loaded on every page.
 
    Every save is sent at once. One that fails says why, keeps what was typed and is
-   never shown as saved; nothing is kept in the browser's storage. The hub is plain
+   never shown as saved; no save waits in the browser's storage. The hub is plain
    http on a LAN, so no secure-context APIs (crypto.randomUUID is one). */
 
 const all = q => document.querySelectorAll(q), byId = id => document.getElementById(id);
@@ -10,6 +10,8 @@ const HUB = document.body.dataset.hub;  // the hub refuses another hub's page
 function newId() {
   return [...crypto.getRandomValues(new Uint8Array(12))].map(b => ('0' + b.toString(16)).slice(-2)).join('');
 }
+const el = (tag, cls, text) => { const e = document.createElement(tag); e.className = cls || ''; if (text) e.textContent = text; return e; };
+const btn = (text, cls, fn) => { const b = el('button', cls, text); b.type = 'button'; b.addEventListener('click', fn); return b; };
 // resolves to [status, reply]; status 0 when the hub could not be reached
 function send(url, type, body) {
   const ctl = new AbortController();
@@ -28,7 +30,7 @@ function problem(status, reply) {
 }
 // leaving the page asks first while any of these says something is not saved
 const unsent = [];
-window.addEventListener('beforeunload', e => {
+addEventListener('beforeunload', e => {
   if (unsent.some(f => f())) { e.preventDefault(); e.returnValue = ''; }
 });
 
@@ -91,11 +93,13 @@ if (search) {
   }));
 }
 
-// Outline: a link opens the document it points into, and closes the outline sheet.
+// Outline: a link opens the document it points into and closes the outline sheet.
+// A browser does not scroll to a heading that was in a closed document, so this does.
 all('.outline a[href^="#"]').forEach(a => a.addEventListener('click', () => {
-  const to = byId(a.hash.slice(1)), doc = to && to.closest('details');
+  const to = byId(a.hash.slice(1)), doc = to.closest('details');
   if (doc) doc.open = true;
   sheet('');
+  to.scrollIntoView();
 }));
 
 // Read ticks (plan pages), kept in this browser. A document is ticked by hand, or
@@ -117,7 +121,7 @@ if (ticks.length) {
     if (t.checked) read.push(t.value);
     paint();
   }));
-  window.addEventListener('scroll', () => ticks.forEach(t => {
+  addEventListener('scroll', () => ticks.forEach(t => {
     const doc = byId(t.dataset.doc), end = doc.getBoundingClientRect().bottom;
     if (doc.open && !t.checked && end > 0 && end < innerHeight) { read.push(t.value); paint(); }
   }), {passive: true});
@@ -126,13 +130,6 @@ if (ticks.length) {
 
 // Feedback form (plan pages only). Sent once, with every field frozen until the reply.
 if (byId('fbform')) {
-  all('.opt input').forEach(i => i.addEventListener('change', e => {
-    const name = e.target.name;
-    if (e.target.type === 'radio') {
-      all('input[name="' + name + '"]').forEach(x => x.closest('.opt').classList.remove('sel'));
-    }
-    e.target.closest('.opt').classList.toggle('sel', e.target.checked);
-  }));
   const form = byId('fbform');
   const receipt = byId('receipt');
   const button = form.querySelector('button[type=submit]');
@@ -159,6 +156,18 @@ if (byId('fbform')) {
     });
     return v;
   };
+  // Decisions answered: a count, and a warning that never blocks the submit.
+  const decs = form.querySelectorAll('.dec'), warn = byId('dec-warn');
+  const tally = () => {
+    let n = 0;
+    decs.forEach(d => { n += !d.classList.toggle('todo', !d.querySelector(':checked')); });
+    byId('dec-count').textContent = n + ' of ' + decs.length + ' decisions answered';
+    byId('dec-bar').value = n;
+    n = decs.length - n;
+    warn.hidden = !n;
+    warn.textContent = n + (n > 1 ? ' decisions' : ' decision') + ' unanswered. You can still submit.';
+  };
+  if (decs.length) { form.addEventListener('change', tally); tally(); }
   let saved = JSON.stringify(values()), busy = false;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
   const freeze = (on) => { busy = on; [...form.elements].forEach(f => { f.disabled = on; }); };
@@ -176,6 +185,8 @@ if (byId('fbform')) {
         form.rev.value = reply.rev;  // the review a resubmit from this form replaces
         saved = JSON.stringify(v); button.textContent = label;
         say(' ok', '✓ Saved — verdict: ' + (v.verdict || 'none') + '. You can revise and resubmit anytime.');
+        const next = byId('next-plan');
+        next.hidden = false; next.focus();
       } else if (status === 409 && reply.rev) {
         // the next submit replaces the review saved since, knowingly
         form.rev.value = reply.rev; button.textContent = 'Replace the saved review';
@@ -210,12 +221,12 @@ if (byId('fbform')) {
   function reload() {
     let anchor = null;
     const blocks = [...all(BLOCKS)];
-    for (let y = bar.offsetHeight + 4; y < window.innerHeight && !anchor; y += 12) {
-      const hit = document.elementFromPoint(window.innerWidth / 3, y), block = hit && hit.closest(BLOCKS);
+    for (let y = bar.offsetHeight + 4; y < innerHeight && !anchor; y += 12) {
+      const hit = document.elementFromPoint(innerWidth / 3, y), block = hit && hit.closest(BLOCKS);
       if (block) anchor = {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: block.getBoundingClientRect().top};
     }
     try {
-      sessionStorage.setItem(RELOAD, JSON.stringify({path: location.pathname, y: window.scrollY, anchor: anchor,
+      sessionStorage.setItem(RELOAD, JSON.stringify({path: location.pathname, y: scrollY, anchor: anchor,
         open: sections().map(d => [d.firstElementChild.textContent, d.open])}));
       history.scrollRestoration = 'manual';
     } catch (e) {}
@@ -233,18 +244,16 @@ if (byId('fbform')) {
       for (let i = 0; a && i < blocks.length; i++) {
         if (blocks[i].textContent.slice(0, 200) === a.text && (best < 0 || Math.abs(i - a.n) < Math.abs(best - a.n))) best = i;
       }
-      if (best < 0) window.scrollTo(0, saved.y); else window.scrollBy(0, blocks[best].getBoundingClientRect().top - a.top);
+      if (best < 0) scrollTo(0, saved.y); else scrollBy(0, blocks[best].getBoundingClientRect().top - a.top);
     }
     // again once the sections now on screen have their real height (content-visibility)
     place();
     requestAnimationFrame(() => requestAnimationFrame(place));
     setTimeout(() => { place(); history.scrollRestoration = 'auto'; }, 300);
   }
-  window.addEventListener('load', restore);
+  addEventListener('load', restore);
   if (!field) return;
 
-  const el = (tag, cls, text) => { const e = document.createElement(tag); e.className = cls || ''; if (text) e.textContent = text; return e; };
-  const btn = (text, cls, fn) => { const b = el('button', cls, text); b.type = 'button'; b.addEventListener('click', fn); return b; };
   const toasts = el('div', 'toasts'), card = el('div', 'popover toast'), acts = el('span', 'spacer');
   card.hidden = true; card.setAttribute('role', 'status');
   acts.append(btn('Reload', 'btn btn-sm', reload), ' ', btn('Later', 'btn btn-sm btn-outline', () => { card.hidden = true; }));
@@ -284,9 +293,7 @@ if (byId('fbform')) {
     all('.anno-tab[data-tab="removed"],.anno-pane[data-pane="removed"]').forEach(x => { x.style.display='none'; });
   }
 
-  function el(tag, cls){ var e=document.createElement(tag); if(cls){ e.className=cls; } return e; }
-
-  // ---- offsets + highlight by character range over a container's text ----
+  // Offsets + highlight by character range over a container's text.
   function nearestContainer(node){
     var n = node && node.nodeType===3 ? node.parentNode : node;
     return n && n.closest ? n.closest('[data-srckey]') : null;
@@ -313,9 +320,7 @@ if (byId('fbform')) {
       try{
         range.setStart(seg.node, seg.from); range.setEnd(seg.node, seg.to);
         var sp=el('span','anno '+cls);
-        sp.setAttribute('data-anno-id', id);
-        sp.setAttribute('data-anno-kind', kind);
-        sp.setAttribute('data-anno-note', note||'');
+        sp.dataset.annoId=id; sp.dataset.annoKind=kind; sp.dataset.annoNote=note||'';
         range.surroundContents(sp);
       }catch(e){}
     }
@@ -338,20 +343,23 @@ if (byId('fbform')) {
     });
   }
 
-  // ---- floating popup ----
-  function hidePop(){ POP.setAttribute('hidden',''); snap=null; }
+  // Floating popup.
+  // puts a popup under a rectangle, inside the page's width
+  function under(node, rect, gap){
+    var maxL=scrollX+document.documentElement.clientWidth-node.offsetWidth-10;
+    node.style.left=Math.max(scrollX+8, Math.min(rect.left+scrollX, maxL))+'px';
+    node.style.top=rect.bottom+scrollY+gap+'px';
+  }
+  function hidePop(){ POP.hidden=true; snap=null; }
   function showPop(rect){
-    POP.removeAttribute('hidden');
+    POP.hidden=false;
     COMMENT.value=''; COMMENT.placeholder='Feedback...';
     if(matchMedia('(max-width:640px)').matches){
       // on a phone the stylesheet docks the popup above the bottom bar
       POP.style.top=''; POP.style.left='';
       return;
     }
-    var top=rect.bottom+window.scrollY+8, left=rect.left+window.scrollX;
-    var maxL=window.scrollX+document.documentElement.clientWidth-POP.offsetWidth-10;
-    if(left>maxL){ left=maxL; } if(left<window.scrollX+8){ left=window.scrollX+8; }
-    POP.style.top=top+'px'; POP.style.left=left+'px';
+    under(POP, rect, 8);
   }
   // A mouse selection ends on mouseup. A touch one may not, so touchend and a
   // debounced selectionchange open the popup as well.
@@ -360,7 +368,7 @@ if (byId('fbform')) {
     if(evTarget && (POP.contains(evTarget) || (evTarget.closest && evTarget.closest('.toasts')))){ return; }
     var ae=document.activeElement;
     if(ae && ae.closest && (ae.closest('#keep-pop') || ae.closest('#cut-tray'))){ return; }
-    var sel=window.getSelection();
+    var sel=getSelection();
     if(!sel||sel.isCollapsed||!sel.rangeCount){ hidePop(); return; }
     var range=sel.getRangeAt(0), c=nearestContainer(range.commonAncestorContainer);
     if(!c){ hidePop(); return; }
@@ -369,8 +377,7 @@ if (byId('fbform')) {
     if(b<a){ var t=a; a=b; b=t; }
     var text=c.textContent.substring(a,b);
     if(!text.trim()){ hidePop(); return; }
-    snap={srckey:c.getAttribute('data-srckey'),
-          srclabel:c.getAttribute('data-srclabel')||c.getAttribute('data-srckey'),
+    snap={srckey:c.dataset.srckey, srclabel:c.dataset.srclabel||c.dataset.srckey,
           gstart:a, gend:b, text:text};
     var r; try{ r=range.getBoundingClientRect(); }catch(err){ r={bottom:0,left:0}; }
     showPop(r);
@@ -381,16 +388,16 @@ if (byId('fbform')) {
   document.addEventListener('selectionchange', () => {
     clearTimeout(_selTimer);
     _selTimer=setTimeout(() => {
-      var sel=window.getSelection();
+      var sel=getSelection();
       if(!sel||sel.isCollapsed||!sel.rangeCount){ return; }
       if(nearestContainer(sel.getRangeAt(0).commonAncestorContainer)){ evaluateSelection(null); }
     }, 350);
   });
   document.addEventListener('keydown', e => {
-    if(e.key==='Escape'){ if(!POP.hasAttribute('hidden')){ hidePop(); } return; }
+    if(e.key==='Escape'){ if(!POP.hidden){ hidePop(); } return; }
     // The popup's shortcuts work while it is open over a selection, wherever the focus
     // is, except in another text field (the review form, a note's editor).
-    if(POP.hasAttribute('hidden') || !snap){ return; }
+    if(POP.hidden || !snap){ return; }
     var _t = e.target;
     if(_t && _t !== COMMENT && (_t.tagName === 'TEXTAREA' || _t.tagName === 'INPUT' || _t.isContentEditable)){ return; }
     var mod = e.metaKey||e.ctrlKey;
@@ -399,8 +406,8 @@ if (byId('fbform')) {
     if(mod && e.key==='Enter'){ e.preventDefault(); FB.click(); return; }
     if(mod && e.altKey && (e.key==='Delete'||e.key==='Backspace')){ e.preventDefault(); if(!FEEDBACK_ONLY){ RM.click(); } }
   });
-  function clearSel(){ var s=window.getSelection(); if(s){ s.removeAllRanges(); } }
-  // ---- the popup's two actions: comment, and cut ----
+  function clearSel(){ var s=getSelection(); if(s){ s.removeAllRanges(); } }
+  // The popup's two actions: comment, and cut.
   FB.addEventListener('click', () => {
     if(!snap){ return; }
     var s=snap, comment=COMMENT.value;
@@ -414,7 +421,7 @@ if (byId('fbform')) {
     hidePop(); recordCut(s, reason); clearSel();
   });
 
-  // ---- saves: an add is shown at once and marked until the hub has it ----
+  // Saves: an add is shown at once and marked until the hub has it.
   function post(url, body){
     var form=new URLSearchParams(), fields=Object.assign({page:PAGE, hub:HUB, cid:newId()}, body);
     Object.keys(fields).forEach(k => { form.append(k, fields[k]==null?'':fields[k]); });
@@ -465,7 +472,7 @@ if (byId('fbform')) {
     unhighlight(id); rerender();
   }
 
-  // ---- edit-in-place helpers (shared by feedback notes and removed reasons) ----
+  // Edit-in-place helpers (shared by feedback notes and removed reasons).
   function updateAnnoNote(id, note){
     all('[data-anno-id="'+id+'"]').forEach(sp => { sp.setAttribute('data-anno-note', note||''); });
   }
@@ -474,10 +481,8 @@ if (byId('fbform')) {
     var ta=el('textarea','anno-edit'); ta.value=item._draft!=null?item._draft:(current||'');
     ta.addEventListener('input', () => { item._draft=ta.value; });
     var row=el('div','anno-edit-row');
-    var save=el('button','btn btn-sm anno-edit-save'); save.type='button'; save.textContent='Save';
-    var cancel=el('button','btn btn-outline btn-sm anno-edit-cancel'); cancel.type='button'; cancel.textContent='Cancel';
-    save.addEventListener('click', () => { onSave(ta.value); });
-    cancel.addEventListener('click', () => { onCancel(); });
+    var save=btn('Save', 'btn btn-sm anno-edit-save', () => { onSave(ta.value); });
+    var cancel=btn('Cancel', 'btn btn-outline btn-sm anno-edit-cancel', onCancel);
     ta.addEventListener('keydown', e => {
       if((e.metaKey||e.ctrlKey) && e.key==='Enter'){ e.preventDefault(); onSave(ta.value); }
       else if(e.key==='Escape'){ e.preventDefault(); onCancel(); }
@@ -498,40 +503,35 @@ if (byId('fbform')) {
   function actions(item, cls, edit, remove){
     var acts=el('span', cls);
     if(item._sync==='failed'){
-      [['Retry', () => { sendAdd(item); }], ['Discard', () => { forget(item.id); }]].forEach(a => {
-        var b=el('button','btn btn-outline btn-sm'); b.type='button'; b.textContent=a[0]; b.addEventListener('click', a[1]); acts.appendChild(b);
-      });
-    } else if(!item._sync){ acts.appendChild(edit); acts.appendChild(remove); }
+      acts.append(btn('Retry', 'btn btn-outline btn-sm', () => { sendAdd(item); }),
+                  btn('Discard', 'btn btn-outline btn-sm', () => { forget(item.id); }));
+    } else if(!item._sync){ acts.append(edit, remove); }
     return acts;
   }
   function why(it, item){
     if(item._sync){ it.setAttribute('data-sync', item._sync); }
-    if(item._why){ var w=el('div','anno-why'); w.textContent=item._why; it.appendChild(w); }
+    if(item._why){ it.appendChild(el('div','anno-why',item._why)); }
   }
 
-  // ---- the lists in the notes sheet ----
+  // The lists in the notes sheet.
   // an item: its source, the quoted text, then the note (a cut's reason) or its editor
   function buildItem(item, cut){
     var p=cut?'ci':'fi', it=el('div',cut?'cut-item':'fb-item'); it.setAttribute('data-id', item.id);
     var top=el('div',p+'-top');
-    var src=el('span',p+'-src'); src.textContent=item.srclabel||item.srckey||(cut?'source':'general');
-    top.appendChild(src);
-    var ed=el('button','btn btn-ghost btn-sm '+p+'-edit'); ed.type='button'; ed.textContent='Edit';
-    ed.addEventListener('click', () => { item._editing=true; render(cut); });
-    var rm=el('button','btn btn-ghost btn-sm '+(cut?'ci-undo':'fi-remove')); rm.type='button'; rm.textContent=cut?'Undo':'Remove';
-    rm.addEventListener('click', () => {
+    var ed=btn('Edit', 'btn btn-ghost btn-sm '+p+'-edit', () => { item._editing=true; render(cut); });
+    var rm=btn(cut?'Undo':'Remove', 'btn btn-ghost btn-sm '+(cut?'ci-undo':'fi-remove'), () => {
       change(item, cut?'/anno-removed-undo':'/anno-feedback-remove', {}, () => { forget(item.id); });
     });
-    top.appendChild(actions(item, p+'-actions', ed, rm));
+    top.append(el('span',p+'-src',item.srclabel||item.srckey||(cut?'source':'general')), actions(item, p+'-actions', ed, rm));
     it.appendChild(top);
     var quote=cut?item.text:item.selection, note=cut?item.reason:item.text;
-    if(cut||quote){ var q=el('div',cut?'ci-text':'fi-sel'); q.textContent=quote; it.appendChild(q); }
+    if(cut||quote){ it.appendChild(el('div',cut?'ci-text':'fi-sel',quote)); }
     if(item._editing){
       it.appendChild(buildEditor(item, note,
         val => { edit(item, cut, val); },
         () => { stopEditing(item); render(cut); }));
     } else if(!cut||note){
-      var nt=el('div',cut?'ci-reason':'fi-note'); nt.textContent=cut?'Reason: '+note:(note||'(no note)'); it.appendChild(nt);
+      it.appendChild(el('div',cut?'ci-reason':'fi-note',cut?'Reason: '+note:(note||'(no note)')));
     }
     why(it, item);
     return it;
@@ -557,27 +557,27 @@ if (byId('fbform')) {
   }
   // a note being written, or one the hub does not have, makes leaving the page ask first
   unsent.push(() => {
-    return !!(snap && !POP.hasAttribute('hidden') && COMMENT.value) ||
+    return !!(snap && !POP.hidden && COMMENT.value) ||
       state.feedback.concat(state.removed).some(x => x._sync || x._draft!=null);
   });
 
-  // ---- the notes sheet and its tabs ----
+  // The notes sheet and its tabs.
   function openTray(){ sheet('cut-tray'); }
   function showTab(name){
-    all('.anno-tab').forEach(t => { t.classList.toggle('on', t.getAttribute('data-tab')===name); });
-    all('.anno-pane').forEach(p => { p.hidden=p.getAttribute('data-pane')!==name; });
+    all('.anno-tab').forEach(t => { t.classList.toggle('on', t.dataset.tab===name); });
+    all('.anno-pane').forEach(p => { p.hidden=p.dataset.pane!==name; });
   }
   all('.anno-tab').forEach(t => {
-    t.addEventListener('click', () => { showTab(t.getAttribute('data-tab')); });
+    t.addEventListener('click', () => { showTab(t.dataset.tab); });
   });
 
-  // ---- a highlight's kind and note, shown under it on hover or a tap ----
+  // A highlight's kind and note, shown under it on hover or a tap.
   var TIP=byId('anno-tip'), tipFor=null;
   function annosAt(node){
     var out=[], seen={};
     for(var n=node.closest && node.closest('.anno'); n; n=n.parentElement.closest('.anno')){
-      var id=n.getAttribute('data-anno-id');
-      if(!seen[id]){ seen[id]=1; out.push({kind:n.getAttribute('data-anno-kind'), note:n.getAttribute('data-anno-note')}); }
+      var d=n.dataset;
+      if(!seen[d.annoId]){ seen[d.annoId]=1; out.push({kind:d.annoKind, note:d.annoNote}); }
     }
     return out;
   }
@@ -588,19 +588,16 @@ if (byId('fbform')) {
     tipFor=e.target; TIP.textContent='';
     annos.forEach(a => {
       var row=el('div','anno-tip-row');
-      var k=el('span','anno-tip-kind'); k.textContent=a.kind;
-      var t=el('span','anno-tip-note'); t.textContent=a.note||'(no note)';
-      row.append(k, t); TIP.appendChild(row);
+      row.append(el('span','anno-tip-kind',a.kind), el('span','anno-tip-note',a.note||'(no note)'));
+      TIP.appendChild(row);
     });
     TIP.hidden=false;
-    var rc=e.target.getBoundingClientRect(), left=rc.left+window.scrollX;
-    var maxL=window.scrollX+document.documentElement.clientWidth-TIP.offsetWidth-10;
-    TIP.style.left=Math.max(window.scrollX+8, Math.min(left, maxL))+'px'; TIP.style.top=rc.bottom+window.scrollY+6+'px';
+    under(TIP, e.target.getBoundingClientRect(), 6);
   }
   document.addEventListener('mouseover', tip);
   document.addEventListener('click', tip);
 
-  // ---- init: load feedback annotations + removed, render, re-highlight ----
+  // Init: load feedback annotations + removed, render, re-highlight.
   function load(url){
     return fetch(url+'?page='+encodeURIComponent(PAGE)).then(r => r.json())
       .then(data => (data&&data.items)||[]).catch(() => []);
@@ -617,3 +614,35 @@ if (byId('fbform')) {
     rerender();
   });
 })();
+
+// Keyboard shortcuts. This listener is the last one added, so the notes popup and
+// a note's editor have taken their own keys first.
+const keys = byId('keys');
+all('.keys-open').forEach(b => b.addEventListener('click', () => keys.showModal()));
+document.addEventListener('keydown', e => {
+  const t = e.target, k = e.key, form = byId('fbform');
+  if (e.defaultPrevented || keys.open) return;
+  if ((e.metaKey || e.ctrlKey) && k === 'Enter') {
+    if (form && form.contains(t)) form.querySelector('[type=submit]').click();
+    return;
+  }
+  // a single key does nothing while typing; AltGr (Ctrl+Alt) may be needed to type "["
+  if (e.metaKey || (e.ctrlKey && !e.altKey) || t.isContentEditable || /^(TEXTAREA|SELECT)$/.test(t.tagName) ||
+      (t.tagName === 'INPUT' && !/radio|checkbox/.test(t.type))) return;
+  const top = h => h.getBoundingClientRect().top;
+  if (k === '?') {
+    keys.showModal();
+  } else if (k === 'r' && form) {
+    sheet('review');
+    (form.querySelector('[name=verdict]:checked') || form.verdict[0]).focus();
+  } else if (k === '[' || k === ']') {
+    const plans = [...all('.side-nav a[href*="/plan/"]')];
+    const to = plans[plans.findIndex(a => a.matches('.active')) + (k === ']' ? 1 : -1)];
+    if (to) location.href = to.href;
+  } else if (k === 'j' || k === 'k') {
+    // headings in an open document; one that was scrolled to sits just under the top bar
+    const heads = [...all('main .md-h')].filter(h => h.getClientRects().length);
+    const to = k === 'j' ? heads.find(h => top(h) > 70) : heads.reverse().find(h => top(h) < 60);
+    if (to) to.scrollIntoView();
+  }
+});

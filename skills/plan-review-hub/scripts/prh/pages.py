@@ -253,12 +253,10 @@ def render_plan(plan, plans, theme_css, segments=()):
         frames = []
         for o in d.get("options", []):
             opt_val = o.get("v") or o.get("value", "")
-            is_sel = (saved == opt_val)
-            sel_cls = " sel" if is_sel else ""
-            checked = "checked" if is_sel else ""
+            checked = "checked" if saved == opt_val else ""
             rec_badge = " <span class='badge badge-info'>Recommended</span>" if o.get("recommended") else ""
             opts_html.append(
-                f"<label class='opt{sel_cls}'>"
+                "<label class='opt'>"
                 f"<input type='radio' name='dec__{dec_id}' value='{html.escape(opt_val)}' {checked}>"
                 f"<span>{html.escape(o['label'])}{rec_badge}</span></label>"
             )
@@ -283,6 +281,26 @@ def render_plan(plan, plans, theme_css, segments=()):
               f"aria-label='Note on this decision' placeholder='{dnote_ph}'>{saved_dnote}</textarea></fieldset>"
         )
 
+    # how many decisions have an answer; hub.js keeps the count as the reviewer chooses
+    ndec = len(dec_blocks)
+    answered = sum(1 for d in plan.get("decisions", [])
+                   if (fb.get("decisions") or {}).get(d["id"], d.get("default")) is not None)
+    dec_count = (f"<p class='xs muted' id='dec-count'>{answered} of {ndec} decisions answered</p>"
+                 f"<progress id='dec-bar' max='{ndec}' value='{answered}' aria-label='Decisions answered'></progress>"
+                 ) if ndec else ""
+
+    # after a submit: the next plan at this level that has no verdict yet
+    leaves = [p["id"] for p in plans if not p.get("_is_hub")]
+    at = leaves.index(pid) if pid in leaves else 0
+    waiting = next((p for p in leaves[at + 1:] + leaves[:at]
+                    if not (get_feedback(scoped_key(segments, p)) or {}).get("verdict")), None)
+    if waiting:
+        next_plan = (f"<a class='btn btn-outline' id='next-plan' href='{html.escape(plan_url(segments, waiting))}' hidden>"
+                     f"Next plan to review {icon('arrow')}</a>")
+    else:
+        next_plan = (f"<a class='btn btn-outline' id='next-plan' href='{html.escape(hub_url(segments))}' hidden>"
+                     "All plans reviewed: back to the hub</a>")
+
     # verdict radios
     verdicts = [
         ("approve",              "Approve", "build it"),
@@ -292,7 +310,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     ]
     saved_v = fb.get("verdict")
     verdict_html = "".join(
-        f"<label class='opt{' sel' if saved_v==v else ''}'>"
+        "<label class='opt'>"
         f"<input type='radio' name='verdict' value='{v}' {'checked' if saved_v==v else ''}>"
         f"<span>{lbl}<small>{sub}</small></span></label>"
         for v, lbl, sub in verdicts
@@ -396,7 +414,7 @@ def render_plan(plan, plans, theme_css, segments=()):
   </main>
   <aside class='panel sheet' id='review' aria-label='Review' tabindex='-1'>
     <form id='fbform' method='post'>
-      <div class='ph'><h2>Review</h2></div>
+      <div class='ph'><h2>Review</h2>{dec_count}</div>
       <div class='pb'>
         <input type='hidden' name='planId' value='{html.escape(key)}'>
         <input type='hidden' id='plan-version' value='{version}'>
@@ -415,7 +433,9 @@ def render_plan(plan, plans, theme_css, segments=()):
         </div>
       </div>
       <div class='pf'>
+        <p class='xs muted' id='dec-warn' hidden></p>
         <button class='btn' type='submit' disabled>Submit feedback</button>
+        {next_plan}
         <div id='receipt' class='receipt' role='status'></div>
       </div>
     </form>

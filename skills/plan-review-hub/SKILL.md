@@ -114,6 +114,13 @@ auth | curl -s -K - -X POST http://127.0.0.1:8770/anno-feedback-remove \
   --data-urlencode 'id=<id-from-add>'
 ```
 
+**What the reviewer sees.** The index lists the plans with status filters, search and a
+"4 of 6 reviewed" bar. A plan page has an outline (documents, headings, read ticks), the
+documents, and a review panel with the verdict, the decisions, notes and Submit; on a
+phone the panel and the notes open from a bottom bar. `?` lists the keyboard shortcuts.
+Light and dark follow the reviewer's system, with a control in the top bar. `/_styleguide`
+shows every component in both palettes.
+
 **Troubleshooting**
 
 - Reviewer reports **"could not save"** or a dead link: run `hubctl status`. If health is

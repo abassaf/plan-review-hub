@@ -238,6 +238,21 @@ class DesignSystem(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"[\"'](prh-[\w-]+)", read(os.path.join(ASSETS, "hub.js")))),
                          ["prh-read-", "prh-reload", "prh-theme", "prh-theme"])
 
+    def test_the_page_script_keeps_to_plain_http_and_text(self):
+        script = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.js")), flags=re.S)
+        lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
+        self.assertGreater(len(lines), 400)
+        # dynamic text is set as text; the hub is plain http, so no secure-context APIs
+        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
+                       "navigator.clipboard", "navigator.locks", "crypto.subtle"):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, "\n".join(lines))
+        # storage can be blocked, so every use of it is inside a try block
+        uses = [i for i, line in enumerate(lines) if "localStorage." in line or "sessionStorage." in line]
+        self.assertGreaterEqual(len(uses), 5)
+        for i in uses:
+            self.assertTrue(any("try {" in line for line in lines[max(0, i - 3):i + 1]), lines[i])
+
     def test_a_missing_theme_file_falls_back_to_the_built_in_palette(self):
         with mock.patch.dict(serve.CFG, themePath=os.path.join(ASSETS, "themes", "nope.css")):
             self.assertEqual(sys.modules[serve.HubHandler.__module__].load_theme_css(), "")
@@ -1170,18 +1185,19 @@ class HttpSmoke(unittest.TestCase):
 
     def test_styleguide_shows_every_component_in_both_themes(self):
         self.assertEqual(self.get("/_styleguide", auth=False)[0], 401)
-        page = self.page("/_styleguide")
+        shell = self.page("/_styleguide")
+        page = shell[shell.index("<div class='sg'>"):shell.index("</main>")]
         for theme in ("light", "dark"):
             self.assertEqual(page.count(f"data-theme='{theme}'"), 1)
         for component in ("btn btn-secondary", "btn btn-outline", "btn btn-ghost", "btn btn-destructive",
                           "btn-icon", "badge badge-success", "class='card'", "class='input'", "<textarea",
-                          "class='opt sel'", "class='seg'", "class='tabs'", "sheet-head", "class='popover'",
+                          "class='opt'", "class='seg'", "class='tabs'", "sheet-head", "class='popover'",
                           "popover toast", "<kbd>", "class='tooltip'", "alert alert-warning",
                           "class='breadcrumb'", "class='skeleton'", "class='sep'", "<progress"):
             with self.subTest(component=component):
                 self.assertEqual(page.count(component) % 2, 0)
                 self.assertIn(component, page)
-        icons = re.findall(r"<symbol id='i-([a-z]+)'", page)
+        icons = re.findall(r"<symbol id='i-([a-z]+)'", shell)
         self.assertGreaterEqual(len(icons), 15)
         self.assertEqual(set(re.findall(r"href='#i-([a-z]+)'", page)), set(icons))
 
@@ -1213,6 +1229,43 @@ class HttpSmoke(unittest.TestCase):
         # a decision with mockups links to them in the document column
         self.assertIn("<a href='#prev-d1'>Compare the mockups</a>", form)
         self.assertIn("<div class='card' id='prev-d1'>", page[:page.index("<form id='fbform'")])
+
+    def test_decision_count_and_the_next_plan_to_review(self):
+        page = self.page("/plan/alpha")
+        self.assertIn("<p class='xs muted' id='dec-count'>0 of 1 decisions answered</p>"
+                      "<progress id='dec-bar' max='1' value='0' aria-label='Decisions answered'></progress>", page)
+        self.assertIn("<p class='xs muted' id='dec-warn' hidden></p>", page)
+        # the only plan at this level: nothing else is waiting
+        self.assertIn("<a class='btn btn-outline' id='next-plan' href='/' hidden>All plans reviewed: back to the hub</a>", page)
+        self.assertNotIn("dec-count", self.page("/hub/team/plan/leaf"))  # a plan with no decisions
+
+        write(self.root, "plans/beta/plan.json", {"title": "Beta plan", "decisions": [
+            {"id": "d1", "q": "Now?", "default": "y", "options": [{"v": "y", "label": "Yes"}, {"v": "n", "label": "No"}]}]})
+        write(self.root, "plans/gamma/plan.json", {"title": "Gamma plan"})
+        nxt = lambda path: re.search(r"id='next-plan' href='([^']*)' hidden>([^<]*)", self.page(path)).groups()
+        self.assertEqual(nxt("/plan/alpha"), ("/plan/beta", "Next plan to review "))
+        self.assertEqual(nxt("/plan/gamma"), ("/plan/alpha", "Next plan to review "))  # wraps round
+        self.assertIn("1 of 1 decisions answered", self.page("/plan/beta"))  # a default is an answer
+        self.submit({"planId": "beta", "verdict": "hold"})
+        self.assertEqual(nxt("/plan/alpha")[0], "/plan/gamma")
+        self.submit({"planId": "gamma", "verdict": "approve"})
+        self.assertEqual(nxt("/plan/alpha"), ("/", "All plans reviewed: back to the hub"))
+        self.assertEqual(nxt("/plan/beta")[0], "/plan/alpha")
+        self.submit({"planId": "alpha", "verdict": "approve", "decisions": {"d1": "b"}})
+        self.assertIn("1 of 1 decisions answered", self.page("/plan/alpha"))
+        # within a sub-hub the next plan and the way back stay at that level
+        self.assertEqual(nxt("/hub/team/plan/leaf"), ("/hub/team", "All plans reviewed: back to the hub"))
+
+    def test_shortcut_list_is_on_every_page(self):
+        for path in ("/", "/plan/alpha", "/docs/notes", "/_styleguide"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                dialog = page[page.index("<dialog id='keys'"):page.index("</dialog>")]
+                self.assertEqual(page.count("<dialog"), 1)
+                self.assertEqual(re.findall(r"<kbd>([^<]+)</kbd>", dialog),
+                                 ["j", "k", "[", "]", "r", "Ctrl or ⌘", "Enter", "Esc", "?"])
+                self.assertIn("<form method='dialog'><button class='btn btn-outline'>Close</button></form>", dialog)
+                self.assertIn("<button class='btn btn-ghost btn-icon keys-open' type='button' aria-label='Keyboard shortcuts'", page)
 
     def test_heading_ids_leave_the_annotated_text_alone(self):
         write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")

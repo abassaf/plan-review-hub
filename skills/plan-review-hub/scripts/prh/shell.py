@@ -176,6 +176,21 @@ THEME_TOGGLE = "<div class='seg theme' role='radiogroup' aria-label='Theme'>" + 
     for value, label, name in (("light", "Light", "sun"), ("dark", "Dark", "moon"), ("", "System", "monitor"))
 ) + "</div>"
 
+# Opened by "?" or its top-bar button. A native dialog: Escape and the Close button
+# close it with no script, and focus returns to where it was.
+SHORTCUTS = "<dialog id='keys' aria-labelledby='keys-h'><h2 id='keys-h'>Keyboard shortcuts</h2><dl class='keys'>" + "".join(
+    f"<dt>{' '.join(f'<kbd>{k}</kbd>' for k in keys)}</dt><dd>{does}</dd>" for keys, does in (
+        (("j", "k"), "Next and previous heading"),
+        (("[", "]"), "Previous and next plan"),
+        (("r",), "Go to the review panel"),
+        (("Ctrl or ⌘", "Enter"), "Submit the review, or save the comment being written"),
+        (("Esc",), "Close a popup, a sheet or this list"),
+        (("?",), "Show this list"),
+    )) + ("</dl><p class='muted xs'>Single keys do nothing while you type in a field.</p>"
+          "<form method='dialog'><button class='btn btn-outline'>Close</button></form></dialog>")
+KEYS_BTN = ("<button class='btn btn-ghost btn-icon keys-open' type='button' "
+            "aria-label='Keyboard shortcuts' title='Keyboard shortcuts'><kbd>?</kbd></button>")
+
 # Small screens: the plan page's bottom bar. Review and Notes open as sheets above it.
 TAB_BAR = """<nav class="tabbar" aria-label="Plan sections">
   <button type="button" data-sheet="" aria-pressed="true">Read</button>
@@ -219,11 +234,12 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
   {menu_btn}<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">P</span><span>{hub}</span></a>
   <nav class="breadcrumb" aria-label="Breadcrumb">{crumbs_html}</nav>
   <span class="spacer"></span>
-  {notes_btn}{THEME_TOGGLE}
+  {notes_btn}{KEYS_BTN}{THEME_TOGGLE}
 </header>
 {body_html}
 {annotation_ui_html() if page_key else ""}
 {TAB_BAR if bar else ""}
+{SHORTCUTS}
 <script src="{asset_url("hub.js")}" defer></script>
 </body>
 </html>"""

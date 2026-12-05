@@ -1,7 +1,6 @@
-/* plan-review-hub components and layout; /_styleguide shows each one. Colours are
-   tokens set by the theme (themes/default.css). This block is the built-in light
-   palette, read from an earlier version's token names when such a theme is in use,
-   plus the scales. A theme's :root outranks it. */
+/* Components and layout; /_styleguide shows each one. This block is the built-in
+   light palette (an earlier theme's token names are read first) and the scales.
+   The theme's :root outranks it. */
 html{color-scheme:light;
 --background:var(--bg,#fff);--foreground:var(--ink-900,#09090b);
 --card:var(--surface,#fff);--popover:var(--surface,#fff);
@@ -63,7 +62,6 @@ button,input,textarea{font:inherit;color:inherit}
 .badge-warning,.chip-hold,.verdict-todo{background:var(--warning-soft);color:var(--warning)}
 .badge-destructive,.chip-reject,.badge-bug{background:var(--destructive-soft);color:var(--destructive)}
 .badge-info,.chip-awc,.chip-in-progress,.badge-fine,.verdict-fine{background:var(--info-soft);color:var(--info)}
-.badge-solid{background:var(--primary);color:var(--primary-foreground)}
 
 /* ── card, alert, separator, skeleton ── */
 .card{margin:var(--space-3) 0;padding:var(--space-4);border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--card);box-shadow:var(--shadow-sm)}
@@ -83,7 +81,7 @@ textarea{min-height:84px;resize:vertical}
 ::placeholder{color:var(--muted-foreground);opacity:1}
 .opt{display:flex;align-items:flex-start;gap:10px;margin:6px 0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card);font-size:14px;line-height:1.4;cursor:pointer}
 .opt:hover{border-color:var(--input)}
-.opt.sel{border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)}
+.opt:has(:checked){border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)}
 .opt:has(:focus-visible){outline:2px solid var(--ring);outline-offset:2px}
 .opt input{flex:none;width:16px;height:16px;margin:2px 0 0;accent-color:var(--primary)}
 .opt small{display:block;color:var(--muted-foreground);font-size:var(--text-xs)}
@@ -115,8 +113,9 @@ dialog h2{margin:0 0 12px;font-size:var(--text-lg)}
 .keys{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;margin:0 0 16px;font-size:14px}
 .keys dd{margin:0}
 /* off screen until opened: the notes, and on a small screen the outline and review panel */
-.sheet{position:fixed;top:var(--top);right:0;bottom:var(--bar);left:0;z-index:25;display:flex;flex-direction:column;background:var(--card);visibility:hidden;transform:translateY(100%);transition:transform .15s ease-out,visibility .15s;outline:0}
-.sheet.open{visibility:visible;transform:none}
+.sheet{position:fixed;top:var(--top);right:0;bottom:var(--bar);left:0;z-index:25;display:flex;flex-direction:column;background:var(--card);visibility:hidden;transform:translateY(100%);transition:transform .15s ease-out,visibility 0s .15s;outline:0}
+/* visible at once, so focus can move into it */
+.sheet.open{visibility:visible;transform:none;transition:transform .15s ease-out}
 .sheet-head{display:flex;align-items:center;justify-content:space-between;padding:var(--space-2) var(--space-2) var(--space-2) var(--space-4)}
 
 /* ── page ── */
@@ -307,7 +306,6 @@ pre code{padding:0;background:0 0;font-size:inherit;overflow-wrap:normal}
 @media (min-width:901px){
   .outline,.panel{position:sticky;height:calc(100vh - var(--top));height:calc(100dvh - var(--top));z-index:auto;visibility:visible;transform:none;transition:none}
   .keep-tray{left:auto;width:380px;border-left:1px solid var(--border);transform:translateX(100%)}
-  .sheet-head .menu-close{display:none}
 }
 /* ── small: one column, a bottom bar, sheets ── */
 @media (max-width:900px){
@@ -325,10 +323,10 @@ pre code{padding:0;background:0 0;font-size:inherit;overflow-wrap:normal}
   /* 44 px touch targets; 16 px inputs so iOS does not zoom */
   .btn,.filter,.search,.seg span{min-height:44px}
   .btn-icon,.seg span{min-width:44px}
-  .input,textarea,input[type=text]{font-size:16px}
-  .opt,.doc,.side-nav a,.heads a,.tab{min-height:44px;align-items:center}
+  .input,textarea,textarea.dec-note,input[type=text]{font-size:16px}
+  .opt,.doc a,.side-nav a,.heads a,.tab{min-height:44px;align-items:center}
   .opt input{margin:0}
-  .heads a{display:flex}
+  .doc a,.heads a{display:flex}
   .tick{min-width:44px}
   .pf .btn{height:46px;font-size:16px}
   .page-title{font-size:22px}

@@ -163,11 +163,9 @@ if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
 **4. Add table CSS alongside the other `.md-*` rules in `assets/hub.css`:**
 
 ```css
-.md-table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13px}
-.md-table th,.md-table td{border:1px solid var(--line);padding:7px 12px;text-align:left;vertical-align:top}
-.md-table thead tr{background:var(--surface-warm)}
-.md-table th{font-weight:700;color:var(--ink-900)}
-.md-table tbody tr:nth-child(even){background:var(--surface-warm)}
+.md-table{display:block;max-width:100%;margin:12px 0;overflow-x:auto;border-collapse:collapse;font-size:14px}
+.md-table th,.md-table td{padding:6px 10px;border:1px solid var(--border);text-align:left;vertical-align:top}
+.md-table th{background:var(--muted);font-weight:600}
 ```
 
 > Note: this patch has already been applied to the copy in this repository.

@@ -32,7 +32,7 @@ def _components(theme):
         _part("Badge", """<p>
   <span class='badge'>Default</span> <span class='badge badge-success'>Success</span>
   <span class='badge badge-warning'>Warning</span> <span class='badge badge-destructive'>Destructive</span>
-  <span class='badge badge-info'>Info</span> <span class='badge badge-solid'>Solid</span></p>"""),
+  <span class='badge badge-info'>Info</span></p>"""),
         _part("Card", """<div class='card'><h2>Card title</h2>
   <p class='muted'>A card groups related content on the card surface.</p></div>"""),
         _part("Alert", f"""<div class='alert'>A note on the muted surface.</div>
@@ -45,7 +45,7 @@ def _components(theme):
 <p><label class='q' for='sg-area-{theme}'>Textarea</label>
   <textarea id='sg-area-{theme}' placeholder='Notes'></textarea></p>"""),
         _part("Radio card", f"""<fieldset class='fs'><legend class='q'>Verdict</legend><div class='verdict-grid'>
-  <label class='opt sel'><input type='radio' name='sg-verdict-{theme}' checked><span>Approve<small>build it</small></span></label>
+  <label class='opt'><input type='radio' name='sg-verdict-{theme}' checked><span>Approve<small>build it</small></span></label>
   <label class='opt'><input type='radio' name='sg-verdict-{theme}'><span>Hold<small>discuss first</small></span></label>
 </div></fieldset>
 <fieldset class='fs todo'><legend class='q'>An unanswered decision</legend>
