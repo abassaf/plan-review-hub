@@ -1279,6 +1279,17 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual(serve.get_feedback("x")["verdict"], "hold")
         self.assertRegex(state.hub_id(), "^[0-9a-f]{16}$")
 
+    def test_a_rewrite_gives_the_mode_a_new_file_gets(self):
+        # as at 60a802e: a rewritten log or review is not made owner-only
+        probe = os.path.join(self.root, "probe")
+        open(probe, "w").close()
+        path = serve.annotation_path("x")
+        self.write_lines(path, json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
+        self.assertEqual(sys.modules["prh.state"].save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+        for p in (path, serve.feedback_file_path("x")):
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), stat.S_IMODE(os.stat(probe).st_mode), p)
+
     def test_a_line_nested_too_deep_is_skipped(self):
         # Python 3.9 parses neither line; 3.15 parses the second but cannot write it out again.
         # A record with brackets in its text is not deep.

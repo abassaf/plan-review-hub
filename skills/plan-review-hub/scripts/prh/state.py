@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import tempfile
 import threading
 import uuid
 
@@ -96,7 +95,9 @@ def _replace_file(path, text, encoding="utf-8"):
     and a write cut short leaves the old one as it was. The temporary file has a name
     of its own, so a stray folder or another writer cannot block it. Bytes a log was
     read with as surrogate escapes go back as they were."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path), suffix=".tmp")
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+    # made as open() makes a file (0666 less the umask), not owner-only as mkstemp does
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
     try:
         with open(fd, "w", encoding=encoding, errors="surrogateescape") as fh:
             fh.write(text)
