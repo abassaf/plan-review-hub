@@ -451,6 +451,42 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual([n["text"] for n in serve.load_annotations("a/leaf")], ["nested"])
 
 
+class Receipts(ProjectCase):
+    """What a copied hub or a retried save finds in the state directory."""
+
+    def test_a_copied_state_dir_gets_its_own_hub_id(self):
+        state = sys.modules["prh.state"]
+        first = state.hub_id()
+        self.assertEqual(state.hub_id(), first)
+        link = os.path.join(self.root, "link")  # the same directory by another path
+        os.symlink(self.state, link)
+        serve.CFG["stateDir"] = link
+        self.assertEqual(state.hub_id(), first)
+        copy = os.path.join(self.root, "copy")
+        shutil.copytree(self.state, copy)
+        serve.CFG["stateDir"] = copy
+        second = state.hub_id()
+        self.assertNotEqual(second, first)
+        self.assertEqual(state.hub_id(), second)
+        serve.CFG["stateDir"] = self.state
+        self.assertEqual(state.hub_id(), first)
+        # an id with no record of its directory may be a copy too: replaced
+        os.remove(os.path.join(self.state, "hub-id.for"))
+        self.assertNotIn(state.hub_id(), (first, second))
+
+    def test_a_retried_review_brings_progress_up_to_date(self):
+        state = sys.modules["prh.state"]
+        state.write_progress({"alpha": {"state": "not_started"}})
+        review = {"planId": "alpha", "verdict": "approve"}
+        # the review is written, then the progress update fails
+        with mock.patch.object(state, "apply_verdict_to_progress", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                state.save_feedback("alpha", review, "s1")
+        self.assertEqual(state.get_progress()["alpha"]["state"], "not_started")
+        self.assertEqual(state.save_feedback("alpha", review, "s1"), state.review_rev(dict(review, cid="s1")))
+        self.assertEqual(state.get_progress()["alpha"]["state"], "approve")
+
+
 # ─── HTTP ────────────────────────────────────────────────────────────────────
 
 class InProcess(ProjectCase):
@@ -714,6 +750,7 @@ class HttpSmoke(unittest.TestCase):
         long_line = f"GET {target}".ljust(65537, "a")
         # each sends only what the server reads before refusing, so no reset loses the reply
         for sent, code in ((f"GET {target} x HTTP/1.1\r\n", 400),        # bad syntax
+                           (f"GET /plan/alpha?note=a {TOKEN} HTTP/1.1\r\n", 400),  # unescaped space
                            (f"GET /x token={TOKEN} HTTP/1.1\r\n", 400),  # no "?" to strip
                            (f"GET {target} HTTP/{target}\r\n", 400),     # bad version
                            (f"token={TOKEN} /\r\n", 400),                # bad HTTP/0.9 method
@@ -1196,7 +1233,7 @@ class HttpSmoke(unittest.TestCase):
         replies = [self.form("/anno-feedback-add", **add), self.form("/anno-removed-add", **cut),
                    self.submit(review)]
         for name in os.listdir(self.state):
-            if os.path.isfile(os.path.join(self.state, name)) and name != "hub-id":
+            if os.path.isfile(os.path.join(self.state, name)) and not name.startswith("hub-id"):
                 os.remove(os.path.join(self.state, name))
         self.assertEqual(self.form("/anno-feedback-add", **add), replies[0])
         self.assertEqual(self.form("/anno-removed-add", **cut), replies[1])
@@ -1204,6 +1241,54 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 1)
         self.assertEqual(len(self.get_json("/anno-removed?page=alpha")["items"]), 1)
         self.assertFalse(os.path.exists(os.path.join(self.state, "client-ids.jsonl")))
+
+    def test_a_retried_add_cannot_bring_back_a_deleted_note(self):
+        cid = "0123456789abcdef01234567"
+        add = dict(page="alpha", srckey="alpha", text="quote", comment="hi", cid=cid)
+        first = self.form("/anno-feedback-add", **add)  # saved, but its reply is lost
+        self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="edited", cid="e1")
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[1],
+                         {"ok": True, "removed": 1})  # another reviewer
+        self.assertEqual(self.form("/anno-feedback-add", **add), first)  # the browser retries
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+        self.assertEqual(self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="x", cid="e1")[1],
+                         {"ok": False, "edited": 0, "error": GONE})
+        # removing it again is still acknowledged, and a live note keeps its client ids
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[1],
+                         {"ok": True, "removed": 0})
+        self.form("/anno-feedback-add", **dict(add, cid="1" * 24))
+        live = [json.loads(line) for line in read(os.path.join(self.state, "annotations", "alpha.jsonl")).splitlines()]
+        self.assertEqual([(n["id"], n["cids"]) for n in live if not n.get("deleted")], [("fb_" + "1" * 24, ["1" * 24])])
+
+    def test_an_edit_of_a_removed_cut_is_refused(self):
+        self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        edit = dict(page="alpha", id="r_1", reason="first reason", cid="e1")
+        self.assertEqual(self.form("/anno-removed-edit", **edit)[1], {"ok": True})
+        self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")  # another tab
+        self.assertEqual(self.form("/anno-removed-edit", **dict(edit, cid="e2"))[1], {"ok": False, "error": GONE})
+        self.assertEqual(self.form("/anno-removed-edit", **edit)[1], {"ok": True})  # a retry of the saved edit
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+
+    def test_304_408_and_409_carry_referrer_policy(self):
+        tag = self.fetch("/plan/alpha")[1]["ETag"]
+        status, headers, _ = self.fetch("/plan/alpha", {"If-None-Match": tag})
+        replies = {"304": (status, headers)}
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        replies["hub 409"] = self.request("POST", "/anno-feedback-add", "page=alpha&comment=x&hub=" + "0" * 16, form)[:2]
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold"})[0], 200)
+        stale = json.dumps({"planId": "alpha", "verdict": "approve", "rev": serve.review_rev(None)})
+        replies["rev 409"] = self.request("POST", "/submit", stale, {"Content-Type": "application/json"})[:2]
+        for name, (status, headers) in replies.items():
+            with self.subTest(reply=name):
+                self.assertEqual((status, headers.get("Referrer-Policy")), (int(name[-3:]), "no-referrer"))
+        # a body that ends early
+        sock = self.connect(b"POST /anno-feedback-add HTTP/1.1\r\nHost: x\r\n" + self.cookie()
+                            + b"Content-Length: 90\r\n\r\npage=alpha")
+        sock.shutdown(socket.SHUT_WR)
+        reply = sock.makefile("rb").read()
+        self.assertRegex(reply, rb"^HTTP/1\.1 408 ")
+        self.assertIn(b"\r\nConnection: close\r\n", reply)
+        self.assertIn(b"\r\nReferrer-Policy: no-referrer\r\n", reply)
 
     def test_a_stale_review_is_refused(self):
         def rev(path):
@@ -1314,8 +1399,9 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(len(self.get_json("/anno-feedback?page=alpha")["items"]), 21)
         progress = json.loads(read(os.path.join(self.state, "progress.json")))
         self.assertEqual({progress[k]["verdict"] for k in keys}, {"approve"})
-        self.assertEqual(sorted(os.listdir(os.path.join(self.state, "feedback"))),
-                         sorted(os.path.basename(serve.feedback_file_path(k)) for k in keys))
+        with mock.patch.dict(serve.CFG, stateDir=self.state):  # names only: nothing is made elsewhere
+            names = sorted(os.path.basename(serve.feedback_file_path(k)) for k in keys)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, "feedback"))), names)
 
 
 def headers_with(cookie=None):

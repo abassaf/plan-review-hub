@@ -36,6 +36,11 @@ window.HubSync = (function(){
       return ('0'+b.toString(16)).slice(-2);
     }).join('');
   }
+  // this tab's id: it survives a reload, and each tab has its own
+  var TAB=(function(){
+    try{ var t=sessionStorage.getItem('prh-tab'); if(!t){ t=newId(); sessionStorage.setItem('prh-tab', t); } return t; }
+    catch(e){ return newId(); }
+  })();
   function request(url, opts, ms){
     if(window.AbortController){
       var ctl=new AbortController(); opts.signal=ctl.signal;
@@ -45,8 +50,8 @@ window.HubSync = (function(){
   }
 
   // ---- the outbox ----
-  // op: {key, cid, rid (the record it changes), page, url, body, json, error}
-  var listeners=[], busy=false, offline='', delay=1, due=0, timer=null, last=0;
+  // op: {key, cid, rid (the record it changes), from (the tab), page, url, body, json, error}
+  var listeners=[], busy=false, sending='', offline='', delay=1, due=0, timer=null, last=0;
   function queue(){
     var keys={};
     try{ for(var i=0; i<localStorage.length; i++){ keys[localStorage.key(i)]=1; } }catch(e){}
@@ -83,9 +88,9 @@ window.HubSync = (function(){
     if(busy){ return; }
     var op=queue().filter(function(o){ return !o.error; })[0];
     if(!op){ offline=''; clearTimeout(timer); changed(); return; }
-    busy=true; clearTimeout(timer);
+    busy=true; sending=op.key; clearTimeout(timer);
     post(op).then(function(res){
-      busy=false;
+      busy=false; sending='';
       if(res.retry){ offline=res.retry; wait(); changed(); return; }
       offline=''; delay=1;
       if(res.ok){
@@ -127,10 +132,10 @@ window.HubSync = (function(){
   }
   function send(op){
     op.cid=op.cid||newId();
-    // replace: drop what is queued for the same record, but not a refused one (it
-    // may be another tab's, not yet recovered) unless replace names its key
+    // replace: drop what this tab queued for the same record and has not sent yet,
+    // and a refused one only when replace names its key. Another tab's stays queued.
     queue().forEach(function(o){
-      if(op.replace && o.rid===op.rid && (!o.error || o.key===op.replace)){ write(o.key, null); }
+      if(op.replace && o.rid===op.rid && (o.key===op.replace || (o.from===op.from && !o.error && o.key!==sending))){ write(o.key, null); }
     });
     last=Math.max(last+1, Date.now());
     op.key='op:'+('00000000000000'+last).slice(-15)+'-'+op.cid;
@@ -267,7 +272,7 @@ window.HubSync = (function(){
   draw();
   setTimeout(flush, 0);  // after hub.js has subscribed
 
-  return {id:newId, hub:HUB, read:read, write:write, send:send, drop:drop, statuses:statuses, reload:reload,
+  return {id:newId, hub:HUB, tab:TAB, read:read, write:write, send:send, drop:drop, statuses:statuses, reload:reload,
           pending:function(page){ return queue().filter(function(o){ return o.page===page; }); },
           on:function(fn){ listeners.push(fn); }};
 })();

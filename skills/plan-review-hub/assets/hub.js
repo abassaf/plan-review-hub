@@ -14,11 +14,14 @@ if (document.getElementById('fbform')) {
   const planId = form.planId.value;
   const draftKey = 'draft:' + planId;  // HubSync keeps it under this hub's id
   const submitId = 'submit:' + planId;
-  // the reviews this page sends, and those still waiting when it loaded, whose values
+  // the reviews this tab sends, and those still waiting when it loaded, whose values
   // the restored draft shows: their replies are this form's to report and build on
-  const loadId = HubSync.id();
-  const mine = HubSync.pending(planId).filter(o => o.rid === submitId && !o.error).map(o => o.from).concat(loadId);
-  const say = (cls, text) => { receipt.className = 'receipt' + cls; receipt.textContent = text; };
+  const mine = HubSync.pending(planId).filter(o => o.rid === submitId && !o.error).map(o => o.from).concat(HubSync.tab);
+  let undo = null;  // "Discard draft", kept through status messages until a save lands
+  const say = (cls, text) => {
+    receipt.className = 'receipt' + cls; receipt.textContent = text;
+    if (cls === ' ok') undo = null; else if (undo) receipt.appendChild(undo);
+  };
   const values = () => {
     const v = {
       verdict:   (form.querySelector('input[name=verdict]:checked') || {}).value || null,
@@ -53,9 +56,18 @@ if (document.getElementById('fbform')) {
   if (draft && JSON.stringify(draft) !== JSON.stringify(values())) {
     fill(draft);
     say('', 'Unsent draft restored. ');
-    const undo = document.createElement('button');
+    undo = document.createElement('button');
     undo.type = 'button'; undo.className = 'sync-btn'; undo.textContent = 'Discard draft';
-    undo.addEventListener('click', () => { HubSync.write(draftKey, null); HubSync.drop(submitId); form.reset(); location.reload(); });
+    undo.addEventListener('click', () => {
+      // only this draft: a review queued by another tab, or a refused one with other
+      // values, stays
+      const same = v => JSON.stringify(v) === JSON.stringify(draft);
+      if (same(HubSync.read(draftKey))) HubSync.write(draftKey, null);
+      HubSync.pending(planId).forEach(o => {
+        if (o.rid === submitId && same(o.draftValue) && (o.error || o.from === HubSync.tab)) HubSync.write(o.key, null);
+      });
+      form.reset(); location.reload();
+    });
     receipt.appendChild(undo);
   } else {
     HubSync.write(draftKey, null);
@@ -66,7 +78,7 @@ if (document.getElementById('fbform')) {
     const v = values();
     HubSync.write(draftKey, v);
     HubSync.send({
-      rid: submitId, from: loadId, replace: supersedes, page: planId, url: '/submit', json: true, draft: draftKey, draftValue: v,
+      rid: submitId, from: HubSync.tab, replace: supersedes, page: planId, url: '/submit', json: true, draft: draftKey, draftValue: v,
       body: Object.assign({planId: planId, title: form.title.value, rev: form.rev.value}, v,
                           {submittedAt: new Date().toISOString(), ua: navigator.userAgent})
     });
