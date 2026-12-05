@@ -52,7 +52,8 @@ def get_feedback(plan_id, strict=False):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict):  # null, a list or a scalar is no review
+        # null, a list, a scalar or JSON too deep to write out again is no review
+        if not isinstance(data, dict) or not _shallow(data):
             raise ValueError("not a review")
         # a bare or legacy flattened name can be shared: only accept this plan's own
         # review (an unowned one counts as the bare plan's)
@@ -87,8 +88,9 @@ def preserve_shared_feedback(key):
 
 
 def _replace_file(path, text, encoding="utf-8"):
-    """Rewrite path in one step, so a reader on another thread never sees half a file."""
-    with open(path + ".tmp", "w", encoding=encoding) as fh:
+    """Rewrite path in one step, so a reader on another thread never sees half a file.
+    Bytes a log was read with as surrogate escapes, and its line ends, go back as they were."""
+    with open(path + ".tmp", "w", encoding=encoding, errors="surrogateescape", newline="") as fh:
         fh.write(text)
     os.replace(path + ".tmp", path)
 
@@ -239,11 +241,7 @@ def _owned_lines(lines, key):
     owners = (key,) if "/" in str(key) else (key, None, "")
     owned, cuts = [], {}
     for line in lines:
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            rec = None
-        rec = rec if isinstance(rec, dict) else {}
+        rec = _record(line) or {}
         owner = rec.get("srckey")
         if rec.get("op") == "add":
             cuts[str(rec.get("id"))] = owner
@@ -264,7 +262,9 @@ def _open_jsonl(path, key, rewrite=False):
         path = os.path.join(os.path.dirname(path), f"{_safe_key(key)}.jsonl")
     if not os.path.isfile(path):
         return io.StringIO()
-    with open(path, encoding="utf-8") as fh:
+    # a byte that is not UTF-8 is read as a surrogate escape, so the line can be
+    # skipped (_record) and still be written back as it was (_replace_file)
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as fh:
         lines = fh.read().split("\n")
     if legacy or not (nested or rewrite):
         lines = _owned_lines(lines, key)
@@ -276,8 +276,7 @@ def _carry_legacy_log(path, key):
     if "/" in str(key) and not os.path.isfile(path):
         text = _open_jsonl(path, key).read().strip()
         if text:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(text + "\n")
+            _replace_file(path, text + "\n")
 
 
 def _append_line(path, line):
@@ -332,18 +331,39 @@ def new_anno_id():
     return "fb_" + uuid.uuid4().hex[:12]
 
 
+def _shallow(obj):
+    """Whether obj nests at most 99 arrays and objects deep. Python 3.15 parses JSON
+    far deeper than it can write out again, so deeper is not taken as a record."""
+    level = [obj]
+    for _ in range(100):
+        level = [v for o in level if isinstance(o, (dict, list))
+                 for v in (o.values() if isinstance(o, dict) else o)]
+        if not level:
+            return True
+    return False
+
+
+def _record(line):
+    """The JSON object on one jsonl line, or None. Every reader of a log (a page's
+    GET, a retry's duplicate check, a rewrite, the owner filter) asks this, so they
+    all agree on which lines are records. A blank or unparseable line is none, and
+    so is one that is not UTF-8 (read as surrogate escapes), one nested too deep to
+    parse or write out, and JSON that is not an object."""
+    try:
+        line.encode("utf-8")
+        rec = json.loads(line.strip())
+    except (ValueError, RecursionError):  # UnicodeEncodeError is a ValueError
+        return None
+    # fewer than 100 brackets cannot nest 100 deep, so most lines skip the walk
+    deep = line.count("[") + line.count("{") >= 100 and not _shallow(rec)
+    return rec if isinstance(rec, dict) and not deep else None
+
+
 def _records(fh):
-    """The JSON objects in a jsonl log. Blank, unparseable and non-object lines are
-    skipped, so every replay of a log (a page's GET, a save's read-back) agrees."""
+    """The records in a jsonl log, as _record reads them."""
     for line in fh:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(rec, dict):
+        rec = _record(line)
+        if rec is not None:
             yield rec
 
 
@@ -387,24 +407,16 @@ def remove_annotation(key, rid):
         kept, removed, foreign, cids, owner = [], 0, False, [], None
         with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except json.JSONDecodeError:
-                    rec = None
-                if not isinstance(rec, dict):  # kept as it is, like any line it cannot read
-                    kept.append(s)
-                    continue
-                if _anno_id(rec) == rid:
+                rec = _record(line)
+                if rec is not None and _anno_id(rec) == rid:
                     if _owns_record(rec, key):
                         removed += 1
                         cids += rec.get("cids", [])
                         owner = rec.get("srckey")
                         continue
                     foreign = True
-                kept.append(s)
+                if line.strip():  # kept as it is, like any line it cannot read
+                    kept.append(line.rstrip("\n"))
         if cids:
             kept.append(json.dumps({"id": rid, "deleted": True, "srckey": owner, "cids": cids}))
         if removed:
@@ -422,17 +434,8 @@ def edit_annotation(key, rid, new_text, cid=""):
         out, edited = [], 0
         with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except json.JSONDecodeError:
-                    rec = None
-                if not isinstance(rec, dict):  # kept as it is, like any line it cannot read
-                    out.append(s)
-                    continue
-                if _owns_record(rec, key) and _anno_id(rec) == rid:
+                rec = _record(line)
+                if rec is not None and _owns_record(rec, key) and _anno_id(rec) == rid:
                     edited += 1
                     if cid in rec.get("cids", ()):
                         return edited
@@ -441,8 +444,8 @@ def edit_annotation(key, rid, new_text, cid=""):
                     if cid:
                         rec["cids"] = rec.get("cids", []) + [cid]
                     out.append(json.dumps(rec))
-                else:
-                    out.append(s)
+                elif line.strip():  # kept as it is, like any line it cannot read
+                    out.append(line.rstrip("\n"))
         if edited:
             _replace_file(p, ("\n".join(out) + "\n") if out else "", "utf-8")
     return edited
@@ -452,12 +455,8 @@ def _is_foreign_cut(path, key, rid):
     """True when page key's log holds the cut rid only for other owners."""
     owned = []
     with _open_jsonl(path, key, rewrite=True) as fh:
-        for line in fh:
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and rec.get("op") == "add" and str(rec.get("id")) == rid:
+        for rec in _records(fh):
+            if rec.get("op") == "add" and str(rec.get("id")) == rid:
                 owned.append(_owns_record(rec, key))
     return bool(owned) and not any(owned)
 
@@ -479,12 +478,8 @@ def _append_removed_event(key, ev):
         if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
             return None
         with _open_jsonl(path, key) as fh:
-            for line in fh if ev.get("cid") else ():
-                try:
-                    old = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(old, dict) and old.get("cid") == ev["cid"]:
+            for old in _records(fh) if ev.get("cid") else ():
+                if old.get("cid") == ev["cid"]:
                     return old
         if ev.get("op") == "edit" and not any(str(c["id"]) == str(ev.get("id")) for c in load_removed(key)):
             return None
