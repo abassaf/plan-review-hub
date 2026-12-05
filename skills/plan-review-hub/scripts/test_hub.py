@@ -613,8 +613,21 @@ class HttpSmoke(unittest.TestCase):
                     reply = b"".join(iter(lambda: sock.recv(65536), b"")).decode("latin-1")
                 self.assertIn(f"Error code: {code}", reply)
                 self.assertNotIn(TOKEN, reply)
+                # a framed reply even when the parser failed before reading the version
+                self.assertRegex(reply, rf"^HTTP/1\.[01] {code} ")
+                self.assertIn("Connection: close\r\n", reply)
+                self.assertIn("Referrer-Policy: no-referrer\r\n", reply)
         time.sleep(0.2)
         self.assertNotIn(TOKEN, read(self.log))
+
+    def test_headerless_http09_get_still_gets_a_reply(self):
+        # Python 3.15 gives such a request a plain dict for headers; the auth gate must cope
+        for path, expected in (("/", "401 Unauthorised"), ("/healthz", '{"status":"ok"}')):
+            with self.subTest(path=path):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=3) as sock:
+                    sock.sendall(f"GET {path}\r\n\r\n".encode())  # 3.9 still reads a header block
+                    reply = b"".join(iter(lambda: sock.recv(65536), b"")).decode("utf-8")
+                self.assertIn(expected, reply)
 
     def test_cookie_is_secure_behind_https(self):
         base = f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict"

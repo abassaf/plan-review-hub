@@ -49,6 +49,8 @@ def _query_authorised(handler, tok):
 def _cookie_authorised(handler, tok):
     # split by hand: SimpleCookie drops every cookie after one it cannot parse,
     # and other apps on the same host name share the Cookie header
+    if not handler.headers:  # a header-less HTTP/0.9 request gets a plain empty dict
+        return False
     for header in handler.headers.get_all("Cookie", []):
         for pair in header.split(";"):
             name, _, value = pair.strip().partition("=")
@@ -452,6 +454,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         # The stdlib's parser errors quote the request line, ?token= and all, in the
         # reason, body and log. Only the stock text for the status goes out.
         self.requestline = ""
+        if self.request_version == "HTTP/0.9":
+            # the parser can fail before it reads the version; still send a status line
+            # and headers (Connection: close, Referrer-Policy) rather than a bare body
+            self.request_version = "HTTP/1.0"
         super().send_error(code)
 
     def end_headers(self):
