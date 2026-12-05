@@ -1114,6 +1114,13 @@ def _state_name(key):
     return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
 
 
+def _owns_record(rec, key):
+    """Whether a change made on page key may touch rec. A bare key's file is kept
+    whole and can still hold a nested plan's records from the old flattened naming;
+    a nested key only ever rewrites its own."""
+    return "/" in str(key) or rec.get("srckey") in (key, None, "")
+
+
 def _owned_lines(lines, key):
     """The lines of a shared log (a bare key's file, or the legacy flattened one a
     nested key falls back to) that belong to key. Notes and cut adds are owned by
@@ -1230,7 +1237,7 @@ def remove_annotation(key, rid):
                 except json.JSONDecodeError:
                     kept.append(s)
                     continue
-                if _anno_id(rec) == rid:
+                if _owns_record(rec, key) and _anno_id(rec) == rid:
                     removed += 1
                     continue
                 kept.append(s)
@@ -1256,7 +1263,7 @@ def edit_annotation(key, rid, new_text):
                 except json.JSONDecodeError:
                     out.append(s)
                     continue
-                if _anno_id(rec) == rid:
+                if _owns_record(rec, key) and _anno_id(rec) == rid:
                     rec["text"] = new_text
                     rec["edited_ts"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     out.append(json.dumps(rec))
@@ -1269,13 +1276,30 @@ def edit_annotation(key, rid, new_text):
     return edited
 
 
+def _is_foreign_cut(path, key, rid):
+    """True when page key's log holds the cut rid only for other owners."""
+    owned = []
+    with _open_jsonl(path, key, rewrite=True) as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("op") == "add" and str(rec.get("id")) == rid:
+                owned.append(_owns_record(rec, key))
+    return bool(owned) and not any(owned)
+
+
 def _append_removed_event(key, ev):
-    """Append-only event log for removed/cut passages (add / remove-undo), per page."""
+    """Append-only event log for removed/cut passages (add / remove-undo), per page.
+    Returns the event written, or None for an undo or edit of another owner's cut."""
     ev = dict(ev)
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     with _removed_lock:
         path = removed_path(key)
         _carry_legacy_log(path, key)
+        if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
+            return None
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev) + "\n")
     return ev
@@ -3078,17 +3102,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                _append_removed_event(page, {"op": "remove", "id": i})
-                return self._send(200, json.dumps({"ok": True}), "application/json")
+                ev = _append_removed_event(page, {"op": "remove", "id": i})
+                return self._send(200, json.dumps({"ok": ev is not None}), "application/json")
 
             if path == "/anno-removed-edit":
                 page = f("page").strip()
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
+                ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason")})
                 print(f"  [removed-edit] {page}/{i}: {f('reason')[:60]!r}")
-                return self._send(200, json.dumps({"ok": True}), "application/json")
+                return self._send(200, json.dumps({"ok": ev is not None}), "application/json")
 
         if path != "/submit":
             return self._send(404, json.dumps({"ok": False, "error": "not found"}), "application/json")

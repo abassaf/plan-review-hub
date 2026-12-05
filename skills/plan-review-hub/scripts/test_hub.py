@@ -521,6 +521,37 @@ class HttpSmoke(unittest.TestCase):
                              "/anno-removed-undo", "/anno-removed-edit"):
                     self.assertEqual(self.form(path, page=page)[0], 400, path)
 
+    def test_bare_page_cannot_change_a_nested_plans_legacy_records(self):
+        # a_b_c.jsonl is both the bare plan a_b_c's log and the old flattened a/b/c one
+        notes = write(self.state, "annotations/a_b_c.jsonl", jsonl(
+            {"id": "n", "srckey": "a/b/c", "text": "nested"},
+            {"ts": "t", "srckey": "a/b/c", "text": "nested, no id"},
+            "not json",
+            {"id": "mine", "srckey": "a_b_c", "text": "bare"},
+            {"id": "unowned", "text": "bare too"}))
+        cuts = write(self.state, "annotations-removed/a_b_c.jsonl", jsonl(
+            {"op": "add", "id": "nested-cut", "srckey": "a/b/c", "text": "cut", "reason": "keep"},
+            {"op": "add", "id": "bare-cut", "srckey": "a_b_c", "text": "cut"}))
+        before_notes, before_cuts = read(notes), read(cuts)
+        digest = "f_" + hashlib.sha1(b"t||nested, no id||a/b/c").hexdigest()[:12]
+        for rid in ("n", digest):
+            self.assertEqual(self.form("/anno-feedback-edit", page="a_b_c", id=rid, text="x")[1],
+                             {"ok": False, "edited": 0})
+            self.assertEqual(self.form("/anno-feedback-remove", page="a_b_c", id=rid)[1],
+                             {"ok": False, "removed": 0})
+        self.assertEqual(self.form("/anno-removed-edit", page="a_b_c", id="nested-cut", reason="x")[1],
+                         {"ok": False})
+        self.assertEqual(self.form("/anno-removed-undo", page="a_b_c", id="nested-cut")[1], {"ok": False})
+        self.assertEqual((read(notes), read(cuts)), (before_notes, before_cuts))
+
+        # its own and unowned records still change, and the other lines stay as they were
+        self.assertEqual(self.form("/anno-feedback-remove", page="a_b_c", id="mine")[1]["removed"], 1)
+        self.assertEqual(self.form("/anno-feedback-edit", page="a_b_c", id="unowned", text="x")[1]["edited"], 1)
+        self.assertEqual(read(notes).splitlines()[:3], before_notes.splitlines()[:3])
+        self.assertEqual(self.form("/anno-removed-undo", page="a_b_c", id="bare-cut")[1], {"ok": True})
+        item, = self.get_json("/anno-removed?page=a%2Fb%2Fc")["items"]
+        self.assertEqual((item["id"], item["reason"]), ("nested-cut", "keep"))
+
     def test_nested_routes(self):
         index = self.page("/")
         self.assertIn("href='/hub/team'", index)
