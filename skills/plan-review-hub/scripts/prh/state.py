@@ -12,7 +12,7 @@ import uuid
 
 import hubctl  # made_for: the token's binding to its state directory
 
-from .config import CFG, _abs
+from .config import CFG, _abs, read_text
 
 
 # ─── state helpers ─────────────────────────────────────────────────────────────
@@ -35,7 +35,14 @@ def feedback_file_path(key):
     return os.path.join(feedback_dir(), f"{name}.json")
 
 
-def get_feedback(plan_id):
+class UnreadableReview(Exception):
+    """A saved review exists but cannot be read or parsed."""
+
+
+def get_feedback(plan_id, strict=False):
+    """A plan's saved review, or None when it has none. A file that cannot be read
+    or parsed counts as none too, unless strict: then it raises UnreadableReview,
+    so a save never replaces a review it could not see."""
     path = feedback_file_path(plan_id)
     legacy = "/" in str(plan_id) and not os.path.isfile(path)
     if legacy:
@@ -43,7 +50,7 @@ def get_feedback(plan_id):
     if not os.path.isfile(path):
         return None
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         # a bare or legacy flattened name can be shared: only accept this plan's own
         # review (an unowned one counts as the bare plan's)
@@ -55,6 +62,8 @@ def get_feedback(plan_id):
             return data
         return data if data.get("planId") in owners else None
     except Exception:
+        if strict:
+            raise UnreadableReview() from None
         return None
 
 
@@ -63,7 +72,7 @@ def preserve_shared_feedback(key):
     review, copy that review to its owner's own file, unless it already has one."""
     path = feedback_file_path(key)
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             owner = json.load(f).get("planId")
     except (OSError, ValueError, AttributeError):
         return
@@ -75,7 +84,7 @@ def preserve_shared_feedback(key):
         os.replace(dest + ".tmp", dest)
 
 
-def _replace_file(path, text, encoding=None):
+def _replace_file(path, text, encoding="utf-8"):
     """Rewrite path in one step, so a reader on another thread never sees half a file."""
     with open(path + ".tmp", "w", encoding=encoding) as fh:
         fh.write(text)
@@ -96,7 +105,7 @@ def save_feedback(key, data, rev=None):
     (True, the saved review's rev), or (False, the stored review's rev), changing
     nothing, when rev is given and the stored review is no longer the one it names."""
     with _feedback_lock:
-        current = review_rev(get_feedback(key))
+        current = review_rev(get_feedback(key, strict=True))
         if rev is not None and rev != current:
             return False, current
         preserve_shared_feedback(key)
@@ -122,7 +131,7 @@ def hub_id():
             os.makedirs(sd, exist_ok=True)
             _replace_file(path, uuid.uuid4().hex[:16])
             hubctl.mark_made_for(sd, "hub-id")
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             return fh.read().strip()
 
 
@@ -131,9 +140,8 @@ def get_progress():
     if not os.path.isfile(path):
         return {}
     try:
-        with open(path) as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
+        data = json.loads(read_text(path))  # agents write it too
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -156,7 +164,7 @@ def write_progress(progress):
     path = os.path.join(state_dir(), "progress.json")
     os.makedirs(state_dir(), exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(progress, f, indent=2)
         f.write("\n")
     os.replace(tmp, path)
@@ -270,6 +278,18 @@ def _carry_legacy_log(path, key):
                 fh.write(text + "\n")
 
 
+def _append_line(path, line):
+    """Append one record to a jsonl log. A last record left without its newline (a
+    crash or a full disk mid-append) is ended first, so the two never run together."""
+    if os.path.isfile(path) and os.path.getsize(path):
+        with open(path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
 def annotations_dir():
     d = os.path.join(state_dir(), "annotations")
     os.makedirs(d, exist_ok=True)
@@ -343,8 +363,7 @@ def append_annotation(key, rec, cid=""):
         if cid:
             rec = dict(rec, cids=[cid])
         _carry_legacy_log(annotation_path(key), key)
-        with open(annotation_path(key), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        _append_line(annotation_path(key), json.dumps(rec))
     return rec
 
 
@@ -455,9 +474,28 @@ def _append_removed_event(key, ev):
                     return old
         if ev.get("op") == "edit" and not any(str(c["id"]) == str(ev.get("id")) for c in load_removed(key)):
             return None
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(ev) + "\n")
+        _append_line(path, json.dumps(ev))
     return ev
+
+
+def cut_undone(key, cid):
+    """True when page key's log holds the cut added with client id cid and, after
+    that add, an undo of it: the one case in which a retried add is settled as
+    deleted rather than saved."""
+    cut = None
+    with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
+        for line in fh:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if cid and ev.get("op") == "add" and ev.get("cid") == cid:
+                cut = ev.get("id")
+            elif cut is not None and ev.get("op") == "remove" and ev.get("id") == cut:
+                return True
+    return False
 
 
 def load_removed(key):

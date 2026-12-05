@@ -22,9 +22,9 @@ from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import load_theme_css
-from .state import (_append_removed_event, append_annotation, edit_annotation, get_feedback,
-                    hub_id, load_annotations, load_removed, new_anno_id, remove_annotation,
-                    save_feedback)
+from .state import (UnreadableReview, _append_removed_event, append_annotation, cut_undone,
+                    edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
+                    new_anno_id, remove_annotation, save_feedback)
 
 
 # ─── token / cookie auth ───────────────────────────────────────────────────────
@@ -123,6 +123,8 @@ IMMUTABLE = "private, max-age=31536000, immutable"
 
 
 OTHER_HUB = {"ok": False, "error": "this page is from a different hub"}
+ANNOTATION_POSTS = ("/anno-feedback-add", "/anno-feedback-remove", "/anno-feedback-edit",
+                    "/anno-removed-add", "/anno-removed-undo", "/anno-removed-edit")
 # a retried add whose first try was saved, and whose note or cut was deleted since:
 # the browser drops it, rather than showing it as saved
 GONE_ADD = {"deleted": True}
@@ -412,6 +414,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, body, HUB_ASSET_TYPES[ext], headers, cache=REVALIDATE)
 
     def do_POST(self):
+        try:
+            return self._post()
+        except OSError as e:
+            # as /submit: the default traceback would print a file name made from
+            # the page, and the browser would take the hub for unreachable
+            if isinstance(e, (ConnectionError, socket.timeout)) or \
+                    urllib.parse.urlparse(self.path).path.rstrip("/") not in ANNOTATION_POSTS:
+                raise
+            print("  [annotation] could not save")
+            return self._json(500, {"ok": False, "error": "could not save"})
+
+    def _post(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
 
@@ -419,8 +433,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._401()
 
         # ── annotation / review layer endpoints (form-encoded) ──
-        if path in ("/anno-feedback-add", "/anno-feedback-remove", "/anno-feedback-edit",
-                    "/anno-removed-add", "/anno-removed-undo", "/anno-removed-edit"):
+        if path in ANNOTATION_POSTS:
             raw = self._read_body()
             if raw is None:  # never save half a note; the reviewer can send it again
                 return self._json(408, {"ok": False, "error": "incomplete request body"})
@@ -490,6 +503,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 ev = _append_removed_event(page, {"op": "add", **item, "cid": cid})
                 print(f"  [removed] {len(text)} chars")
                 live = any(c["id"] == i for c in load_removed(page))  # not when undone since
+                if not live and not cut_undone(page, cid):
+                    raise OSError("the cut does not read back")  # not saved: answered below
                 return self._json(200, dict(item, ts=ev["ts"], **({} if live else GONE_ADD)))
 
             if path == "/anno-removed-undo":
@@ -542,6 +557,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._json(409, OTHER_HUB)
         try:
             saved, rev = save_feedback(pid, data, rev)
+        except UnreadableReview:  # replacing it would lose a review nobody has seen
+            print("  [feedback] could not read the saved review")
+            return self._json(500, {"ok": False, "error": "could not read the saved review"})
         except OSError:  # the default traceback would print a path named after the plan
             print("  [feedback] could not save")
             return self._json(500, {"ok": False, "error": "could not save"})

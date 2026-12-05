@@ -16,9 +16,12 @@ import http.client
 import importlib.util
 import io
 import json
+import locale
 import os
+import random
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -66,6 +69,47 @@ def jsonl(*records):
 
 
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+
+# Renders each input in a child process under a per-input time limit, and prints
+# the ones that hang or raise. The child stops after a few, so a hang stays quick.
+RENDER_CHILD = r"""
+import json, signal, sys
+sys.path.insert(0, sys.argv[1])
+from prh.markdown import md_to_html
+
+class Hang(Exception):
+    pass
+
+def stop(*_):
+    raise Hang()
+
+signal.signal(signal.SIGALRM, stop)
+bad = []
+for text in json.load(sys.stdin):
+    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    try:
+        md_to_html(text)
+    except Hang:
+        bad.append(["hang", text])
+    except Exception as e:
+        bad.append([type(e).__name__, text])
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    if len(bad) >= 5:
+        break
+print(json.dumps(bad))
+"""
+
+
+def render_in_child(cases):
+    """[[problem, input], ...] for the inputs md_to_html hangs or fails on."""
+    if not hasattr(signal, "setitimer"):
+        raise unittest.SkipTest("needs signal.setitimer")
+    done = subprocess.run([sys.executable, "-c", RENDER_CHILD, HERE], input=json.dumps(cases),
+                          capture_output=True, text=True, timeout=60)
+    if done.returncode:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
 
 
 def build_project(root):
@@ -165,10 +209,49 @@ class MarkdownGoldens(ProjectCase):
                    "<pre class='code-block'><code>&lt;b&gt; **x**\n  - y</code></pre>\n<p>after</p>")
 
     def test_links(self):
-        self.check("[rel](docs/a.md) [file](file:///tmp/a.md) [ext](https://example.com/a)",
-                   '<p><a href="docs/a.md">rel</a> <a href="file:///tmp/a.md">file</a> '
+        self.check("[rel](docs/a.md) [ext](https://example.com/a)",
+                   '<p><a href="docs/a.md">rel</a> '
                    '<a href="https://example.com/a" target="_blank" rel="noopener">ext</a></p>')
         self.assertEqual(serve.inline_md("[text](https://example.com)", links=False), "text")
+
+    def test_allowed_link_schemes(self):
+        for source, expected in (
+                ("[**a**](https://x.test/a)", '<a href="https://x.test/a" target="_blank" rel="noopener"><strong>a</strong></a>'),
+                ("[a](HTTP://x.test)", '<a href="HTTP://x.test">a</a>'),
+                ("[a](mailto:me@x.test)", '<a href="mailto:me@x.test">a</a>'),
+                ("[a](docs/a.md)", '<a href="docs/a.md">a</a>'),
+                ("[a](/plan/x)", '<a href="/plan/x">a</a>'),
+                ("[a](#section)", '<a href="#section">a</a>'),
+                ("[a](notes.md#part:two)", '<a href="notes.md#part:two">a</a>')):
+            with self.subTest(source=source):
+                self.check(source, f"<p>{expected}</p>")
+
+    def test_other_link_and_image_schemes_stay_text(self):
+        # the whole construct stays literal: no link, and no markup in its label
+        for url in ("javascript:alert(1)", "JaVaScRiPt:alert(1)", "java\tscript:alert(1)",
+                    " javascript:alert(1)", "java\x01script:alert(1)", "data:text/html,<b>x</b>",
+                    "vbscript:msgbox(1)", "file:///etc/passwd", "ftp://x.test/a"):
+            for source in (f"[**bold** *it*]({url})", f"![alt]({url})", f"[![i](/hub-assets/a.png)]({url})"):
+                with self.subTest(source=source):
+                    self.check(f"see {source} end", f"<p>see {html.escape(source)} end</p>")
+        self.assertEqual(serve.inline_md("[a](javascript:x)", links=False), "[a](javascript:x)")
+        self.check("[a](https://x.test) [b](javascript:x)",
+                   '<p><a href="https://x.test" target="_blank" rel="noopener">a</a> [b](javascript:x)</p>')
+
+    def test_a_pipe_row_with_no_table_never_hangs(self):
+        # a lone "| text |" once kept the renderer looping on the same line
+        cases = ["| plain text |", "| leading only", "trailing only |", "| one |\n| two |",
+                 "> | quoted |", "intro\n| row |\nafter"]
+        self.assertEqual(render_in_child(cases), [])
+        self.check("| one |\n| two |\nnext", "<p>| one |</p>\n<p>| two | next</p>")
+
+    def test_fuzzed_markdown_always_renders(self):
+        rng = random.Random(20261206)
+        pieces = list("|-*_#>`[]()!:\\ \t\n1.xa/") + [
+            "```", "- ", "1. ", "| ", " |", "\n\n", "**", "![", "](", "https://", "javascript:",
+            "[ ]", "[x]", "---", "|---|", "> ", "#### ", "/hub-assets/a.svg"]
+        cases = ["".join(rng.choice(pieces) for _ in range(rng.randint(1, 16))) for _ in range(4000)]
+        self.assertEqual(render_in_child(cases), [])
 
     def test_accepted_images(self):
         for src in ("/hub-assets/a.png", "https://example.com/a.png", "data:image/png;base64,AAAA"):
@@ -355,6 +438,34 @@ class StateRoundTrips(ProjectCase):
                 with open(serve.removed_path(key), encoding="utf-8") as fh:
                     self.assertEqual(len(fh.readlines()), 5)
 
+    def test_a_record_cut_short_never_swallows_the_next(self):
+        # a crash or a full disk can leave the last record without its newline, or
+        # half written; the next append still starts a line of its own
+        note = lambda n: json.dumps({"id": f"fb_{n}", "srckey": "x", "text": str(n)})
+        cut = lambda n: json.dumps({"op": "add", "id": f"c{n}", "srckey": "x", "text": str(n)})
+        for make, path, append, load in (
+                (note, serve.annotation_path("x"), lambda n: sys.modules["prh.state"].append_annotation("x", json.loads(note(n))),
+                 lambda: [n["text"] for n in serve.load_annotations("x")]),
+                (cut, serve.removed_path("x"), lambda n: serve._append_removed_event("x", json.loads(cut(n))),
+                 lambda: [c["text"] for c in serve.load_removed("x")])):
+            for tail, kept in ((make(1), ["1"]), (make(1)[:14], [])):
+                with self.subTest(path=os.path.basename(os.path.dirname(path)), tail=tail):
+                    write(self.root, path, make(0) + "\n" + tail)
+                    append(2)
+                    append(3)
+                    self.assertEqual(load(), ["0"] + kept + ["2", "3"])
+                    self.assertTrue(read(path).endswith("\n"))
+
+    def test_corrupt_lines_are_skipped_and_the_records_after_them_kept(self):
+        note = lambda n: json.dumps({"id": f"fb_{n}", "srckey": "x", "text": str(n)})
+        cut = lambda n: json.dumps({"op": "add", "id": f"c{n}", "srckey": "x", "text": str(n)})
+        for make, path, load in ((note, serve.annotation_path("x"), lambda: serve.load_annotations("x")),
+                                 (cut, serve.removed_path("x"), lambda: serve.load_removed("x"))):
+            with self.subTest(path=path):
+                write(self.root, path, "\n".join([
+                    make(1), make(9)[:12], "\0\0\0\0", make(8) + make(7), "", "}{", make(2)]) + "\n")
+                self.assertEqual([r["text"] for r in load()], ["1", "2"])
+
     def test_legacy_bare_id_state_loads_unchanged(self):
         review = {"verdict": "approve", "notes": "old"}  # no planId, no decisionNotes
         self.state_file("feedback/x.json", review)
@@ -451,6 +562,81 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual([n["text"] for n in serve.load_annotations("a/leaf")], ["nested"])
 
 
+# Run under a non-UTF-8 locale: loads a project's non-ASCII files and saves a review.
+LOCALE_CHILD = r"""
+import importlib.util, json, locale, sys
+spec = importlib.util.spec_from_file_location("serve_child", sys.argv[1])
+serve = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(serve)
+root = sys.argv[2]
+serve.CFG.update(plansDir=root + "/plans", stateDir=root + "/state", source="generic",
+                 auditsDir=None, token=None)
+state = sys.modules["prh.state"]
+plans = serve.load_plans()
+progress = serve.get_progress()["cafe"]["label"]  # before the save mirrors its verdict
+state.save_feedback("cafe", {"planId": "cafe", "verdict": "hold", "notes": "naïve 東京"})
+state.append_annotation("cafe", {"id": "fb_1", "srckey": "cafe", "text": "naïve 東京"})
+print(json.dumps({
+    "encoding": locale.getpreferredencoding(False),
+    "titles": [p["title"] for p in plans],
+    "doc": sys.modules["prh.loader"].plan_doc_html(plans[0], "proposal.md"),
+    "audits": [a["title"] for a in serve.load_audits()],
+    "progress": progress,
+    "review": serve.get_feedback("cafe")["notes"],
+    "note": serve.load_annotations("cafe")[0]["text"],
+}))
+"""
+
+
+class Encoding(ProjectCase):
+    """Every text file is UTF-8 whatever the locale. Windows' cp1252 read café as cafÃ©
+    and dropped a plan titled 東京 (its UTF-8 holds a byte cp1252 leaves undefined)."""
+
+    def test_utf8_files_under_a_non_utf8_locale(self):
+        write(self.plans, "cafe/plan.json", json.dumps({"title": "café"}, ensure_ascii=False))
+        write(self.plans, "cafe/proposal.md", "# Café\n\nnaïve — 東京\n")
+        write(self.plans, "tokyo/plan.json", json.dumps({"title": "東京"}, ensure_ascii=False))
+        self.state_file("audits/a.json", json.dumps({"title": "Ünïcode"}, ensure_ascii=False))
+        self.state_file("progress.json", json.dumps({"cafe": {"label": "Prêt"}}, ensure_ascii=False))
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("PLAN_HUB_", "PYTHONUTF8", "PYTHONIOENCODING", "LC_"))}
+        env.update(LC_ALL="en_US.ISO8859-1", LANG="en_US.ISO8859-1")
+        done = subprocess.run([sys.executable, "-X", "utf8=0", "-c", LOCALE_CHILD, SERVE, self.root],
+                              env=env, capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        seen = json.loads(done.stdout.decode("ascii").splitlines()[-1])
+        if "utf" in seen["encoding"].lower().replace("-", ""):
+            self.skipTest("no non-UTF-8 locale on this machine")
+        self.assertEqual(seen["titles"], ["café", "東京"])
+        self.assertIn("<p>naïve — 東京</p>", seen["doc"])
+        self.assertEqual((seen["audits"], seen["progress"], seen["review"], seen["note"]),
+                         (["Ünïcode"], "Prêt", "naïve 東京", "naïve 東京"))
+
+    def test_a_file_in_the_locale_encoding_still_loads(self):
+        # older builds read plans, documents, audits and progress in the locale's
+        # encoding, so a cp1252 file that loaded on Windows still does: strictly
+        def cp1252(rel, text):
+            path = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(text.encode("cp1252"))
+
+        cp1252("plans/old/plan.json", '{"title": "café “quoted”", "docs": ["proposal.md"]}')
+        cp1252("plans/old/proposal.md", "# Café\n\nnaïve “quoted”\n")
+        cp1252("state/audits/a.json", '{"title": "Ünïcode"}')
+        cp1252("state/progress.json", '{"old": {"label": "Prêt"}}')
+        with open(os.path.join(self.root, "plans/old/neither.md"), "wb") as fh:
+            fh.write(b"caf\xc3 \x81")  # invalid UTF-8, and 0x81 is undefined in cp1252
+        with mock.patch("locale.getpreferredencoding", return_value="cp1252"):
+            plan, = serve.load_plans()
+            self.assertEqual(plan["title"], "café “quoted”")
+            self.assertIn("<p>naïve “quoted”</p>", sys.modules["prh.loader"].plan_doc_html(plan, "proposal.md"))
+            self.assertEqual([a["title"] for a in serve.load_audits()], ["Ünïcode"])
+            self.assertEqual(serve.get_progress()["old"]["label"], "Prêt")
+            with self.assertRaises(UnicodeDecodeError):  # never decoded lossily
+                sys.modules["prh.loader"].plan_doc_html(plan, "neither.md")
+
+
 class Receipts(ProjectCase):
     """What a copied hub or a retried save finds in the state directory."""
 
@@ -499,6 +685,32 @@ class InProcess(ProjectCase):
         self.assertRegex(reply, rb"^HTTP/1\.1 408 ")
         self.assertIn(b"Connection: close", reply)
         self.assertEqual(serve.load_annotations("alpha"), [])
+
+    def test_a_new_cut_that_does_not_read_back_is_not_saved(self):
+        # deleted:true makes the browser drop the cut, so only an undo earns it
+        server = serve.HubServer(("127.0.0.1", 0), type("Quiet", (serve.HubHandler,), {
+            "log_message": lambda *args: None}))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        def add(cid):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            with contextlib.closing(conn):
+                conn.request("POST", "/anno-removed-add", urllib.parse.urlencode(dict(
+                    page="alpha", id="r_1", srckey="alpha", text="secret words", cid=cid)))
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                mock.patch.object(sys.modules["prh.handler"], "load_removed", return_value=[]):
+            for cid in ("c1", ""):
+                with self.subTest(cid=cid):
+                    self.assertEqual(add(cid), (500, {"ok": False, "error": "could not save"}))
+        self.assertNotIn("secret", out.getvalue())
+        self.assertNotIn("r_1", out.getvalue())
+        self.assertIn("[annotation] could not save", out.getvalue())
 
     def test_a_reader_never_sees_half_an_append(self):
         state = sys.modules["prh.state"]
@@ -1365,6 +1577,81 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(log.count("\n  [feedback] could not save\n"), 3)
         for private in ("Traceback", "Error", "feedback/", ".json", "deep", "marker"):
             self.assertNotIn(private, log)
+
+    def test_an_unreadable_review_is_never_replaced(self):
+        path = os.path.join(self.state, "feedback", "alpha.json")
+        refused = (500, '{"ok": false, "error": "could not read the saved review"}')
+        broken = ['{"planId": "alpha", "verd', "[1, 2]", "null", b"\xff\xfe{}"]
+        for content in broken:
+            with self.subTest(content=content):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(content if isinstance(content, bytes) else content.encode())
+                for rev in ({}, {"rev": serve.review_rev(None)}):  # what a blank form sends
+                    self.assertEqual(self.submit(dict({"planId": "alpha", "verdict": "approve"}, **rev)), refused)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), content if isinstance(content, bytes) else content.encode())
+                # the other readers still see no review, as before
+                self.assertIsNone(self.get_json("/feedback")["alpha"])
+                self.assertEqual(self.get("/")[0], 200)
+                self.assertEqual(self.get("/plan/alpha")[0], 200)
+        refusals = 2 * len(broken)
+        if os.geteuid() != 0:  # root reads a file whatever its mode
+            write(self.state, "feedback/alpha.json", {"planId": "alpha", "verdict": "hold"})
+            os.chmod(path, 0)
+            self.addCleanup(os.chmod, path, 0o600)
+            self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"}), refused)
+            refusals += 1
+        self.assertFalse(os.path.exists(os.path.join(self.state, "progress.json")))
+        log = read(self.log)
+        self.assertEqual(log.count("\n  [feedback] could not read the saved review\n"), refusals)
+        for private in ("Traceback", "Error", "feedback/", ".json"):
+            self.assertNotIn(private, log)
+
+    def test_an_annotation_that_cannot_be_written_is_not_saved(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write to a read-only folder")
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="marker one")[0], 200)
+        note = self.get_json("/anno-feedback?page=alpha")["items"][0]["id"]
+        self.assertEqual(self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha",
+                                   text="marker cut")[0], 200)
+        for folder in ("annotations", "annotations-removed"):
+            folder = os.path.join(self.state, folder)
+            for name in os.listdir(folder):
+                os.chmod(os.path.join(folder, name), 0o400)
+            os.chmod(folder, 0o500)
+            self.addCleanup(os.chmod, folder, 0o700)
+        before = (self.get_json("/anno-feedback?page=alpha"), self.get_json("/anno-removed?page=alpha"))
+        for path, fields in (
+                ("/anno-feedback-add", {"comment": "marker two"}),
+                ("/anno-feedback-edit", {"id": note, "text": "marker edit"}),
+                ("/anno-feedback-remove", {"id": note}),
+                ("/anno-removed-add", {"id": "r_2", "srckey": "alpha", "text": "marker cut two"}),
+                ("/anno-removed-undo", {"id": "r_1"}),
+                ("/anno-removed-edit", {"id": "r_1", "reason": "marker reason"})):
+            with self.subTest(path=path):
+                self.assertEqual(self.form(path, page="alpha", **fields),
+                                 (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual((self.get_json("/anno-feedback?page=alpha"), self.get_json("/anno-removed?page=alpha")),
+                         before)
+        log = read(self.log)  # one line per failure, naming no page, id, text or file
+        log = log[log.index("\n\n", log.index("  HUB ")):]  # the start-up lines list the plans
+        self.assertEqual(log.count("\n  [annotation] could not save\n"), 6)
+        for private in ("Traceback", "Error", "annotations", ".jsonl", "alpha", "marker", "r_1", "r_2"):
+            self.assertNotIn(private, log)
+
+    def test_a_log_cut_short_still_saves_the_next_note_and_cut(self):
+        note = json.dumps({"id": "fb_old", "srckey": "alpha", "text": "old"})
+        cut = json.dumps({"op": "add", "id": "r_old", "srckey": "alpha", "text": "old"})
+        write(self.state, "annotations/alpha.jsonl", note + "\n" + note[:15])  # a crash mid-append
+        write(self.state, "annotations-removed/alpha.jsonl", cut)  # a full disk took the newline
+        cid = "a" * 24
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", srckey="alpha", comment="new", cid=cid),
+                         (200, {"ok": True, "id": "fb_" + cid}))
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=alpha")["items"]], ["old", "new"])
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["r_old", "r_new"])
 
     def test_the_log_keeps_no_submitted_field(self):
         status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",
