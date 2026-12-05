@@ -169,6 +169,10 @@ def check_server_syntax() -> None:
     run_checked(["node", "--check", "scripts/serve.mjs"], optional=True)
 
 
+def run_test_suite() -> None:
+    run_checked([sys.executable, "scripts/test_hub.py"])
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -256,7 +260,7 @@ def check_provider_wording() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true", help="start the Python server and fetch smoke-test pages")
+    parser.add_argument("--smoke", action="store_true", help="start the server, fetch smoke-test pages and run the test suite")
     args = parser.parse_args()
 
     checks = [
@@ -268,6 +272,7 @@ def main() -> int:
     ]
     if args.smoke:
         checks.append(("Python server smoke", smoke_server))
+        checks.append(("test suite", run_test_suite))
 
     failed = False
     for label, fn in checks:
