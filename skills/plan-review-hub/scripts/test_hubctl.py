@@ -35,15 +35,18 @@ def free_port():
 
 
 class Healthz:
-    """Answers /healthz; with a token, only to the matching cookie."""
+    """Answers /healthz like serve.py: with a token, only the matching cookie
+    gets the details."""
 
-    def __init__(self, port=0, token=None, status=200, body=b'{"status":"ok"}'):
+    DETAILS = b'{"status":"ok","version":"1.0.0","uptime":5,"plans":2}'
+
+    def __init__(self, port=0, token=None, status=200, body=DETAILS):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 allowed = not token or self.headers.get("Cookie") == "prh_token=" + token
-                self.send_response(status if allowed else 401)
+                self.send_response(status)
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(body if allowed else b'{"status":"ok"}')
 
             def log_message(self, *args):
                 pass
@@ -385,7 +388,7 @@ class LifecycleTests(Case):
         self.start(host)
         code, out, _ = self.cli(host, "status")
         self.assertEqual(code, 0)
-        self.assertIn("health:     ok", out)
+        self.assertIn("health:     ok\nversion:    1.0.0\nuptime:     5s\nplans:      2\n", out)
         runner.pid = DEAD_PID  # healthz still answers: a listening port is not enough
         code, out, _ = self.cli(host, "status")
         self.assertEqual(code, 1)
@@ -397,13 +400,34 @@ class LifecycleTests(Case):
         for fake, expected in (({"status": 503}, "HTTP 503"),
                                ({"body": b'{"status":"no"}'}, "did not report"),
                                ({"body": b"<html>"}, "did not report"),
-                               ({"token": "someone-else"}, "HTTP 401"),
+                               ({"token": "someone-else"}, "did not accept the token"),
                                (None, "unreachable")):
             runner.server.close() if runner.server else None
             runner.server = Healthz(self.port, **fake) if fake is not None else None
             code, out, _ = self.cli(host, "status")
             self.assertEqual(code, 1)
             self.assertIn(expected, out)
+
+    def test_status_fails_when_the_token_file_is_missing_or_blank(self):
+        host, runner = self.host()
+        self.start(host)
+        path = os.path.join(self.state, "token")
+        for blank in (True, False):
+            with self.subTest(blank=blank):
+                if blank:
+                    with open(path, "w") as f:
+                        f.write("\n")
+                else:
+                    os.remove(path)
+                code, out, _ = self.cli(host, "status")
+                self.assertEqual(code, 1)
+                self.assertIn("health:     FAILED, token file is missing", out)
+                self.assertIn("hubctl restart", out)
+
+    def test_healthz_cookie_is_encoded_like_the_browsers(self):
+        server = Healthz(token="a%20b%3Bc%22%E2%82%AC%0Ad")
+        self.addCleanup(server.close)
+        self.assertIsNone(hubctl.healthz("127.0.0.1", server.port, 'a b;c"\u20ac\nd')[0])
 
     def test_status_without_server_json(self):
         code, out, _ = self.cli(self.host()[0], "status")
@@ -566,9 +590,9 @@ class ServeLogTests(Case):
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
         self.assertTrue(hubctl.wait_for(
-            lambda: hubctl.healthz_problem("127.0.0.1", self.port, "x") is None, 10))
+            lambda: hubctl.healthz("127.0.0.1", self.port, "x")[0] is None, 10))
         # A served link, a refused one, and a malformed line (logged as an error).
-        for line, status in (("GET /?token=x HTTP/1.1", b" 200 "),
+        for line, status in (("GET /?token=x HTTP/1.1", b" 302 "),
                              ("GET /?token=wrong HTTP/1.1", b" 401 "),
                              ("GET /?token=x y HTTP/1.1", b"400")):
             with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
@@ -592,9 +616,34 @@ class ServeLogTests(Case):
             text = f.read()
         self.assertIn("[annotation] ", text)
         self.assertNotIn("r_1", text)  # caller-supplied ids stay out of the log
-        self.assertIn('"GET / HTTP/1.1" 200', text)
+        self.assertIn('"GET / HTTP/1.1" 302', text)
         self.assertIn("code 400", text)
         self.assertNotIn("token=", text)
+
+
+class RealHubTests(Case):
+    def test_exec_launch_and_status_against_the_real_server(self):
+        os.makedirs(self.state)
+        hubctl.ensure_token(self.state)
+        token = self.token()
+        with open(os.path.join(self.root, "server.log"), "wb") as out:
+            proc = subprocess.Popen(
+                hubctl.serve_command({"plans": self.plans, "state": self.state, "port": self.port,
+                                      "host": "127.0.0.1", "token": True}),
+                stdout=out, stderr=out)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertTrue(hubctl.wait_for(
+            lambda: hubctl.healthz("127.0.0.1", self.port, token)[0] is None, 10))
+        args = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(proc.pid)],
+                              capture_output=True, text=True, check=True).stdout
+        self.assertIn("--state=" + self.state, args)
+        self.assertNotIn(token, args)
+        details = hubctl.healthz("127.0.0.1", self.port, token)[1]
+        self.assertEqual((details["version"], details["plans"]), (hubctl.VERSION, 0))
+        # a public healthz must not make a hub with another token look healthy
+        self.assertIn("did not accept the token",
+                      hubctl.healthz("127.0.0.1", self.port, "stale")[0])
 
 
 class OutputTests(Case):

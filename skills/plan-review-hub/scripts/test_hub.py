@@ -4,7 +4,8 @@
 Run directly, or through `validate_skill.py --smoke`. The server is loaded from
 serve.py by file path, and only its top-level names are used. The one object
 touched besides functions is serve.CFG, which is only ever mutated in place.
-No network apart from 127.0.0.1.
+Requests only go to 127.0.0.1. Two start-up tests have a token-protected hub
+listen on all interfaces for a moment, to check the bind default.
 """
 import concurrent.futures
 import contextlib
@@ -19,6 +20,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVE = os.path.join(HERE, "serve.py")
@@ -515,41 +518,58 @@ class InProcess(ProjectCase):
                 self.assertEqual(seen, [2])
 
 
+def spawn(root, *flags, env_extra=None):
+    """Start serve.py on a free port; (process, log path)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"  # the log holds every line written before a kill
+    env.update(env_extra or {})
+    log = os.path.join(root, "server.log")
+    with open(log, "wb") as out:
+        proc = subprocess.Popen(
+            [sys.executable, SERVE, "--port", "0", "--plans", os.path.join(root, "plans"),
+             "--state", os.path.join(root, "state"), "--source", "generic"] + list(flags),
+            env=env, stdout=out, stderr=subprocess.STDOUT)
+    return proc, log
+
+
+def launch(case, root, *flags, env_extra=None):
+    """A running server, stopped when the test ends; (process, port, log path)."""
+    proc, log = spawn(root, *flags, env_extra=env_extra)
+
+    def stop():
+        proc.kill()
+        proc.wait(timeout=3)
+
+    case.addCleanup(stop)
+    deadline = time.time() + 5
+    while True:
+        # the server picks its port and prints it once it is listening, and the
+        # blank line after the links ends the start-up message
+        output = read(log)
+        listening = re.search(r"running on [\d.]+:(\d+)\n[\s\S]*  HUB [\s\S]*\n\n", output)
+        if listening:
+            return proc, int(listening.group(1)), log
+        if proc.poll() is not None or time.time() > deadline:
+            case.fail("server did not start:\n" + output)
+        time.sleep(0.02)
+
+
+def fetch(port, path, method="GET", headers=None, body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    with contextlib.closing(conn):
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, dict(resp.getheaders()), resp.read().decode("utf-8", "replace")
+
+
 class HttpSmoke(unittest.TestCase):
     def setUp(self):
-        self.proc = None
         self.root = tempfile.mkdtemp(prefix="prh-http-")
         self.addCleanup(shutil.rmtree, self.root, True)
         build_project(self.root)
         self.state = os.path.join(self.root, "state")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUNBUFFERED"] = "1"  # the log holds every line written before a kill
-        self.log = os.path.join(self.root, "server.log")
-        with open(self.log, "wb") as log:
-            self.proc = subprocess.Popen(
-                [sys.executable, SERVE, "--host", "127.0.0.1", "--port", "0",
-                 "--plans", os.path.join(self.root, "plans"), "--state", self.state,
-                 "--source", "generic", "--token", TOKEN],
-                env=env, stdout=log, stderr=subprocess.STDOUT)
-        deadline = time.time() + 5
-        while True:
-            # the server picks its port and prints it once it is listening
-            listening = re.search(r"running on 127\.0\.0\.1:(\d+)\n", read(self.log))
-            if listening:
-                self.port = int(listening.group(1))
-                break
-            if self.proc.poll() is not None or time.time() > deadline:
-                output = read(self.log)
-                self.tearDown()
-                self.fail("server did not start:\n" + output)
-            time.sleep(0.02)
-
-    def tearDown(self):
-        if self.proc is not None:
-            self.proc.kill()
-            self.proc.wait(timeout=3)
-            self.proc = None
+        _, self.port, self.log = launch(self, self.root, "--host", "127.0.0.1", "--token", TOKEN)
 
     def request(self, method, path, body=None, headers=None, auth=True):
         headers = dict(headers or {})
@@ -607,17 +627,174 @@ class HttpSmoke(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[0], 404)
 
+    def cookie_header(self, value=TOKEN):
+        return {"Cookie": "prh_token=" + value}
+
     def test_token(self):
-        for path in ("/", "/healthz", "/feedback", "/?token=wrong"):
+        for path in ("/", "/feedback", "/?token=wrong", "/plan/alpha", "/assets/hub.css",
+                     "/healthz/x", "/healthzz"):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path, auth=False)[0], 401)
         self.assertEqual(self.submit({"planId": "alpha"}, auth=False)[0], 401)
         self.assertEqual(self.request("POST", "/anno-removed-undo", "page=alpha&id=c", auth=False)[0], 401)
+        self.assertEqual(self.request("POST", "/healthz", "", auth=False)[0], 401)
         status, headers, _ = self.get(f"/?token={TOKEN}", auth=False)
-        self.assertEqual(status, 200)
+        self.assertEqual((status, headers["Location"]), (302, "/"))
         self.assertEqual(headers["Set-Cookie"], f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict")
         cookie = headers["Set-Cookie"].split(";")[0]
         self.assertEqual(self.get("/plan/alpha", auth=False, headers={"Cookie": cookie})[0], 200)
+        # a POST with the token is served as before, not redirected
+        self.assertEqual(self.request("POST", f"/submit?token={TOKEN}", '{"planId": "alpha"}',
+                                      auth=False)[0], 200)
+
+    def test_token_redirect_keeps_the_rest_of_the_url(self):
+        for path, clean in (
+                (f"/plan/alpha?token={TOKEN}", "/plan/alpha"),
+                (f"/plan/alpha?x=1&token={TOKEN}&y=a%20b+c&z=", "/plan/alpha?x=1&y=a%20b+c&z="),
+                (f"/anno-feedback?page=team%2Fleaf&token={TOKEN}", "/anno-feedback?page=team%2Fleaf"),
+                (f"/hub/team/?%74oken={TOKEN}&token=again", "/hub/team/"),
+                (f"/healthz?token={TOKEN}", "/healthz"),
+                (f"/?a=1;b=%3B&token={TOKEN}&c;d", "/?a=1;b=%3B&c;d"),
+                (f"/missing;p?token={TOKEN}", "/missing;p")):
+            with self.subTest(path=path):
+                status, headers, body = self.get(path, auth=False)
+                self.assertEqual((status, headers["Location"], body), (302, clean, ""))
+        # a stale cookie from before a rotation is replaced by the new link
+        self.assertEqual(self.get(f"/?token={TOKEN}", auth=False, headers=self.cookie_header("old"))[0], 302)
+
+    def test_token_redirect_stays_on_this_host(self):
+        for path in ("//evil.example/x", "///evil.example", "/\\evil.example", "/\\/evil.example",
+                     "http://evil.example//elsewhere.example"):
+            with self.subTest(path=path):
+                status, headers, _ = self.get(f"{path}?token={TOKEN}", auth=False)
+                self.assertEqual(status, 302)
+                self.assertRegex(headers["Location"], r"^/(?![/\\])")
+
+    def test_wrong_token_gets_no_redirect_and_no_cookie(self):
+        for path in ("/?token=wrong", f"/?token={TOKEN}x", "/?token=%C3%A9", "/?token=",
+                     f"/?token=wrong&token={TOKEN}", f"/?token=&token={TOKEN}",
+                     f"/?token&token={TOKEN}", f"/?x=1;token={TOKEN}", f"/?token={TOKEN};x=1",
+                     "/plan/alpha?token=s3cre"):
+            with self.subTest(path=path):
+                status, headers, body = self.get(path, auth=False)
+                self.assertEqual(status, 401)
+                self.assertNotIn("Location", headers)
+                self.assertNotIn("Set-Cookie", headers)
+                self.assertIn("<a href=''>Continue to the hub</a>", body)
+                self.assertNotIn(TOKEN, body)
+        # a good cookie still wins over a wrong ?token=, with nothing re-set
+        status, headers, _ = self.get("/?token=wrong")
+        self.assertEqual(status, 200)
+        self.assertNotIn("Set-Cookie", headers)
+
+    def test_cookie_header(self):
+        for header, expected in ((f'other={{"a": 1}}; prh_token={TOKEN}; x', 200),
+                                 (f"prh_token=stale; prh_token={TOKEN}", 200),
+                                 (f'prh_token="{TOKEN}"', 200), ('prh_token="wrong"', 401),
+                                 (f'prh_token="{TOKEN}', 401), (f'"prh_token"={TOKEN}', 401),
+                                 (f"xprh_token={TOKEN}", 401), ("prh_token=wrong", 401),
+                                 ("prh_token=\u00e9", 401)):
+            with self.subTest(header=header):
+                self.assertEqual(self.get("/", auth=False, headers={"Cookie": header})[0], expected)
+
+    def test_cookie_in_a_later_header_field(self):
+        for values, expected in ((("other=1", f"prh_token={TOKEN}"), 200),
+                                 (("prh_token=stale", f"prh_token={TOKEN}"), 200),
+                                 (("other=1", "prh_token=wrong"), 401)):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            with self.subTest(values=values), contextlib.closing(conn):
+                conn.putrequest("GET", "/")
+                for value in values:
+                    conn.putheader("Cookie", value)
+                conn.endheaders()
+                self.assertEqual(conn.getresponse().status, expected)
+
+    def test_parser_errors_never_echo_the_request(self):
+        target = f"/?token={TOKEN}"
+        long_line = f"GET {target}".ljust(65537, "a")
+        # each sends only what the server reads before refusing, so no reset loses the reply
+        for sent, code in ((f"GET {target} x HTTP/1.1\r\n", 400),        # bad syntax
+                           (f"GET /x token={TOKEN} HTTP/1.1\r\n", 400),  # no "?" to strip
+                           (f"GET {target} HTTP/{target}\r\n", 400),     # bad version
+                           (f"token={TOKEN} /\r\n", 400),                # bad HTTP/0.9 method
+                           (f"token={TOKEN} / HTTP/1.1\r\n\r\n", 501),    # unsupported method
+                           (f"GET {target} HTTP/2.0\r\n", 505),
+                           (long_line, 414)):
+            with self.subTest(sent=sent[:60]):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=3) as sock:
+                    sock.sendall(sent.encode())
+                    reply = b"".join(iter(lambda: sock.recv(65536), b"")).decode("latin-1")
+                self.assertIn(f"Error code: {code}", reply)
+                self.assertNotIn(TOKEN, reply)
+                # a framed reply even when the parser failed before reading the version
+                self.assertRegex(reply, rf"^HTTP/1\.[01] {code} ")
+                self.assertIn("Connection: close\r\n", reply)
+                self.assertIn("Referrer-Policy: no-referrer\r\n", reply)
+        time.sleep(0.2)
+        self.assertNotIn(TOKEN, read(self.log))
+
+    def test_headerless_http09_get_still_gets_a_reply(self):
+        # Python 3.15 gives such a request a plain dict for headers; the auth gate must cope
+        for path, expected in (("/", "401 Unauthorised"), ("/healthz", '{"status":"ok"}')):
+            with self.subTest(path=path):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=3) as sock:
+                    sock.sendall(f"GET {path}\r\n\r\n".encode())  # 3.9 still reads a header block
+                    reply = b"".join(iter(lambda: sock.recv(65536), b"")).decode("utf-8")
+                self.assertIn(expected, reply)
+
+    def test_cookie_is_secure_behind_https(self):
+        base = f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict"
+        for proto, expected in (("https", base + "; Secure"), ("HTTPS, http", base + "; Secure"),
+                                ("http", base), ("http, https", base)):
+            with self.subTest(proto=proto):
+                headers = self.get(f"/?token={TOKEN}", auth=False,
+                                   headers={"X-Forwarded-Proto": proto})[1]
+                self.assertEqual(headers["Set-Cookie"], expected)
+
+    def test_healthz(self):
+        for path, headers in (("/healthz", {}), ("/healthz/", {}), ("/healthz?token=wrong", {}),
+                              ("/healthz", self.cookie_header("wrong"))):
+            with self.subTest(path=path, headers=headers):
+                status, got, body = self.get(path, auth=False, headers=dict(headers))
+                self.assertEqual((status, body), (200, '{"status":"ok"}'))
+                self.assertNotIn("Set-Cookie", got)
+        details = self.get_json("/healthz")
+        self.assertEqual(sorted(details), ["plans", "status", "uptime", "version"])
+        self.assertEqual((details["status"], details["plans"]), ("ok", 1))
+        self.assertIsInstance(details["uptime"], int)
+        self.assertRegex(details["version"], r"^\d+\.\d+")
+
+    def test_referrer_policy_on_every_response(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        cases = [("GET", path, True, 200) for path in (
+            "/", "/plan/alpha", "/hub/team", "/hub/team/plan/leaf", "/docs/notes", "/feedback",
+            "/audits", "/anno-feedback?page=alpha", "/anno-removed?page=alpha", "/healthz",
+            "/assets/hub.css", "/assets/hub.js", "/hub-assets/diagram.svg",
+            "/mock/alpha/-/mockups/a.html")]
+        cases += [("GET", path, True, 404) for path in (
+            "/nope", "/plan/nope", "/assets/nope", "/hub-assets/nope", "/mock/alpha/-/nope.html")]
+        cases += [("GET", "/healthz", False, 200), ("GET", "/", False, 401),
+                  ("POST", "/submit", False, 401), ("POST", "/submit", True, 400),
+                  ("POST", "/nope", True, 404), ("POST", "/anno-removed-undo", True, 400),
+                  ("GET", "/plan/team", True, 302), ("GET", f"/?token={TOKEN}", False, 302),
+                  ("PUT", "/", True, 501)]
+        for method, path, auth, expected in cases:
+            with self.subTest(method=method, path=path, auth=auth):
+                status, headers, _ = self.request(method, path, "" if method == "POST" else None,
+                                                  dict(form), auth=auth)
+                self.assertEqual((status, headers.get("Referrer-Policy")), (expected, "no-referrer"))
+        with socket.create_connection(("127.0.0.1", self.port), timeout=3) as sock:
+            sock.sendall(b"GET /a b HTTP/1.1\r\n\r\n")  # refused before any route
+            reply = b"".join(iter(lambda: sock.recv(65536), b""))
+        self.assertIn(b"Referrer-Policy: no-referrer", reply)
+
+    def test_the_log_never_holds_the_token(self):
+        self.get(f"/plan/alpha?token={TOKEN}", auth=False)
+        self.get(f"/healthz?token={TOKEN}", auth=False)
+        time.sleep(0.2)
+        log = read(self.log)
+        self.assertIn('"GET /plan/alpha HTTP/1.1" 302', log)
+        self.assertNotIn(TOKEN, log)
 
     def test_submit(self):
         review = {"planId": "alpha", "verdict": "approve", "decisions": {"d1": "b"},
@@ -1090,13 +1267,24 @@ class HttpSmoke(unittest.TestCase):
     def test_head_is_get_without_the_body(self):
         for path in ("/plan/alpha", "/", "/version?plan=alpha", "/assets/hub.js", "/healthz"):
             with self.subTest(path=path):
-                self.assertEqual(self.request("HEAD", path, auth=False)[0], 401)
+                # unauthenticated: the same 401 as GET, with nothing protected and no 304,
+                # except /healthz, which is public and minimal
+                anon = self.request("HEAD", path, auth=False, headers={"If-None-Match": "*"})
+                self.assertEqual(anon[0], 200 if path == "/healthz" else 401)
+                # ?token= is turned into a cookie and dropped from the URL, as for GET
+                sep = "&" if "?" in path else "?"
+                status, headers, body = self.request("HEAD", f"{path}{sep}token={TOKEN}", auth=False)
+                self.assertEqual((status, body, headers["Location"]), (302, "", path))
+                self.assertIn("SameSite=Strict", headers["Set-Cookie"])
                 got = self.fetch(path, {"Accept-Encoding": "gzip"})
                 status, headers, body = self.request("HEAD", path, headers={"Accept-Encoding": "gzip"})
                 self.assertEqual((status, body), (200, ""))
                 self.assertEqual(headers["Content-Length"], got[1]["Content-Length"])
                 self.assertEqual(headers.get("ETag"), got[1].get("ETag"))
         self.assertEqual(self.request("HEAD", "/plan/nope")[0], 404)
+        # the public /healthz gives details only to a valid token, HEAD or GET
+        self.assertEqual(json.loads(self.get("/healthz", auth=False)[2]), {"status": "ok"})
+        self.assertIn("uptime", json.loads(self.get("/healthz")[2]))
 
     def test_any_tag_matches_an_existing_page(self):
         self.assertEqual(self.fetch("/plan/alpha", {"If-None-Match": "*"})[0], 304)
@@ -1128,6 +1316,156 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual({progress[k]["verdict"] for k in keys}, {"approve"})
         self.assertEqual(sorted(os.listdir(os.path.join(self.state, "feedback"))),
                          sorted(os.path.basename(serve.feedback_file_path(k)) for k in keys))
+
+
+def headers_with(cookie=None):
+    headers = http.client.HTTPMessage()
+    if cookie:
+        headers["Cookie"] = cookie
+    return headers
+
+
+class TokenComparison(ProjectCase):
+    def test_query_fields_split_on_ampersand_only_on_every_python(self):
+        handler_module = sys.modules[serve.HubHandler.__module__]
+        parse_qs = urllib.parse.parse_qs
+
+        def as_python_3_9_0(query, *args, **kwargs):
+            return parse_qs(query.replace(";", "&"), *args, **kwargs)
+
+        with mock.patch.object(urllib.parse, "parse_qs", as_python_3_9_0):
+            for query in (f"x=1;token={TOKEN}", f"token={TOKEN};x=1", f";token={TOKEN}"):
+                with self.subTest(query=query):
+                    request = mock.Mock(path="/?" + query)
+                    self.assertFalse(handler_module._query_authorised(request, TOKEN))
+            path = f"/?a;b=1&token={TOKEN}&c=;d"
+            self.assertTrue(handler_module._query_authorised(mock.Mock(path=path), TOKEN))
+            self.assertEqual(handler_module._without_token(path), "/?a;b=1&c=;d")
+
+    def test_public_healthz_loads_no_plans_or_theme(self):
+        handler_module = sys.modules[serve.HubHandler.__module__]
+        for token in (None, TOKEN):
+            serve.CFG["token"] = token
+            request = mock.Mock(path="/healthz", headers=headers_with())
+            unused = mock.Mock(side_effect=AssertionError("loaded for a public probe"))
+            with self.subTest(token=token), mock.patch.multiple(
+                    handler_module, load_plans=unused, load_theme_css=unused):
+                serve.HubHandler.do_GET(request)
+                request._send.assert_called_once_with(200, '{"status":"ok"}', "application/json")
+
+    def test_tokens_are_compared_in_constant_time(self):
+        handler_module = sys.modules[serve.HubHandler.__module__]
+        serve.CFG["token"] = TOKEN
+        for request in (mock.Mock(path="/", headers=headers_with("prh_token=" + TOKEN)),
+                        mock.Mock(path="/?token=" + TOKEN, headers=headers_with())):
+            with mock.patch.object(handler_module.hmac, "compare_digest", return_value=False) as compare:
+                self.assertFalse(handler_module._check_auth(request))
+            self.assertIn(mock.call(TOKEN.encode(), TOKEN.encode()), compare.call_args_list)
+
+
+class BindDefault(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="prh-bind-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        os.makedirs(os.path.join(self.root, "plans"))
+        self.state = os.path.join(self.root, "state")
+
+    def test_default_host(self):
+        for args, expected in (((None, None, False), "127.0.0.1"), ((None, "", False), "127.0.0.1"),
+                               ((None, "t", False), "0.0.0.0"), ((None, None, True), "0.0.0.0"),
+                               (("127.0.0.1", "t", True), "127.0.0.1"),
+                               (("192.0.2.1", None, False), "192.0.2.1")):
+            with self.subTest(args=args):
+                self.assertEqual(serve.default_host(*args), expected)
+
+    def test_shipped_config_leaves_the_host_to_the_default(self):
+        with open(os.path.join(os.path.dirname(HERE), "plan-review-hub.config.json")) as fh:
+            self.assertIsNone(json.load(fh)["host"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(serve.load_config()["host"])
+
+    def test_warning_only_beyond_loopback(self):
+        for bound in ("0.0.0.0", "192.0.2.1"):
+            self.assertIn("WARNING: no token", serve.access_note(bound))
+        self.assertNotIn("WARNING", serve.access_note("127.0.0.1"))
+
+    def test_without_a_token_only_this_machine_and_how_to_open_it(self):
+        _, _, log = launch(self, self.root)
+        output = read(log)
+        self.assertIn("running on 127.0.0.1:", output)
+        self.assertIn("For LAN access restart with --token auto", output)
+        self.assertIn("--lan", output)
+        self.assertNotIn("WARNING", output)
+
+    def test_an_explicit_host_wins(self):
+        _, _, log = launch(self, self.root, "--token", TOKEN, env_extra={"PLAN_HUB_HOST": "127.0.0.1"})
+        self.assertIn("running on 127.0.0.1:", read(log))
+
+    def test_healthz_without_a_token_gives_no_details(self):
+        _, port, _ = launch(self, self.root)
+        for path, headers in (("/healthz", {}), ("/healthz?token=x", {}),
+                              ("/healthz", {"Cookie": "prh_token=x"})):
+            with self.subTest(path=path, headers=headers):
+                status, _, body = fetch(port, path, headers=headers)
+                self.assertEqual((status, body), (200, '{"status":"ok"}'))
+
+    def test_token_auto(self):
+        _, port, log = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
+        path = os.path.join(self.state, "token")
+        token = read(path).strip()
+        self.assertEqual(len(token), 24)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(read(path + ".for").strip(), os.path.realpath(self.state))
+        self.assertEqual(serve.hubctl.read_token(self.state), token)
+        self.assertEqual(fetch(port, "/")[0], 401)
+        status, headers, _ = fetch(port, "/?token=" + token)
+        self.assertEqual((status, headers["Location"]), (302, "/"))
+        self.assertEqual(fetch(port, "/", headers={"Cookie": "prh_token=" + token})[0], 200)
+        self.assertNotIn(token, read(log))
+        _, _, again = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
+        self.assertEqual(read(path).strip(), token)  # kept, so reviewers stay signed in
+        self.assertNotIn(token, read(again))
+
+    def test_token_file_keeps_the_token_out_of_argv_and_opens_the_lan(self):
+        token = "from-a-file-0123456789"
+        path = write(self.root, "secret", token + "\n")
+        proc, port, log = launch(self, self.root, "--token-file", path)
+        self.assertIn("running on 0.0.0.0:", read(log))
+        args = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(proc.pid)],
+                              capture_output=True, text=True, check=True).stdout
+        self.assertIn("--token-file", args)
+        self.assertNotIn(token, args)
+        self.assertEqual(fetch(port, "/")[0], 401)
+        self.assertEqual(fetch(port, "/", headers={"Cookie": "prh_token=" + token})[0], 200)
+        self.assertNotIn(token, read(log))
+
+    def test_token_from_the_environment_and_awkward_characters(self):
+        token = 'a b;c"d%e+f\u00e9'
+        _, port, _ = launch(self, self.root, "--host", "127.0.0.1", env_extra={"PLAN_HUB_TOKEN": token})
+        status, headers, _ = fetch(port, "/?token=" + urllib.parse.quote(token, safe=""))
+        self.assertEqual(status, 302)
+        cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertEqual(fetch(port, "/", headers={"Cookie": cookie})[0], 200)
+        self.assertIsNone(serve.hubctl.healthz("127.0.0.1", port, token)[0])
+
+    def test_a_bad_token_file_never_yields_an_open_hub(self):
+        empty = write(self.root, "empty", "\n")
+        for flags, env in ((["--token-file", empty], {}),
+                           (["--token-file", empty + ".missing"], {}),
+                           (["--token-file", self.root], {}),  # unreadable: a directory
+                           (["--token-file", empty, "--token", "x"], {}),
+                           (["--token-file", ""], {}),
+                           (["--token-file="], {"PLAN_HUB_TOKEN": "inherited"})):
+            with self.subTest(flags=flags):
+                # loopback, so a regression here never opens a hub to the network
+                proc, log = spawn(self.root, "--host", "127.0.0.1", *flags, env_extra=env)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                self.assertNotEqual(proc.wait(timeout=5), 0)
+                self.assertNotIn("running on", read(log))
+                if "--token" not in flags:  # argparse refuses that pair itself
+                    self.assertIn("plan-review-hub: ", read(log))
+                    self.assertIn("token file", read(log))
 
 
 if __name__ == "__main__":
