@@ -12,7 +12,7 @@ The hub has one server, `scripts/serve.py`. It needs Python 3.9 or newer and not
 - Codex reads `SKILL.md` frontmatter for trigger metadata and can also use
   `agents/openai.yaml` for UI-facing metadata.
 - Detach the hub from the agent lifecycle (session-tied background tasks die with the
-  agent; the reviewer then gets "could not save"). Absolute paths; log under state dir:
+  agent; the reviewer then sees "Offline" and their saves wait). Absolute paths; log under state dir:
 
   ```bash
   STATE_DIR=/abs/path/to/project/.planning-hub
@@ -30,7 +30,7 @@ The hub has one server, `scripts/serve.py`. It needs Python 3.9 or newer and not
   Smoke test: `curl -s -X POST http://localhost:8770/anno-feedback-add --data-urlencode
   'page=<plan-id>' --data-urlencode 'text=q' --data-urlencode 'comment=smoke'` then
   `/anno-feedback-remove` with `page` + returned `id`.
-- If the reviewer reports "could not save", check `lsof -nP -iTCP:<port> -sTCP:LISTEN`
+- If the reviewer reports an "Offline" banner, check `lsof -nP -iTCP:<port> -sTCP:LISTEN`
   first — usual cause is a dead server; restart detached.
 - When background agent tools are available and explicitly permitted, assign one approved
   plan per worktree. If not, implement manually in the approved worktree and keep
@@ -89,7 +89,7 @@ directory, not the project root. Use `os.path.abspath` or hard-code the full pat
 ### Verifying the server is running
 
 After the detached launch, verify in a follow-up sync bash call (listener first — a dead
-server is the usual "could not save" cause):
+server is the usual cause of the "Offline" banner):
 
 ```python
 bash(command='lsof -nP -iTCP:8770 -sTCP:LISTEN')
