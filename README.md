@@ -59,6 +59,12 @@ metadata.
    ```
    Open a printed link. It carries the access token, so treat it as a password.
 
+   `hubctl.py` runs on macOS and Linux. On Windows, run the server itself, which listens
+   on this computer only, and open `http://127.0.0.1:8770/`:
+   ```bash
+   python skills/plan-review-hub/scripts/serve.py --plans plans --state .planning-hub
+   ```
+
 3. **Review each plan**, answer the decision questions, set a verdict, submit.
 
 4. **Tell the agent to read the feedback** and dispatch approved plans:

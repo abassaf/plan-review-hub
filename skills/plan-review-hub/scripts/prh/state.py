@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import uuid
 
@@ -95,13 +96,21 @@ def _replace_file(path, text, encoding="utf-8"):
     """Rewrite path in one step, so a reader on another thread never sees half a file,
     and a write cut short leaves the old one as it was. The temporary file has a name
     of its own, so a stray folder or another writer cannot block it. Bytes a log was
-    read with as surrogate escapes go back as they were."""
+    read with as surrogate escapes go back as they were. A file that exists keeps its
+    mode, as an in-place write keeps it, so a private review stays private."""
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        mode = None  # made as open() makes any file: 0666 less the umask
     # a fixed length whatever path's name, so a name near the limit still fits;
-    # "x" makes it as open() makes any file (0666 less the umask), only if new
+    # "x" makes it only if new, never wider than the file it replaces
     tmp = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.tmp")
-    fh = open(tmp, "x", encoding=encoding, errors="surrogateescape")  # if this fails, tmp is not ours
+    fh = open(tmp, "x", encoding=encoding, errors="surrogateescape",  # if this fails, tmp is not ours
+              opener=lambda p, flags: os.open(p, flags, 0o666 if mode is None else mode))
     try:
         with fh:
+            if mode is not None:
+                os.chmod(tmp, mode)  # the umask may have narrowed it
             fh.write(text)
         os.replace(tmp, path)
     except BaseException:

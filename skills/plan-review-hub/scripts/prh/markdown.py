@@ -560,8 +560,15 @@ def md_to_html(text):
 
 # ─── render cache ──────────────────────────────────────────────────────────────
 
+def file_version(st):
+    """What tells one version of a file from the next: a file replaced with text of
+    the same size and its old mtime still has a new inode, and one rewritten in place
+    and given its old mtime back has a new ctime."""
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+
+
 @functools.lru_cache(maxsize=256)
-def _render_version(path, mtime_ns, size, encoding):
+def _render_version(path, version, encoding):
     """HTML of one version of a markdown file, or None when it uses hub assets:
     an inline SVG pulls in a file this key cannot see, so it renders every time."""
     text = read_text(path, encoding)
@@ -569,9 +576,8 @@ def _render_version(path, mtime_ns, size, encoding):
 
 
 def md_file_to_html(path, encoding=None):
-    """md_to_html of a file, rendered once per (path, mtime, size)."""
-    st = os.stat(path)
-    cached = _render_version(path, st.st_mtime_ns, st.st_size, encoding)
+    """md_to_html of a file, rendered once per version of it."""
+    cached = _render_version(path, file_version(os.stat(path)), encoding)
     if cached is not None:
         return cached
     return md_to_html(read_text(path, encoding))

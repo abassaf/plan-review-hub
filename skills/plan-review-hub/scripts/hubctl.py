@@ -65,7 +65,7 @@ class Host:
         config = None if home else os.environ.get("XDG_CONFIG_HOME")
         self.home = home or os.path.expanduser("~")
         self.config_home = config or os.path.join(self.home, ".config")
-        self.uid = os.getuid()
+        self.uid = os.getuid() if hasattr(os, "getuid") else None  # Windows has none
         self.timeout = timeout
 
     def checked(self, cmd, log=None):
@@ -624,6 +624,9 @@ def main(argv=None, host=None):
             return exec_with_token(argv[1], argv[2:])  # execv does not return
         args = parse_args(argv)
         host = host or Host()
+        if host.platform == "win32":
+            raise HubError("hubctl runs on macOS and Linux. On Windows, run the server "
+                           "itself: python serve.py --plans <plans> --state <state>")
         # serve.py resolves relative paths against the skill folder, so make them absolute.
         state = os.path.realpath(args.state)
         if args.command == "start":

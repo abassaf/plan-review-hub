@@ -7,7 +7,7 @@ import re
 import sys
 
 from .config import CFG, REPO, _abs, read_text
-from .markdown import md_file_to_html
+from .markdown import file_version, md_file_to_html
 from .state import state_dir
 
 
@@ -280,7 +280,7 @@ def find_plan(key, root_plans):
 
 
 def plan_version(plan_dir):
-    """Short hash of the names, sizes and mtimes in a plan folder (dot files aside),
+    """Short hash of the names and file versions in a plan folder (dot files aside),
     so an open page can tell that the plan changed without rendering it."""
     seen = []
     for root, dirs, files in os.walk(plan_dir):
@@ -293,7 +293,7 @@ def plan_version(plan_dir):
                 st = os.stat(path)
             except OSError:
                 continue
-            seen.append(f"{os.path.relpath(path, plan_dir)} {st.st_mtime_ns} {st.st_size}")
+            seen.append(f"{os.path.relpath(path, plan_dir)} {file_version(st)}")
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 

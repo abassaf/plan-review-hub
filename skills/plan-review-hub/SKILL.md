@@ -67,7 +67,7 @@ Prefer leaving `--plans` at the default and letting `auto`/`openspec` load
 
 Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS) or
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
-hub outlives the agent session. It needs Python 3.9 or newer and nothing else. Use
+hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs Python 3.9 or newer and nothing else. Use
 absolute paths:
 
 ```bash
