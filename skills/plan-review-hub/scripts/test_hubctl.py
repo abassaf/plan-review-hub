@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -61,6 +62,7 @@ class FakeSupervisor:
         self.systemd, self.serves = systemd, serves
         self.commands = []
         self.argv = None  # what the "running" hub was launched with
+        self.lstart = "Sun Dec  6 01:00:00 2026"  # "" means ps cannot read it
         self.server = None
         self.pid = os.getpid()  # any live pid; kill only ever reaches this fake
 
@@ -89,6 +91,8 @@ class FakeSupervisor:
             code, out = (0, '{\n\t"PID" = %d;\n};' % self.pid) if self.argv else (113, "")
         elif cmd[:3] == ["systemctl", "--user", "show"]:
             out = str(self.pid if self.argv else 0)
+        elif "lstart=" in cmd:
+            code, out = (0, self.lstart + "\n") if self.lstart else (1, "")
         elif cmd[0] == "ps":
             out = " ".join(self.argv or ["/usr/bin/unrelated"])
         return subprocess.CompletedProcess(cmd, code, out)
@@ -220,6 +224,42 @@ class CommandTests(Case):
             f.write(str(os.getpid()))
         self.assertEqual(self.cli(host, "stop")[0], 0)
         self.assertFalse([c for c in runner.commands if c[0] == "kill"])
+
+    def test_pidfile_checks_the_start_time_before_signalling(self):
+        for later, killed in (("Sun Dec  6 02:00:00 2026", False), ("", True), (None, True)):
+            with self.subTest(later=later):
+                host, runner = self.host("freebsd")
+                self.assertEqual(self.start(host)[0], 0)
+                self.assertEqual(self.info()["pid_started"], runner.lstart)
+                if later is not None:
+                    runner.lstart = later  # same pid and command line
+                self.assertEqual(self.cli(host, "stop")[0], 0)
+                self.assertEqual(["kill", "-TERM", str(runner.pid)] in runner.commands, killed)
+                runner.close()
+
+    def test_linux_start_time_is_stat_field_22(self):
+        host = hubctl.Host(platform="linux", home=self.home, proc=self.root)
+        os.makedirs(os.path.join(self.root, "42"))
+        with open(os.path.join(self.root, "42", "stat"), "w") as f:
+            f.write("42 (a) b) %s 7777 0\n" % " ".join(["S"] + ["0"] * 18))
+        self.assertEqual(hubctl.start_time(host, 42), "7777")
+        self.assertIsNone(hubctl.start_time(host, 43))
+
+    def test_line_breaks_are_refused_before_anything_is_written(self):
+        host, runner = self.host("linux", systemd=True)
+        clean = self.state
+        for extra, state in ((("--persist",), clean + "\nStandardError=file:evil"),
+                             (("--persist",), clean + "\rx"),
+                             (("--title", "a\nb"), clean),
+                             (("--plans", self.plans + "\nx"), clean)):
+            with self.subTest(extra=extra, state=state):
+                self.state = state
+                code, _, err = self.start(host, *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("line breaks are not allowed", err)
+                self.assertEqual(runner.commands, [])
+                self.assertFalse(os.path.exists(state))
+                self.assertFalse(os.path.exists(self.home))
 
     def test_persist_refused_without_a_supervisor(self):
         host, runner = self.host("freebsd")
@@ -378,6 +418,58 @@ class LifecycleTests(Case):
         code, _, err = self.start(host, "--force")
         self.assertEqual(code, 0, err)
 
+    def test_plain_start_keeps_a_running_but_unhealthy_hub(self):
+        host, runner = self.host()
+        self.start(host)
+        runner.server.close()
+        runner.server = Healthz(self.port, status=503)
+        before = len(runner.commands)
+        code, _, err = self.start(host)
+        self.assertEqual(code, 1)
+        self.assertIn("unhealthy", err)
+        self.assertIn("HTTP 503", err)
+        self.assertEqual([c[:2] for c in runner.commands[before:]], [["launchctl", "list"]])
+        code, _, err = self.start(host, "--force")
+        self.assertEqual(code, 0, err)
+        runner.close()  # no process left: a plain start may replace it
+        code, _, err = self.start(host)
+        self.assertEqual(code, 0, err)
+
+    def test_a_copied_state_dir_cannot_control_the_original_hub(self):
+        host, runner = self.host()
+        self.start(host)
+        original, label = self.state, self.info()["label"]
+        self.state = os.path.join(self.root, "copy")
+        shutil.copytree(original, self.state)
+        before = len(runner.commands)
+        for command in ("stop", "restart", "status", "url"):
+            with self.subTest(command):
+                code, out, err = self.cli(host, command)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("refusing to act", err)
+                self.assertIn(original, err)
+        self.assertEqual(runner.commands[before:], [])
+        other, second = self.host()
+        self.port = free_port()
+        code, out, err = self.start(other)
+        self.assertEqual(code, 0, err)
+        self.assertIn("ignoring a stale file", out)
+        self.assertNotIn(label, " ".join(map(" ".join, second.commands)))
+        self.assertEqual(self.info()["label"], hubctl.label_for(self.state, "launchd"))
+        self.assertIsNotNone(runner.argv)
+
+    def test_a_foreign_label_is_refused(self):
+        host, runner = self.host()
+        self.start(host)
+        info = self.info()
+        info["label"] = "com.example.other"
+        hubctl.save_info(self.state, info)
+        before = len(runner.commands)
+        code, _, err = self.cli(host, "stop")
+        self.assertEqual(code, 1)
+        self.assertIn("refusing to act", err)
+        self.assertEqual(runner.commands[before:], [])
+
     def test_refuses_a_taken_port(self):
         other = Healthz()  # even one that answers healthz
         self.addCleanup(other.close)
@@ -432,6 +524,34 @@ class LifecycleTests(Case):
         self.assertNotEqual(self.token(), token)
         self.cli(host, "stop")
         self.assertIn("nothing to restart", self.cli(host, "restart")[2])
+
+
+class ServeLogTests(Case):
+    def test_serve_never_logs_a_query_string(self):
+        log = os.path.join(self.root, "server.log")
+        with open(log, "wb") as out:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", hubctl.SERVE, "--plans=" + self.plans,
+                 "--state=" + self.state, "--port=%d" % self.port, "--host=127.0.0.1",
+                 "--token=x"], stdout=out, stderr=out)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertTrue(hubctl.wait_for(
+            lambda: hubctl.healthz_problem("127.0.0.1", self.port, "x") is None, 10))
+        # A served link, a refused one, and a malformed line (logged as an error).
+        for line, status in (("GET /?token=x HTTP/1.1", b" 200 "),
+                             ("GET /?token=wrong HTTP/1.1", b" 401 "),
+                             ("GET /?token=x y HTTP/1.1", b"400")):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall((line + "\r\nConnection: close\r\n\r\n").encode("ascii"))
+                self.assertIn(status, b"".join(iter(lambda: sock.recv(65536), b"")))
+        proc.kill()
+        proc.wait()
+        with open(log, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('"GET / HTTP/1.1" 200', text)
+        self.assertIn("code 400", text)
+        self.assertNotIn("token=", text)
 
 
 class OutputTests(Case):

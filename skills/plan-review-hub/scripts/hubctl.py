@@ -56,8 +56,10 @@ def run_command(cmd, log=None):
 class Host:
     """The machine hubctl acts on; tests inject a fake runner and home."""
 
-    def __init__(self, run=run_command, platform=sys.platform, home=None, timeout=10.0):
+    def __init__(self, run=run_command, platform=sys.platform, home=None, timeout=10.0,
+                 proc="/proc"):
         self.run = run
+        self.proc = proc
         self.platform = platform
         config = None if home else os.environ.get("XDG_CONFIG_HOME")
         self.home = home or os.path.expanduser("~")
@@ -93,15 +95,27 @@ def remove_file(path):
         pass
 
 
-def load_info(state):
+def load_info(state, ignore_foreign=False):
+    """server.json, only if it was written for this state directory. A copied or
+    moved one names another hub's job, so it is never acted on."""
     path = state_file(state, "server.json")
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            info = json.load(f)
     except FileNotFoundError:
         return None
     except ValueError as exc:
         raise HubError("%s is not valid JSON (%s); delete it and start again" % (path, exc))
+    recorded, label = info["args"]["state"], info["label"]
+    if (os.path.realpath(recorded) == os.path.realpath(state)
+            and label == label_for(os.path.realpath(state), info["supervisor"])):
+        return info
+    problem = ("%s belongs to another hub (state directory %r, job %r), probably because "
+               "it was copied or moved" % (path, recorded, label))
+    if ignore_foreign:
+        print("warning: ignoring a stale file: %s" % problem)
+        return None
+    raise HubError("refusing to act: %s. Use that state directory, or delete the file." % problem)
 
 
 def save_info(state, info):
@@ -185,7 +199,7 @@ def serve_command(opts):
 
 
 def systemd_quote(value):
-    for old, new in (("\\", "\\\\"), ('"', '\\"'), ("%", "%%"), ("$", "$$"), ("\n", " ")):
+    for old, new in (("\\", "\\\\"), ('"', '\\"'), ("%", "%%"), ("$", "$$")):
         value = value.replace(old, new)
     return '"%s"' % value
 
@@ -226,6 +240,7 @@ def launch(host, info):
         pid = host.checked(["nohup"] + argv, log=log)
         with open(state_file(opts["state"], "hubctl.pid"), "w") as f:
             f.write(pid + "\n")
+        info.update(pid=int(pid), pid_started=start_time(host, int(pid)))
 
 
 def alive(pid):
@@ -236,6 +251,20 @@ def alive(pid):
     except PermissionError:
         return True
     return True
+
+
+def start_time(host, pid):
+    """When pid started, as an opaque string, or None if it cannot be read."""
+    if host.platform.startswith("linux"):
+        try:
+            with open(os.path.join(host.proc, str(pid), "stat"), "rb") as f:
+                # Field 22; the name in field 2 may itself contain spaces or ")".
+                return f.read().rsplit(b")", 1)[1].split()[19].decode("ascii")
+        except (OSError, IndexError):
+            return None
+    # lstart is printed in the caller's locale and time zone, so pin both.
+    result = host.run(["env", "LC_ALL=C", "TZ=UTC0", "ps", "-o", "lstart=", "-p", str(pid)])
+    return (result.stdout or "").strip() or None if result.returncode == 0 else None
 
 
 def current_pid(host, info):
@@ -258,6 +287,10 @@ def current_pid(host, info):
     # Pids get reused: only claim (and later kill) a process that is this hub.
     result = host.run(["ps", "-ww", "-o", "args=", "-p", str(pid)])
     ours = SERVE in (result.stdout or "") and "--state=%s --port=" % state in result.stdout
+    if ours and info.get("pid") == pid and info.get("pid_started"):
+        # Another start of the same command line can get this pid; its start time differs.
+        started = start_time(host, pid)
+        ours = started is None or started == info["pid_started"]
     return pid if ours else None
 
 
@@ -371,15 +404,24 @@ def tail(f, lines):
 
 def start(host, opts, force=False):
     state = opts["state"]
+    # A line break would add directives to a systemd unit; serve_command holds
+    # every path and string that goes into a unit or plist.
+    for value in serve_command(opts):
+        if "\n" in value or "\r" in value:
+            raise HubError("line breaks are not allowed in paths, --title or --host: %r" % value)
     if not os.path.isdir(opts["plans"]):
         raise HubError("plans directory not found: %s" % opts["plans"])
     os.makedirs(state, exist_ok=True)
-    previous = load_info(state)
+    previous = load_info(state, ignore_foreign=True)
     if previous and not force:
         pid, problem = health(host, previous)
         if problem is None:
             raise HubError("a healthy hub already runs on this state directory: %s (pid %d). "
                            "Use `url` or `restart`, or pass --force." % (previous["url"], pid))
+        if pid and alive(pid):
+            raise HubError("a hub is still running on this state directory but is unhealthy: "
+                           "%s (pid %d, %s). Use `restart`, or pass --force."
+                           % (previous["url"], pid, problem))
     supervisor = detect_supervisor(host)
     if opts["persist"] and supervisor == "pidfile":
         raise HubError("--persist needs launchd or a working `systemd-run --user`")
@@ -394,7 +436,7 @@ def start(host, opts, force=False):
         ensure_token(state)
     log = state_file(state, "server.log")
     os.close(os.open(log, os.O_WRONLY | os.O_CREAT, 0o600))
-    os.chmod(log, 0o600)  # access logs can contain ?token= links
+    os.chmod(log, 0o600)  # logs written by an older serve.py can hold ?token= links
     try:
         launch(host, info)
         if not wait_for(lambda: health(host, info)[1] is None, host.timeout):

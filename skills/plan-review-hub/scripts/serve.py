@@ -3129,10 +3129,16 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         print(f"  [feedback] {pid}: verdict={data.get('verdict')} priority={data.get('priority')} assignee={data.get('assignee')}")
         return self._send(200, json.dumps({"ok": True, "planId": pid}), "application/json")
 
+    # Query strings can carry ?token=, so none reaches the log. log_request strips
+    # self.requestline too: Python 3.15 formats the request line from it.
+    def log_request(self, code="-", size="-"):
+        self.requestline = re.sub(r"\?\S*", "", self.requestline)
+        super().log_request(code, size)
+
     def log_message(self, fmt, *args):
-        msg = fmt % args
+        msg = re.sub(r"\?\S*", "", fmt % args)  # error messages quote the request
         if "GET /assets" not in msg and "GET /healthz" not in msg:
-            super().log_message(fmt, *args)
+            super().log_message("%s", msg)
 
 
 # ─── CLI ───────────────────────────────────────────────────────────────────────
