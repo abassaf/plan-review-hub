@@ -282,6 +282,8 @@ def _load_generic(plans_dir):
                 if not is_hub:
                     continue
                 p = {}
+        if is_hub:
+            p["id"] = name  # sub-hub routes and nested keys use the directory name
         p.setdefault("id", name)
         p.setdefault("num", f"{len(plans)+1:02d}")
         p.setdefault("title", name.replace("-", " ").title())
@@ -2554,7 +2556,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, '{"status":"ok"}', "application/json", extra_headers=extra_headers)
 
         if path == "/feedback":
-            data = {p["id"]: get_feedback(p["id"]) for p in plans}
+            # sub-hubs are not reviewable: a verdict left from before a plan became
+            # a sub-hub must not be dispatched
+            data = {p["id"]: get_feedback(p["id"]) for p in plans if not p.get("_is_hub")}
             data.update(nested_feedback(plans))
             return self._send(200, json.dumps(data, indent=2), "application/json", extra_headers=extra_headers)
 
