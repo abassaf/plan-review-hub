@@ -315,38 +315,6 @@ class TokenTests(Case):
         self.assertEqual(self.token(), token)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
-    def test_a_new_token_is_kept_out_of_git_and_nothing_else(self):
-        # the token is a credential; the folder may also hold files the owner tracks
-        os.makedirs(self.state)
-        ignore, token = os.path.join(self.state, ".gitignore"), os.path.join(self.state, "token")
-        theirs = os.path.join(self.state, "theirs.md")
-        open(theirs, "w").close()
-        with open(ignore, "wb") as f:
-            f.write(b"*.bak")  # the owner's rule, with no final newline
-        hubctl.ensure_token(self.state)
-        content = lambda: open(ignore, "rb").read()
-        self.assertEqual(content(), b"*.bak\n/token\n")
-        if shutil.which("git"):
-            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-            subprocess.run(["git", "init", "-q", self.root], check=True, env=env)
-            ignored = lambda p: subprocess.run(["git", "-C", self.root, "check-ignore", "-q", p],
-                                               env=env).returncode == 0
-            self.assertEqual((ignored(token), ignored(theirs)), (True, False))
-        hubctl.ensure_token(self.state, fresh=True)  # a new token: the line is there already
-        self.assertEqual(content(), b"*.bak\n/token\n")
-        os.remove(ignore)
-        hubctl.ensure_token(self.state)  # the token exists: nothing is written
-        self.assertFalse(os.path.exists(ignore))
-        hubctl.ensure_token(self.state, fresh=True)
-        self.assertEqual(content().splitlines()[-1], b"/token")
-        # where the line cannot be added, no token is made
-        os.remove(token)
-        os.remove(ignore)
-        os.makedirs(ignore)
-        with self.assertRaises(OSError):
-            hubctl.ensure_token(self.state)
-        self.assertFalse(os.path.exists(token))
-
     def test_empty_token_file_refused(self):
         os.makedirs(self.state)
         open(os.path.join(self.state, "token"), "w").close()

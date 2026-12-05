@@ -55,11 +55,13 @@ metadata.
    Claude Code users can also say:
    > "Read SKILL.md and create plans for [your work]"
 
-2. **Start the hub** from your project folder. The first line finds the folder the skill
-   was installed into:
+2. **Start the hub** from your project folder. If the project uses git, first add
+   `.planning-hub/` to its `.gitignore`: that folder holds the access token and your
+   reviews. The loop finds the folder the skill was installed into:
    ```bash
    for SKILL in .claude/skills/plan-review-hub .agents/skills/plan-review-hub \
-       "$HOME/.claude/skills/plan-review-hub" "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"; do
+       "$HOME/.claude/skills/plan-review-hub" "$HOME/.agents/skills/plan-review-hub" \
+       "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"; do
      [ -d "$SKILL" ] && break
    done
    python3 "$SKILL/scripts/hubctl.py" start --plans "$PWD/plans" --state "$PWD/.planning-hub"
@@ -71,7 +73,8 @@ metadata.
    on this computer only, and open `http://127.0.0.1:8770/`. In PowerShell:
    ```powershell
    $SKILL = ".claude\skills\plan-review-hub", ".agents\skills\plan-review-hub",
-     "$HOME\.claude\skills\plan-review-hub", "$HOME\.codex\skills\plan-review-hub" |
+     "$HOME\.claude\skills\plan-review-hub", "$HOME\.agents\skills\plan-review-hub",
+     "$env:CODEX_HOME\skills\plan-review-hub", "$HOME\.codex\skills\plan-review-hub" |
      Where-Object { Test-Path $_ } | Select-Object -First 1
    python "$SKILL\scripts\serve.py" --plans "$PWD\plans" --state "$PWD\.planning-hub"
    ```
@@ -221,14 +224,11 @@ See `skills/plan-review-hub/assets/themes/README.md` for a description of every 
 
 ## State
 
-Feedback, progress and the access token are written to `.planning-hub/`. When the hub
-makes a token, it adds `/token` to `.planning-hub/.gitignore` (making that file if needed),
-so git leaves the token out of your commits. To keep the reviews out too, add
-`.planning-hub/` to your project's `.gitignore`.
+Feedback, progress and the access token are written to `.planning-hub/`. Add
+`.planning-hub/` to your project's `.gitignore`, so git leaves them out of your commits:
 
 ```
 .planning-hub/
-├── .gitignore          # "/token", added when the hub makes a token
 ├── token               # the access token (0600), when the hub uses one
 ├── feedback/
 │   ├── api-versioning.json

@@ -166,25 +166,6 @@ def mark_made_for(state, name):
         f.write(os.path.realpath(state) + "\n")
 
 
-def keep_token_out_of_git(state):
-    """Add /token to <state>/.gitignore, making the file if it is missing, so git leaves
-    the access token out of a project's commits. Nothing else in the folder is ignored."""
-    path = os.path.join(state, ".gitignore")
-    try:
-        with open(path, "rb") as f:
-            text = f.read()
-    except FileNotFoundError:
-        text = None
-    if text is not None and b"/token" in (line.strip() for line in text.splitlines()):
-        return
-    with open(path, "ab") as f:
-        if text is None:
-            f.write(b"# added by plan-review-hub: git leaves its access token out\n")
-        elif text and not text.endswith(b"\n"):
-            f.write(b"\n")
-        f.write(b"/token\n")
-
-
 def ensure_token(state, fresh=False):
     """Create <state>/token (0600) if missing. A token copied from another state
     directory would also open that hub, so it is replaced: when fresh (a foreign
@@ -196,8 +177,6 @@ def ensure_token(state, fresh=False):
     replaced = fresh and os.path.exists(path)
     if replaced:
         os.remove(path)
-    if not os.path.exists(path):
-        keep_token_out_of_git(state)  # first, so a token is never made where git would take it
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:

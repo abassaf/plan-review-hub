@@ -67,8 +67,11 @@ Prefer leaving `--plans` at the default and letting `auto`/`openspec` load
 
 Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS) or
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
-hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs Python 3.9 or newer and nothing else. Use
-absolute paths:
+hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
+Python 3.9 or newer and nothing else. In a git repository, the state folder must be
+ignored before `start`, because it holds the token: if
+`git check-ignore -q <state>/token` fails, add the folder to the project's `.gitignore`.
+Use absolute paths:
 
 ```bash
 HUBCTL=/abs/path/to/skills/plan-review-hub/scripts/hubctl.py

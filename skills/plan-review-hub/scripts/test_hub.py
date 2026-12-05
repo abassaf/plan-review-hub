@@ -3185,8 +3185,6 @@ class BindDefault(unittest.TestCase):
         self.assertEqual(fetch(port, "/")[0], 200)  # makes hub-id
         proc.kill()
         proc.wait(timeout=3)
-        with contextlib.suppress(FileNotFoundError):  # as a state an older hub used
-            os.remove(os.path.join(self.state, ".gitignore"))
         os.chmod(self.state, 0o555)
         self.addCleanup(os.chmod, self.state, 0o755)
         _, port, _ = launch(self, self.root)
