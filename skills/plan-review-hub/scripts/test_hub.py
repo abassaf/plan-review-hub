@@ -687,6 +687,18 @@ class InlineHtml(ProjectCase):
         self.assertIn("<span class='badge badge-bug'>&lt;img src=x onerror=alert(1)&gt;</span>", page)
         self.assertIn("<span class='badge badge-bug'>7</span>", page)
 
+    def test_an_audit_reference_links_only_to_an_allowed_scheme(self):
+        refs = [u for u in self.HOSTILE_URLS if "&" not in u]  # a JSON string is not HTML-decoded
+        allowed = ["https://example.com/a?b=1&c=2", "http://x", "mailto:a@b", "docs/x.md#l3", "#top"]
+        self.state_file("audits/a.json", {"id": "a", "title": "A", "findings": [
+            {"file": f"f{n}", "ref": u} for n, u in enumerate(refs + allowed)]})
+        page = serve.render_audit(serve.load_audits()[0], "")
+        links = re.findall(r"<span class='ac-ref'><a href='([^']*)' target='_blank' rel='noopener'>", page)
+        self.assertEqual(links, [html.escape(u) for u in allowed])
+        for u in refs:
+            with self.subTest(ref=u):
+                self.assertIn(f"<span class='ac-ref'>reference: {html.escape(u)}</span>", page)
+
     def test_supported_formatting_renders_unchanged(self):
         goldens = [
             "Plain text with an &amp; and &lt;angle&gt; brackets, “quotes”, \"straight\" ones and don't.",

@@ -7,7 +7,7 @@ import re
 from .config import CFG, _abs
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
-from .markdown import inline_md, md_file_to_html, sanitise_html
+from .markdown import _allowed_link, inline_md, md_file_to_html, sanitise_html
 from .mockups import render_mock_frame, render_mockups_card
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
@@ -487,7 +487,10 @@ def _render_finding(f):
     file_html = html.escape(f.get("file", "(unknown file)"))
     line_html = f"<span class='ac-line'>line {html.escape(str(f.get('line')))}</span>" if f.get("line") is not None else ""
     ref = f.get("ref")
-    ref_html = f"<span class='ac-ref'><a href='{html.escape(ref)}' target='_blank' rel='noopener'>reference &#8599;</a></span>" if ref else ""
+    ref_html = ""
+    if ref:  # a link only for a scheme the markdown renderer allows; any other stays text
+        ref_html = (f"<span class='ac-ref'><a href='{html.escape(ref)}' target='_blank' rel='noopener'>reference &#8599;</a></span>"
+                    if _allowed_link(ref) else f"<span class='ac-ref'>reference: {html.escape(ref)}</span>")
 
     before_html = _render_diff_lines(f.get("before"), "removed")
     after_html = _render_diff_lines(f.get("after"), "added")
