@@ -3126,7 +3126,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         # Keep hub index badge in sync: progress.json is what the badge prefers
         # once any entry exists (e.g. agent-seeded not_started). Mirror verdict now.
         apply_verdict_to_progress(pid, data.get("verdict"))
-        print(f"  [feedback] {pid}: verdict={str(data.get('verdict'))[:20]}")
+        print(f"  [feedback] {pid}")
         return self._send(200, json.dumps({"ok": True, "planId": pid}), "application/json")
 
     # Query strings can carry ?token=, so none reaches the log. log_request strips

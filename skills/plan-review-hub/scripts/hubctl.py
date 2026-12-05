@@ -135,10 +135,19 @@ def read_token(state):
 
 
 def ensure_token(state, fresh=False):
-    """Create <state>/token (0600) if missing. fresh: replace it, for a state
-    directory copied from another hub, whose token would also open that hub."""
-    path = state_file(state, "token")
-    if fresh and os.path.exists(path):
+    """Create <state>/token (0600) if missing. A token copied from another state
+    directory would also open that hub, so it is replaced: when fresh (a foreign
+    server.json was found) or when <state>/token.for names another directory.
+    Returns True if an existing token was replaced."""
+    path, owner_path = state_file(state, "token"), state_file(state, "token.for")
+    here = os.path.realpath(state)
+    try:
+        with open(owner_path, encoding="utf-8") as f:
+            fresh = fresh or f.read().strip() != here
+    except FileNotFoundError:
+        pass  # a token from before token.for existed: adopt it
+    replaced = fresh and os.path.exists(path)
+    if replaced:
         os.remove(path)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -150,6 +159,9 @@ def ensure_token(state, fresh=False):
         with os.fdopen(fd, "w") as f:
             f.write(secrets.token_urlsafe(18) + "\n")
         os.chmod(path, 0o600)
+    with open(owner_path, "w", encoding="utf-8") as f:
+        f.write(here + "\n")
+    return replaced
 
 
 def exec_with_token(token_path, command):
@@ -440,8 +452,7 @@ def start(host, opts, force=False):
     teardown(host, old, remove_unit=True)
     require_free_port(opts, host.timeout / 2)
     if opts["token"]:
-        ensure_token(state, fresh=copied)
-        if copied:
+        if ensure_token(state, fresh=copied):
             print("note: new token for this copied state directory (the old one opens the original hub)")
     log = state_file(state, "server.log")
     os.close(os.open(log, os.O_WRONLY | os.O_CREAT, 0o600))

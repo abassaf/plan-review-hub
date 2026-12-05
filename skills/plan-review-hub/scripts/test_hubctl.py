@@ -466,6 +466,27 @@ class LifecycleTests(Case):
         with open(os.path.join(original, "token"), encoding="utf-8") as f:
             self.assertNotEqual(self.token(), f.read().strip())
 
+    def test_a_stopped_state_dir_copied_elsewhere_gets_its_own_token(self):
+        host, runner = self.host()
+        self.start(host)
+        self.cli(host, "stop")  # removes server.json; the token stays
+        original = self.state
+        self.state = os.path.join(self.root, "copy")
+        shutil.copytree(original, self.state)
+        self.port = free_port()
+        code, out, err = self.start(host)
+        self.assertEqual(code, 0, err)
+        self.assertIn("new token for this copied state directory", out)
+        with open(os.path.join(original, "token"), encoding="utf-8") as f:
+            self.assertNotEqual(self.token(), f.read().strip())
+        # restarting the original keeps its token (and the reviewer's cookie)
+        before = self.token()
+        self.state = original
+        token = self.token()
+        self.cli(host, "start", "--plans", self.plans, "--port", str(free_port()))
+        self.assertEqual(self.token(), token)
+        self.assertNotEqual(before, token)
+
     def test_a_foreign_label_is_refused(self):
         host, runner = self.host()
         self.start(host)
