@@ -52,8 +52,7 @@ def get_feedback(plan_id, strict=False):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        # null, a list, a scalar or JSON too deep to write out again is no review
-        if not isinstance(data, dict) or not _shallow(data):
+        if not isinstance(data, dict):  # null, a list or a scalar is no review
             raise ValueError("not a review")
         # a bare or legacy flattened name can be shared: only accept this plan's own
         # review (an unowned one counts as the bare plan's)
@@ -62,8 +61,12 @@ def get_feedback(plan_id, strict=False):
         elif "/" not in str(plan_id):
             owners = (plan_id, None, "")
         else:
-            return data
-        return data if data.get("planId") in owners else None
+            owners = None  # a nested plan's own file
+        if owners and data.get("planId") not in owners:
+            return None
+        if not _shallow(data):  # too deep to write out again (/submit refuses one)
+            raise ValueError("not a review")
+        return data
     except Exception:
         if strict:
             raise UnreadableReview() from None
@@ -89,8 +92,8 @@ def preserve_shared_feedback(key):
 
 def _replace_file(path, text, encoding="utf-8"):
     """Rewrite path in one step, so a reader on another thread never sees half a file.
-    Bytes a log was read with as surrogate escapes, and its line ends, go back as they were."""
-    with open(path + ".tmp", "w", encoding=encoding, errors="surrogateescape", newline="") as fh:
+    Bytes a log was read with as surrogate escapes go back as they were."""
+    with open(path + ".tmp", "w", encoding=encoding, errors="surrogateescape") as fh:
         fh.write(text)
     os.replace(path + ".tmp", path)
 
@@ -264,7 +267,7 @@ def _open_jsonl(path, key, rewrite=False):
         return io.StringIO()
     # a byte that is not UTF-8 is read as a surrogate escape, so the line can be
     # skipped (_record) and still be written back as it was (_replace_file)
-    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as fh:
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
         lines = fh.read().split("\n")
     if legacy or not (nested or rewrite):
         lines = _owned_lines(lines, key)
@@ -276,7 +279,8 @@ def _carry_legacy_log(path, key):
     if "/" in str(key) and not os.path.isfile(path):
         text = _open_jsonl(path, key).read().strip()
         if text:
-            _replace_file(path, text + "\n")
+            with open(path, "w", encoding="utf-8", errors="surrogateescape") as fh:
+                fh.write(text + "\n")
 
 
 def _append_line(path, line):
@@ -324,7 +328,8 @@ def _anno_id(rec):
         rec.get("ts", ""), rec.get("kind", ""), rec.get("text", ""),
         rec.get("selection", ""), rec.get("srckey", ""),
     ))
-    return "f_" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:12]
+    # surrogatepass: text with a lone surrogate ("\ud800") hashes too; other text as before
+    return "f_" + hashlib.sha1(basis.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
 def new_anno_id():
@@ -332,12 +337,13 @@ def new_anno_id():
 
 
 def _shallow(obj):
-    """Whether obj nests at most 99 arrays and objects deep. Python 3.15 parses JSON
-    far deeper than it can write out again, so deeper is not taken as a record."""
+    """Whether the object or array obj nests at most 99 arrays and objects deep, obj
+    itself included; what the innermost one holds does not count. Python 3.15 parses
+    JSON far deeper than it can write out again, so deeper is not taken as a record."""
     level = [obj]
-    for _ in range(100):
-        level = [v for o in level if isinstance(o, (dict, list))
-                 for v in (o.values() if isinstance(o, dict) else o)]
+    for _ in range(99):
+        level = [v for o in level for v in (o.values() if isinstance(o, dict) else o)
+                 if isinstance(v, (dict, list))]
         if not level:
             return True
     return False
@@ -354,9 +360,10 @@ def _record(line):
         rec = json.loads(line.strip())
     except (ValueError, RecursionError):  # UnicodeEncodeError is a ValueError
         return None
-    # fewer than 100 brackets cannot nest 100 deep, so most lines skip the walk
-    deep = line.count("[") + line.count("{") >= 100 and not _shallow(rec)
-    return rec if isinstance(rec, dict) and not deep else None
+    if not isinstance(rec, dict):
+        return None
+    # fewer than 100 brackets cannot make 100 arrays and objects, so most lines skip the walk
+    return rec if line.count("[") + line.count("{") < 100 or _shallow(rec) else None
 
 
 def _records(fh):

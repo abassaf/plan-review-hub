@@ -69,8 +69,8 @@ def jsonl(*records):
     return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
 
 
-# A log line with a byte that is not UTF-8, and a carriage return beside it
-BAD_LINE = b'{"id": "bad", "op": "add", "srckey": "x", "text": "caf\xe9 \r"}'
+# A log line with a byte that is not UTF-8
+BAD_LINE = b'{"id": "bad", "op": "add", "srckey": "x", "text": "caf\xe9"}'
 # JSON nested deeper than Python parses, and deeper than Python 3.15 can encode
 DEEP_LINES = ("[" * 1000000,
               '{"id": "deep", "op": "add", "srckey": "x", "text": ' + "[" * 100000 + "]" * 100000 + "}")
@@ -1118,6 +1118,67 @@ class StateRoundTrips(ProjectCase):
         serve._append_removed_event("x", {"op": "edit", "id": "c1", "reason": "why"})
         self.assertEqual([(c["id"], c["reason"]) for c in serve.load_removed("x")], [("c1", "why"), ("c2", "")])
         self.assertIn(b"\n" + BAD_LINE + b"\n", self.raw(path))
+
+    def test_cr_and_crlf_line_ends_are_read_as_at_base(self):
+        # universal newlines, as at 6a9f9af: a lone CR or a CRLF ends a line
+        state = sys.modules["prh.state"]
+        for end in (b"\r", b"\r\n"):
+            for key, name in (("x", "x"), ("a/leaf", "a_leaf")):  # a nested key reads the flattened log
+                with self.subTest(end=end, key=key):
+                    shutil.rmtree(self.state, True)
+                    for folder, recs in (
+                            ("annotations", ({"id": "n1", "srckey": key, "text": "one", "cids": ["note"]},
+                                             {"id": "n2", "srckey": key, "text": "two"})),
+                            ("annotations-removed", ({"op": "add", "id": "c1", "srckey": key, "text": "one", "cid": "cut"},
+                                                     {"op": "add", "id": "c2", "srckey": key, "text": "two"}))):
+                        os.makedirs(os.path.join(self.state, folder))
+                        with open(os.path.join(self.state, folder, name + ".jsonl"), "wb") as fh:
+                            fh.write(b"".join(json.dumps(r).encode() + end for r in recs))
+                    if key != "x":  # the bare page cannot undo the nested page's cut
+                        self.assertIsNone(serve._append_removed_event(name, {"op": "remove", "id": "c1"}))
+                    self.assertEqual([n["id"] for n in serve.load_annotations(key)], ["n1", "n2"])
+                    self.assertEqual([c["id"] for c in serve.load_removed(key)], ["c1", "c2"])
+                    self.assertEqual(state.append_annotation(key, {"id": "new", "srckey": key, "text": "x"}, "note")["id"], "n1")
+                    self.assertEqual(serve._append_removed_event(
+                        key, {"op": "add", "id": "new", "srckey": key, "text": "x", "cid": "cut"})["id"], "c1")
+                    self.assertEqual(serve.edit_annotation(key, "n1", "edited"), 1)
+                    self.assertEqual(serve.remove_annotation(key, "n2"), 1)
+                    self.assertIsNotNone(serve._append_removed_event(key, {"op": "remove", "id": "c2"}))
+                    self.assertEqual([n["text"] for n in serve.load_annotations(key)], ["edited"])
+                    self.assertEqual([c["id"] for c in serve.load_removed(key)], ["c1"])
+
+    def test_a_rewrite_ends_every_line_with_a_newline(self):
+        # A rewrite keeps the content of a line it cannot read byte for byte. Line
+        # ends become "\n", as at 6a9f9af, and a last line without one gets one.
+        note = lambda i: json.dumps({"id": i, "srckey": "x", "text": i}).encode()
+        path = serve.annotation_path("x")
+        with open(path, "wb") as fh:
+            fh.write(note("n1") + b"\r\n" + note("n2") + b"\r" + BAD_LINE)
+        self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
+        self.assertEqual(self.raw(path).split(b"\n")[1:], [note("n2"), BAD_LINE, b""])
+
+    def test_the_depth_cut_off_counts_containers_only(self):
+        # 99 arrays and objects in all, the record itself included, are a record to
+        # every reader whatever the innermost one holds; 100 are a record to none
+        state = sys.modules["prh.state"]
+        cases = [(f"d{n}{'s' if leaf else 'e'}", n, leaf) for n in (99, 100) for leaf in ("0", "")]
+
+        def rec(i, n, leaf):
+            return '{"id": "%s", "op": "add", "srckey": "x", "text": "t", "cid": "k_%s", "cids": ["k_%s"], "x": %s}' % (
+                i, i, i, "[" * (n - 1) + leaf + "]" * (n - 1))
+
+        for folder in ("annotations", "annotations-removed"):
+            self.write_lines(os.path.join(self.state, folder, "x.jsonl"), *(rec(*c) for c in cases))
+        self.assertEqual([c["id"] for c in serve.load_removed("x")], ["d99s", "d99e"])
+        self.assertEqual([n["id"] for n in serve.load_annotations("x")], ["d99s", "d99e"])
+        for i, n, leaf in cases:
+            with self.subTest(id=i):
+                again = dict(json.loads(rec(i, n, leaf)), id="new")
+                stored = "new" if n == 100 else i  # a retry of a line that is no record is saved anew
+                self.assertEqual(serve._append_removed_event("x", again)["id"], stored)
+                self.assertEqual(state.append_annotation("x", again, "k_" + i)["id"], stored)
+                write(serve.feedback_dir(), "x.json", json.loads(rec(i, n, leaf).replace('"id"', '"planId": "x", "y"')))
+                self.assertEqual(serve.get_feedback("x") is None, n == 100)
 
     def test_a_legacy_log_with_an_undecodable_line_is_carried_over(self):
         # the nested key's own records move to its new file; the flattened file is left as it was
@@ -2565,6 +2626,53 @@ class HttpSmoke(unittest.TestCase):
         self.page("/plan/alpha")
         self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"})[0], 500)
         self.assertEqual(read(path), review)
+
+    def test_submit_refuses_a_review_too_deep_to_read_back(self):
+        # the hub never writes a review it would then hide and refuse to replace
+        def nest(n):
+            x = 0
+            for _ in range(n):
+                x = [x]
+            return x
+
+        status, body = self.submit({"planId": "alpha", "verdict": "hold", "notes": "retained", "x": nest(99)})
+        self.assertEqual(status, 400, body)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "feedback", "alpha.json")))
+        status, body = self.submit({"planId": "alpha", "verdict": "hold", "notes": "retained", "x": nest(98)})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.get_json("/feedback")["alpha"]["notes"], "retained")
+        self.assertIn("retained", self.page("/plan/alpha"))
+        status, body = self.submit({"planId": "alpha", "verdict": "approve", "rev": json.loads(body)["rev"]})
+        self.assertEqual(status, 200, body)
+
+    def test_a_deep_review_of_another_plan_does_not_block_this_one(self):
+        # a flattened file holding a nested plan's review: it is moved to the nested
+        # plan's own name, as at 6a9f9af, however deep it is, and the bare plan saves
+        write(self.root, "plans/team_leaf/plan.json", {"title": "Bare team_leaf"})
+        nested = '{"planId": "team/leaf", "verdict": "hold", "x": %s}' % ("[" * 99 + "0" + "]" * 99)
+        write(self.state, "feedback/team_leaf.json", nested)
+        status, body = self.submit({"planId": "team_leaf", "verdict": "approve"})
+        self.assertEqual(status, 200, body)
+        moved = "team_leaf~%s.json" % hashlib.sha1(b"team/leaf").hexdigest()[:12]
+        self.assertEqual(read(os.path.join(self.state, "feedback", moved)), nested)
+        self.assertEqual(self.get_json("/feedback")["team_leaf"]["verdict"], "approve")
+
+    def test_a_legacy_note_is_carried_over_past_a_stray_tmp_folder(self):
+        write(self.state, "annotations/team_leaf.jsonl", jsonl({"id": "n_old", "srckey": "team/leaf", "text": "old"}))
+        os.makedirs(os.path.join(self.state, "annotations",
+                                 "team_leaf~%s.jsonl.tmp" % hashlib.sha1(b"team/leaf").hexdigest()[:12]))
+        status, reply = self.form("/anno-feedback-add", page="team/leaf", srckey="team/leaf", comment="new")
+        self.assertEqual((status, reply["ok"]), (200, True))
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=team/leaf")["items"]], ["old", "new"])
+
+    def test_an_id_less_note_with_a_lone_surrogate_is_served(self):
+        # its id is a hash of its text; an ordinary note's hash is the one it always had
+        with open(write(self.state, "annotations/alpha.jsonl", ""), "wb") as fh:
+            fh.write(b'{"srckey":"alpha","text":"\\ud800"}\n{"srckey":"alpha","text":"plain"}\n')
+        ids = [n["id"] for n in self.get_json("/anno-feedback?page=alpha")["items"]]
+        self.assertRegex(ids[0], "^f_[0-9a-f]{12}$")
+        self.assertEqual(ids[1], "f_803069c774bf")
+        self.page("/")
 
     def test_no_reply_holds_a_number_json_cannot(self):
         # hand-edited state can hold NaN, Infinity or a number too big for a float;

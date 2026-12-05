@@ -22,7 +22,7 @@ from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import crumbs, load_theme_css, page_shell
-from .state import (UnreadableReview, _append_removed_event, append_annotation,
+from .state import (UnreadableReview, _append_removed_event, _shallow, append_annotation,
                     edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
                     new_anno_id, remove_annotation, save_feedback)
 from .styleguide import render_styleguide
@@ -577,6 +577,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
+            if not _shallow(data):  # get_feedback could not read it back
+                raise ValueError("the review is nested too deep")
             # sent by the plan page, and not part of the saved review
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
