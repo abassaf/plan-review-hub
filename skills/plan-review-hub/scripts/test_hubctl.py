@@ -590,7 +590,8 @@ class ServeLogTests(Case):
         proc.wait()
         with open(log, encoding="utf-8") as f:
             text = f.read()
-        self.assertIn("[annotation] p:", text)
+        self.assertIn("[annotation] ", text)
+        self.assertNotIn("r_1", text)  # caller-supplied ids stay out of the log
         self.assertIn('"GET / HTTP/1.1" 200', text)
         self.assertIn("code 400", text)
         self.assertNotIn("token=", text)

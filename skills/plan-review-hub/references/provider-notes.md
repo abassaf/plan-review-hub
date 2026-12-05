@@ -139,9 +139,9 @@ plans/
 
 ### Markdown table rendering
 
-The built-in `md_to_html` renderer in `scripts/serve.py` does not include GFM table
+The built-in `md_to_html` renderer in `scripts/prh/markdown.py` does not include GFM table
 support by default. If your `proposal.md` or `tasks.md` files use Markdown tables
-(`| col | col |` syntax), add the following patch to `scripts/serve.py`:
+(`| col | col |` syntax), add the following patch to `scripts/prh/markdown.py`:
 
 **1. Add helpers alongside the other `is_*` lambdas (around line 239):**
 
@@ -182,7 +182,7 @@ if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
     continue
 ```
 
-**4. Add table CSS alongside the other `.md-*` rules:**
+**4. Add table CSS alongside the other `.md-*` rules in `assets/hub.css`:**
 
 ```css
 .md-table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13px}
@@ -192,6 +192,6 @@ if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
 .md-table tbody tr:nth-child(even){background:var(--surface-warm)}
 ```
 
-> Note: this patch has already been applied to the copy of `serve.py` in this repository.
-> It is documented here so it is not accidentally lost if `serve.py` is regenerated or
+> Note: this patch has already been applied to the copy in this repository.
+> It is documented here so it is not accidentally lost if the renderer is regenerated or
 > replaced.
