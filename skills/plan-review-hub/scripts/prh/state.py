@@ -515,9 +515,9 @@ def _replay_removed(key, rid=None, cid=None):
                 hash(i)
             except TypeError:
                 continue  # an id that cannot be a key (a list or an object) names no cut
-            if i == rid and op == "add":
+            if rid and i == rid and op == "add":  # a falsy id is never listed, so never live
                 state = "live" if cid and ev.get("cid") == cid else (None if state == "live" else state)
-            elif i == rid and op == "remove" and state == "live":
+            elif rid and i == rid and op == "remove" and state == "live":
                 state = "undone"
             if op == "add" and i:
                 items[i] = {

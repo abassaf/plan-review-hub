@@ -518,6 +518,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "reason": f("reason"),
                 }
                 ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
+                if ev.get("op") != "add" or ev.get("id") != i:
+                    raise _NotSaved()  # its client id is another record's: this cut was not stored
                 # this add, or the saved one it retries, by its client id: not any cut with that
                 # id. The page's GET lists the cuts from the same replay, so "live" is listed
                 state = _stored(_replay_removed, page, i, ev.get("cid"))[1]

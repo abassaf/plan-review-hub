@@ -793,6 +793,14 @@ class StateRoundTrips(ProjectCase):
                     live.append(e["id"])
             self.assertEqual(sorted(map(str, (c["id"] for c in serve.load_removed("x")))), sorted(map(str, live)))
 
+    def test_a_falsy_cut_id_is_never_read_back_as_live(self):
+        # the replay lists no cut with a falsy id, so its read-back never calls one live
+        replay, path = sys.modules["prh.state"]._replay_removed, serve.removed_path("x")
+        for falsy in (0, False, None, "", 0.0):
+            with self.subTest(id=falsy):
+                write(self.root, path, jsonl({"op": "add", "id": falsy, "cid": "c", "ts": "A"}))
+                self.assertEqual(replay("x", falsy, "c"), ([], None))
+
     def test_the_cut_replay_matches_the_reference_read_back(self):
         # the page's GET and a save's read-back are one replay. Over seeded logs it
         # never raises, gives 693a280's cut_state for every log, and its load_removed
@@ -2113,6 +2121,23 @@ class HttpSmoke(unittest.TestCase):
                                  (500, {"ok": False, "error": "could not save"}))
         self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["b", "new"])
 
+
+    def test_a_client_id_another_record_holds_saves_nothing(self):
+        # the log already holds client id c for another cut, or for an undo or an edit:
+        # the add is not written, so its reply never speaks for that record
+        for name, first in (("another cut", {"op": "add", "id": "a", "cid": "c", "srckey": "alpha", "ts": "A", "text": "old A"}),
+                            ("an undo", {"op": "remove", "id": "a", "cid": "c", "srckey": "alpha", "ts": "A"}),
+                            ("an edit", {"op": "edit", "id": "a", "cid": "c", "srckey": "alpha", "ts": "A", "reason": "r"})):
+            for undone in (False, True):
+                with self.subTest(first=name, undone=undone):
+                    log = [{"op": "add", "id": "a", "cid": "c0", "srckey": "alpha", "ts": "A0", "text": "A"}, first,
+                           {"op": "add", "id": "b", "cid": "c", "srckey": "alpha", "ts": "B", "text": "old B"}]
+                    log += [{"op": "remove", "id": "b", "cid": "u", "srckey": "alpha", "ts": "U"}] if undone else []
+                    write(self.state, "annotations-removed/alpha.jsonl", jsonl(*log))
+                    before = self.get_json("/anno-removed?page=alpha")
+                    self.assertEqual(self.form("/anno-removed-add", page="alpha", id="b", srckey="alpha", text="new", cid="c"),
+                                     (500, {"ok": False, "error": "could not save"}))
+                    self.assertEqual(self.get_json("/anno-removed?page=alpha"), before)
 
     def test_a_retry_of_a_cut_re_added_after_its_undo_and_replaced_is_not_saved(self):
         # the add with client id c1 is undone, the same add comes again, then another
