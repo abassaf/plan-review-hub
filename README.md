@@ -66,6 +66,27 @@ metadata.
 
 5. **Track progress** - the hub shows live implementation status as the agent works.
 
+## Reviewing in the browser
+
+- **Hub index.** A bar shows how many plans are reviewed ("4 of 6 reviewed"). Filter the
+  list by status (All, Needs review, Approved, Hold, In progress, Done) or search it. Each
+  plan shows its status and how many notes it has.
+- **Plan page.** Three zones: an outline on the left (documents, headings and a "read" tick
+  for each document), the documents in the centre, and a review panel on the right that
+  stays in view while you read. A document is ticked when you reach its end, or by hand.
+- **Review panel.** The verdict, the decisions, notes and Submit. It counts the decisions
+  answered ("2 of 4 decisions answered") and warns when one is not, but never blocks the
+  submit. After a submit, **Next plan to review** opens the next plan with no verdict.
+- **Notes.** Select text in a document to comment on it or cut it. The Notes button lists
+  the comments and cuts for the page.
+- **Small screens.** Below 900 px the outline folds into a menu, and a bottom bar offers
+  **Read · Review · Notes**. Review and Notes open as sheets, with Submit pinned.
+- **Theme.** Light and dark follow the system. The Light / Dark / System control in the top
+  bar overrides it, and the choice is kept in that browser.
+- **Keyboard.** `j` / `k` next and previous heading, `[` / `]` previous and next plan,
+  `r` review panel, `?` the list of shortcuts, Ctrl or Cmd + Enter to submit, Esc to close
+  a popup or sheet. Single keys do nothing while a field has the focus.
+
 ## Try the examples
 
 The `skills/plan-review-hub/examples/plans/` directory contains 3 realistic plans (API versioning, dark mode,
@@ -165,12 +186,17 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 
 ## Theming
 
-All colours and typography are CSS custom properties in `assets/themes/default.css`.
+Colours are semantic CSS custom properties (`--background`, `--foreground`, `--primary`,
+`--border` and so on) in `assets/themes/default.css`, each with a light and a dark value.
 To re-skin the hub, copy the file, change the token values, and pass `--theme`:
 
 ```bash
 python3 skills/plan-review-hub/scripts/serve.py --theme path/to/my-theme.css
 ```
+
+`/_styleguide` on a running hub shows every component in both palettes. A theme file
+written for an earlier version (with `--bg`, `--accent`, `--ink-900` and so on) still
+works; it has one palette, so the hub hides the Light / Dark / System control.
 
 See `skills/plan-review-hub/assets/themes/README.md` for a description of every token.
 
@@ -193,22 +219,23 @@ Update `progress.json` manually or have the implementing agent update it as plan
 
 | Route | Description |
 |-------|-------------|
-| `/` | Hub index — all plans with status and progress chips (plus any findings audits) |
-| `/plan/<id>` | Single plan — docs, progress card, feedback form |
+| `/` | Hub index — all plans with status, note counts, filters and search (plus any findings audits) |
+| `/plan/<id>` | Single plan — outline, docs, progress card, review panel |
 | `/audit/<id>` | Findings audit — before/after report with a status badge per finding |
 | `/feedback` | JSON dump of all collected feedback |
 | `/audits` | JSON dump of all findings audits |
-| `/assets/...` | Theme CSS and static assets |
+| `/assets/...` | The hub's stylesheet and script |
+| `/_styleguide` | Every component, in the light and the dark palette |
 | `/healthz` | Health check — `{"status":"ok"}`; with the token, also version, uptime and plan count |
 | `/version?plan=<id>` | A value that changes whenever a file in the plan folder does |
 
 ## Slow or unreachable hub
 
-Every save is sent straight away, and nothing is kept in the browser. A new highlight or
+Every save is sent straight away, and no save waits in the browser. A new highlight or
 cut shows at once, marked until the hub has it. If a save fails, the page says why (the hub
 is unreachable, you need to sign in again with the hub link, or the page came from a
 different hub) and never shows it as saved: a note that was not saved stays in the
-Feedback panel with Retry and Discard, and an edit keeps its text.
+Notes panel with Retry and Discard, and an edit keeps its text.
 
 The feedback form is frozen while it is being sent, and keeps your text if the save fails.
 If a newer review of the plan was saved after the page loaded, the form links to it in a

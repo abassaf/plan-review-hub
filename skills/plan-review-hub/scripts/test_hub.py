@@ -161,6 +161,222 @@ class ProjectCase(unittest.TestCase):
         return write(self.state, rel, content)
 
 
+# ─── design system ───────────────────────────────────────────────────────────
+
+ASSETS = os.path.join(serve.REPO, "assets")
+
+# WCAG 2 AA: 4.5:1 for text on its surface, 3:1 for the edge of a control or a focus ring
+TEXT_PAIRS = [(fg, bg) for fg, surfaces in (
+    ("foreground", ("background", "card", "popover", "secondary", "muted",
+                    "success-soft", "warning-soft", "destructive-soft", "info-soft")),
+    ("muted-foreground", ("background", "card", "popover", "secondary", "muted")),
+    ("primary-foreground", ("primary",)),
+    ("background", ("foreground", "destructive")),  # tooltip, destructive button
+    ("success", ("success-soft", "background", "card")),
+    ("warning", ("warning-soft", "background", "card", "popover")),
+    ("destructive", ("destructive-soft", "background", "card", "popover")),
+    ("info", ("info-soft", "background", "card", "popover")),
+) for bg in surfaces]
+UI_PAIRS = [(fg, bg) for fg, surfaces in (
+    ("input", ("background", "card", "popover")),     # field and filter borders, the read tick
+    ("ring", ("background", "card", "popover", "muted")),
+    ("primary", ("background", "card", "muted")),     # checked radio, progress bar, active tab
+    ("success", ("muted",)),                           # review progress on its track
+) for bg in surfaces]
+# --border only separates surfaces, and --secondary only tints one; no text or control depends on them alone
+# What a component draws, read from assets/hub.css: (rule, property) of a mark, of the
+# surface it is seen on, and the ratio it needs. One row for each state of a control.
+RENDERED = [
+    # a segmented control, the theme selector among them: the selected option on the track
+    ((".seg :checked+span", "background"), (".seg", "background"), 3),
+    ((".seg :checked+span", "color"), (".seg :checked+span", "background"), 4.5),
+    ((".seg span", "color"), (".seg", "background"), 4.5),
+    # a filter: at rest, under the pointer and pressed
+    ((".filter", "border"), (".filter", "background"), 3),
+    ((".filter", "border"), (".filter:hover", "background"), 3),
+    ((".filter", "color"), (".filter:hover", "background"), 4.5),
+    ((".filter b", "color"), (".filter:hover", "background"), 4.5),
+    ((".filter[aria-pressed=true]", "background"), (".filter", "background"), 3),
+    ((".filter[aria-pressed=true]", "color"), (".filter[aria-pressed=true]", "background"), 4.5),
+    # an outline button, at rest and under the pointer
+    ((".btn-outline", "border-color"), (".btn-outline", "background"), 3),
+    ((".btn-outline", "border-color"), (".btn-outline:hover", "background"), 3),
+    ((".btn-outline", "color"), (".btn-outline:hover", "background"), 4.5),
+    # a radio card: under the pointer and chosen
+    ((".opt:hover", "border-color"), (".opt", "background"), 3),
+    ((".opt:has(:checked)", "border-color"), (".opt", "background"), 3),
+    # the read tick in the outline, empty and ticked
+    ((".tick input", "border"), (".outline", "background"), 3),
+    ((".tick :checked", "background"), (".outline", "background"), 3),
+    # the chosen tab of a sheet and of the bottom bar, and both progress bars on their track
+    ((".tab.on", "border-bottom-color"), (".sheet", "background"), 3),
+    ((".tabbar [aria-pressed=true]", "border-top-color"), (".tabbar", "background"), 3),
+    (("progress::-webkit-progress-value", "background"), ("progress", "background"), 3),
+    ((".prog ::-webkit-progress-value", "background"), ("progress", "background"), 3),
+    # the focus ring on the page, and the "Not answered" mark
+    ((":focus-visible", "outline"), ("body", "background"), 3),
+    ((".todo .q::after", "color"), (".todo .q::after", "background"), 4.5),
+]
+OLD_TOKENS = """bg surface surface-warm line line-2 ink-900 ink-700 ink-500 accent accent-soft accent-dark
+    green green-bg yellow yellow-bg red red-bg blue blue-bg diff-removed-bg diff-removed-ink
+    diff-added-bg diff-added-ink font-body font-display radius-pill""".split()
+
+
+def css_blocks(name):
+    """[(selector, {token: value})] for a stylesheet, comments and @media wrappers dropped."""
+    text = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, name)), flags=re.S)
+    text = re.sub(r"@media[^{]*\{", "", text)
+    return [(" ".join(sel.split()), dict(re.findall(r"--([\w-]+)\s*:\s*([^;}]+?)\s*[;}]", body + "}")))
+            for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text)]
+
+
+def css_rules(name):
+    """{selector: {property: value}} for a stylesheet. @media wrappers are dropped, so a
+    small-screen rule adds to the rule it overrides."""
+    text = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, name)), flags=re.S)
+    text = re.sub(r"@media[^{]*\{", "", text)
+    rules = {}
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text):
+        declared = {prop.strip(): value.strip() for prop, _, value in
+                    (line.partition(":") for line in body.split(";")) if value}
+        for selector in selectors.split(","):
+            rules.setdefault(" ".join(selector.split()), {}).update(declared)
+    return rules
+
+
+def luminance(colour):
+    digits = colour.lstrip("#")
+    digits = "".join(c * 2 for c in digits) if len(digits) == 3 else digits
+    channels = [int(digits[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    r, g, b = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class DesignSystem(unittest.TestCase):
+    def setUp(self):
+        self.theme = dict(css_blocks("themes/default.css"))
+        self.light = self.theme[":root, [data-theme=light]"]
+        self.dark = self.theme["[data-theme=dark]"]
+
+    def test_token_contrast_in_both_themes(self):
+        self.assertEqual(contrast("#000", "#fff"), 21)
+        self.assertAlmostEqual(contrast("#777", "#ffffff"), 4.48, places=2)
+        for theme, tokens in (("light", self.light), ("dark", self.dark)):
+            for pairs, needed in ((TEXT_PAIRS, 4.5), (UI_PAIRS, 3)):
+                for fg, bg in pairs:
+                    with self.subTest(theme=theme, fg=fg, bg=bg):
+                        self.assertGreaterEqual(contrast(tokens[fg], tokens[bg]), needed)
+
+    def test_rendered_component_states_meet_contrast(self):
+        """The token pairs above say a palette can work. This reads what each component
+        really draws, state by state, so a rule that picks a weak pair fails here."""
+        rules = css_rules("hub.css")
+        token = lambda rule, prop: re.findall(r"var\(--([\w-]+)\)", rules[rule][prop])[-1]
+        for theme, tokens in (("light", self.light), ("dark", self.dark)):
+            for mark, surface, needed in RENDERED:
+                with self.subTest(theme=theme, mark=mark, surface=surface):
+                    self.assertGreaterEqual(contrast(tokens[token(*mark)], tokens[token(*surface)]), needed)
+        # the selected option is told from the others by its fill, not by a shadow or a tint
+        self.assertEqual(token(".seg :checked+span", "background"), "primary")
+        self.assertEqual(token(".seg", "background"), "muted")
+
+    def test_small_screen_targets_are_44_px(self):
+        css = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.css")), flags=re.S)
+        wide, small = css.split("@media (max-width:900px){")
+        tall = [s.strip() for s in re.search(r"([^{}]+)\{min-height:44px\}", small).group(1).split(",")]
+        self.assertLessEqual({".btn", ".filter", ".search", ".seg span"}, set(tall))  # Compare and Notes are .btn
+        self.assertIn(".seg span", re.search(r"([^{}]+)\{min-width:44px\}", small).group(1))
+        # the brand link is its 22 px mark with padding all round
+        mark = re.search(r"\.brand-mark\{[^}]*width:(\d+)px;height:(\d+)px", wide).groups()
+        pad = int(re.search(r"\.brand\{padding:(\d+)px\}", small).group(1))
+        self.assertEqual([int(side) + 2 * pad for side in mark], [44, 44])
+        # the Notes label goes, and only on a small screen; the header tightens on a phone
+        self.assertRegex(small, r",#notes-label\{display:none\}")
+        self.assertNotIn("#notes-label", wide)
+        self.assertIn(".topbar{gap:2px;padding:0 6px}", small.split("@media (max-width:640px){")[1])
+
+    def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
+        checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}
+        colours = {name for name, value in self.light.items() if value.startswith("#")}
+        self.assertEqual(colours, checked)
+        self.assertEqual(colours, {name for name, value in self.dark.items() if value.startswith("#")})
+        # the system's dark and the toggle's dark are the same palette
+        self.assertEqual(self.theme[":root:not([data-theme=light])"], self.dark)
+        # native scrollbars and form controls follow each palette
+        text = read(os.path.join(ASSETS, "themes/default.css"))
+        self.assertEqual(re.findall(r"(?<![\w-])color-scheme:\s*(\w+)", text), ["light", "dark", "dark"])
+
+    def test_the_built_in_palette_is_the_theme_s_light_palette(self):
+        """assets/hub.css stands alone: with no theme, or one written for an earlier
+        version, every token it uses still has a value."""
+        blocks = css_blocks("hub.css")
+        built_in = dict(blocks)["html"]
+        for name, value in self.light.items():
+            if value.startswith("#"):
+                with self.subTest(token=name):
+                    self.assertEqual(re.findall(r"#[0-9a-f]{3,6}", built_in[name])[-1], value)
+        css = read(os.path.join(ASSETS, "hub.css"))
+        used = set(re.findall(r"var\(--([\w-]+)", css.split("/* ── base ── */")[1]))
+        self.assertEqual(used - set(built_in), {"theme-toggle"})  # set only by a theme with a dark palette
+        # an earlier version's theme: its names are read by the built-in palette...
+        old_names = set(re.findall(r"var\(--([\w-]+)", css.split("/* ── base ── */")[0]))
+        self.assertLessEqual(old_names, set(OLD_TOKENS))
+        self.assertGreaterEqual(old_names, {"bg", "surface", "ink-900", "ink-700", "accent", "line",
+                                            "green", "yellow", "red", "blue", "font-body"})
+        # ...and the default theme still defines every one of them, for plan content
+        aliases = [tokens for sel, tokens in css_blocks("themes/default.css") if sel == ":root"][-1]
+        self.assertLessEqual(set(OLD_TOKENS), set(aliases))
+        # an alias must not point back at a token that reads it (a cycle makes both invalid)
+        for name in old_names:
+            target = re.fullmatch(r"var\(--([\w-]+)\)", aliases[name]).group(1)
+            self.assertTrue(target in self.light or target in aliases, name)
+
+    def test_css_and_js_stay_under_60_kb(self):
+        sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
+                 for name in ("hub.css", "hub.js", "themes/default.css")}
+        self.assertLess(sum(sizes.values()), 60000, sizes)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
+
+    def test_the_theme_is_applied_before_the_first_paint(self):
+        page = serve.render_index([], "")
+        head = page.split("</head>")[0]
+        scripts = re.findall(r"<script>.*?</script>", head, flags=re.S)
+        self.assertEqual(len(scripts), 1)
+        self.assertLess(len(scripts[0]), 400)
+        self.assertLess(head.index(scripts[0]), head.index("<style>"))
+        self.assertIn('localStorage.getItem("prh-theme")', scripts[0])
+        self.assertIn("try{", scripts[0])
+        # earlier builds' outbox keys start "prh:"; nothing reads or writes them
+        for source in (scripts[0], read(os.path.join(ASSETS, "hub.js"))):
+            self.assertNotIn("prh:", source)
+        self.assertEqual(sorted(re.findall(r"[\"'](prh-[\w-]+)", read(os.path.join(ASSETS, "hub.js")))),
+                         ["prh-read-", "prh-reload", "prh-theme", "prh-theme"])
+
+    def test_the_page_script_keeps_to_plain_http_and_text(self):
+        script = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.js")), flags=re.S)
+        lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
+        self.assertGreater(len(lines), 400)
+        # dynamic text is set as text; the hub is plain http, so no secure-context APIs
+        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
+                       "navigator.clipboard", "navigator.locks", "crypto.subtle"):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, "\n".join(lines))
+        # storage can be blocked, so every use of it is inside a try block
+        uses = [i for i, line in enumerate(lines) if "localStorage." in line or "sessionStorage." in line]
+        self.assertGreaterEqual(len(uses), 5)
+        for i in uses:
+            self.assertTrue(any("try {" in line for line in lines[max(0, i - 3):i + 1]), lines[i])
+
+    def test_a_missing_theme_file_falls_back_to_the_built_in_palette(self):
+        with mock.patch.dict(serve.CFG, themePath=os.path.join(ASSETS, "themes", "nope.css")):
+            self.assertEqual(sys.modules[serve.HubHandler.__module__].load_theme_css(), "")
+
+
 # ─── markdown ────────────────────────────────────────────────────────────────
 
 class MarkdownGoldens(ProjectCase):
@@ -962,7 +1178,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_token(self):
         for path in ("/", "/feedback", "/?token=wrong", "/plan/alpha", "/assets/hub.css",
-                     "/healthz/x", "/healthzz"):
+                     "/_styleguide", "/healthz/x", "/healthzz"):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path, auth=False)[0], 401)
         self.assertEqual(self.submit({"planId": "alpha"}, auth=False)[0], 401)
@@ -1341,6 +1557,175 @@ class HttpSmoke(unittest.TestCase):
             conn.sock.sendall(b"GET /assets/hub.css\x00x HTTP/1.1\r\nHost: x\r\n"
                               b"Cookie: prh_token=" + TOKEN.encode() + b"\r\n\r\n")
             self.assertRegex(conn.sock.makefile("rb").readline(), rb"^HTTP/1\.[01] 404 ")
+
+    def test_styleguide_shows_every_component_in_both_themes(self):
+        self.assertEqual(self.get("/_styleguide", auth=False)[0], 401)
+        shell = self.page("/_styleguide")
+        page = shell[shell.index("<div class='sg'>"):shell.index("</main>")]
+        for theme in ("light", "dark"):
+            self.assertEqual(page.count(f"data-theme='{theme}'"), 1)
+        for component in ("btn btn-secondary", "btn btn-outline", "btn btn-ghost", "btn btn-destructive",
+                          "btn-icon", "badge badge-success", "class='card'", "class='input'", "<textarea",
+                          "class='opt'", "class='seg'", "class='tabs'", "sheet-head", "class='popover'",
+                          "popover toast", "<kbd>", "class='tooltip'", "alert alert-warning",
+                          "class='breadcrumb'", "class='skeleton'", "class='sep'", "<progress"):
+            with self.subTest(component=component):
+                self.assertEqual(page.count(component) % 2, 0)
+                self.assertIn(component, page)
+        icons = re.findall(r"<symbol id='i-([a-z]+)'", shell)
+        self.assertGreaterEqual(len(icons), 15)
+        self.assertEqual(set(re.findall(r"href='#i-([a-z]+)'", page)), set(icons))
+
+    def test_plan_page_has_three_zones(self):
+        page = self.page("/plan/alpha")
+        for landmark in ('<a class="skip" href="#main">', '<header class="topbar">',
+                         "<nav class='outline sheet' id='outline' aria-label='Plan outline'",
+                         "<main id='main' class='centre'>",
+                         "<aside class='panel sheet' id='review' aria-label='Review'",
+                         '<nav class="tabbar" aria-label="Plan sections">'):
+            with self.subTest(landmark=landmark):
+                self.assertEqual(page.count(landmark), 1)
+        self.assertEqual(page.count("<main"), 1)
+        # the small-screen menu and bottom bar open the three sheets
+        for sheet in ("outline", "review", "cut-tray"):
+            self.assertRegex(page, r"<button[^>]* data-sheet=['\"]%s['\"]" % sheet)
+            self.assertRegex(page, r"<(nav|aside) [^>]*\bid=['\"]%s['\"]" % sheet)
+        # the outline: a document with its read tick, and a link to each heading
+        self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
+        self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
+        self.assertIn("<li><a href='#h-0-0'>Proposal</a></li>", page)
+        self.assertIn("<h3 class='md-h' id='h-0-0'>Proposal</h3>", page)
+        self.assertEqual(page.count("0 of 1 docs read"), 2)
+        # the verdict and each decision stay real radio inputs, inside the form
+        form = page[page.index("<form id='fbform'"):page.index("</form>")]
+        self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='verdict' ", form)), 4)
+        self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='dec__d1' ", form)), 2)
+        self.assertIn("<div id='receipt' class='receipt' role='status'>", form)
+        # a decision with mockups says in words where they are, in the document
+        # column: no link, so no id that headline HTML or a fragment could match
+        self.assertIn("<div class='help-text'></div><div class='help-text'>Its mockups are near the top of the plan."
+                      "</div><label class='opt'>", form)
+        self.assertIn("<div class='card'><h2>Which layout?</h2><div class='mock-grid'>",
+                      page[:page.index("<form id='fbform'")])
+        self.assertNotIn("prev-", page)
+        # hub.js closes the sheet a link is in, then focuses and scrolls to its target
+        script = read(os.path.join(ASSETS, "hub.js"))
+        self.assertIn("all('.sheet a[href^=\"#\"]')", script)
+        self.assertRegex(script, r"opener = sheet\(''\);\s+to\.focus\(\);\s+to\.scrollIntoView\(\);")
+        self.assertIn(".md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}", read(os.path.join(ASSETS, "hub.css")))
+
+    def test_the_notes_button_is_named_by_its_label_and_count(self):
+        for path in ("/docs/notes", "/plan/alpha"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                # the name comes from both spans, so it survives a small screen hiding the label
+                self.assertIn("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
+                              "aria-pressed='false' aria-labelledby='notes-label notes-total'>", page)
+                self.assertIn("</svg><span id='notes-label'>Notes</span> "
+                              "<span class='anno-total' id='notes-total'>0</span></button>", page)
+                for unique in ("id='notes-label'", "id='notes-total'"):
+                    self.assertEqual(page.count(unique), 1)
+        for path in ("/", "/_styleguide"):  # no notes on these pages
+            self.assertNotIn("notes-label", self.page(path))
+
+    def test_decision_count_and_the_next_plan_to_review(self):
+        page = self.page("/plan/alpha")
+        self.assertIn("<p class='xs muted' id='dec-count'>0 of 1 decisions answered</p>"
+                      "<progress id='dec-bar' max='1' value='0' aria-label='Decisions answered'></progress>", page)
+        self.assertIn("<p class='xs muted' id='dec-warn' hidden></p>", page)
+        # the only plan at this level: nothing else is waiting. The link says no more
+        # than that; hub.js makes the claim once this plan's own verdict is saved
+        done = "All plans reviewed: back to the hub"
+        self.assertIn(f"<a class='btn btn-outline' id='next-plan' href='/' data-done='{done}' hidden>Back to the hub</a>", page)
+        self.assertEqual(page.count(done), 1)
+        self.assertIn("if (v.verdict && next.dataset.done) next.textContent = next.dataset.done;",
+                      read(os.path.join(ASSETS, "hub.js")))
+        self.assertNotIn("dec-count", self.page("/hub/team/plan/leaf"))  # a plan with no decisions
+
+        write(self.root, "plans/beta/plan.json", {"title": "Beta plan", "decisions": [
+            {"id": "d1", "q": "Now?", "default": "y", "options": [{"v": "y", "label": "Yes"}, {"v": "n", "label": "No"}]}]})
+        write(self.root, "plans/gamma/plan.json", {"title": "Gamma plan"})
+        nxt = lambda path: re.search(r"id='next-plan' href='([^']*)'(?: data-done='([^']*)')? hidden>([^<]*)",
+                                     self.page(path)).groups()
+        self.assertEqual(nxt("/plan/alpha"), ("/plan/beta", None, "Next plan to review "))
+        self.assertEqual(nxt("/plan/gamma"), ("/plan/alpha", None, "Next plan to review "))  # wraps round
+        self.assertIn("1 of 1 decisions answered", self.page("/plan/beta"))  # a default is an answer
+        self.submit({"planId": "beta", "verdict": "hold"})
+        self.assertEqual(nxt("/plan/alpha")[0], "/plan/gamma")
+        self.submit({"planId": "gamma", "verdict": "approve"})
+        self.assertEqual(nxt("/plan/alpha"), ("/", done, "Back to the hub"))
+        self.assertEqual(nxt("/plan/beta")[0], "/plan/alpha")
+        # notes with no verdict leave this plan unreviewed, and the page still claims nothing
+        self.assertEqual(self.submit({"planId": "alpha", "notes": "only notes"})[0], 200)
+        self.assertIn("<span>2 of 3 reviewed</span>", self.page("/"))
+        self.assertEqual(nxt("/plan/alpha"), ("/", done, "Back to the hub"))
+        self.assertEqual(nxt("/plan/beta")[0], "/plan/alpha")
+        self.submit({"planId": "alpha", "verdict": "approve", "decisions": {"d1": "b"}})
+        self.assertIn("1 of 1 decisions answered", self.page("/plan/alpha"))
+        # within a sub-hub the next plan and the way back stay at that level
+        self.assertEqual(nxt("/hub/team/plan/leaf"), ("/hub/team", done, "Back to the hub"))
+
+    def test_shortcut_list_is_on_every_page(self):
+        for path in ("/", "/plan/alpha", "/docs/notes", "/_styleguide"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                dialog = page[page.index("<dialog id='keys'"):page.index("</dialog>")]
+                self.assertEqual(page.count("<dialog"), 1)
+                self.assertEqual(re.findall(r"<kbd>([^<]+)</kbd>", dialog),
+                                 ["j", "k", "[", "]", "r", "Ctrl or ⌘", "Enter", "Esc", "?"])
+                self.assertIn("<form method='dialog'><button class='btn btn-outline'>Close</button></form>", dialog)
+                self.assertIn("<button class='btn btn-ghost btn-icon keys-open' type='button' aria-label='Keyboard shortcuts'", page)
+                self.assertIn("Single keys do nothing while a field has the focus.", dialog)
+        # every kind of field, a radio or a checkbox included, keeps its single keys
+        script = read(os.path.join(ASSETS, "hub.js"))
+        self.assertIn("t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;", script)
+        self.assertNotIn("radio|checkbox", script)
+
+    def test_heading_ids_leave_the_annotated_text_alone(self):
+        write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")
+        page = self.page("/plan/alpha")
+        self.assertIn("<h3 class='md-h' id='h-0-0'>One <em>two</em></h3>", page)
+        self.assertIn("<li><a href='#h-0-0'>One two</a></li><li><a href='#h-0-1'>Three</a></li></ul>", page)
+        self.assertNotIn("h-0-2", page)  # the outline stops at the second level
+
+    def test_index_filters_progress_and_note_counts(self):
+        page = self.page("/")
+        self.assertIn("<progress max='1' value='0' aria-label='Plans reviewed'></progress><span>0 of 1 reviewed</span>", page)
+        self.assertIn("data-f='' aria-pressed='true'>All <b>1</b>", page)
+        self.assertEqual(re.findall(r"data-f='(\w+)' aria-pressed='false'>([\w ]+) <b>(\d)</b>", page),
+                         [("needs", "Needs review", "1"), ("approved", "Approved", "0"), ("hold", "Hold", "0"),
+                          ("progress", "In progress", "0"), ("done", "Done", "0")])
+        self.assertIn("<input class='input search' type='search'", page)
+        self.assertIn("href='/plan/alpha' data-s='needs'>", page)
+        self.assertIn("href='/hub/team' data-s=''>", page)  # a sub-hub is in no status
+        self.assertIn("<span>No notes</span>", page)
+
+        self.submit({"planId": "alpha", "verdict": "reject"})
+        self.form("/anno-feedback-add", page="alpha", srckey="alpha", text="quote", comment="note", gstart="1", gend="6")
+        self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut", gstart="1", gend="4")
+        page = self.page("/")
+        self.assertIn("value='1' aria-label='Plans reviewed'></progress><span>1 of 1 reviewed</span>", page)
+        self.assertIn("data-f='rejected' aria-pressed='false'>Rejected <b>1</b>", page)
+        self.assertIn("href='/plan/alpha' data-s='rejected'>", page)
+        self.assertIn("<span>2 notes</span>", page)
+        # a sub-hub level has its own list and controls
+        level = self.page("/hub/team")
+        self.assertIn("<span>0 of 1 reviewed</span>", level)
+        self.assertIn("href='/hub/team/plan/leaf' data-s='needs'>", level)
+
+    def test_every_page_has_the_shell_landmarks(self):
+        write(self.root, "state/audits/sweep.json", {"id": "sweep", "title": "Sweep", "findings": []})
+        for path in ("/", "/hub/team", "/plan/alpha", "/docs/notes", "/audit/sweep", "/_styleguide"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                self.assertEqual(page.count("<main id='main'"), 1)
+                self.assertEqual(page.count('<a class="skip" href="#main">'), 1)
+                self.assertEqual(page.count('<header class="topbar">'), 1)
+                self.assertIn("aria-label='Theme'", page)
+                self.assertNotIn("style='color", page)
+        status, _, missing = self.get("/plan/nope")
+        self.assertEqual(status, 404)
+        self.assertIn("<main id='main' class='page'>", missing)
 
     def test_research_docs(self):
         self.assertIn("href='/docs/notes'", self.page("/"))

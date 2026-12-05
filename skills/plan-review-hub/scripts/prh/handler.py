@@ -21,10 +21,11 @@ from .loader import (find_plan, get_audit, get_research_doc, hub_plans_dir, hub_
 from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
-from .shell import load_theme_css
+from .shell import crumbs, load_theme_css, page_shell
 from .state import (UnreadableReview, _append_removed_event, append_annotation,
                     edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
                     new_anno_id, remove_annotation, save_feedback)
+from .styleguide import render_styleguide
 
 
 # ─── token / cookie auth ───────────────────────────────────────────────────────
@@ -252,7 +253,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                         "<p>Followed a token link from another page? <a href=''>Continue to the hub</a></p>")
 
     def _404(self, msg="404 Not Found"):
-        self._send(404, f"<div style='font-family:sans-serif;padding:40px'><h1>404</h1><p>{html.escape(msg)}</p><a href='/'>Back to hub</a></div>")
+        # only reached past the auth gate, so the page may link the hub's assets
+        body = ("<main id='main' class='page'><div class='empty-state'><h1 class='page-title'>404</h1>"
+                f"<p>{html.escape(msg)}</p><p><a class='btn btn-outline' href='/'>Back to hub</a></p></div></main>")
+        self._send(404, page_shell("404 Not Found", crumbs(("Hub", "/"), ("Not found", None)), body, load_theme_css()))
 
     def do_HEAD(self):  # GET's headers, auth included, without the body (_send)
         self.do_GET()
@@ -285,6 +289,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         if path in ("", "/"):
             return self._page(render_index(plans, theme_css), extra_headers)
+
+        if path == "/_styleguide":  # behind the auth gate, like every page
+            return self._page(render_styleguide(theme_css), extra_headers)
 
         if path == "/version":
             plan = find_plan(params.get("plan", [""])[0], plans)
