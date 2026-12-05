@@ -7,6 +7,7 @@ collecting structured feedback, and tracking implementation progress.
 
 GET  /                  hub index (all plans + status)
 GET  /plan/<id>         single plan page (summary + docs + feedback form)
+GET  /mock/<plan>/-/<f> UI mockup file from that plan's folder (sandboxed iframe)
 GET  /assets/<path>     theme CSS and any other static assets
 GET  /feedback          JSON dump of all collected feedback
 GET  /healthz           200 {"status":"ok"}
@@ -37,6 +38,7 @@ import threading
 import uuid
 import hashlib
 import shutil
+import xml.etree.ElementTree as ET
 
 # ─── configuration ────────────────────────────────────────────────────────────
 
@@ -363,7 +365,23 @@ def inline_md(s, links=True):
     """Render inline markdown (bold, italic, code, links) to HTML. Escapes HTML first.
     Pass links=False to collapse [text](url) to just the text — use inside <a> containers
     to avoid invalid nested anchors."""
-    s = html.escape(s)
+    s = html.escape(s.replace("\0", ""))
+
+    # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
+    # http(s), or data:image). A rejected one stays literal text, never a link.
+    # Both are held aside so later rules cannot add markup to alt or src, or turn
+    # a rejected image into a link.
+    held = []
+
+    def hold(m):
+        alt, src = m.group(1), m.group(2)
+        if re.fullmatch(r"(?:/|https?://|data:image/)[^\s]+", src):
+            held.append(f'<img class="md-img" src="{src}" alt="{alt}" loading="lazy">')
+        else:
+            held.append(m.group(0))
+        return f"\0{len(held) - 1}\0"
+
+    s = re.sub(r"!\[([^\]]*)\]\(([^)\0]*)\)", hold, s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     # italics: a single * pair, not part of a ** run, wrapping non-space text
@@ -372,20 +390,165 @@ def inline_md(s, links=True):
     if links:
         # absolute http/https links — open in a new tab
         s = re.sub(
-            r"\[([^\]]+)\]\((https?://[^)]+)\)",
+            r"\[([^\]]+)\]\((https?://[^)\0]+)\)",
             r'<a href="\2" target="_blank" rel="noopener">\1</a>',
             s,
         )
         # relative paths and file:// links — local resources, open in the same tab
         s = re.sub(
-            r"\[([^\]]+)\]\(((?!https?://)[^)]+)\)",
+            r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)",
             r'<a href="\2">\1</a>',
             s,
         )
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    return s
+    return re.sub(r"\0(\d+)\0", lambda m: held[int(m.group(1))], s)
+
+
+def contained_file(root, rel):
+    """Realpath of the file rel (already URL-decoded once) under the resolved
+    directory root, or None if rel is unsafe, missing, or resolves outside it."""
+    if (not rel or rel.startswith("/") or "\\" in rel or "\0" in rel
+            or ".." in rel.split("/")):
+        return None
+    full = os.path.realpath(os.path.join(root, rel))
+    if not full.startswith(root + os.sep) or not os.path.isfile(full):
+        return None
+    return full
+
+
+def hub_asset_file(rel):
+    """File under <plansDir>/../assets, or None. The assets directory itself must
+    not be a symlink to somewhere else."""
+    root = os.path.join(os.path.realpath(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep))), "assets")
+    if os.path.realpath(root) != root:
+        return None
+    return contained_file(root, rel)
+
+
+_SVG_NS = "{http://www.w3.org/2000/svg}"
+_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+_SVG_ELEMENTS = frozenset(
+    "svg g path rect circle ellipse line polyline polygon text tspan title desc defs "
+    "linearGradient radialGradient stop clipPath mask marker symbol use pattern".split())
+# geometry and presentation only: no on*, class, or anything that loads a resource
+_SVG_ATTRS = frozenset(
+    "id version viewBox preserveAspectRatio width height x y x1 y1 x2 y2 cx cy r rx ry "
+    "fx fy fr d points dx dy rotate textLength lengthAdjust pathLength transform "
+    "gradientUnits gradientTransform spreadMethod offset patternUnits patternContentUnits "
+    "patternTransform clipPathUnits maskUnits maskContentUnits markerUnits markerWidth "
+    "markerHeight refX refY orient role aria-label aria-labelledby aria-describedby "
+    "aria-hidden style color fill fill-opacity fill-rule stroke stroke-width "
+    "stroke-linecap stroke-linejoin stroke-miterlimit stroke-dasharray stroke-dashoffset "
+    "stroke-opacity opacity stop-color stop-opacity clip-path clip-rule mask mask-type "
+    "marker-start marker-mid marker-end font-family font-size font-style font-weight "
+    "font-variant letter-spacing word-spacing text-anchor text-decoration "
+    "dominant-baseline alignment-baseline baseline-shift vector-effect shape-rendering "
+    "text-rendering paint-order visibility display overflow".split())
+# inline style: presentation properties only, nothing that positions, sizes or layers
+_SVG_STYLE_PROPS = frozenset(
+    "color fill fill-opacity fill-rule stroke stroke-width stroke-linecap stroke-linejoin "
+    "stroke-miterlimit stroke-dasharray stroke-dashoffset stroke-opacity opacity stop-color "
+    "stop-opacity clip-path clip-rule mask marker-start marker-mid marker-end font-family "
+    "font-size font-style font-weight font-variant letter-spacing word-spacing text-anchor "
+    "text-decoration dominant-baseline alignment-baseline baseline-shift vector-effect "
+    "shape-rendering text-rendering paint-order visibility".split())
+_CSS_LOCAL_URL = re.compile(r"""url\(\s*(["']?)#([\w.:-]+)\1\s*\)""", re.I)
+_CSS_UNSAFE = re.compile(r"url\(|src\(|image\(|image-set\(|expression|@import|\\", re.I)
+
+
+class _SvgNeedsImg(Exception):
+    """The SVG relies on something the allowlist would strip; show it as <img>."""
+
+
+def _svg_name(tag):
+    """Local name of an SVG (or un-namespaced) element, else None."""
+    if tag.startswith(_SVG_NS):
+        tag = tag[len(_SVG_NS):]
+    return tag if tag in _SVG_ELEMENTS else None
+
+
+def _clean_svg_element(el, name, ids, prefix):
+    """Copy of el holding only allowlisted attributes and descendants. ids are
+    prefixed so they cannot clash with (and clobber) the hub page's own ids, and
+    references to ids outside this SVG are dropped."""
+    out = ET.Element(name)
+    for key, value in el.attrib.items():
+        if key in ("href", _XLINK_HREF):
+            m = re.fullmatch(r"#([\w.:-]+)", value)
+            if m and m.group(1) in ids:
+                out.set("href", "#" + prefix + m.group(1))
+            continue
+        if key not in _SVG_ATTRS or _CSS_UNSAFE.search(_CSS_LOCAL_URL.sub(" ", value)):
+            continue
+        if key == "id":
+            value = prefix + value
+        elif key in ("aria-labelledby", "aria-describedby"):
+            value = " ".join(prefix + t for t in value.split() if t in ids)
+        else:
+            if key == "style" and any(
+                    d.strip() and d.split(":", 1)[0].strip().lower() not in _SVG_STYLE_PROPS
+                    for d in value.split(";")):
+                raise _SvgNeedsImg()
+            if any(m.group(2) not in ids for m in _CSS_LOCAL_URL.finditer(value)):
+                continue
+            value = _CSS_LOCAL_URL.sub(lambda m: "url(#" + prefix + m.group(2) + ")", value)
+        if value:
+            out.set(key, value)
+    out.text = el.text
+    last = None
+    for child in el:
+        child_name = _svg_name(child.tag)
+        # <title>/<desc> are HTML integration points once inlined: text only
+        if child_name and name not in ("title", "desc"):
+            last = _clean_svg_element(child, child_name, ids, prefix)
+            last.tail = child.tail
+            out.append(last)
+        elif child.tail:  # drop the element and its subtree, keep the text after it
+            if last is None:
+                out.text = (out.text or "") + child.tail
+            else:
+                last.tail = (last.tail or "") + child.tail
+    return out
+
+
+def sanitise_svg(source):
+    """Rebuild SVG markup from an allowlist. Returns '' if it cannot be trusted:
+    declares a DTD or entities, does not parse, or its root is not <svg>. Also
+    returns '' for SVG styled with <style>, class or non-presentation inline CSS,
+    which the allowlist would strip; the caller then shows it as an <img>, which
+    keeps its look."""
+    if re.search(r"<!(DOCTYPE|ENTITY)", source, re.I):
+        return ""
+    try:
+        root = ET.fromstring(source)
+        if _svg_name(root.tag) != "svg":
+            return ""
+        if any(el.tag.rsplit("}", 1)[-1] == "style" or "class" in el.attrib
+               for el in root.iter()):
+            return ""
+        ids = {el.get("id") for el in root.iter() if el.get("id")}
+        prefix = "svg" + hashlib.sha1(source.encode("utf-8")).hexdigest()[:8] + "-"
+        clean = _clean_svg_element(root, "svg", ids, prefix)
+        clean.set("xmlns", _SVG_NS[1:-1])
+        return ET.tostring(clean, encoding="unicode")
+    except (ET.ParseError, ValueError, RecursionError, _SvgNeedsImg):
+        return ""
+
+
+def inline_svg_asset(name):
+    """Sanitised markup of a .svg from the hub assets dir, for INLINE injection
+    (so it inherits page CSS / theme via currentColor). Same containment as
+    _serve_hub_asset. Returns '' if anything is off — never raw file content."""
+    full = hub_asset_file(name)
+    if not full or not full.lower().endswith(".svg"):
+        return ""
+    try:
+        with open(full, encoding="utf-8-sig") as f:
+            return sanitise_svg(f.read())
+    except (OSError, UnicodeError):
+        return ""
 
 
 def md_to_html(text):
@@ -542,6 +705,19 @@ def md_to_html(text):
             )
             out.append(f"<table class='md-table'><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>")
             continue
+
+        # contained inline SVG: a standalone image line pointing at a hub-assets .svg
+        # with an ?inline flag renders the SVG markup inline (so it inherits the page
+        # theme via currentColor) instead of an escaped <img>. Assets-only, .svg-only.
+        m_isvg = re.match(
+            r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$", stripped)
+        if m_isvg:
+            svg = inline_svg_asset(m_isvg.group(2))
+            if svg:
+                out.append(f"<figure class='md-svg'>{svg}</figure>")
+                i += 1
+                continue
+            # fall through to normal handling if the asset is missing/invalid
 
         # paragraph: reflow wrapped lines until a blank line or a new block
         parts = []
@@ -752,7 +928,7 @@ def audit_counts(audit):
 # as styled reference pages at /docs/<id> and linked from the hub index.
 
 def research_dir():
-    candidate = os.path.join(os.path.dirname(_abs(CFG["plansDir"])), "research")
+    candidate = os.path.join(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep)), "research")
     if os.path.isdir(candidate):
         return candidate
     return os.path.join(state_dir(), "research")
@@ -1154,6 +1330,8 @@ def load_removed(key):
 ANNO_CSS = """
 /* ── annotation / review layer (themed to hub vars) ── */
 .anno-content{-webkit-user-select:text;user-select:text}
+.md-img{max-width:min(520px,100%);height:auto;border-radius:12px;display:block;margin:16px 0;border:1px solid var(--line,#e4e1d9)}
+.md-svg{max-width:min(560px,100%);margin:16px 0;contain:paint}.md-svg svg{width:100%;height:auto;display:block}
 .anno{border-radius:2px;cursor:help}
 .anno.anno-fb{background:var(--blue-bg,#dbeafe);box-shadow:inset 0 -2px 0 var(--blue,#2563eb)}
 .anno.anno-cut{background:var(--red-bg,#fee2e2);text-decoration:line-through;text-decoration-color:var(--red,#dc2626);box-shadow:inset 0 0 0 1px var(--red,#dc2626)}
@@ -1823,6 +2001,17 @@ textarea.dec-note{{min-height:0;height:auto;margin:2px 0 4px;padding:8px 10px;fo
   background:var(--surface-warm,transparent);border-style:dashed;color:var(--ink-700)}}
 textarea.dec-note::placeholder{{color:var(--ink-500);opacity:.85}}
 textarea.dec-note:focus{{border-style:solid;background:var(--surface)}}
+/* ── UI mockups: sandboxed iframe previews for decision options + plan screens ── */
+.mock-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;margin:8px 0 12px}}
+.mock-cell{{min-width:0}}
+.mock-cell .opt{{margin:0 0 7px}}
+.mock-title{{font:700 12.5px/1.2 var(--font-display);margin:0 0 6px}}
+.mock-frame{{position:relative}}
+.mock-frame iframe{{display:block;width:100%;border:1px solid var(--line);border-radius:var(--radius);background:#fff}}
+.mock-open{{position:absolute;right:8px;bottom:8px;font-size:11px;padding:3px 8px;border-radius:var(--radius-pill);
+  background:var(--surface);border:1px solid var(--line);color:var(--ink-500);text-decoration:none;opacity:.9}}
+.mock-open:hover{{color:var(--accent);border-color:var(--accent);text-decoration:none;opacity:1}}
+.mock-cap{{font-size:12px;color:var(--ink-500);margin:6px 2px 0}}
 .field-row{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}}
 @media(max-width:540px){{.field-row{{grid-template-columns:1fr}}}}
 .field-row input{{width:100%;border:1px solid var(--line);border-radius:var(--radius);padding:9px 11px;font-family:var(--font-body);font-size:13.5px;color:var(--ink-900)}}
@@ -2095,6 +2284,100 @@ def render_index(plans, theme_css, segments=()):
     return page_shell(shell_title, crumbs, body, theme_css)
 
 
+# ─── UI mockups ────────────────────────────────────────────────────────────────
+# A mockup is a self-contained HTML file inside a plan folder, rendered in a
+# sandboxed iframe so the reviewer SEES the UI a decision is choosing between
+# instead of reading a description of it. Attach one to a decision option
+# (option.preview) and/or list them under plan.mockups. Files are served from
+# the plan folder only.
+#
+# URL: /mock/<scoped-key>/-/<relpath>. The '/-/' separates the (slash-bearing)
+# plan key from the (slash-bearing) file path.
+
+MOCK_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css":  "text/css; charset=utf-8",
+    ".svg":  "image/svg+xml",
+    ".png":  "image/png",
+    ".jpg":  "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif":  "image/gif",
+}
+# /hub-assets/ serves images and stylesheets only, never documents
+HUB_ASSET_TYPES = {k: v for k, v in MOCK_TYPES.items() if k != ".html"}
+
+# The iframe sandbox attribute does not apply when a file is opened directly
+# ("Open full", or an SVG's own URL), so active types carry the sandbox as a
+# response header too: without it their scripts would run in the hub's origin.
+_ACTIVE_CSP = {
+    ".html": "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+             "style-src 'unsafe-inline'; img-src data:; font-src data:",
+    ".svg":  "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+}
+
+
+def file_security_headers(ext):
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if ext in _ACTIVE_CSP:
+        headers["Content-Security-Policy"] = _ACTIVE_CSP[ext]
+    return headers
+
+
+def mock_url(key, rel):
+    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"))
+
+
+def resolve_mock_path(plan_dir, rel):
+    """Absolute path of a mockup file, or None if it is missing, of a disallowed
+    type, or resolves outside the plan folder (traversal / symlink escape), or the
+    plan folder itself resolves outside the plans directory it was listed from."""
+    if not plan_dir:
+        return None
+    openspec_dir = os.path.join(REPO, "openspec", "changes")
+    root = openspec_dir if os.path.dirname(plan_dir) == openspec_dir else _abs(CFG["plansDir"])
+    base = os.path.realpath(plan_dir)
+    if not base.startswith(os.path.realpath(root) + os.sep):
+        return None
+    full = contained_file(base, str(rel or ""))
+    if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES:
+        return None
+    return full
+
+
+def render_mock_frame(key, rel, label="", height=320):
+    """Sandboxed iframe tile for one mockup file.
+
+    sandbox='allow-scripts' ONLY — never add allow-same-origin next to it, or
+    mockup JS runs in the hub's origin and can read its cookies and state.
+    """
+    src = html.escape(mock_url(key, rel))
+    return (
+        "<div class='mock-frame'>"
+        f"<iframe src='{src}' sandbox='allow-scripts' loading='lazy' "
+        f"title='{html.escape(label or str(rel))} mockup' style='height:{int(height)}px'></iframe>"
+        f"<a class='mock-open' href='{src}' target='_blank' rel='noopener'>Open full &#8599;</a>"
+        "</div>"
+    )
+
+
+def render_mockups_card(key, mockups):
+    """'Proposed UI' card for plan-level mockups (screens with no decision fork)."""
+    cells = []
+    for m in mockups or []:
+        rel = m.get("file") if isinstance(m, dict) else m
+        if not rel:
+            continue
+        title = (m.get("title") or "") if isinstance(m, dict) else ""
+        caption = (m.get("caption") or "") if isinstance(m, dict) else ""
+        head = f"<div class='mock-title'>{html.escape(title)}</div>" if title else ""
+        cap = f"<div class='mock-cap'>{html.escape(caption)}</div>" if caption else ""
+        cells.append(f"<div class='mock-cell'>{head}{render_mock_frame(key, rel, title, 420)}{cap}</div>")
+    if not cells:
+        return ""
+    return f"<div class='card'><h2>Proposed UI</h2><div class='mock-grid'>{''.join(cells)}</div></div>"
+
+
 def render_plan(plan, plans, theme_css, segments=()):
     """Render a leaf plan. segments is the hub path it lives under; () = root hub,
     which keeps the original bare-id state keys and /plan/<id> links."""
@@ -2120,6 +2403,8 @@ def render_plan(plan, plans, theme_css, segments=()):
     for d in plan.get("decisions", []):
         saved = (fb.get("decisions") or {}).get(d["id"], d.get("default"))
         dec_id = html.escape(d["id"])
+        # any option carrying a mockup turns the whole question into a visual grid
+        visual = any(o.get("preview") for o in d.get("options", []))
         opts_html = []
         for o in d.get("options", []):
             opt_val = o.get("v") or o.get("value", "")
@@ -2128,11 +2413,17 @@ def render_plan(plan, plans, theme_css, segments=()):
             checked = "checked" if is_sel else ""
             rec_badge = " <span style='font-size:10.5px;color:var(--green);font-weight:700'>recommended</span>" if o.get("recommended") else ""
             opt_v = html.escape(opt_val)
-            opts_html.append(
+            opt_html = (
                 f"<label class='opt{sel_cls}'>"
                 f"<input type='radio' name='dec__{dec_id}' value='{opt_v}' {checked}>"
                 f"<span>{html.escape(o['label'])}{rec_badge}</span></label>"
             )
+            if visual:
+                frame = render_mock_frame(key, o["preview"], o.get("label", "")) if o.get("preview") else ""
+                opt_html = f"<div class='mock-cell'>{opt_html}{frame}</div>"
+            opts_html.append(opt_html)
+        if visual:
+            opts_html = [f"<div class='mock-grid'>{''.join(opts_html)}</div>"]
         d_question = d.get("q") or d.get("question", "")
         # optional per-decision note, scoped to this plan's feedback under decisionNotes
         dnotes = fb.get("decisionNotes")
@@ -2195,6 +2486,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         headline_html = f"<div class='card'><h2>Overview</h2><div class='headline-box'>{plan['headline']}</div></div>"
 
     progress_card = render_progress_card(key, progress)
+    mockups_card = render_mockups_card(key, plan.get("mockups"))
 
     # audits linked to this plan (root-level artefacts, as on the index)
     linked_audits = [a for a in load_audits() if a.get("planId") == pid] if not segments else []
@@ -2227,6 +2519,7 @@ def render_plan(plan, plans, theme_css, segments=()):
   <div class='two-col'>
     <div class='main-col'>
       {headline_html}
+      {mockups_card}
       {progress_card}
       {audits_card}
       <div class='anno-content' data-srckey='{html.escape(key)}' data-srclabel='{html.escape(plan['title'])}'>{''.join(doc_sections)}</div>
@@ -2627,8 +2920,32 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, render_index(load_plans(segs), theme_css, segments=segs),
                               extra_headers=extra_headers)
 
+        # ── UI mockups: /mock/<scoped-plan-key>/-/<file inside the plan folder> ──
+        if path.startswith("/mock/"):
+            rest = urllib.parse.unquote(path[len("/mock/"):])
+            if "/-/" not in rest:
+                return self._404("Malformed mockup URL (expected /mock/<plan>/-/<file>)")
+            key_raw, rel = rest.split("/-/", 1)
+            hub_raw, sep, leaf = key_raw.rpartition("/")
+            segs = resolve_hub(hub_raw) if sep else ()
+            if segs is None or not leaf:
+                return self._404(f"Unknown plan '{key_raw}'")
+            plan = {p["id"]: p for p in (load_plans(segs) if segs else plans)}.get(leaf)
+            if not plan or plan.get("_is_hub"):
+                return self._404(f"Unknown plan '{key_raw}'")
+            full = resolve_mock_path(plan.get("_dir"), rel)
+            if not full:
+                return self._404(f"No mockup '{rel}' in plan '{key_raw}'")
+            with open(full, "rb") as f:
+                body = f.read()
+            ext = os.path.splitext(full)[1].lower()
+            return self._send(200, body, MOCK_TYPES[ext], file_security_headers(ext))
+
         if path.startswith("/assets/"):
             return self._serve_asset(path[len("/assets/"):], extra_headers)
+
+        if path.startswith("/hub-assets/"):
+            return self._serve_hub_asset(path[len("/hub-assets/"):], extra_headers)
 
         return self._404()
 
@@ -2653,6 +2970,26 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "max-age=3600")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_hub_asset(self, rel, extra_headers=None):
+        # image assets from <plansDir>/../assets only; realpath-contained, ext-whitelisted
+        full = hub_asset_file(urllib.parse.unquote(rel))
+        ext = os.path.splitext(full or "")[1].lower()
+        if ext not in HUB_ASSET_TYPES:
+            return self._send(404, "not found", "text/plain")
+        with open(full, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", HUB_ASSET_TYPES[ext])
+        self.send_header("Cache-Control", "no-cache")
+        for k, v in file_security_headers(ext).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         if extra_headers:
             for k, v in extra_headers.items():

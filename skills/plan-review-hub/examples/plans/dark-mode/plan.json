@@ -8,7 +8,24 @@
   "risk": "Low (purely presentational; feature-flagged behind a toggle)",
   "headline": "The current stylesheet uses ~40 hard-coded <code>hex</code> colours that bypass the design token layer. Dark mode requires auditing every colour usage, mapping each to a semantic token, then flipping the token set under <code>prefers-color-scheme: dark</code>.",
   "docs": ["proposal.md", "tasks.md"],
+  "mockups": [
+    {
+      "file": "mockups/toggle-navbar.html",
+      "title": "Dashboard with the theme toggle",
+      "caption": "Click the toggle — the mockup flips theme so you can see both palettes."
+    }
+  ],
   "decisions": [
+    {
+      "id": "toggle_placement",
+      "q": "Where does the theme control live?",
+      "help": "Navbar is one click from anywhere but adds permanent chrome; Settings keeps the navbar clean but hides the control.",
+      "options": [
+        { "v": "navbar",   "label": "Navbar toggle — always visible (recommended)", "recommended": true, "preview": "mockups/toggle-navbar.html" },
+        { "v": "settings", "label": "Radio group on the Settings page", "preview": "mockups/toggle-settings.html" }
+      ],
+      "default": "navbar"
+    },
     {
       "id": "toggle_persistence",
       "q": "How is the user's preference stored?",
