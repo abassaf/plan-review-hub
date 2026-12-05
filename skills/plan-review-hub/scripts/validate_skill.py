@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -226,6 +227,14 @@ def smoke_server() -> None:
         index = fetch_text(f"{base}/")
         plan = fetch_text(f"{base}/plan/api-versioning")
         audit = fetch_text(f"{base}/audit/operator-precedence-sweep")
+        for probe in ("/assets/....//SKILL.md", "/assets/themes/....//....//SKILL.md",
+                      "/assets/..././scripts/serve.py"):
+            try:
+                fetch_text(base + probe)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+            raise CheckError(f"Smoke {probe} did not return 404 (path traversal)")
         if "Plan Review Hub" not in index:
             raise CheckError("Smoke index did not render Plan Review Hub")
         if "API versioning strategy" not in plan:
