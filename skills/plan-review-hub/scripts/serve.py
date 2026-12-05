@@ -94,7 +94,7 @@ CFG = load_config()
 
 def _abs(path):
     """Resolve path relative to REPO if not absolute."""
-    return path if os.path.isabs(path) else os.path.join(REPO, path)
+    return os.path.normpath(path if os.path.isabs(path) else os.path.join(REPO, path))
 
 
 def _infer_title_tagline(text):
@@ -446,8 +446,20 @@ _SVG_ATTRS = frozenset(
     "font-variant letter-spacing word-spacing text-anchor text-decoration "
     "dominant-baseline alignment-baseline baseline-shift vector-effect shape-rendering "
     "text-rendering paint-order visibility display overflow".split())
-_CSS_LOCAL_URL = re.compile(r"""url\(\s*(["']?)#[\w.:-]+\1\s*\)""", re.I)
+# inline style: presentation properties only, nothing that positions, sizes or layers
+_SVG_STYLE_PROPS = frozenset(
+    "color fill fill-opacity fill-rule stroke stroke-width stroke-linecap stroke-linejoin "
+    "stroke-miterlimit stroke-dasharray stroke-dashoffset stroke-opacity opacity stop-color "
+    "stop-opacity clip-path clip-rule mask marker-start marker-mid marker-end font-family "
+    "font-size font-style font-weight font-variant letter-spacing word-spacing text-anchor "
+    "text-decoration dominant-baseline alignment-baseline baseline-shift vector-effect "
+    "shape-rendering text-rendering paint-order visibility".split())
+_CSS_LOCAL_URL = re.compile(r"""url\(\s*(["']?)#([\w.:-]+)\1\s*\)""", re.I)
 _CSS_UNSAFE = re.compile(r"url\(|src\(|image\(|image-set\(|expression|@import|\\", re.I)
+
+
+class _SvgNeedsImg(Exception):
+    """The SVG relies on something the allowlist would strip; show it as <img>."""
 
 
 def _svg_name(tag):
@@ -457,14 +469,32 @@ def _svg_name(tag):
     return tag if tag in _SVG_ELEMENTS else None
 
 
-def _clean_svg_element(el, name):
-    """Copy of el holding only allowlisted attributes and descendants."""
+def _clean_svg_element(el, name, ids, prefix):
+    """Copy of el holding only allowlisted attributes and descendants. ids are
+    prefixed so they cannot clash with (and clobber) the hub page's own ids, and
+    references to ids outside this SVG are dropped."""
     out = ET.Element(name)
     for key, value in el.attrib.items():
         if key in ("href", _XLINK_HREF):
-            if re.fullmatch(r"#[\w.:-]+", value):
-                out.set("href", value)
-        elif key in _SVG_ATTRS and not _CSS_UNSAFE.search(_CSS_LOCAL_URL.sub(" ", value)):
+            m = re.fullmatch(r"#([\w.:-]+)", value)
+            if m and m.group(1) in ids:
+                out.set("href", "#" + prefix + m.group(1))
+            continue
+        if key not in _SVG_ATTRS or _CSS_UNSAFE.search(_CSS_LOCAL_URL.sub(" ", value)):
+            continue
+        if key == "id":
+            value = prefix + value
+        elif key in ("aria-labelledby", "aria-describedby"):
+            value = " ".join(prefix + t for t in value.split() if t in ids)
+        else:
+            if key == "style" and any(
+                    d.strip() and d.split(":", 1)[0].strip().lower() not in _SVG_STYLE_PROPS
+                    for d in value.split(";")):
+                raise _SvgNeedsImg()
+            if any(m.group(2) not in ids for m in _CSS_LOCAL_URL.finditer(value)):
+                continue
+            value = _CSS_LOCAL_URL.sub(lambda m: "url(#" + prefix + m.group(2) + ")", value)
+        if value:
             out.set(key, value)
     out.text = el.text
     last = None
@@ -472,7 +502,7 @@ def _clean_svg_element(el, name):
         child_name = _svg_name(child.tag)
         # <title>/<desc> are HTML integration points once inlined: text only
         if child_name and name not in ("title", "desc"):
-            last = _clean_svg_element(child, child_name)
+            last = _clean_svg_element(child, child_name, ids, prefix)
             last.tail = child.tail
             out.append(last)
         elif child.tail:  # drop the element and its subtree, keep the text after it
@@ -486,18 +516,24 @@ def _clean_svg_element(el, name):
 def sanitise_svg(source):
     """Rebuild SVG markup from an allowlist. Returns '' if it cannot be trusted:
     declares a DTD or entities, does not parse, or its root is not <svg>. Also
-    returns '' for SVG styled with <style> or class, which the allowlist would
-    strip; the caller then shows it as an <img>, which keeps its look."""
-    if re.search(r"<!(DOCTYPE|ENTITY)|<(?:\w+:)?style[\s>/]|\sclass\s*=", source, re.I):
+    returns '' for SVG styled with <style>, class or non-presentation inline CSS,
+    which the allowlist would strip; the caller then shows it as an <img>, which
+    keeps its look."""
+    if re.search(r"<!(DOCTYPE|ENTITY)", source, re.I):
         return ""
     try:
         root = ET.fromstring(source)
         if _svg_name(root.tag) != "svg":
             return ""
-        clean = _clean_svg_element(root, "svg")
+        if any(el.tag.rsplit("}", 1)[-1] == "style" or "class" in el.attrib
+               for el in root.iter()):
+            return ""
+        ids = {el.get("id") for el in root.iter() if el.get("id")}
+        prefix = "svg" + hashlib.sha1(source.encode("utf-8")).hexdigest()[:8] + "-"
+        clean = _clean_svg_element(root, "svg", ids, prefix)
         clean.set("xmlns", _SVG_NS[1:-1])
         return ET.tostring(clean, encoding="unicode")
-    except (ET.ParseError, ValueError, RecursionError):
+    except (ET.ParseError, ValueError, RecursionError, _SvgNeedsImg):
         return ""
 
 
@@ -1295,7 +1331,7 @@ ANNO_CSS = """
 /* ── annotation / review layer (themed to hub vars) ── */
 .anno-content{-webkit-user-select:text;user-select:text}
 .md-img{max-width:min(520px,100%);height:auto;border-radius:12px;display:block;margin:16px 0;border:1px solid var(--line,#e4e1d9)}
-.md-svg{max-width:min(560px,100%);margin:16px 0}.md-svg svg{width:100%;height:auto;display:block}
+.md-svg{max-width:min(560px,100%);margin:16px 0;contain:paint}.md-svg svg{width:100%;height:auto;display:block}
 .anno{border-radius:2px;cursor:help}
 .anno.anno-fb{background:var(--blue-bg,#dbeafe);box-shadow:inset 0 -2px 0 var(--blue,#2563eb)}
 .anno.anno-cut{background:var(--red-bg,#fee2e2);text-decoration:line-through;text-decoration-color:var(--red,#dc2626);box-shadow:inset 0 0 0 1px var(--red,#dc2626)}
