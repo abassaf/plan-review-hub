@@ -6,7 +6,7 @@ import os
 import re
 import sys
 
-from .config import CFG, REPO, _abs
+from .config import CFG, REPO, _abs, read_text
 from .markdown import md_file_to_html
 from .state import state_dir
 
@@ -121,8 +121,7 @@ def hub_title(segments):
     pjson = os.path.join(pdir, "plan.json")
     if os.path.isfile(pjson):
         try:
-            with open(pjson) as f:
-                t = (json.load(f) or {}).get("title")
+            t = (json.loads(read_text(pjson)) or {}).get("title")
             if t:
                 return t
         except Exception:
@@ -188,8 +187,7 @@ def _load_generic(plans_dir):
         p = {}
         if has_json:
             try:
-                with open(pjson) as f:
-                    p = json.load(f)
+                p = json.loads(read_text(pjson))
             except Exception:
                 # a leaf with unreadable plan.json is skipped (as before); a sub-hub
                 # still renders using defaults so the level stays navigable
@@ -244,8 +242,7 @@ def _load_openspec(changes_dir):
         p = {}
         if os.path.isfile(pjson_path):
             try:
-                with open(pjson_path) as f:
-                    p = json.load(f)
+                p = json.loads(read_text(pjson_path))
             except Exception:
                 p = {}
         # infer title/tagline from proposal.md if not set
@@ -253,8 +250,7 @@ def _load_openspec(changes_dir):
         if "title" not in p or "tagline" not in p:
             proposal_text = ""
             if os.path.isfile(proposal_path):
-                with open(proposal_path) as f:
-                    proposal_text = f.read()
+                proposal_text = read_text(proposal_path)
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
             p.setdefault("tagline", inf_tagline)
@@ -344,8 +340,7 @@ def load_audits():
             continue
         path = os.path.join(d, name)
         try:
-            with open(path) as f:
-                a = json.load(f)
+            a = json.loads(read_text(path))
         except Exception:
             continue
         if not isinstance(a, dict):

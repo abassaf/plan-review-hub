@@ -6,10 +6,18 @@ import os
 import re
 import xml.etree.ElementTree as ET
 
-from .config import CFG, _abs
+from .config import CFG, _abs, read_text
 
 
 # ─── markdown renderer ─────────────────────────────────────────────────────────
+
+def _allowed_link(url):
+    """True for a link with no scheme (a relative path or #fragment) or an http:,
+    https: or mailto: one. The scheme is read case-insensitively, ignoring any
+    whitespace and control characters in it, as a browser does at least."""
+    m = re.match(r"([a-z][a-z0-9+.-]*):", re.sub(r"[\x00-\x20\x7f-\x9f\s]", "", url), re.I)
+    return not m or m.group(1).lower() in ("http", "https", "mailto")
+
 
 def inline_md(s, links=True):
     """Render inline markdown (bold, italic, code, links) to HTML. Escapes HTML first.
@@ -21,10 +29,11 @@ def inline_md(s, links=True):
     # http(s), or data:image). A rejected one stays literal text, never a link.
     # Both are held aside so later rules cannot add markup to alt or src, or turn
     # a rejected image into a link.
-    held = []
+    held, raw = [], []  # raw: each held item as written
 
     def hold(m):
         alt, src = m.group(1), m.group(2)
+        raw.append(m.group(0))
         if re.fullmatch(r"(?:/|https?://|data:image/)[^\s]+", src):
             held.append(f'<img class="md-img" src="{src}" alt="{alt}" loading="lazy">')
         else:
@@ -32,24 +41,40 @@ def inline_md(s, links=True):
         return f"\0{len(held) - 1}\0"
 
     s = re.sub(r"!\[([^\]]*)\]\(([^)\0]*)\)", hold, s)
+
+    # a link to any other scheme (javascript:, data:, file:...) stays literal text,
+    # its label included, held aside before a rule could add markup to the label
+    def hold_link(m):
+        if _allowed_link(m.group(2)):
+            return m.group(0)
+        raw.append(re.sub(r"\0(\d+)\0", lambda r: raw[int(r.group(1))], m.group(0)))
+        held.append(raw[-1])
+        return f"\0{len(held) - 1}\0"
+
+    s = re.sub(r"\[([^\]]+)\]\(([^)\0]+)\)", hold_link, s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     # italics: a single * pair, not part of a ** run, wrapping non-space text
     s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
     # markdown links [text](url)
     if links:
+        # Each anchor is held aside as it is made, so a later scan cannot read a new
+        # link out of one and the text beside it. Its destination is checked here
+        # too, the last gate before an href is written.
+        def anchor(attrs):
+            def emit(m):
+                if not _allowed_link(m.group(2)):
+                    return m.group(0)
+                raw.append(m.group(0))
+                held.append(re.sub(r"\0(\d+)\0", lambda r: held[int(r.group(1))],
+                                   f'<a href="{m.group(2)}"{attrs}>{m.group(1)}</a>'))
+                return f"\0{len(held) - 1}\0"
+            return emit
+
         # absolute http/https links — open in a new tab
-        s = re.sub(
-            r"\[([^\]]+)\]\((https?://[^)\0]+)\)",
-            r'<a href="\2" target="_blank" rel="noopener">\1</a>',
-            s,
-        )
-        # relative paths and file:// links — local resources, open in the same tab
-        s = re.sub(
-            r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)",
-            r'<a href="\2">\1</a>',
-            s,
-        )
+        s = re.sub(r"\[([^\]]+)\]\((https?://[^)\0]+)\)", anchor(' target="_blank" rel="noopener"'), s)
+        # relative and mailto: links, open in the same tab
+        s = re.sub(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)", anchor(""), s)
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
@@ -377,8 +402,11 @@ def md_to_html(text):
                 continue
             # fall through to normal handling if the asset is missing/invalid
 
-        # paragraph: reflow wrapped lines until a blank line or a new block
-        parts = []
+        # paragraph: reflow wrapped lines until a blank line or a new block. Its
+        # first line is always taken, so one that only looks like the start of a
+        # block (a pipe row with no table separator) cannot stall the loop.
+        parts = [stripped]
+        i += 1
         while i < n and lines[i].strip() and not block_starts(lines[i]):
             parts.append(lines[i].strip())
             i += 1
@@ -393,8 +421,7 @@ def md_to_html(text):
 def _render_version(path, mtime_ns, size, encoding):
     """HTML of one version of a markdown file, or None when it uses hub assets:
     an inline SVG pulls in a file this key cannot see, so it renders every time."""
-    with open(path, encoding=encoding) as f:
-        text = f.read()
+    text = read_text(path, encoding)
     return None if "/hub-assets/" in text else md_to_html(text)
 
 
@@ -404,5 +431,4 @@ def md_file_to_html(path, encoding=None):
     cached = _render_version(path, st.st_mtime_ns, st.st_size, encoding)
     if cached is not None:
         return cached
-    with open(path, encoding=encoding) as f:
-        return md_to_html(f.read())
+    return md_to_html(read_text(path, encoding))

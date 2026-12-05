@@ -77,6 +77,13 @@ opened directly get the same limits from a `Content-Security-Policy` header, and
 opened directly run no scripts. This limits subresources only: a script can still navigate
 its own frame to another URL. See `SKILL.md` §"UI mockups" for authoring rules.
 
+### Markdown documents
+
+Write `plan.json` and Markdown files in UTF-8. (A file in the system's own encoding, as
+older hubs read on Windows, still loads.) Links may be `http:`, `https:`, `mailto:`,
+relative or `#fragment`; a link to any other scheme, such as `javascript:` or `file:`,
+shows as plain text.
+
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
 ```jsonc

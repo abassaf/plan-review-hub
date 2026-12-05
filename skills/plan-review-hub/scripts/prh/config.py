@@ -2,6 +2,7 @@
 
 CFG is one dict, shared by every module and only ever changed in place."""
 import json
+import locale
 import os
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # scripts/
@@ -24,8 +25,7 @@ def load_config():
     cfg_path = os.path.join(REPO, "plan-review-hub.config.json")
     if os.path.isfile(cfg_path):
         try:
-            with open(cfg_path) as f:
-                file_cfg = json.load(f)
+            file_cfg = json.loads(read_text(cfg_path))
             for k in defaults:
                 if k in file_cfg and not str(k).startswith("_"):
                     defaults[k] = file_cfg[k]
@@ -48,6 +48,23 @@ def load_config():
         if v is not None:
             defaults[cfg_key] = cast(v)
     return defaults
+
+
+def read_text(path, encoding=None):
+    """A text file's contents, decoded strictly. Without an encoding: UTF-8, or for a
+    file that is not, the locale's encoding, which older builds read every file
+    with. For files people and agents write (config, plans, documents, audits,
+    progress), so one that loaded before on Windows still does; the hub's own
+    state is ASCII or UTF-8."""
+    if encoding:
+        with open(path, encoding=encoding) as f:
+            return f.read()
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except UnicodeDecodeError:
+        with open(path, encoding=locale.getpreferredencoding(False)) as f:
+            return f.read()
 
 
 CFG = load_config()
