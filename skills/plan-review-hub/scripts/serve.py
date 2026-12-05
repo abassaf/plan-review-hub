@@ -94,7 +94,7 @@ CFG = load_config()
 
 def _abs(path):
     """Resolve path relative to REPO if not absolute."""
-    return os.path.normpath(path if os.path.isabs(path) else os.path.join(REPO, path))
+    return path if os.path.isabs(path) else os.path.join(REPO, path)
 
 
 def _infer_title_tagline(text):
@@ -421,7 +421,7 @@ def contained_file(root, rel):
 def hub_asset_file(rel):
     """File under <plansDir>/../assets, or None. The assets directory itself must
     not be a symlink to somewhere else."""
-    root = os.path.join(os.path.realpath(os.path.dirname(_abs(CFG["plansDir"]))), "assets")
+    root = os.path.join(os.path.realpath(os.path.dirname(_abs(CFG["plansDir"]).rstrip(os.sep))), "assets")
     if os.path.realpath(root) != root:
         return None
     return contained_file(root, rel)
@@ -928,7 +928,7 @@ def audit_counts(audit):
 # as styled reference pages at /docs/<id> and linked from the hub index.
 
 def research_dir():
-    candidate = os.path.join(os.path.dirname(_abs(CFG["plansDir"])), "research")
+    candidate = os.path.join(os.path.dirname(_abs(CFG["plansDir"]).rstrip(os.sep)), "research")
     if os.path.isdir(candidate):
         return candidate
     return os.path.join(state_dir(), "research")
