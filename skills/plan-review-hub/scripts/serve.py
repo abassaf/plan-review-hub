@@ -397,16 +397,34 @@ def inline_md(s, links=True):
     return s
 
 
+def contained_file(root, rel):
+    """Realpath of the file rel (already URL-decoded once) under the resolved
+    directory root, or None if rel is unsafe, missing, or resolves outside it."""
+    if (not rel or rel.startswith("/") or "\\" in rel or "\0" in rel
+            or ".." in rel.split("/")):
+        return None
+    full = os.path.realpath(os.path.join(root, rel))
+    if not full.startswith(root + os.sep) or not os.path.isfile(full):
+        return None
+    return full
+
+
+def hub_asset_file(rel):
+    """File under <plansDir>/../assets, or None. The assets directory itself must
+    not be a symlink to somewhere else."""
+    root = os.path.join(os.path.realpath(os.path.dirname(_abs(CFG["plansDir"]))), "assets")
+    if os.path.realpath(root) != root:
+        return None
+    return contained_file(root, rel)
+
+
 def inline_svg_asset(name):
     """Read a self-authored .svg from the hub assets dir and return its raw markup
     for INLINE injection (so it inherits page CSS / theme via currentColor).
-    Same containment as _serve_hub_asset: <plansDir>/../assets only, realpath-contained,
-    .svg only, no traversal. Returns '' if anything is off — never raw arbitrary HTML."""
-    base = os.path.realpath(os.path.join(os.path.dirname(_abs(CFG["plansDir"])), "assets"))
-    rel = re.sub(r"\.\./", "", (name or "")).lstrip("/")
-    full = os.path.realpath(os.path.join(base, rel))
-    if (not full.startswith(base + os.sep) or not full.lower().endswith(".svg")
-            or not os.path.isfile(full)):
+    Same containment as _serve_hub_asset, .svg only. Returns '' if anything is
+    off — never raw arbitrary HTML."""
+    full = hub_asset_file(name)
+    if not full or not full.lower().endswith(".svg"):
         return ""
     try:
         svg = open(full, encoding="utf-8").read()
@@ -2202,16 +2220,19 @@ def mock_url(key, rel):
 
 def resolve_mock_path(plan_dir, rel):
     """Absolute path of a mockup file, or None if it is missing, of a disallowed
-    type, or resolves outside the plan folder (traversal / symlink escape)."""
-    if not plan_dir or not rel:
+    type, or resolves outside the plan folder (traversal / symlink escape), or the
+    plan folder itself resolves outside the plans directory it was listed from."""
+    if not plan_dir:
         return None
+    openspec_dir = os.path.join(REPO, "openspec", "changes")
+    root = openspec_dir if os.path.dirname(plan_dir) == openspec_dir else _abs(CFG["plansDir"])
     base = os.path.realpath(plan_dir)
-    full = os.path.realpath(os.path.join(base, str(rel).lstrip("/")))
-    if full != base and not full.startswith(base + os.sep):
+    if not base.startswith(os.path.realpath(root) + os.sep):
         return None
-    if os.path.splitext(full)[1].lower() not in MOCK_TYPES:
+    full = contained_file(base, str(rel or ""))
+    if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES:
         return None
-    return full if os.path.isfile(full) else None
+    return full
 
 
 def render_mock_frame(key, rel, label="", height=320):
@@ -2848,10 +2869,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
     def _serve_hub_asset(self, rel, extra_headers=None):
         # image assets from <plansDir>/../assets only; realpath-contained, ext-whitelisted
-        base = os.path.realpath(os.path.join(os.path.dirname(_abs(CFG["plansDir"])), "assets"))
-        full = os.path.realpath(os.path.join(base, re.sub(r"\.\./", "", rel).lstrip("/")))
-        ext = os.path.splitext(full)[1].lower()
-        if not full.startswith(base + os.sep) or ext not in HUB_ASSET_TYPES or not os.path.isfile(full):
+        full = hub_asset_file(urllib.parse.unquote(rel))
+        ext = os.path.splitext(full or "")[1].lower()
+        if ext not in HUB_ASSET_TYPES:
             return self._send(404, "not found", "text/plain")
         with open(full, "rb") as f:
             body = f.read()
