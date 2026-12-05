@@ -496,6 +496,25 @@ class StateRoundTrips(ProjectCase):
                     "null", "5", "[1]", '"s"', make(2)]) + "\n")
                 self.assertEqual([r["text"] for r in load()], ["1", "2"])
 
+    def test_a_cut_read_back_as_live_is_always_on_the_page(self):
+        # a cut's read-back and the page's GET are one replay: over random logs, with
+        # junk lines and ids no replay can use, neither raises, and "live" is listed
+        rng = random.Random(19)
+        state = sys.modules["prh.state"]
+        ids = ["a", "b", "", None, 7, ["a"], {"a": 1}]
+        path = serve.removed_path("x")
+        for _ in range(300):
+            lines = [rng.choice(["null", "[1]", "{"]) if rng.random() < 0.2 else
+                     json.dumps({"op": rng.choice(["add", "remove", "edit"]), "id": rng.choice(ids),
+                                 "cid": rng.choice(["x", "y", None]), "srckey": "x", "text": "t"})
+                     for _ in range(rng.randrange(10))]
+            write(self.root, path, "".join(line + "\n" for line in lines))
+            shown = [c["id"] for c in serve.load_removed("x")]
+            for rid in ("a", "b"):
+                for cid in ("x", "y"):
+                    if state.cut_state("x", cid, rid) == "live":
+                        self.assertIn(rid, shown)
+
     def test_legacy_bare_id_state_loads_unchanged(self):
         review = {"verdict": "approve", "notes": "old"}  # no planId, no decisionNotes
         self.state_file("feedback/x.json", review)
@@ -1794,6 +1813,18 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[0], 200)
         self.assertEqual(self.get_json("/anno-feedback?page=alpha")["items"], [])
         self.assertEqual(read(os.path.join(self.state, "annotations", "alpha.jsonl")).split("\n")[:len(junk)], junk)
+
+    def test_a_cut_saved_after_ids_no_replay_can_use_reads_back_and_shows(self):
+        # an add, undo or edit whose id is a list or an object names no cut to any
+        # replay, so the save is confirmed and shown; a legacy number id still shows
+        write(self.state, "annotations-removed/alpha.jsonl", jsonl(
+            {"op": "add", "id": ["r_new"], "srckey": "alpha", "text": "x"},
+            {"op": "add", "id": {"a": 1}, "srckey": "alpha", "text": "x"},
+            {"op": "remove", "id": ["r_new"]}, {"op": "edit", "id": {"a": 1}, "reason": "x"},
+            {"op": "add", "id": 7, "srckey": "alpha", "text": "legacy"}))
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], [7, "r_new"])
 
     def test_the_log_keeps_no_submitted_field(self):
         status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",

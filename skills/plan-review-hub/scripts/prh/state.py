@@ -494,35 +494,20 @@ def _append_removed_event(key, ev):
     return ev
 
 
-def cut_state(key, cid, rid):
-    """Where page key's log, as replayed for that page, leaves the add of cut rid
-    with client id cid: "live" while that add is the cut's current record, "undone"
-    once an undo of the cut follows it, else None (the page's log does not hold
-    that add, or a later add of the same id has replaced it). Matching the add
-    itself, not any live cut with that id, so a reply never speaks for another."""
-    state = None
+def _replay_removed(key):
+    """Replay one page's removed-cut event log: its live cuts in order, the client id
+    of the add behind each live cut, and the client ids of adds an undo ended. The
+    page's GET and a cut's read-back share this one replay, so a save is never
+    confirmed as live unless the page shows it."""
+    items, cids, undone = {}, {}, set()  # a dict keeps insertion order: a re-add keeps its place
     with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
-        for ev in _records(fh):  # read as load_removed reads it
-            if ev.get("id") != rid:
-                continue
-            if ev.get("op") == "add":
-                state = "live" if cid and ev.get("cid") == cid else (None if state == "live" else state)
-            elif ev.get("op") == "remove" and state == "live":
-                state = "undone"
-    return state
-
-
-def load_removed(key):
-    """Replay one page's removed-cut event log into its current ordered set."""
-    p = removed_path(key)
-    items, order = {}, []
-    with _removed_lock, _open_jsonl(p, key) as fh:
         for ev in _records(fh):
-            op = ev.get("op")
-            if op == "add":
-                i = ev.get("id")
-                if not i:
-                    continue
+            op, i = ev.get("op"), ev.get("id")
+            try:
+                hash(i)
+            except TypeError:
+                continue  # an id that cannot be a key (a list or an object) names no cut
+            if op == "add" and i:
                 items[i] = {
                     "id": i,
                     "srckey": ev.get("srckey", ""),
@@ -533,16 +518,26 @@ def load_removed(key):
                     "reason": ev.get("reason", ""),
                     "ts": ev.get("ts", ""),
                 }
-                if i not in order:
-                    order.append(i)
-            elif op == "remove":
-                i = ev.get("id")
-                if i in items:
-                    del items[i]
-                    if i in order:
-                        order.remove(i)
-            elif op == "edit":
-                i = ev.get("id")
-                if i in items:
-                    items[i]["reason"] = ev.get("reason", "")
-    return [items[i] for i in order if i in items]
+                cids[i] = ev.get("cid")
+            elif op == "remove" and i in items:
+                del items[i]
+                undone.add(cids.pop(i))
+            elif op == "edit" and i in items:
+                items[i]["reason"] = ev.get("reason", "")
+    return list(items.values()), cids, undone
+
+
+def cut_state(key, cid, rid):
+    """Where page key's log, read by the page's own replay, leaves the add of cut rid
+    with client id cid: "live" while that add is the cut the page shows, "undone" once
+    an undo ended it, else None (the log does not hold that add, or a later add of the
+    same id replaced it). It matches the add itself, so a reply never speaks for another."""
+    _, cids, undone = _replay_removed(key)
+    if cid and cids.get(rid) == cid:
+        return "live"
+    return "undone" if cid and cid in undone else None
+
+
+def load_removed(key):
+    """Replay one page's removed-cut event log into its current ordered set."""
+    return _replay_removed(key)[0]
