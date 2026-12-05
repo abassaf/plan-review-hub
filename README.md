@@ -183,7 +183,7 @@ Feedback and progress are written to `.planning-hub/` (gitignored by default):
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
-├── hub-id              # random, made once: the browser keeps waiting changes and drafts under it
+├── hub-id              # random, made once: a page from another hub is refused
 └── progress.json
 ```
 
@@ -204,18 +204,19 @@ Update `progress.json` manually or have the implementing agent update it as plan
 
 ## Slow or unreachable hub
 
-Highlights, edits and cuts show straight away and are saved in the background. If the hub
-cannot be reached, a banner says how many changes are waiting; they are kept in the browser
-and sent when it is back, even after a reload. The queue belongs to the hub, so changes
-waiting for one hub are not sent to another at the same address.
+Every save is sent straight away, and nothing is kept in the browser. A new highlight or
+cut shows at once, marked until the hub has it. If a save fails, the page says why (the hub
+is unreachable, you need to sign in again with the hub link, or the page came from a
+different hub) and never shows it as saved: a note that was not saved stays in the
+Feedback panel with Retry and Discard, and an edit keeps its text.
 
-The feedback form is not queued. Its draft is kept in the browser as you type, and Submit
-sends it straight away: if the hub cannot be reached, or a newer review of the plan has
-been saved in the meantime, the form says so and keeps your draft for you to submit again.
-Half-written notes are kept too.
+The feedback form is frozen while it is being sent, and keeps your text if the save fails.
+If a newer review of the plan was saved after the page loaded, the form links to it in a
+new tab and asks you to submit again to replace it.
 
 An open plan checks for changes every five seconds while its tab is visible, and offers a
-reload that keeps your place and your drafts.
+reload that keeps your place. While something you typed is not saved, leaving or reloading
+the page asks first.
 
 ## Validation
 

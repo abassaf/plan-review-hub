@@ -1152,7 +1152,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_assets_are_immutable_only_under_their_own_hash(self):
         urls = re.findall(r'(?:href|src)="(/assets/[a-z]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
-        self.assertEqual(len(urls), 3)
+        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js"])
         for url in urls:
             self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
         for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):
@@ -1304,12 +1304,16 @@ class HttpSmoke(unittest.TestCase):
         status, reply = send("alpha", "approve", base)
         self.assertEqual(status, 200)
         self.assertEqual(rev("/plan/alpha"), reply["rev"])
-        # a second tab built on the old one
+        # a second tab built on the old one is told which review is stored now
         self.assertEqual(send("alpha", "reject", base), (409, {
-            "ok": False, "error": "a newer review of this plan has been saved; "
-                                  "reload to see it, then submit again"}))
-        self.assertEqual(send("alpha", "hold", reply["rev"])[0], 200)
+            "ok": False, "rev": reply["rev"],
+            "error": "a newer review of this plan has been saved since this page loaded"}))
+        self.assertEqual(self.get_json("/feedback")["alpha"]["verdict"], "approve")
+        # and replaces it only by sending that rev back
+        status, replaced = send("alpha", "hold", reply["rev"])
+        self.assertEqual(status, 200)
         self.assertEqual(self.get_json("/feedback")["alpha"]["verdict"], "hold")
+        self.assertEqual(send("alpha", "reject", reply["rev"])[1]["rev"], replaced["rev"])
         # a nested plan whose review is still in the legacy flattened file
         write(self.state, "feedback/team_leaf.json", {"planId": "team/leaf", "verdict": "hold"})
         legacy = rev("/hub/team/plan/leaf")
@@ -1332,13 +1336,35 @@ class HttpSmoke(unittest.TestCase):
                 status, reply = self.form(path, page="alpha", hub=other, **fields)
                 self.assertEqual((status, reply["ok"]), (409, False))
         status, body = self.submit({"planId": "alpha", "verdict": "approve", "hub": other})
-        self.assertEqual((status, json.loads(body)["error"]),
-                         (409, "it belongs to another hub; it stays in this browser"))
+        self.assertEqual((status, json.loads(body)),
+                         (409, {"ok": False, "error": "this page is from a different hub"}))
         self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
         self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
         self.assertIsNone(self.get_json("/feedback")["alpha"])
         self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="x", hub=hub)[0], 200)
         self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold", "hub": hub})[0], 200)
+
+    def test_a_review_that_cannot_be_written_is_not_saved(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write to a read-only folder")
+        feedback = os.path.join(self.state, "feedback")
+        os.makedirs(feedback, exist_ok=True)
+        os.chmod(feedback, 0o500)  # the review write fails
+        self.addCleanup(os.chmod, feedback, 0o700)
+        review = {"planId": "team/deep/core", "verdict": "hold", "notes": "marker note"}
+        self.assertEqual(self.submit(review), (500, '{"ok": false, "error": "could not save"}'))
+        os.chmod(feedback, 0o700)
+        self.assertIsNone(self.get_json("/feedback")["team/deep/core"])
+        os.makedirs(os.path.join(self.state, "progress.json.tmp"))  # now the progress write fails
+        self.assertEqual(self.submit(review)[0], 500)
+        self.assertEqual(self.get_json("/feedback")["team/deep/core"], review)  # see Known limits
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold"})[0], 500)
+        os.rmdir(os.path.join(self.state, "progress.json.tmp"))
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"})[0], 200)
+        log = read(self.log)  # the start-up lines name the state folder; nothing else may
+        self.assertEqual(log.count("\n  [feedback] could not save\n"), 3)
+        for private in ("Traceback", "Error", "feedback/", ".json", "deep", "marker"):
+            self.assertNotIn(private, log)
 
     def test_the_log_keeps_no_submitted_field(self):
         status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",

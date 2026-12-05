@@ -152,8 +152,9 @@ def made_for(state, name):
     (a canonical path), or None when there is no record. A copied state directory
     keeps the original's record, so its files show up as another directory's."""
     try:
-        with open(state_file(state, name + ".for"), encoding="utf-8") as f:
-            # only the newline mark_made_for wrote: a path can end in a space
+        # newline="": a path can hold a CR, or end in a space; only the newline
+        # mark_made_for wrote is removed (an older record may have none)
+        with open(state_file(state, name + ".for"), encoding="utf-8", newline="") as f:
             return f.read().removesuffix("\n")
     except FileNotFoundError:
         return None
@@ -161,7 +162,7 @@ def made_for(state, name):
 
 def mark_made_for(state, name):
     """Record that <state>/<name> belongs to this state directory (see made_for)."""
-    with open(state_file(state, name + ".for"), "w", encoding="utf-8") as f:
+    with open(state_file(state, name + ".for"), "w", encoding="utf-8", newline="") as f:
         f.write(os.path.realpath(state) + "\n")
 
 

@@ -277,34 +277,22 @@ textarea.dec-note:focus{border-style:solid;background:var(--surface)}
   .anno-tip{max-width:80vw}
 }
 
-/* ============ sync: saving states, offline banner and toasts (assets/sync.js) ============ */
+/* ============ saves not yet saved, and the "plan updated" toast (assets/hub.js) ============ */
 .anno.anno-fb[data-sync]{box-shadow:none;border-bottom:2px dashed var(--blue,#2563eb)}
 .anno.anno-cut[data-sync]{box-shadow:none;border-bottom:2px dashed var(--red,#dc2626)}
 .anno.anno-fb[data-sync=failed]{border-bottom-color:var(--red,#dc2626)}
 .fb-item[data-sync],.cut-item[data-sync]{border-style:dashed;border-color:var(--ink-500,#6b7280)}
-.fb-item[data-sync]::after,.cut-item[data-sync]::after{display:block;margin-top:6px;font-size:11.5px;font-weight:600;color:var(--ink-500,#6b7280)}
-.fb-item[data-sync=saving]::after,.cut-item[data-sync=saving]::after{content:"Saving\2026"}
-.fb-item[data-sync=waiting]::after,.cut-item[data-sync=waiting]::after{content:"Waiting to send"}
-.fb-item[data-sync=failed]::after,.cut-item[data-sync=failed]::after{content:"Not saved";color:var(--red,#dc2626)}
-.anno.anno-fb[data-sync=change-failed]{border-bottom-color:var(--red,#dc2626)}
-.fb-item[data-sync=change-failed]::after,.cut-item[data-sync=change-failed]::after{content:"Your last change was not saved";color:var(--red,#dc2626)}
-.topbar.has-banner{flex-wrap:wrap}
-.sync-banner{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px 5px;margin:4px -22px -13px;padding:8px 22px;background:var(--yellow-bg,#fef3c7);color:var(--ink-900,#111827);font-size:13px;font-weight:500}
-.sync-banner[hidden],.sync-banner [hidden]{display:none}
-.sync-banner .sync-retry{margin-left:8px}
+.fb-item[data-sync=failed],.cut-item[data-sync=failed]{border-color:var(--red,#dc2626)}
+.fb-item[data-sync=saving]::after,.cut-item[data-sync=saving]::after{content:"Saving\2026";display:block;margin-top:6px;font-size:11.5px;font-weight:600;color:var(--ink-500,#6b7280)}
+.anno-why{margin-top:6px;font-size:11.5px;font-weight:600;color:var(--red,#dc2626)}
 .sync-btn{background:transparent;color:inherit;border:1px solid currentColor;border-radius:var(--radius-sm,8px);padding:5px 11px;font:600 12px/1 var(--font-body,system-ui);cursor:pointer}
 .sync-toasts{position:fixed;left:18px;bottom:18px;z-index:65;display:flex;flex-direction:column;align-items:flex-start;gap:8px;max-width:calc(100vw - 36px)}
 .sync-toast{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;background:var(--surface,#fff);color:var(--ink-900,#111827);border:1px solid var(--line,#e4e7ec);border-radius:var(--radius,12px);box-shadow:0 12px 32px -8px rgba(0,0,0,.25);padding:10px 14px;font-size:13px}
-.sync-toast[hidden],.sync-toast [hidden]{display:none}
-.sync-spin{width:12px;height:12px;border-radius:50%;border:2px solid var(--line,#e4e7ec);border-top-color:var(--ink-900,#111827);animation:sync-spin .8s linear infinite}
-@keyframes sync-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.sync-spin{animation:none}}
+.sync-toast[hidden]{display:none}
 .sync-acts{display:flex;gap:6px;margin-left:auto}
 .sync-primary{background:var(--accent,#4f46e5);border-color:var(--accent,#4f46e5);color:#fff}
 .sync-update small{flex-basis:100%;color:var(--ink-500,#6b7280);font-size:12px}
 @media (max-width:640px){
-  /* the top bar does not stick on phones (body clips overflow-x), so the banner pins itself */
-  .sync-banner{position:fixed;top:0;left:0;right:0;margin:0;padding:8px 14px}
   .sync-toasts{left:14px;bottom:74px;max-width:calc(100vw - 28px)}
   .sync-btn{min-height:36px}
 }

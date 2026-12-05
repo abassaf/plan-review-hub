@@ -522,6 +522,21 @@ class LifecycleTests(Case):
         self.assertNotIn("new token", out)
         self.assertEqual(self.token(), token)
 
+    def test_a_made_for_record_round_trips_any_path(self):
+        for name in ("state\r", "state\r\n", "state ", "st\rate"):
+            with self.subTest(name=name):
+                state = os.path.join(self.root, name)
+                os.makedirs(state)
+                hubctl.mark_made_for(state, "token")
+                self.assertEqual(hubctl.made_for(state, "token"), state)
+        # records written before: with or without the newline
+        for text in (self.state + "\n", self.state):
+            with self.subTest(text=text):
+                os.makedirs(self.state, exist_ok=True)
+                with open(os.path.join(self.state, "token.for"), "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.assertEqual(hubctl.made_for(self.state, "token"), self.state)
+
     def test_a_foreign_label_is_refused(self):
         host, runner = self.host()
         self.start(host)

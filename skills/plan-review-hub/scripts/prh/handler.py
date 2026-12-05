@@ -122,7 +122,7 @@ REVALIDATE = "private, no-cache"  # kept by the browser, checked against the ETa
 IMMUTABLE = "private, max-age=31536000, immutable"
 
 
-OTHER_HUB = {"ok": False, "error": "it belongs to another hub; it stays in this browser"}
+OTHER_HUB = {"ok": False, "error": "this page is from a different hub"}
 # a retried add whose first try was saved, and whose note or cut was deleted since:
 # the browser drops it, rather than showing it as saved
 GONE_ADD = {"deleted": True}
@@ -422,7 +422,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         if path in ("/anno-feedback-add", "/anno-feedback-remove", "/anno-feedback-edit",
                     "/anno-removed-add", "/anno-removed-undo", "/anno-removed-edit"):
             raw = self._read_body()
-            if raw is None:  # never save half a note; the browser sends it again
+            if raw is None:  # never save half a note; the reviewer can send it again
                 return self._json(408, {"ok": False, "error": "incomplete request body"})
             form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
             f = lambda name: form.get(name, [""])[0]
@@ -437,8 +437,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 if not comment and not selection.strip():
                     return self._send(400, json.dumps({"ok": False, "error": "empty feedback"}), "application/json")
                 rec = {
-                    # a browser that sends a client id names the note, so it can show,
-                    # edit and remove it before this reply arrives
+                    # a browser that sends a client id names the note, so it can show
+                    # it before this reply arrives, and Retry is applied once
                     "id": f"fb_{cid}" if re.fullmatch(r"[0-9a-f]{24}", cid) else new_anno_id(),
                     "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "kind": "selection",
@@ -540,12 +540,16 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(status, json.dumps({"ok": False, "error": str(e)}), "application/json")
         if hub not in ("", hub_id()):
             return self._json(409, OTHER_HUB)
-        saved = save_feedback(pid, data, rev)
-        if saved is None:
-            return self._json(409, {"ok": False, "error": "a newer review of this plan has been "
-                                    "saved; reload to see it, then submit again"})
+        try:
+            saved, rev = save_feedback(pid, data, rev)
+        except OSError:  # the default traceback would print a path named after the plan
+            print("  [feedback] could not save")
+            return self._json(500, {"ok": False, "error": "could not save"})
+        if not saved:  # rev is the stored review's: a resubmit that sends it replaces it
+            return self._json(409, {"ok": False, "rev": rev, "error": "a newer review of this "
+                                    "plan has been saved since this page loaded"})
         print("  [feedback] saved")  # no planId: the log keeps no submitted field
-        return self._json(200, {"ok": True, "planId": pid, "rev": saved})
+        return self._json(200, {"ok": True, "planId": pid, "rev": rev})
 
     def send_error(self, code, message=None, explain=None):
         # The stdlib's parser errors quote the request line, ?token= and all, in the

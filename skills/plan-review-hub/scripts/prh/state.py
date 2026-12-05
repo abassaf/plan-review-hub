@@ -93,26 +93,26 @@ def review_rev(review):
 
 def save_feedback(key, data, rev=None):
     """Write a submitted review and mirror its verdict into progress.json. Returns
-    the saved review's rev, or None, changing nothing, when rev is given and the
-    stored review is no longer the one it names."""
+    (True, the saved review's rev), or (False, the stored review's rev), changing
+    nothing, when rev is given and the stored review is no longer the one it names."""
     with _feedback_lock:
-        if rev is not None and rev != review_rev(get_feedback(key)):
-            return None
+        current = review_rev(get_feedback(key))
+        if rev is not None and rev != current:
+            return False, current
         preserve_shared_feedback(key)
         _replace_file(feedback_file_path(key), json.dumps(data, indent=2))
         # Keep hub index badge in sync: progress.json is what the badge prefers
         # once any entry exists (e.g. agent-seeded not_started). Mirror verdict now.
         apply_verdict_to_progress(key, data.get("verdict"))
-    return review_rev(data)
+    return True, review_rev(data)
 
 
 _hub_id_lock = threading.Lock()
 
 
 def hub_id():
-    """This hub's random id, made once in <stateDir>/hub-id. Pages carry it, and the
-    browser keeps its queued saves and drafts under it and sends it with each save,
-    so another hub later at the same address neither sends nor accepts them. Like
+    """This hub's random id, made once in <stateDir>/hub-id. Pages carry it and send
+    it with each save, so another hub later at the same address refuses them. Like
     the token, the id is bound to the state directory's canonical path (hub-id.for):
     a copy elsewhere, or an id with no record, gets a fresh one."""
     sd = state_dir()

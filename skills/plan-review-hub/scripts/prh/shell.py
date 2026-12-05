@@ -135,9 +135,7 @@ def asset_url(name):
 
 
 def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode="full"):
-    # sync.js runs on every page, so queued saves send from wherever the reviewer is
-    script = "".join(f'<script src="{asset_url(name)}" defer></script>'
-                     for name in (("sync.js", "hub.js") if page_key else ("sync.js",)))
+    script = f'<script src="{asset_url("hub.js")}" defer></script>' if page_key else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>
