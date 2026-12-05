@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Unit tests for hubctl. A fake supervisor records every command, so no real
+service is ever launched; a tiny in-process http.server stands in for the hub."""
+from __future__ import annotations
+
+import contextlib
+import http.server
+import io
+import json
+import os
+import http.client
+import urllib.parse
+import plistlib
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hubctl  # noqa: E402
+
+DEAD_PID = 999999999
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Healthz:
+    """Answers /healthz; with a token, only to the matching cookie."""
+
+    def __init__(self, port=0, token=None, status=200, body=b'{"status":"ok"}'):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                allowed = not token or self.headers.get("Cookie") == "prh_token=" + token
+                self.send_response(status if allowed else 401)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class FakeSupervisor:
+    """Stands in for launchctl, systemctl, systemd-run, nohup, ps and kill."""
+
+    def __init__(self, systemd=False, serves=True):
+        self.systemd, self.serves = systemd, serves
+        self.commands = []
+        self.argv = None  # what the "running" hub was launched with
+        self.lstart = "Sun Dec  6 01:00:00 2026"  # "" means ps cannot read it
+        self.server = None
+        self.pid = os.getpid()  # any live pid; kill only ever reaches this fake
+
+    def __call__(self, cmd, log=None):
+        self.commands.append(list(cmd))
+        code, out = 0, ""
+        if cmd[:3] == ["systemd-run", "--user", "--quiet"]:
+            code = 0 if self.systemd else 1
+        elif log:
+            self._launch(cmd)
+            out = str(self.pid)
+        elif cmd[0] == "systemd-run" or cmd[:2] == ["launchctl", "submit"]:
+            self._launch(cmd[cmd.index("--") + 1:])
+        elif cmd[:2] == ["launchctl", "bootstrap"]:
+            with open(cmd[-1], "rb") as f:
+                self._launch(plistlib.load(f)["ProgramArguments"])
+        elif cmd[:3] == ["systemctl", "--user", "enable"]:
+            unit = os.path.join(self.unit_dir, cmd[-1])
+            with open(unit, encoding="utf-8") as f:
+                line = re.search(r"^ExecStart=(.*)$", f.read(), re.M).group(1)
+            self._launch(re.findall(r'"((?:[^"\\]|\\.)*)"', line))
+        elif cmd[:2] in (["launchctl", "remove"], ["launchctl", "bootout"]) \
+                or cmd[:3] == ["systemctl", "--user", "stop"] or cmd[0] == "kill":
+            self.close()
+        elif cmd[:2] == ["launchctl", "list"]:
+            code, out = (0, '{\n\t"PID" = %d;\n};' % self.pid) if self.argv else (113, "")
+        elif cmd[:3] == ["systemctl", "--user", "show"]:
+            out = str(self.pid if self.argv else 0)
+        elif "lstart=" in cmd:
+            code, out = (0, self.lstart + "\n") if self.lstart else (1, "")
+        elif cmd[0] == "ps":
+            out = " ".join(self.argv or ["/usr/bin/unrelated"])
+        return subprocess.CompletedProcess(cmd, code, out)
+
+    def _launch(self, argv):
+        self.argv = list(argv)
+        if not self.serves:
+            return
+        flags = dict(a[2:].split("=", 1) for a in argv if a.startswith("--") and "=" in a)
+        token = hubctl.read_token(flags["state"]) if "_exec" in argv else None
+        self.server = Healthz(int(flags["port"]), token)
+
+    def close(self):
+        if self.server:
+            self.server.close()
+        self.server = self.argv = None
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.realpath(tmp.name)
+        self.home = os.path.join(self.root, "home")
+        self.plans = os.path.join(self.root, "plans")
+        self.state = os.path.join(self.root, "state")
+        os.makedirs(self.plans)
+        self.port = free_port()
+
+    def host(self, platform="darwin", timeout=2.0, **fake):
+        runner = FakeSupervisor(**fake)
+        runner.unit_dir = os.path.join(self.home, ".config", "systemd", "user")
+        self.addCleanup(runner.close)
+        return hubctl.Host(run=runner, platform=platform, home=self.home, timeout=timeout), runner
+
+    def cli(self, host, command, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = hubctl.main([command, "--state", self.state] + list(extra), host=host)
+        return code, out.getvalue(), err.getvalue()
+
+    def start(self, host, *extra):
+        return self.cli(host, "start", "--plans", self.plans, "--port", str(self.port),
+                        "--host", "127.0.0.1", *extra)
+
+    def info(self):
+        with open(os.path.join(self.state, "server.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def token(self):
+        return hubctl.read_token(self.state)
+
+    def only(self, runner, *prefix):
+        found = [c for c in runner.commands if c[:len(prefix)] == list(prefix)]
+        self.assertEqual(len(found), 1, runner.commands)
+        return found[0]
+
+
+class CommandTests(Case):
+    def hub_argv(self, tail):
+        self.assertEqual(tail[:6], [sys.executable, "-u", hubctl.HUBCTL, "_exec",
+                                    os.path.join(self.state, "token"), hubctl.SERVE])
+        self.assertEqual(tail[6:], ["--plans=" + self.plans, "--state=" + self.state,
+                                    "--port=%d" % self.port, "--host=127.0.0.1"])
+
+    def test_launchd_submit(self):
+        host, runner = self.host()
+        self.assertEqual(self.start(host)[0], 0)
+        cmd = self.only(runner, "launchctl", "submit")
+        log = os.path.join(self.state, "server.log")
+        label = hubctl.label_for(self.state, "launchd")
+        self.assertRegex(label, r"^prh\.[0-9a-f]{10}$")
+        self.assertEqual(cmd[2:9], ["-l", label, "-o", log, "-e", log, "--"])
+        self.hub_argv(cmd[9:])
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Library")))
+
+    def test_launchd_persist(self):
+        host, runner = self.host()
+        self.assertEqual(self.start(host, "--persist")[0], 0)
+        label = self.info()["label"]
+        plist = os.path.join(self.home, "Library", "LaunchAgents", label + ".plist")
+        self.assertEqual(self.only(runner, "launchctl", "bootstrap"),
+                         ["launchctl", "bootstrap", "gui/%d" % os.getuid(), plist])
+        with open(plist, "rb") as f:
+            data = plistlib.load(f)
+        self.assertTrue(data["RunAtLoad"] and data["KeepAlive"])
+        self.hub_argv(data["ProgramArguments"])
+
+    def test_systemd_run(self):
+        host, runner = self.host("linux", systemd=True)
+        code, out, _ = self.start(host, "--title", "Cost $5")
+        self.assertEqual(code, 0)
+        self.assertIn("enable-linger", out)
+        label = hubctl.label_for(self.state, "systemd")
+        runs = [c for c in runner.commands if c[:3] == ["systemd-run", "--user", "--unit"]]
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0][3:6], [label, "-p", "Restart=on-failure"])
+        # systemd expands $ in arguments, so it has to be doubled.
+        self.assertEqual(runs[0][-1], "--title=Cost $$5")
+
+    def test_systemd_persist(self):
+        host, runner = self.host("linux", systemd=True)
+        self.assertEqual(self.start(host, "--persist", "--title", 'A "b" 50% $x')[0], 0)
+        name = self.info()["label"] + ".service"
+        self.assertEqual(self.only(runner, "systemctl", "--user", "enable"),
+                         ["systemctl", "--user", "enable", "--now", name])
+        with open(os.path.join(runner.unit_dir, name), encoding="utf-8") as f:
+            unit = f.read()
+        self.assertIn("WantedBy=default.target", unit)
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn(r'"--title=A \"b\" 50%% $$x"', unit)
+
+    def test_pidfile_fallback(self):
+        host, runner = self.host("linux", systemd=False)
+        self.assertEqual(self.start(host)[0], 0)
+        cmd = self.only(runner, "nohup")
+        self.hub_argv(cmd[1:])
+        self.assertEqual(self.info()["supervisor"], "pidfile")
+        with open(os.path.join(self.state, "hubctl.pid")) as f:
+            self.assertEqual(int(f.read()), runner.pid)
+        self.assertEqual(self.cli(host, "stop")[0], 0)
+        self.assertIn(["kill", "-TERM", str(runner.pid)], runner.commands)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "hubctl.pid")))
+
+    def test_pidfile_never_kills_a_reused_pid(self):
+        host, runner = self.host("freebsd")
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "hubctl.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        self.assertEqual(self.cli(host, "stop")[0], 0)
+        self.assertFalse([c for c in runner.commands if c[0] == "kill"])
+
+    def test_pidfile_checks_the_start_time_before_signalling(self):
+        # "" = the start time can no longer be read (the process may have exited and
+        # its pid been reused): never signal. None = unchanged: signal.
+        for later, killed in (("Sun Dec  6 02:00:00 2026", False), ("", False), (None, True)):
+            with self.subTest(later=later):
+                host, runner = self.host("freebsd")
+                self.assertEqual(self.start(host)[0], 0)
+                self.assertEqual(self.info()["pid_started"], runner.lstart)
+                if later is not None:
+                    runner.lstart = later  # same pid and command line
+                self.assertEqual(self.cli(host, "stop")[0], 0)
+                self.assertEqual(["kill", "-TERM", str(runner.pid)] in runner.commands, killed)
+                runner.close()
+
+    def test_linux_start_time_is_stat_field_22(self):
+        host = hubctl.Host(platform="linux", home=self.home, proc=self.root)
+        os.makedirs(os.path.join(self.root, "42"))
+        with open(os.path.join(self.root, "42", "stat"), "w") as f:
+            f.write("42 (a) b) %s 7777 0\n" % " ".join(["S"] + ["0"] * 18))
+        self.assertEqual(hubctl.start_time(host, 42), "7777")
+        self.assertIsNone(hubctl.start_time(host, 43))
+
+    def test_line_breaks_are_refused_before_anything_is_written(self):
+        host, runner = self.host("linux", systemd=True)
+        clean = self.state
+        for extra, state in ((("--persist",), clean + "\nStandardError=file:evil"),
+                             (("--persist",), clean + "\rx"),
+                             (("--title", "a\nb"), clean),
+                             (("--plans", self.plans + "\nx"), clean)):
+            with self.subTest(extra=extra, state=state):
+                self.state = state
+                code, _, err = self.start(host, *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("line breaks are not allowed", err)
+                self.assertEqual(runner.commands, [])
+                self.assertFalse(os.path.exists(state))
+                self.assertFalse(os.path.exists(self.home))
+
+    def test_persist_refused_without_a_supervisor(self):
+        host, runner = self.host("freebsd")
+        code, _, err = self.start(host, "--persist")
+        self.assertEqual(code, 1)
+        self.assertIn("--persist needs", err)
+        self.assertFalse([c for c in runner.commands if c[0] == "nohup"])
+
+
+class TokenTests(Case):
+    def test_token_never_in_any_argv_or_unit_file(self):
+        for platform, systemd in (("darwin", False), ("linux", True), ("linux", False)):
+            for persist in ((), ("--persist",)):
+                if persist and platform == "linux" and not systemd:
+                    continue
+                with self.subTest(platform=platform, systemd=systemd, persist=bool(persist)):
+                    host, runner = self.host(platform, systemd=systemd)
+                    code, out, err = self.start(host, *persist)
+                    self.assertEqual(code, 0, err)
+                    token = self.token()
+                    launched = " ".join(runner.argv)
+                    code, status_out, _ = self.cli(host, "status")
+                    self.assertEqual(code, 0)
+                    written = "".join(map(" ".join, runner.commands)) + launched
+                    for folder, _, names in os.walk(self.home):
+                        for name in names:
+                            with open(os.path.join(folder, name), "rb") as f:
+                                written += f.read().decode("utf-8", "replace")
+                    for text in (written, out, status_out, json.dumps(self.info())):
+                        self.assertNotIn(token, text)
+                    self.assertEqual(self.cli(host, "stop", "--persist")[0], 0)
+
+    def test_token_file_created_0600_and_reused(self):
+        os.makedirs(self.state)
+        old = os.umask(0)
+        try:
+            hubctl.ensure_token(self.state)
+        finally:
+            os.umask(old)
+        path = os.path.join(self.state, "token")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        token = self.token()
+        self.assertEqual(len(token), 24)
+        os.chmod(path, 0o644)
+        hubctl.ensure_token(self.state)
+        self.assertEqual(self.token(), token)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_empty_token_file_refused(self):
+        os.makedirs(self.state)
+        open(os.path.join(self.state, "token"), "w").close()
+        host, runner = self.host()
+        code, _, err = self.start(host)
+        self.assertEqual(code, 1)
+        self.assertIn("is empty", err)
+        self.assertIsNone(runner.argv)
+
+    def test_launcher_passes_token_by_environment_only(self):
+        os.makedirs(self.state)
+        hubctl.ensure_token(self.state)
+        path = os.path.join(self.state, "token")
+        with mock.patch.dict(os.environ), mock.patch.object(os, "execv") as execv:
+            hubctl.main(["_exec", path, hubctl.SERVE, "--port=1"])
+            self.assertEqual(os.environ["PLAN_HUB_TOKEN"], self.token())
+        execv.assert_called_once_with(
+            sys.executable, [sys.executable, "-u", hubctl.SERVE, "--port=1"])
+
+    def test_launcher_fails_closed_without_a_token(self):
+        empty = os.path.join(self.root, "empty")
+        open(empty, "w").close()
+        for path in (os.path.join(self.root, "missing"), empty):
+            with mock.patch.object(os, "execv") as execv, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(hubctl.main(["_exec", path, hubctl.SERVE]), 1)
+            execv.assert_not_called()
+
+    def test_no_token_binds_loopback_and_overrides_inherited_token(self):
+        host, runner = self.host()
+        code, _, err = self.cli(host, "start", "--plans", self.plans,
+                                "--port", str(self.port), "--no-token")
+        self.assertEqual(code, 0, err)
+        self.assertIn("--host=127.0.0.1", runner.argv)
+        self.assertIn("--token=", runner.argv)
+        self.assertNotIn("_exec", runner.argv)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "token")))
+
+    def test_default_host_with_token_is_all_interfaces(self):
+        host, runner = self.host()
+        code, _, err = self.cli(host, "start", "--plans", self.plans, "--port", str(self.port))
+        self.assertEqual(code, 0, err)
+        self.assertIn("--host=0.0.0.0", runner.argv)
+
+
+class LifecycleTests(Case):
+    def test_server_json_round_trip(self):
+        host, runner = self.host()
+        previous = os.getcwd()
+        os.chdir(self.root)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = hubctl.main(["start", "--plans", "plans", "--state", "state",
+                                    "--port", str(self.port), "--title", "T"], host=host)
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 0)
+        info = hubctl.load_info(self.state)
+        self.assertEqual(info, self.info())
+        self.assertEqual(
+            (info["pid"], info["port"], info["host"], info["url"], info["supervisor"],
+             info["python"], info["version"]),
+            (runner.pid, self.port, "0.0.0.0", "http://127.0.0.1:%d/" % self.port,
+             "launchd", sys.executable, hubctl.VERSION))
+        self.assertTrue(info["label"] and info["started_at"])
+        self.assertEqual((info["args"]["plans"], info["args"]["state"]),
+                         (self.plans, self.state))
+
+    def test_status_ok_then_unhealthy_when_pid_is_dead(self):
+        host, runner = self.host()
+        self.start(host)
+        code, out, _ = self.cli(host, "status")
+        self.assertEqual(code, 0)
+        self.assertIn("health:     ok", out)
+        runner.pid = DEAD_PID  # healthz still answers: a listening port is not enough
+        code, out, _ = self.cli(host, "status")
+        self.assertEqual(code, 1)
+        self.assertIn("process is not running", out)
+
+    def test_status_unhealthy_when_healthz_fails(self):
+        host, runner = self.host()
+        self.start(host)
+        for fake, expected in (({"status": 503}, "HTTP 503"),
+                               ({"body": b'{"status":"no"}'}, "did not report"),
+                               ({"body": b"<html>"}, "did not report"),
+                               ({"token": "someone-else"}, "HTTP 401"),
+                               (None, "unreachable")):
+            runner.server.close() if runner.server else None
+            runner.server = Healthz(self.port, **fake) if fake is not None else None
+            code, out, _ = self.cli(host, "status")
+            self.assertEqual(code, 1)
+            self.assertIn(expected, out)
+
+    def test_status_without_server_json(self):
+        code, out, _ = self.cli(self.host()[0], "status")
+        self.assertEqual(code, 1)
+        self.assertIn("not running", out)
+
+    def test_refuses_when_a_healthy_hub_is_running(self):
+        host, runner = self.host()
+        self.start(host)
+        before = len(runner.commands)
+        code, _, err = self.start(host)
+        self.assertEqual(code, 1)
+        self.assertIn("healthy hub already runs", err)
+        self.assertIn("http://127.0.0.1:%d/" % self.port, err)
+        self.assertEqual([c[:2] for c in runner.commands[before:]], [["launchctl", "list"]])
+        code, _, err = self.start(host, "--force")
+        self.assertEqual(code, 0, err)
+
+    def test_plain_start_keeps_a_running_but_unhealthy_hub(self):
+        host, runner = self.host()
+        self.start(host)
+        runner.server.close()
+        runner.server = Healthz(self.port, status=503)
+        before = len(runner.commands)
+        code, _, err = self.start(host)
+        self.assertEqual(code, 1)
+        self.assertIn("unhealthy", err)
+        self.assertIn("HTTP 503", err)
+        self.assertEqual([c[:2] for c in runner.commands[before:]], [["launchctl", "list"]])
+        code, _, err = self.start(host, "--force")
+        self.assertEqual(code, 0, err)
+        runner.close()  # no process left: a plain start may replace it
+        code, _, err = self.start(host)
+        self.assertEqual(code, 0, err)
+
+    def test_a_copied_state_dir_cannot_control_the_original_hub(self):
+        host, runner = self.host()
+        self.start(host)
+        original, label = self.state, self.info()["label"]
+        self.state = os.path.join(self.root, "copy")
+        shutil.copytree(original, self.state)
+        before = len(runner.commands)
+        for command in ("stop", "restart", "status", "url"):
+            with self.subTest(command):
+                code, out, err = self.cli(host, command)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("refusing to act", err)
+                self.assertIn(original, err)
+        self.assertEqual(runner.commands[before:], [])
+        other, second = self.host()
+        self.port = free_port()
+        code, out, err = self.start(other)
+        self.assertEqual(code, 0, err)
+        self.assertIn("ignoring a stale file", out)
+        self.assertNotIn(label, " ".join(map(" ".join, second.commands)))
+        self.assertEqual(self.info()["label"], hubctl.label_for(self.state, "launchd"))
+        self.assertIsNotNone(runner.argv)
+        # the copy's token would also open the original hub, so it is replaced
+        self.assertIn("new token for this copied state directory", out)
+        with open(os.path.join(original, "token"), encoding="utf-8") as f:
+            self.assertNotEqual(self.token(), f.read().strip())
+
+    def test_a_stopped_state_dir_copied_elsewhere_gets_its_own_token(self):
+        host, runner = self.host()
+        self.start(host)
+        self.cli(host, "stop")  # removes server.json; the token stays
+        original = self.state
+        self.state = os.path.join(self.root, "copy")
+        shutil.copytree(original, self.state)
+        self.port = free_port()
+        code, out, err = self.start(host)
+        self.assertEqual(code, 0, err)
+        self.assertIn("new token for this copied state directory", out)
+        with open(os.path.join(original, "token"), encoding="utf-8") as f:
+            self.assertNotEqual(self.token(), f.read().strip())
+        # restarting the original keeps its token (and the reviewer's cookie)
+        before = self.token()
+        self.state = original
+        token = self.token()
+        self.cli(host, "start", "--plans", self.plans, "--port", str(free_port()))
+        self.assertEqual(self.token(), token)
+        self.assertNotEqual(before, token)
+
+    def test_a_foreign_label_is_refused(self):
+        host, runner = self.host()
+        self.start(host)
+        info = self.info()
+        info["label"] = "com.example.other"
+        hubctl.save_info(self.state, info)
+        before = len(runner.commands)
+        code, _, err = self.cli(host, "stop")
+        self.assertEqual(code, 1)
+        self.assertIn("refusing to act", err)
+        self.assertEqual(runner.commands[before:], [])
+
+    def test_refuses_a_taken_port(self):
+        other = Healthz()  # even one that answers healthz
+        self.addCleanup(other.close)
+        self.port = other.port
+        host, runner = self.host()
+        code, _, err = self.start(host)
+        self.assertEqual(code, 1)
+        self.assertIn("already in use", err)
+        self.assertEqual(runner.commands, [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "server.json")))
+
+    def test_failed_start_leaves_nothing_behind(self):
+        host, runner = self.host(timeout=0.3, serves=False)
+        code, _, err = self.start(host, "--persist")
+        self.assertEqual(code, 1)
+        self.assertIn("did not become healthy", err)
+        self.assertIsNone(runner.argv)
+        self.assertEqual(os.listdir(os.path.join(self.home, "Library", "LaunchAgents")), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "server.json")))
+
+    def test_stop_removes_server_json(self):
+        host, runner = self.host()
+        self.start(host)
+        label = self.info()["label"]
+        code, out, _ = self.cli(host, "stop")
+        self.assertEqual((code, out), (0, "stopped\n"))
+        self.assertIn(["launchctl", "remove", label], runner.commands)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "server.json")))
+        self.assertIn("not running", self.cli(host, "stop")[1])
+
+    def test_stop_keeps_persisted_unit_until_asked(self):
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform):
+                host, runner = self.host(platform, systemd=True)
+                self.assertEqual(self.start(host, "--persist")[0], 0)
+                unit = hubctl.unit_path(host, self.info())
+                self.assertIn("starts again at next login", self.cli(host, "stop")[1])
+                self.assertTrue(os.path.exists(unit))
+                self.assertIn("persisted", self.cli(host, "status")[1])
+                self.assertEqual(self.cli(host, "stop", "--persist")[1], "stopped\n")
+                self.assertFalse(os.path.exists(unit))
+                self.assertFalse(os.path.exists(os.path.join(self.state, "server.json")))
+
+    def test_restart_reuses_saved_arguments(self):
+        host, runner = self.host()
+        self.start(host, "--title", "Mine")
+        first, token = list(runner.argv), self.token()
+        os.remove(os.path.join(self.state, "token"))  # token rotation
+        code, _, err = self.cli(host, "restart")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(runner.argv, first)
+        self.assertNotEqual(self.token(), token)
+        self.cli(host, "stop")
+        self.assertIn("nothing to restart", self.cli(host, "restart")[2])
+
+
+class ServeLogTests(Case):
+    def test_serve_never_logs_a_query_string(self):
+        log = os.path.join(self.root, "server.log")
+        with open(log, "wb") as out:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", hubctl.SERVE, "--plans=" + self.plans,
+                 "--state=" + self.state, "--port=%d" % self.port, "--host=127.0.0.1",
+                 "--token=x"], stdout=out, stderr=out)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertTrue(hubctl.wait_for(
+            lambda: hubctl.healthz_problem("127.0.0.1", self.port, "x") is None, 10))
+        # A served link, a refused one, and a malformed line (logged as an error).
+        for line, status in (("GET /?token=x HTTP/1.1", b" 200 "),
+                             ("GET /?token=wrong HTTP/1.1", b" 401 "),
+                             ("GET /?token=x y HTTP/1.1", b"400")):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall((line + "\r\nConnection: close\r\n\r\n").encode("ascii"))
+                self.assertIn(status, b"".join(iter(lambda: sock.recv(65536), b"")))
+        # A reviewer pastes a review link into notes: the submitted text is never logged.
+        pasted = "see http://hub/?token=x"
+        for path, form in (("/anno-feedback-add", {"page": "p", "comment": pasted}),
+                           ("/anno-removed-add", {"page": "p", "id": "r_1", "text": pasted,
+                                                  "reason": pasted}),
+                           ("/anno-removed-edit", {"page": "p", "id": "r_1", "reason": pasted})):
+            body = urllib.parse.urlencode(form).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request("POST", path, body, {"Cookie": "prh_token=x",
+                                              "Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(conn.getresponse().status, 200, path)
+            conn.close()
+        proc.kill()
+        proc.wait()
+        with open(log, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("[annotation] p:", text)
+        self.assertIn('"GET / HTTP/1.1" 200', text)
+        self.assertIn("code 400", text)
+        self.assertNotIn("token=", text)
+
+
+class OutputTests(Case):
+    def test_url_and_lan(self):
+        host, _ = self.host()
+        with mock.patch.object(hubctl, "lan_ip", return_value="192.0.2.7"):
+            self.start(host)
+            out = self.cli(host, "url")[1]
+            self.assertEqual(out, "local: http://127.0.0.1:%d/?token=%s\n"
+                             % (self.port, self.token()))
+            self.cli(host, "stop")
+            self.cli(host, "start", "--plans", self.plans, "--port", str(self.port))
+            out = self.cli(host, "url")[1]
+            self.assertIn("lan:   http://192.0.2.7:%d/?token=%s" % (self.port, self.token()), out)
+
+    def test_logs_show_the_tail_with_tokens_redacted(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "server.log"), "w") as f:
+            f.write('old\n"GET /?token=s3cret&x=1 HTTP/1.1" 200\nlast\n')
+        code, out, _ = self.cli(self.host()[0], "logs", "-n", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, '"GET /?token=REDACTED&x=1 HTTP/1.1" 200\nlast\n')
+
+
+if __name__ == "__main__":
+    unittest.main()
