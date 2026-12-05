@@ -183,6 +183,7 @@ Feedback and progress are written to `.planning-hub/` (gitignored by default):
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
+├── hub-id              # random, made once: a page from another hub is refused
 └── progress.json
 ```
 
@@ -199,6 +200,23 @@ Update `progress.json` manually or have the implementing agent update it as plan
 | `/audits` | JSON dump of all findings audits |
 | `/assets/...` | Theme CSS and static assets |
 | `/healthz` | Health check — `{"status":"ok"}`; with the token, also version, uptime and plan count |
+| `/version?plan=<id>` | A value that changes whenever a file in the plan folder does |
+
+## Slow or unreachable hub
+
+Every save is sent straight away, and nothing is kept in the browser. A new highlight or
+cut shows at once, marked until the hub has it. If a save fails, the page says why (the hub
+is unreachable, you need to sign in again with the hub link, or the page came from a
+different hub) and never shows it as saved: a note that was not saved stays in the
+Feedback panel with Retry and Discard, and an edit keeps its text.
+
+The feedback form is frozen while it is being sent, and keeps your text if the save fails.
+If a newer review of the plan was saved after the page loaded, the form links to it in a
+new tab and asks you to submit again to replace it.
+
+An open plan checks for changes every five seconds while its tab is visible, and offers a
+reload that keeps your place. While something you typed is not saved, leaving or reloading
+the page asks first.
 
 ## Validation
 
@@ -206,11 +224,13 @@ Run the repository-local validation script before publishing skill changes:
 
 ```bash
 python3 skills/plan-review-hub/scripts/validate_skill.py --smoke
+python3 skills/plan-review-hub/scripts/validate_skill.py --bench
 ```
 
 The validator checks skill metadata, Codex UI metadata, JSON plan files and server syntax.
 With `--smoke` it also starts the server for a smoke test and runs the test suites
-(`scripts/test_hub.py` and `scripts/test_hubctl.py`, standard library only).
+(`scripts/test_hub.py` and `scripts/test_hubctl.py`, standard library only). `--bench` checks
+the speed budgets on a synthetic project (`scripts/bench_hub.py`).
 
 ## Provider notes
 

@@ -9,6 +9,7 @@ import os
 
 from .config import CFG, REPO, _abs
 from .loader import hub_title, hub_url
+from .state import hub_id
 
 
 # ─── theming ───────────────────────────────────────────────────────────────────
@@ -104,7 +105,6 @@ def annotation_ui_html():
     <button type="button" class="kp-feedback" title="Submit feedback (Cmd/Ctrl+Enter)">&#10003;</button>
     <button type="button" class="kp-remove" title="Mark as removed/cut (Cmd+Option+Delete)">&times;</button>
   </div>
-  <div class="kp-notice" hidden></div>
 </div>
 <div id="anno-tip" class="anno-tip" hidden></div>
 <button id="cut-toggle" class="keep-toggle" type="button">Feedback / Removed <span class="keep-count anno-total">0</span></button>
@@ -147,7 +147,7 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 </style>
 <link rel="stylesheet" href="{asset_url('hub.css')}">
 </head>
-<body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}">
+<body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}" data-hub="{html.escape(hub_id())}">
 <div class="topbar">
   <div class="logo">&#9646;</div>
   <div class="title-block"><b>{html.escape(CFG.get('title') or 'Plan Review Hub')}</b><span class="sub">plan-review-hub</span></div>

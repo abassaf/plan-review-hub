@@ -10,6 +10,8 @@ import shutil
 import threading
 import uuid
 
+import hubctl  # made_for: the token's binding to its state directory
+
 from .config import CFG, _abs
 
 
@@ -71,6 +73,57 @@ def preserve_shared_feedback(key):
     if not os.path.exists(dest):
         shutil.copyfile(path, dest + ".tmp")
         os.replace(dest + ".tmp", dest)
+
+
+def _replace_file(path, text, encoding=None):
+    """Rewrite path in one step, so a reader on another thread never sees half a file."""
+    with open(path + ".tmp", "w", encoding=encoding) as fh:
+        fh.write(text)
+    os.replace(path + ".tmp", path)
+
+
+_feedback_lock = threading.Lock()
+
+
+def review_rev(review):
+    """Short hash of a stored review (None when there is none). The plan page sends
+    back the one its form was built from, so /submit can tell that it is stale."""
+    return hashlib.sha1(json.dumps(review, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def save_feedback(key, data, rev=None):
+    """Write a submitted review and mirror its verdict into progress.json. Returns
+    (True, the saved review's rev), or (False, the stored review's rev), changing
+    nothing, when rev is given and the stored review is no longer the one it names."""
+    with _feedback_lock:
+        current = review_rev(get_feedback(key))
+        if rev is not None and rev != current:
+            return False, current
+        preserve_shared_feedback(key)
+        _replace_file(feedback_file_path(key), json.dumps(data, indent=2))
+        # Keep hub index badge in sync: progress.json is what the badge prefers
+        # once any entry exists (e.g. agent-seeded not_started). Mirror verdict now.
+        apply_verdict_to_progress(key, data.get("verdict"))
+    return True, review_rev(data)
+
+
+_hub_id_lock = threading.Lock()
+
+
+def hub_id():
+    """This hub's random id, made once in <stateDir>/hub-id. Pages carry it and send
+    it with each save, so another hub later at the same address refuses them. Like
+    the token, the id is bound to the state directory's canonical path (hub-id.for):
+    a copy elsewhere, or an id with no record, gets a fresh one."""
+    sd = state_dir()
+    path = os.path.join(sd, "hub-id")
+    with _hub_id_lock:
+        if not os.path.isfile(path) or hubctl.made_for(sd, "hub-id") != os.path.realpath(sd):
+            os.makedirs(sd, exist_ok=True)
+            _replace_file(path, uuid.uuid4().hex[:16])
+            hubctl.mark_made_for(sd, "hub-id")
+        with open(path) as fh:
+            return fh.read().strip()
 
 
 def get_progress():
@@ -141,10 +194,10 @@ def apply_verdict_to_progress(plan_id, verdict):
 # fallback. Ported from the loop-engineering draft review hub; post-specific bits
 # (LinkedIn cards, "see more" clamp, share-card image route) were left behind.
 
-_anno_lock = threading.Lock()
-
-
-_removed_lock = threading.Lock()
+# Writers hold these, and so do readers: an append or a first copy from a legacy log
+# is never seen half-written. Re-entrant, as a writer reads the log it changes.
+_anno_lock = threading.RLock()
+_removed_lock = threading.RLock()
 
 
 def _safe_key(key):
@@ -240,7 +293,10 @@ def removed_path(key):
 
 def _anno_id(rec):
     """Stable id for a feedback annotation: its own id if present, else a content
-    hash so notes written before ids existed can still be targeted for removal."""
+    hash so notes written before ids existed can still be targeted for removal.
+    A deleted note's tombstone has none: nothing can edit or remove it."""
+    if rec.get("deleted"):
+        return None
     if rec.get("id"):
         return rec["id"]
     basis = "|".join((
@@ -254,11 +310,12 @@ def new_anno_id():
     return "fb_" + uuid.uuid4().hex[:12]
 
 
-def load_annotations(key):
-    """Selection-anchored feedback notes for one page key (plan id / audit id)."""
+def load_annotations(key, tombstones=False):
+    """Selection-anchored feedback notes for one page key (plan id / audit id), and
+    with tombstones=True the records of deleted notes too (see remove_annotation)."""
     p = annotation_path(key)
     notes = []
-    with _open_jsonl(p, key) as fh:
+    with _anno_lock, _open_jsonl(p, key) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -267,24 +324,38 @@ def load_annotations(key):
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            rec["id"] = _anno_id(rec)
+            if not rec.get("deleted"):
+                rec["id"] = _anno_id(rec)
+            elif not tombstones:
+                continue
             notes.append(rec)
     return notes
 
 
-def append_annotation(key, rec):
-    """Append one feedback note to a page's log."""
-    _carry_legacy_log(annotation_path(key), key)
-    with _anno_lock, open(annotation_path(key), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec) + "\n")
+def append_annotation(key, rec, cid=""):
+    """Append one feedback note to a page's log, and return it. The note keeps the
+    browser's client ids for it in "cids", so a retried add returns the note it
+    made the first time instead of adding another, even once the note is deleted."""
+    with _anno_lock:
+        for note in load_annotations(key, tombstones=True) if cid else ():
+            if cid in note.get("cids", ()):
+                return note
+        if cid:
+            rec = dict(rec, cids=[cid])
+        _carry_legacy_log(annotation_path(key), key)
+        with open(annotation_path(key), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    return rec
 
 
 def remove_annotation(key, rid):
     """Delete the note whose effective id == rid by rewriting the jsonl without it.
-    Returns how many lines were removed; unparseable lines are preserved as-is."""
+    Returns how many lines were removed, or None if rid is only another page's note;
+    unparseable lines are preserved as-is. The same rewrite leaves a tombstone with
+    the note's client ids, so a retry of the add that made it cannot bring it back."""
     p = annotation_path(key)
     with _anno_lock:
-        kept, removed = [], 0
+        kept, removed, foreign, cids, owner = [], 0, False, [], None
         with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
                 s = line.strip()
@@ -295,19 +366,26 @@ def remove_annotation(key, rid):
                 except json.JSONDecodeError:
                     kept.append(s)
                     continue
-                if _owns_record(rec, key) and _anno_id(rec) == rid:
-                    removed += 1
-                    continue
+                if _anno_id(rec) == rid:
+                    if _owns_record(rec, key):
+                        removed += 1
+                        cids += rec.get("cids", [])
+                        owner = rec.get("srckey")
+                        continue
+                    foreign = True
                 kept.append(s)
+        if cids:
+            kept.append(json.dumps({"id": rid, "deleted": True, "srckey": owner, "cids": cids}))
         if removed:
-            with open(p, "w", encoding="utf-8") as fh:
-                fh.write(("\n".join(kept) + "\n") if kept else "")
-    return removed
+            _replace_file(p, ("\n".join(kept) + "\n") if kept else "", "utf-8")
+    return None if foreign and not removed else removed
 
 
-def edit_annotation(key, rid, new_text):
+def edit_annotation(key, rid, new_text, cid=""):
     """Edit a feedback note in place: rewrite the jsonl with the matching record's text
-    updated (mirrors remove_annotation's rewrite pattern). Returns how many were edited."""
+    updated (mirrors remove_annotation's rewrite pattern). Returns how many were edited.
+    The edit's client id joins the note's "cids"; a retry of an edit already made
+    changes nothing, so it cannot undo a later one."""
     p = annotation_path(key)
     with _anno_lock:
         out, edited = [], 0
@@ -322,15 +400,18 @@ def edit_annotation(key, rid, new_text):
                     out.append(s)
                     continue
                 if _owns_record(rec, key) and _anno_id(rec) == rid:
+                    edited += 1
+                    if cid in rec.get("cids", ()):
+                        return edited
                     rec["text"] = new_text
                     rec["edited_ts"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    if cid:
+                        rec["cids"] = rec.get("cids", []) + [cid]
                     out.append(json.dumps(rec))
-                    edited += 1
                 else:
                     out.append(s)
         if edited:
-            with open(p, "w", encoding="utf-8") as fh:
-                fh.write(("\n".join(out) + "\n") if out else "")
+            _replace_file(p, ("\n".join(out) + "\n") if out else "", "utf-8")
     return edited
 
 
@@ -350,8 +431,12 @@ def _is_foreign_cut(path, key, rid):
 
 def _append_removed_event(key, ev):
     """Append-only event log for removed/cut passages (add / remove-undo), per page.
-    Returns the event written, or None for an undo or edit of another owner's cut."""
+    Returns the event written, or None for an undo or edit of another owner's cut.
+    An event with a client id ("cid") already in the log is not written again; the
+    first one is returned. A new edit needs a live cut, or it returns None too."""
     ev = dict(ev)
+    if not ev.get("cid"):
+        ev.pop("cid", None)
     if ev.get("op") != "add":
         ev["srckey"] = key  # ids can collide in a shared log, so record the owner
     ev.setdefault("ts", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -359,6 +444,16 @@ def _append_removed_event(key, ev):
         path = removed_path(key)
         _carry_legacy_log(path, key)
         if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
+            return None
+        with _open_jsonl(path, key) as fh:
+            for line in fh if ev.get("cid") else ():
+                try:
+                    old = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(old, dict) and old.get("cid") == ev["cid"]:
+                    return old
+        if ev.get("op") == "edit" and not any(str(c["id"]) == str(ev.get("id")) for c in load_removed(key)):
             return None
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev) + "\n")
@@ -369,7 +464,7 @@ def load_removed(key):
     """Replay one page's removed-cut event log into its current ordered set."""
     p = removed_path(key)
     items, order = {}, []
-    with _open_jsonl(p, key) as fh:
+    with _removed_lock, _open_jsonl(p, key) as fh:
         for line in fh:
             line = line.strip()
             if not line:
