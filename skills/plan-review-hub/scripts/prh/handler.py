@@ -238,11 +238,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def _serve_asset(self, rel, extra_headers=None):
-        # prevent path traversal
-        rel = re.sub(r"\.\./", "", rel).lstrip("/")
-        full = os.path.join(REPO, "assets", rel)
-        # the substitution above can itself leave a ".." behind, so check the result
-        if ".." in rel.split("/") or not os.path.isfile(full):
+        # realpath containment: no "..", absolute path or symlink may leave assets/
+        base = os.path.realpath(os.path.join(REPO, "assets"))
+        full = os.path.realpath(os.path.join(base, rel.lstrip("/")))
+        if not full.startswith(base + os.sep) or not os.path.isfile(full):
             return self._send(404, "not found", "text/plain")
         ctype = ASSET_TYPES.get(os.path.splitext(full)[1], "application/octet-stream")
         with open(full, "rb") as f:
