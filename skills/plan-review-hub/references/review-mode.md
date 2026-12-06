@@ -47,12 +47,17 @@ python3 scripts/review_branch.py --repo ~/code/site --base origin/main --head t3
   merge-base and `before` files. Run `git fetch --unshallow` first, or review
   from a clone without a grafts file (or remove the grafts file if it is
   yours).
+- **Alternates are refused**, before anything is written. A repository
+  whose object directory has a non-empty `info/alternates` file borrows
+  objects from other repositories (`git clone --shared` or `--reference`
+  makes one). The file is not parsed: any content, even a comment, is
+  refused. Review from a clone that holds its own objects, such as one made
+  with `git clone --no-local`.
 - **The plan never goes into git storage.** `--plans` is resolved with
   `os.path.realpath` (symlinks, and junctions on Windows) before anything is
   created, and the run writes only through that resolved path. It is
   refused when it is at or inside the repository's git directory, its common
-  directory (linked worktrees), its object directory or any alternate object
-  directory (`objects/info/alternates`, followed as git follows them).
+  directory (linked worktrees) or its object directory.
   Folders are compared by file identity, so a case variant such as `.GIT` on
   a case-insensitive file system is caught too. A folder in the work tree,
   such as `review-hub/plans`, is fine.
@@ -240,14 +245,20 @@ After joining, every snapshot path must still be inside the plan folder
 
 Git does not normally store such paths, but a crafted tree can.
 
-**`summary.md` shows branch text literally.** Commit subjects, ref names, the
-repository path and file paths are written as plain text with the Markdown
-punctuation ``\ ` * _ [ ] ( ) < > ! | ~ &`` backslash-escaped, which both
-CommonMark and the hub's renderer read as literal characters. Control
-characters and line or paragraph separators (U+2028, U+2029) are shown as
-`\xNN` or `\uNNNN` escapes, so a tab or newline in a file name cannot break
-its table and nothing starts a new line. Commit records are split on LF only.
-The PR link's target is percent-encoded so it cannot end the link early.
+**`summary.md` shows branch text literally.** Ref names, the repository
+path, the PR link, commit subjects and file paths appear only inside fenced
+`text` blocks, one entry per line. Each line starts with a fixed label, a
+commit SHA or a file status, so no line can close the fence, and nothing in
+the block is read as Markdown (the PR link is not clickable there).
+
+Each value is in double quotes:
+- a backslash or double quote inside it is backslash-escaped;
+- control and format characters, line and paragraph separators, and every
+  space other than U+0020 are written as `\xNN`, `\uNNNN` or `\UNNNNNNNN`.
+
+So a tab or newline cannot start a new line, and names that differ only in
+spaces, invisible or bidi characters look different. Commit records are
+split on LF only.
 
 ## Diff engine: scripts/prh/diff.py
 
@@ -330,7 +341,13 @@ Rules:
   middle as replaced, and repeated lines can move hunk boundaries (see
   Anchoring). The unified diff is still valid.
 - **Non-UTF-8 paths are refused** until renamed, both changed files and the
-  repository path.
+  repository path. So is a repository path that contains a line feed.
+- **Look-alike characters.** `summary.md` escapes invisible characters, but
+  names that differ only by look-alike letters (Latin `a` and Cyrillic `а`)
+  or by Unicode normalisation in a rename still look the same.
+- **A failed clean-up is reported as a failed run.** If the temp name
+  cannot be removed after `plan.json` is published, the error says the run
+  left no `plan.json`, though `plan.json` is in place.
 - **Verified on macOS only.** Windows and Linux behaviour rests on the
   Python and git docs, and on tests that run the Windows path rules through
   `ntpath`.

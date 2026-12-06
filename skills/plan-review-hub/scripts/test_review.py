@@ -777,9 +777,11 @@ class GeneratorTests(unittest.TestCase):
             "after/added.md", "before/docs/old-name.md", "after/notes/new-name.md"]),
             "no binary snapshots, no leftover temp files")
         summary = self.read(plan_dir, "summary.md")
-        self.assertIn("feature work", summary)
-        self.assertIn("| M, binary | img.bin | – | – |", summary)
-        self.assertIn("| R | docs/old-name.md → notes/new-name.md | +0 | −0 |", summary)
+        self.assertRegex(summary, r'(?m)^[0-9a-f]{12} "feature work"$')
+        self.assertRegex(summary, r'(?m)^M binary +"img\.bin"$')
+        self.assertRegex(summary, r'(?m)^R \+0 −0 +"docs/old-name\.md" → "notes/new-name\.md"$')
+        self.assertRegex(summary, r'(?m)^head +"t3/feature" at [0-9a-f]{12}$')
+        self.assertRegex(summary, r'(?m)^pull request "https://github\.com/o/r/pull/17"$')
 
     def test_refuses_path_escape(self):
         # A crafted tree with a ".." directory: git diff reports "../escape.md".
@@ -1119,7 +1121,7 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(entries["tab\there.md"]["status"], "A")
         self.assertEqual(self.snap(plan_dir, "tab\there.md"), "# Tab\n\ntext\n")
         summary = self.read(plan_dir, "summary.md")
-        self.assertIn("| A | tab\\x09here.md |", summary)
+        self.assertRegex(summary, r'(?m)^A \+3 −0 +"tab\\x09here\.md"$')
         self.assertNotIn("\t", summary)
         # names that would land on one file on APFS are refused
         nfc, nfd = "café.md".encode(), "cafe\u0301.md".encode()
@@ -1267,32 +1269,53 @@ class GeneratorTests(unittest.TestCase):
     def test_plans_inside_git_storage_is_refused(self):
         git_dir = os.path.join(self.repo, ".git")
         objects = os.path.join(git_dir, "objects")
-        alt = os.path.join(self.tmp, "alt.git")
-        alt2 = os.path.join(self.tmp, "alt2.git")
-        for bare in (alt, alt2):
-            run_git(self.tmp, "init", "-q", "--bare", bare)
-        with open(os.path.join(objects, "info", "alternates"), "w") as f:  # relative to objects/
-            f.write("# alternates\n%s\n" % os.path.relpath(os.path.join(alt, "objects"), objects))
-        with open(os.path.join(alt, "objects", "info", "alternates"), "w") as f:  # nested, quoted
-            f.write('"%s"\n' % os.path.join(alt2, "objects"))
         links = {}
-        for name, target in (("to-objects", objects), ("to-git", git_dir), ("to-alt", os.path.join(alt, "objects")),
-                             ("to-alt2-pack", os.path.join(alt2, "objects", "pack"))):
+        for name, target in (("to-objects", objects), ("to-git", git_dir)):
             links[name] = os.path.join(self.tmp, name)
             os.symlink(target, links[name])
         cases = [links["to-objects"], os.path.join(links["to-objects"], "new", "deeper"), links["to-git"],
-                 os.path.join(git_dir, "plans"), links["to-alt"], links["to-alt2-pack"]]
+                 os.path.join(git_dir, "plans")]
         if os.path.isdir(os.path.join(self.repo, ".GIT")):  # a case-insensitive file system
             cases.append(os.path.join(self.repo, ".GIT", "objects"))
-        state = {d: self.tree(d) for d in (git_dir, alt, alt2)}
+        state = self.tree(git_dir)
         for plans in cases:
             with self.assertRaises(review_branch.ReviewError, msg=plans) as cm:
                 self.build(plans=plans)
             self.assertIn("inside the repository's git storage", str(cm.exception))
-            self.assertEqual({d: self.tree(d) for d in state}, state, plans)
+            self.assertEqual(self.tree(git_dir), state, plans)
         # the work tree outside .git is fine, the usual review-hub/plans
         plan_dir = self.build(plans=os.path.join(self.repo, "review-hub", "plans"))
         self.assertTrue(os.path.isfile(os.path.join(plan_dir, "plan.json")))
+
+    def test_alternates_are_refused_unparsed(self):
+        # git clone --shared borrows the source's objects through objects/info/alternates
+        shared = os.path.join(self.tmp, "shared")
+        run_git(self.tmp, "clone", "-q", "--shared", "--no-checkout", self.repo, shared)
+        alternates = os.path.join(shared, ".git", "objects", "info", "alternates")
+        self.assertTrue(os.path.getsize(alternates))
+        # any content is refused, whatever git would make of it: comments only,
+        # a quoted CRLF line, and what --shared wrote
+        for content in (b"# nothing but a comment\n", b'"%s"\r\n' % os.fsencode(self.repo), None):
+            if content is not None:
+                with open(alternates, "wb") as f:
+                    f.write(content)
+            state = {d: self.tree(d) for d in (os.path.join(shared, ".git"), os.path.join(self.repo, ".git"))}
+            with self.assertRaises(review_branch.ReviewError, msg=content) as cm:
+                self.build(repo=shared, base="origin/main", head="origin/t3/feature")
+            self.assertIn("does not support alternates", str(cm.exception))
+            self.assertIn(alternates, str(cm.exception))
+            self.assertIn("git clone --no-local", str(cm.exception))
+            self.assertFalse(os.path.lexists(self.plans))
+            self.assertEqual({d: self.tree(d) for d in state}, state)
+        # an empty file borrows nothing, and the clone the message suggests works
+        open(os.path.join(self.repo, ".git", "objects", "info", "alternates"), "wb").close()
+        self.assertTrue(os.path.isfile(os.path.join(self.build(plan_id="empty"), "plan.json")))
+        own = os.path.join(self.tmp, "own")
+        run_git(self.tmp, "clone", "-q", "--shared", "--no-checkout", self.repo, shared + "2")
+        run_git(self.tmp, "clone", "-q", "--no-local", "--mirror", shared + "2", own)
+        self.assertFalse(os.path.lexists(os.path.join(own, "objects", "info", "alternates")))
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.build(repo=own, base="origin/main", head="origin/t3/feature", plan_id="own"), "plan.json")))
 
     def test_plan_json_that_appears_during_the_run_is_never_replaced(self):
         plan_dir = os.path.join(self.plans, "t3-feature")
@@ -1328,35 +1351,44 @@ class GeneratorTests(unittest.TestCase):
             self.assertFalse(os.path.lexists(os.path.join(plan_dir, "plan.json")))
             self.assertTrue(os.path.isfile(tmp))
 
+    def test_quote_is_one_unambiguous_line(self):
+        q = review_branch.quote
+        self.assertEqual(q('a"b\\c d'), '"a\\"b\\\\c d"')
+        self.assertEqual(q("\t\r\x85\u2028\u2029\x0b\x0c\x1c"), '"\\x09\\x0d\\x85\\u2028\\u2029\\x0b\\x0c\\x1c"')
+        self.assertEqual(q("\u00a0\u3000\u200b\u202e\U000e0001"), '"\\xa0\\u3000\\u200b\\u202e\\U000e0001"')
+        self.assertEqual(q("caf\u00e9 *[x]* `y` ~~~"), '"caf\u00e9 *[x]* `y` ~~~"')
+        # every line separator Python's splitlines() knows (the hub splits on them) is escaped
+        seps = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+        self.assertEqual(len(q(seps + "x").splitlines()), 1)
+        texts = [" a", "a", "a ", "\u00a0a", "\\x20a", '"a', "\\", "\\\\", "a\u200b", "\u202ea"]
+        self.assertEqual(len({q(t) for t in texts}), len(texts), "two different texts look the same")
+
     def test_branch_text_in_summary_renders_literally(self):
-        names = [b"[l](javascript:alert(1)).md", b"![i](https:x.png).md", b"**b** `c` <i>.md", b"a|b.md"]
+        names = [b"[l](javascript:alert(1)).md", b"![i](https:x.png).md", b"**b** `c` <i>.md", b"a|b.md",
+                 b"```x.md", b"leading.txt", b" leading.txt", b"\xc2\xa0leading.txt", b"\xe2\x80\xaetxt.md"]
         subject = ("[x](javascript:alert(1)) ![i](https://e.test/i.png) **bold** `code` <b>x</b> | \\*lit\\* "
-                   "\u2028- after sep")
-        sha = self.plumbing_commit("t3/<a>|`c`!", [(b"100644", "blob", b"x\n", n) for n in names], msg=subject)
+                   "``` ~~~ \u2028- after sep")
+        head = "t3/<a>|`c`!"
+        sha = self.plumbing_commit(head, [(b"100644", "blob", b"x\n", n) for n in names], msg=subject)
         pr = "https://x.test/p)[y](javascript:alert(1))"
-        plan_dir = self.build(head="t3/<a>|`c`!", pr=pr, plan_id="hostile")
+        plan_dir = self.build(head=head, pr=pr, plan_id="hostile")
         summary = self.read(plan_dir, "summary.md")
         self.assertEqual(self.load(plan_dir)["review"]["headSha"], sha)
         page = markdown.md_to_html(summary)
-        self.assertEqual(re.findall(r"<a [^>]*>", page),
-                         ['<a href="https://x.test/p%29[y]%28javascript:alert%281%29%29" target="_blank" '
-                          'rel="noopener">'])
-        self.assertNotIn("<img", page)
-        self.assertNotIn("<em>", page)
-        self.assertNotIn("<code>c</code>", page)
-        self.assertNotIn("<strong>b</strong>", page)
-        self.assertNotIn("<strong>bold</strong>", page)
-        self.assertNotIn("<i>", page)
-        text = html_text(page)
-        self.assertIn("[x](javascript:alert(1)) ![i](https://e.test/i.png) **bold** `code` <b>x</b> | \\*lit\\* "
-                      "\\u2028- after sep", text, "the whole subject, as written")
-        for n in names:
-            self.assertIn(n.decode(), text)
-        self.assertIn("Review: t3/<a>|`c`!", text)
-        self.assertIn(pr, text)
-        rows = re.findall(r"<tr>.*?</tr>", page)
-        self.assertEqual(len(rows), 1 + len(names))
-        self.assertTrue(all(r.count("<td>") == 4 for r in rows[1:]), rows)
+        tags = {t for t in re.findall(r"</?([a-z0-9]+)", page) if not re.fullmatch(r"h[1-6]", t)}
+        self.assertEqual(tags, {"p", "pre", "code"}, "only the generator's own markup")
+        blocks = [html_text(b).split("\n") for b in re.findall(r"<pre[^>]*><code>(.*?)</code></pre>", page, re.S)]
+        self.assertEqual([len(b) for b in blocks], [5, 1, len(names)], "one line per entry, no fence closed early")
+        q = review_branch.quote
+        self.assertEqual(blocks[0][1], "head         %s at %s" % (q(head), sha[:12]))
+        self.assertEqual(blocks[0][4], "pull request %s" % q(pr))
+        self.assertEqual(blocks[1], ["%s %s" % (sha[:12], q(subject))])
+        self.assertIn('\\u2028- after sep"', blocks[1][0], "the whole subject, as written")
+        shown = [line[line.index('"'):] for line in blocks[2]]
+        self.assertEqual(sorted(shown), sorted(q(n.decode()) for n in names))
+        self.assertIn('"\\xa0leading.txt"', shown)
+        self.assertIn('"\\u202etxt.md"', shown)
+        self.assertEqual(len(set(shown)), len(names), "names that differ look different")
 
 
 def html_text(page):

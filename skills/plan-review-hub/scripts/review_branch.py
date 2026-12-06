@@ -13,8 +13,8 @@ The repository is only read: rev-parse, merge-base, diff, cat-file and log on
 refs and objects that already exist. Nothing is fetched (every git transport
 is switched off), checked out or written inside it. Inherited GIT_*
 variables are dropped, so --repo alone picks the repository. A shallow
-repository, one with a grafts file, and a --plans folder inside the
-repository's git storage are refused before anything is written.
+repository, one with a grafts file or alternates, and a --plans folder
+inside the repository's git storage are refused before anything is written.
 
 First run only: an existing <plans>/<id>/ is refused, whatever it holds.
 Refreshing a plan is not supported yet.
@@ -31,7 +31,6 @@ import re
 import subprocess
 import sys
 import unicodedata
-import urllib.parse
 
 # Git runs with every inherited GIT_* variable removed (GIT_DIR,
 # GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG*, GIT_TRACE*
@@ -47,8 +46,6 @@ _PR_SUFFIX = re.compile(r"^(.+?)=(https?://\S+)$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _WIN_CHARS = re.compile(r'[<>:"|?*\\\x00-\x1f]')
 _WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {d + n for d in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
-# Markdown punctuation that summary.md escapes so branch text renders literally
-_MD_PUNCT = re.compile(r"([\\`*_\[\]()<>!|~&])")
 
 
 class ReviewError(Exception):
@@ -114,14 +111,22 @@ def alias_key(path):
     return unicodedata.normalize("NFC", path).casefold()
 
 
-def show(text):
-    """Branch-controlled text for summary.md, rendered as literal text: Markdown
-    punctuation is backslash-escaped (CommonMark, and the hub's renderer), and
-    control characters and line or paragraph separators become \\xNN or
-    \\uNNNN, so the text stays on its line."""
-    return "".join(("\\x%02x" % ord(c) if ord(c) < 0x100 else "\\u%04x" % ord(c))
-                   if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c
-                   for c in _MD_PUNCT.sub(r"\\\1", text))
+def quote(text):
+    """Branch-controlled text for summary.md, in double quotes, on one line.
+    Backslash and double quote are backslash-escaped. Control and format
+    characters (tabs, bidi controls, zero-width), line and paragraph
+    separators, and every space but U+0020 become \\xNN, \\uNNNN or
+    \\UNNNNNNNN. So two different texts never look the same."""
+    out = []
+    for c in text:
+        if c in '\\"':
+            out.append("\\" + c)
+        elif c != " " and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Zs"):
+            n = ord(c)
+            out.append("\\x%02x" % n if n < 0x100 else "\\u%04x" % n if n < 0x10000 else "\\U%08x" % n)
+        else:
+            out.append(c)
+    return '"%s"' % "".join(out)
 
 
 def parse_head(spec):
@@ -251,32 +256,34 @@ def blob(repo, sha):
     return git(repo, "cat-file", "blob", sha, binary=True)
 
 
-def summary_md(title, review, files, commits):
-    pr = review["pr"]
-    lines = ["# %s" % show(title), "",
-             "- **Repository:** %s" % show(review["repo"]),
-             "- **Head:** %s at `%s`" % (show(review["head"]), review["headSha"][:12]),
-             "- **Base:** %s at `%s`" % (show(review["base"]), review["baseSha"][:12]),
-             "- **Merge-base:** `%s`" % review["mergeBase"][:12]]
-    if pr:  # an http(s) link; the target is percent-encoded so it cannot end the link early
-        lines.append("- **Pull request:** [%s](%s)" % (show(pr), urllib.parse.quote(pr, safe="/:?#[]@!$&+,;=%~")))
+def summary_md(review, files, commits):
+    """summary.md. All branch text (refs, the repository path, the PR link,
+    commit subjects and file paths) is quoted on its own line of a fenced
+    text block, after a fixed label, a SHA or a status. So no line can close
+    the fence, and none of it is read as Markdown."""
     added = sum(f["added"] or 0 for f in files)
     removed = sum(f["removed"] or 0 for f in files)
-    lines += ["", "%d file%s changed, +%d −%d lines." % (
-        len(files), "" if len(files) == 1 else "s", added, removed), ""]
+    lines = ["# Review summary", "",
+             "%d file%s changed, +%d −%d lines." % (len(files), "" if len(files) == 1 else "s", added, removed), "",
+             "```text",
+             "repository   %s" % quote(review["repo"]),
+             "head         %s at %s" % (quote(review["head"]), review["headSha"][:12]),
+             "base         %s at %s" % (quote(review["base"]), review["baseSha"][:12]),
+             "merge-base   %s" % review["mergeBase"][:12]]
+    if review["pr"]:
+        lines.append("pull request %s" % quote(review["pr"]))
+    lines += ["```", ""]
     if commits:
-        lines += ["## Commits", ""] + ["- `%s` %s" % (c[:12], show(s)) for c, s in commits] + [""]
+        lines += ["## Commits", "", "```text"] + ["%s %s" % (c[:12], quote(s)) for c, s in commits] + ["```", ""]
     if files:
-        lines += ["## Files", "", "| Status | File | Added | Removed |", "| --- | --- | --- | --- |"]
+        lines += ["## Files", "", "```text"]
         for f in files:
-            name = show(f["path"])
+            name = quote(f["path"])
             if f["status"] == "R":
-                name = "%s → %s" % (show(f["old"]), show(f["path"]))
-            if f["binary"]:
-                lines.append("| %s, binary | %s | – | – |" % (f["status"], name))
-            else:
-                lines.append("| %s | %s | +%d | −%d |" % (f["status"], name, f["added"] or 0, f["removed"] or 0))
-        lines.append("")
+                name = "%s → %s" % (quote(f["old"]), name)
+            counts = "binary" if f["binary"] else "+%d −%d" % (f["added"] or 0, f["removed"] or 0)
+            lines.append("%s %-12s %s" % (f["status"], counts, name))
+        lines += ["```", ""]
     return "\n".join(lines)
 
 
@@ -310,18 +317,11 @@ def refuse_existing(plan_dir):
                        "the old folder away." % plan_dir)
 
 
-def _unquote_c(line):
-    """A double-quoted alternates line, unquoted as git does (C-style escapes)."""
-    esc = {b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"v": b"\v"}
-    return re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m.group(1), 8) & 0xff]) if len(m.group(1)) == 3
-                  else esc.get(m.group(1), m.group(1)), line[1:-1])
-
-
 def git_storage(repo):
-    """Refuse a shallow repository or one with a grafts file, then return the
-    real paths of the repository's git storage: its git directory, common
-    directory, object directory and every alternate object directory (followed
-    as git follows them, up to five levels)."""
+    """Refuse a shallow repository, one with a grafts file and one that
+    borrows objects from alternates, then return the real paths of the
+    repository's git storage: its git directory, common directory and object
+    directory."""
     out = git(repo, "rev-parse", "--is-shallow-repository", "--absolute-git-dir", "--git-common-dir",
               "--git-path", "objects", "--git-path", "info/grafts", binary=True).split(b"\n")
     if len(out) != 6 or out[5]:
@@ -335,25 +335,16 @@ def git_storage(repo):
         raise ReviewError("%s has a grafts file, %s, which rewrites history, so the merge-base and the "
                           "before files could be wrong. Review from a clone without one, or remove the "
                           "grafts file if it is yours, and run again." % (repo, grafts))
-    dirs, todo = [git_dir, common, objects], [(objects, 0)]
-    while todo:
-        obj, depth = todo.pop()
-        try:
-            with open(os.path.join(obj, "info", "alternates"), "rb") as f:
-                lines = f.read().split(b"\n")
-        except OSError:
-            continue
-        for line in lines:
-            if not line or line.startswith(b"#"):
-                continue
-            if line.startswith(b'"') and line.endswith(b'"'):
-                line = _unquote_c(line)
-            alt = os.path.realpath(os.path.join(obj, os.fsdecode(line)))
-            if alt not in dirs:
-                dirs.append(alt)
-                if depth < 4:
-                    todo.append((alt, depth + 1))
-    return dirs
+    alternates = os.path.join(objects, "info", "alternates")
+    try:
+        borrows = os.stat(alternates).st_size > 0  # any content, even a comment: not parsed
+    except FileNotFoundError:
+        borrows = False
+    if borrows:
+        raise ReviewError("%s borrows objects from other repositories (%s). review_branch.py does not "
+                          "support alternates: review from a clone that holds its own objects, such "
+                          "as one made with git clone --no-local." % (repo, alternates))
+    return [git_dir, common, objects]
 
 
 def check_destination(parent, storage):
@@ -476,7 +467,7 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
                 len(files), "" if len(files) == 1 else "s", added, removed, head, base),
             "branch": head, "review": review, "generatedAt": _now(),
             "docs": ["summary.md"] + entries, "decisions": []}
-    outputs["summary.md"] = summary_md(plan["title"], review, files, commits).encode("utf-8")
+    outputs["summary.md"] = summary_md(review, files, commits).encode("utf-8")
 
     os.makedirs(plans, exist_ok=True)
     try:
