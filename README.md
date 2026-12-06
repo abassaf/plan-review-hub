@@ -74,7 +74,7 @@ metadata.
    ```powershell
    $SKILL = ".claude\skills\plan-review-hub", ".agents\skills\plan-review-hub",
      "$HOME\.claude\skills\plan-review-hub", "$HOME\.agents\skills\plan-review-hub",
-     "$env:CODEX_HOME\skills\plan-review-hub", "$HOME\.codex\skills\plan-review-hub" |
+     "$HOME\.codex\skills\plan-review-hub" |
      Where-Object { Test-Path $_ } | Select-Object -First 1
    python "$SKILL\scripts\serve.py" --plans "$PWD\plans" --state "$PWD\.planning-hub"
    ```

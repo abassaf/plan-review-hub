@@ -3178,13 +3178,13 @@ class BindDefault(unittest.TestCase):
         self.assertIn("running on 127.0.0.1:", read(log))
 
     def test_a_read_only_state_folder_still_serves_without_a_token(self):
-        # as at a4f3562: a hub with no token writes nothing new to a used state on start
+        # as at a4f3562: a hub with no token writes nothing new to a used state on start.
+        # The state is made by hand, holding only what a hub before this one wrote.
         if os.geteuid() == 0:
             raise unittest.SkipTest("root ignores the folder's mode")
-        proc, port, _ = launch(self, self.root)
-        self.assertEqual(fetch(port, "/")[0], 200)  # makes hub-id
-        proc.kill()
-        proc.wait(timeout=3)
+        os.makedirs(os.path.join(self.state, "feedback"))
+        write(self.state, "hub-id", "0123456789abcdef")
+        serve.hubctl.mark_made_for(self.state, "hub-id")
         os.chmod(self.state, 0o555)
         self.addCleanup(os.chmod, self.state, 0o755)
         _, port, _ = launch(self, self.root)
