@@ -6,9 +6,9 @@ usual verdict, decisions and annotations. This file defines the folder that
 `scripts/review_branch.py` writes and the diff engine in `scripts/prh/diff.py`.
 A later change folds the contract into `docs/plan-format.md`.
 
-The hub renders review plans from the next change (plan 04b) onwards. Until
-then, do not point a running hub at a review folder: its file entries are
-objects, which the current page code does not expect.
+For now the hub shows a review plan's `summary.md` and takes its verdict and
+feedback. The changed files (the object entries in `docs`) render from the
+next change (plan 04b) onwards.
 
 ## Generating a review
 
@@ -21,6 +21,9 @@ python3 scripts/review_branch.py --repo ~/code/site --base origin/main --head t3
 - For several heads, repeat `--head REF[=PR_URL]`, or use a `--branches FILE`
   that lists one head per line as `ref`, `ref=PR_URL` or `ref PR_URL`. Blank
   lines and lines starting with `#` are skipped.
+- A head is used as given. Only ASCII spaces, tabs and line ends are trimmed
+  (and separate a `--branches` line's fields), because a ref name may hold
+  any other space, such as U+00A0.
 - `--id` sets the plan id and needs exactly one head. Use it when the default
   id's folder already exists (see [First run only](#first-run-only)). The
   title is not an option: edit `title` in `plan.json`.
@@ -251,14 +254,19 @@ path, the PR link, commit subjects and file paths appear only inside fenced
 commit SHA or a file status, so no line can close the fence, and nothing in
 the block is read as Markdown (the PR link is not clickable there).
 
-Each value is in double quotes:
-- a backslash or double quote inside it is backslash-escaped;
-- control and format characters, line and paragraph separators, and every
-  space other than U+0020 are written as `\xNN`, `\uNNNN` or `\UNNNNNNNN`.
+Each value is in double quotes, with a backslash or double quote inside it
+backslash-escaped. Other characters are written as `\xNN`, `\uNNNN` or
+`\UNNNNNNNN`:
+- **Names** (refs, the repository path, the PR link and file paths): every
+  character outside printable ASCII, as git shows paths by default
+  (`core.quotepath`). So two names that differ never look the same, whether
+  by a space, an invisible or combining character, a look-alike letter or
+  Unicode normalisation. `café.md` shows as `"caf\xe9.md"`.
+- **Commit subjects**: only control and format characters (bidi controls,
+  zero-width characters), line and paragraph separators and spaces other
+  than U+0020, so a subject stays readable in any language.
 
-So a tab or newline cannot start a new line, and names that differ only in
-spaces, invisible or bidi characters look different. Commit records are
-split on LF only.
+So no value can start a new line. Commit records are split on LF only.
 
 ## Diff engine: scripts/prh/diff.py
 
@@ -342,9 +350,6 @@ Rules:
   Anchoring). The unified diff is still valid.
 - **Non-UTF-8 paths are refused** until renamed, both changed files and the
   repository path. So is a repository path that contains a line feed.
-- **Look-alike characters.** `summary.md` escapes invisible characters, but
-  names that differ only by look-alike letters (Latin `a` and Cyrillic `а`)
-  or by Unicode normalisation in a rename still look the same.
 - **A failed clean-up is reported as a failed run.** If the temp name
   cannot be removed after `plan.json` is published, the error says the run
   left no `plan.json`, though `plan.json` is in place.

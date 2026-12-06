@@ -43,6 +43,7 @@ GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
            "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "",
            "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"}
 _PR_SUFFIX = re.compile(r"^(.+?)=(https?://\S+)$")
+_ASCII_WS = " \t\r\n\x0b\x0c"  # str.strip() and split() would also take U+00A0 and other spaces
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _WIN_CHARS = re.compile(r'[<>:"|?*\\\x00-\x1f]')
 _WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {d + n for d in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
@@ -111,42 +112,48 @@ def alias_key(path):
     return unicodedata.normalize("NFC", path).casefold()
 
 
-def quote(text):
+def quote(text, prose=False):
     """Branch-controlled text for summary.md, in double quotes, on one line.
-    Backslash and double quote are backslash-escaped. Control and format
-    characters (tabs, bidi controls, zero-width), line and paragraph
-    separators, and every space but U+0020 become \\xNN, \\uNNNN or
-    \\UNNNNNNNN. So two different texts never look the same."""
+    Backslash and double quote are backslash-escaped; other characters are
+    written as \\xNN, \\uNNNN or \\UNNNNNNNN. For a name (a ref, path or link)
+    that is every character outside printable ASCII, as git shows paths by
+    default (core.quotepath), so two different names never look the same.
+    For prose (a commit subject) it is only control and format characters,
+    line and paragraph separators and spaces other than U+0020, so the text
+    stays readable."""
     out = []
     for c in text:
         if c in '\\"':
             out.append("\\" + c)
-        elif c != " " and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Zs"):
+        elif " " <= c <= "~" or prose and unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp", "Zs"):
+            out.append(c)
+        else:
             n = ord(c)
             out.append("\\x%02x" % n if n < 0x100 else "\\u%04x" % n if n < 0x10000 else "\\U%08x" % n)
-        else:
-            out.append(c)
     return '"%s"' % "".join(out)
 
 
 def parse_head(spec):
-    """"branch" or "branch=https://pr-url" -> (branch, pr or None)."""
-    m = _PR_SUFFIX.match(spec.strip())
+    """"branch" or "branch=https://pr-url" -> (branch, pr or None). Only
+    ASCII whitespace is trimmed: a ref name may hold any other space."""
+    spec = spec.strip(_ASCII_WS)
+    m = _PR_SUFFIX.match(spec)
     if m:
         return m.group(1), m.group(2)
-    return spec.strip(), None
+    return spec, None
 
 
 def read_branches(path):
     """A --branches file: one head per line, "branch", "branch=url" or
-    "branch url". Blank lines and lines starting with # are ignored."""
+    "branch url", split on ASCII whitespace only. Blank lines and lines
+    starting with # are ignored."""
     heads = []
     with open(path, encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
+            line = line.strip(_ASCII_WS)
             if not line or line.startswith("#"):
                 continue
-            fields = line.split()
+            fields = re.split("[%s]+" % _ASCII_WS, line)
             if len(fields) == 2 and re.match(r"https?://", fields[1]):
                 heads.append((fields[0], fields[1]))
             elif len(fields) == 1:
@@ -274,7 +281,8 @@ def summary_md(review, files, commits):
         lines.append("pull request %s" % quote(review["pr"]))
     lines += ["```", ""]
     if commits:
-        lines += ["## Commits", "", "```text"] + ["%s %s" % (c[:12], quote(s)) for c, s in commits] + ["```", ""]
+        lines += ["## Commits", "", "```text"] + ["%s %s" % (c[:12], quote(s, prose=True))
+                                                   for c, s in commits] + ["```", ""]
     if files:
         lines += ["## Files", "", "```text"]
         for f in files:

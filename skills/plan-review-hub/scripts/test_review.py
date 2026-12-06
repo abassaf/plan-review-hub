@@ -1366,16 +1366,24 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(q('a"b\\c d'), '"a\\"b\\\\c d"')
         self.assertEqual(q("\t\r\x85\u2028\u2029\x0b\x0c\x1c"), '"\\x09\\x0d\\x85\\u2028\\u2029\\x0b\\x0c\\x1c"')
         self.assertEqual(q("\u00a0\u3000\u200b\u202e\U000e0001"), '"\\xa0\\u3000\\u200b\\u202e\\U000e0001"')
-        self.assertEqual(q("caf\u00e9 *[x]* `y` ~~~"), '"caf\u00e9 *[x]* `y` ~~~"')
+        # a name shows printable ASCII only, as git shows paths by default
+        self.assertEqual(q("caf\u00e9 *[x]* `y` ~~~"), '"caf\\xe9 *[x]* `y` ~~~"')
+        self.assertEqual(q("a\u034f.txt"), '"a\\u034f.txt"')
+        # prose keeps letters and marks, and still escapes what could hide or break a line
+        self.assertEqual(q("caf\u00e9\u0301 \u202e\u200b\u00a0\t", prose=True), '"caf\u00e9\u0301 \\u202e\\u200b\\xa0\\x09"')
         # every line separator Python's splitlines() knows (the hub splits on them) is escaped
         seps = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
-        self.assertEqual(len(q(seps + "x").splitlines()), 1)
-        texts = [" a", "a", "a ", "\u00a0a", "\\x20a", '"a', "\\", "\\\\", "a\u200b", "\u202ea"]
-        self.assertEqual(len({q(t) for t in texts}), len(texts), "two different texts look the same")
+        for prose in (False, True):
+            self.assertEqual(len(q(seps + "x", prose=prose).splitlines()), 1)
+        texts = [" a", "a", "a ", "\u00a0a", "\\x20a", '"a', "\\", "\\\\", "a\u200b", "\u202ea", "a\u034f",
+                 "\u00e9", "e\u0301", "\u0430", "\u3164a", "a\ufe0f"]
+        self.assertEqual(len({q(t) for t in texts}), len(texts), "two different names look the same")
+        self.assertTrue(all(" " <= c <= "~" for t in texts for c in q(t)))
 
     def test_branch_text_in_summary_renders_literally(self):
         names = [b"[l](javascript:alert(1)).md", b"![i](https:x.png).md", b"**b** `c` <i>.md", b"a|b.md",
-                 b"```x.md", b"leading.txt", b" leading.txt", b"\xc2\xa0leading.txt", b"\xe2\x80\xaetxt.md"]
+                 b"```x.md", b"leading.txt", b" leading.txt", b"\xc2\xa0leading.txt", b"\xe2\x80\xaetxt.md",
+                 b"a.txt", b"a\xcd\x8f.txt"]  # U+034F COMBINING GRAPHEME JOINER is invisible
         subject = ("[x](javascript:alert(1)) ![i](https://e.test/i.png) **bold** `code` <b>x</b> | \\*lit\\* "
                    "``` ~~~ \u2028- after sep")
         head = "t3/<a>|`c`!"
@@ -1392,13 +1400,30 @@ class GeneratorTests(unittest.TestCase):
         q = review_branch.quote
         self.assertEqual(blocks[0][1], "head         %s at %s" % (q(head), sha[:12]))
         self.assertEqual(blocks[0][4], "pull request %s" % q(pr))
-        self.assertEqual(blocks[1], ["%s %s" % (sha[:12], q(subject))])
+        self.assertEqual(blocks[1], ["%s %s" % (sha[:12], q(subject, prose=True))])
         self.assertIn('\\u2028- after sep"', blocks[1][0], "the whole subject, as written")
         shown = [line[line.index('"'):] for line in blocks[2]]
         self.assertEqual(sorted(shown), sorted(q(n.decode()) for n in names))
         self.assertIn('"\\xa0leading.txt"', shown)
         self.assertIn('"\\u202etxt.md"', shown)
+        self.assertIn('"a\\u034f.txt"', shown)
         self.assertEqual(len(set(shown)), len(names), "names that differ look different")
+
+    def test_a_head_is_used_exactly_as_given(self):
+        # str.strip() and split() would also remove U+00A0, which a ref name may start with
+        nbsp = " t3/feature"
+        sha = self.plumbing_commit(nbsp, [(b"100644", "blob", b"other\n", b"other.md")])
+        self.assertNotEqual(sha, run_git(self.repo, "rev-parse", "t3/feature").strip())
+        branches = os.path.join(self.tmp, "branches.txt")
+        with open(branches, "w", encoding="utf-8") as f:
+            f.write("# heads\n%s https://x.test/3\n" % nbsp)
+        runs = [("a", ["--head", nbsp]), ("b", ["--head", nbsp + "=https://x.test/2"]), ("c", ["--branches", branches])]
+        for plan_id, args in runs:
+            argv = ["--repo", self.repo, "--base", "main", "--plans", self.plans, "--id", plan_id] + args
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(review_branch.main(argv), 0, err.getvalue())
+            review = self.load(os.path.join(self.plans, plan_id))["review"]
+            self.assertEqual((review["head"], review["headSha"]), (nbsp, sha), args)
 
 
 def html_text(page):
