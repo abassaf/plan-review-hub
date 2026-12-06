@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -155,25 +157,43 @@ def check_json_files() -> None:
         load_json(progress_path)
 
 
-def run_checked(cmd: list[str], *, optional: bool = False) -> None:
-    if optional and not shutil.which(cmd[0]):
-        print(f"skip: {cmd[0]} not found")
-        return
-    result = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+def child_env() -> dict:
+    """Environment for child processes: the live hub's settings (token, port,
+    title...) must not leak in, and output must decode as UTF-8."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def run_checked(cmd: list[str]) -> None:
+    result = subprocess.run(cmd, cwd=ROOT, env=child_env(), encoding="utf-8",
+                            errors="replace", capture_output=True)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise CheckError(f"Command failed: {' '.join(cmd)}\n{detail}")
 
 
+def check_hub_assets() -> None:
+    for name in ("hub.css", "hub.js", "themes/default.css"):
+        read_text(ROOT / "assets" / name)
+
+
 def check_server_syntax() -> None:
-    run_checked([sys.executable, "-m", "py_compile", "scripts/serve.py"])
-    run_checked(["node", "--check", "scripts/serve.mjs"], optional=True)
+    files = sorted(rel(p) for d in ("scripts", "scripts/prh") for p in (ROOT / d).glob("*.py"))
+    if "scripts/prh/handler.py" not in files:
+        raise CheckError("Missing required package: scripts/prh/")
+    run_checked([sys.executable, "-m", "py_compile", *files])
 
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def run_test_suite() -> None:
+    for suite in ("scripts/test_hub.py", "scripts/test_hubctl.py"):
+        run_checked([sys.executable, suite])
+
+
+def run_bench() -> None:
+    sys.stdout.flush()  # the budgets print as they are measured
+    if subprocess.run([sys.executable, "scripts/bench_hub.py"], cwd=ROOT, env=child_env()).returncode:
+        raise CheckError("a speed budget was missed (see above)")
 
 
 def fetch_json(url: str) -> object:
@@ -187,43 +207,41 @@ def fetch_text(url: str) -> str:
 
 
 def smoke_server() -> None:
-    port = free_port()
+    work = Path(tempfile.mkdtemp(prefix="prh-smoke-"))
+    log_path = work / "server.log"
     cmd = [
         sys.executable,
-        "scripts/serve.py",
+        str(ROOT / "scripts" / "serve.py"),
         "--host",
         "127.0.0.1",
         "--port",
-        str(port),
+        "0",
         "--plans",
-        "examples/plans",
+        str(ROOT / "examples" / "plans"),
         "--audits",
-        "examples/audits",
+        str(ROOT / "examples" / "audits"),
         "--state",
-        ".planning-hub/validate-smoke",
+        str(work / "state"),
     ]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=ROOT,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    env = child_env()
+    proc = None
     try:
-        base = f"http://127.0.0.1:{port}"
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.time() + 5
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                output = proc.stdout.read() if proc.stdout else ""
-                raise CheckError(f"Smoke server exited early:\n{output.strip()}")
-            try:
-                if fetch_json(f"{base}/healthz").get("status") == "ok":
-                    break
-            except Exception:
-                time.sleep(0.1)
-        else:
-            raise CheckError("Smoke server did not become healthy")
+        while True:
+            output = log_path.read_text(encoding="utf-8", errors="replace")
+            listening = re.search(r"running on 127\.0\.0\.1:(\d+)\n", output)
+            if listening:
+                break
+            if proc.poll() is not None or time.time() > deadline:
+                raise CheckError(f"Smoke server did not start:\n{output.strip()}")
+            time.sleep(0.02)
 
+        port = int(listening.group(1))
+        base = f"http://127.0.0.1:{port}"
+        if fetch_json(f"{base}/healthz").get("status") != "ok":
+            raise CheckError("Smoke server did not become healthy")
         index = fetch_text(f"{base}/")
         plan = fetch_text(f"{base}/plan/api-versioning")
         audit = fetch_text(f"{base}/audit/operator-precedence-sweep")
@@ -246,13 +264,14 @@ def smoke_server() -> None:
         if "Findings audit" not in audit or "Needs fixing" not in audit:
             raise CheckError("Smoke audit page did not render the example findings audit")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=3)
-        shutil.rmtree(ROOT / ".planning-hub" / "validate-smoke", ignore_errors=True)
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def check_provider_wording() -> None:
@@ -269,18 +288,23 @@ def check_provider_wording() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true", help="start the Python server and fetch smoke-test pages")
+    parser.add_argument("--smoke", action="store_true", help="start the server, fetch smoke-test pages and run the test suite")
+    parser.add_argument("--bench", action="store_true", help="check the speed budgets (scripts/bench_hub.py)")
     args = parser.parse_args()
 
     checks = [
         ("skill frontmatter", check_skill_frontmatter),
         ("Codex UI metadata", check_openai_yaml),
         ("JSON and plan docs", check_json_files),
+        ("hub assets", check_hub_assets),
         ("server syntax", check_server_syntax),
         ("provider wording", check_provider_wording),
     ]
     if args.smoke:
         checks.append(("Python server smoke", smoke_server))
+        checks.append(("test suite", run_test_suite))
+    if args.bench:
+        checks.append(("speed budgets", run_bench))
 
     failed = False
     for label, fn in checks:

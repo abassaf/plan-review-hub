@@ -11,8 +11,8 @@ review, answer the decisions, set a verdict (approve / approve with changes / ho
 reject), and submit. The agent reads the feedback and dispatches each approved plan to its
 own git worktree and implementation agent. Nothing merges to `main` until you say so.
 
-**Zero external dependencies.** The server runs with `python3` (stdlib only) or
-`node` (built-ins only). No npm install. No pip install.
+**Zero external dependencies.** There is one server, and it runs on Python 3.9 or newer
+using only the standard library. No pip install.
 
 ## Install
 
@@ -25,20 +25,23 @@ provider). The `--copy` flag copies the files so you can edit them locally.
 
 ### Manual install (fallback)
 
-If `npx skills` is not available, install directly into the provider's skills directory:
+If `npx skills` is not available, clone the repository anywhere and copy its
+`skills/plan-review-hub` folder into the provider's skills directory:
+
+```bash
+git clone https://github.com/abassaf/plan-review-hub.git /tmp/plan-review-hub
+```
 
 **Codex:**
 ```bash
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
-git clone https://github.com/abassaf/plan-review-hub.git \
-  "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"
+cp -R /tmp/plan-review-hub/skills/plan-review-hub "${CODEX_HOME:-$HOME/.codex}/skills/"
 ```
 
 **Claude Code:**
 ```bash
 mkdir -p .claude/skills
-git clone https://github.com/abassaf/plan-review-hub.git \
-  .claude/skills/plan-review-hub
+cp -R /tmp/plan-review-hub/skills/plan-review-hub .claude/skills/
 ```
 
 Codex reads `SKILL.md` for trigger metadata and `agents/openai.yaml` for optional UI
@@ -52,13 +55,30 @@ metadata.
    Claude Code users can also say:
    > "Read SKILL.md and create plans for [your work]"
 
-2. **Start the hub:**
+2. **Start the hub** from your project folder. If the project uses git, first add
+   `.planning-hub/` to its `.gitignore`: that folder holds the access token and your
+   reviews. The loop finds the folder the skill was installed into:
    ```bash
-   python3 skills/plan-review-hub/scripts/serve.py --plans plans
-   # or
-   node skills/plan-review-hub/scripts/serve.mjs --plans plans
+   for SKILL in .claude/skills/plan-review-hub .agents/skills/plan-review-hub \
+       "$HOME/.claude/skills/plan-review-hub" "$HOME/.agents/skills/plan-review-hub" \
+       "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"; do
+     [ -d "$SKILL" ] && break
+   done
+   python3 "$SKILL/scripts/hubctl.py" start --plans "$PWD/plans" --state "$PWD/.planning-hub"
+   python3 "$SKILL/scripts/hubctl.py" url --state "$PWD/.planning-hub"
    ```
-   Open the printed URL in your browser.
+   Open a printed link. It carries the access token, so treat it as a password.
+
+   `hubctl.py` runs on macOS and Linux. On Windows, run the server itself, which listens
+   on this computer only, and open `http://127.0.0.1:8770/`. In PowerShell:
+   ```powershell
+   $SKILL = ".claude\skills\plan-review-hub", ".agents\skills\plan-review-hub",
+     "$HOME\.claude\skills\plan-review-hub", "$HOME\.agents\skills\plan-review-hub",
+     "$HOME\.codex\skills\plan-review-hub" |
+     Where-Object { Test-Path $_ } | Select-Object -First 1
+   python "$SKILL\scripts\serve.py" --plans "$PWD\plans" --state "$PWD\.planning-hub"
+   ```
+   The server reads a relative path from the skill folder, so give it absolute paths.
 
 3. **Review each plan**, answer the decision questions, set a verdict, submit.
 
@@ -67,21 +87,43 @@ metadata.
 
 5. **Track progress** - the hub shows live implementation status as the agent works.
 
+## Reviewing in the browser
+
+- **Hub index.** A bar shows how many plans are reviewed ("4 of 6 reviewed"). Filter the
+  list by status (All, Needs review, Approved, Hold, In progress, Done) or search it. Each
+  plan shows its status and how many notes it has.
+- **Plan page.** Three zones: an outline on the left (documents, headings and a "read" tick
+  for each document), the documents in the centre, and a review panel on the right that
+  stays in view while you read. A document is ticked when you reach its end, or by hand.
+- **Review panel.** The verdict, the decisions, notes and Submit. It counts the decisions
+  answered ("2 of 4 decisions answered") and warns when one is not, but never blocks the
+  submit. After a submit, **Next plan to review** opens the next plan with no verdict.
+- **Notes.** Select text in a document to comment on it or cut it. The Notes button lists
+  the comments and cuts for the page.
+- **Small screens.** Below 900 px the outline folds into a menu, and a bottom bar offers
+  **Read · Review · Notes**. Review and Notes open as sheets, with Submit pinned.
+- **Theme.** Light and dark follow the system. The Light / Dark / System control in the top
+  bar overrides it, and the choice is kept in that browser.
+- **Keyboard.** `j` / `k` next and previous heading, `[` / `]` previous and next plan,
+  `r` review panel, `?` the list of shortcuts, Ctrl or Cmd + Enter to submit, Esc to close
+  a popup or sheet. Single keys do nothing while a field has the focus.
+
 ## Try the examples
 
 The `skills/plan-review-hub/examples/plans/` directory contains 3 realistic plans (API versioning, dark mode,
 rate limiting) that render out-of-the-box:
 
 ```bash
-python3 skills/plan-review-hub/scripts/serve.py --plans skills/plan-review-hub/examples/plans --port 8770
+python3 skills/plan-review-hub/scripts/serve.py --plans examples/plans --port 8770
 # open http://localhost:8770/
 ```
 
-The `skills/plan-review-hub/examples/audits/` directory contains a sample findings audit that renders at
-`/audit/<id>`:
+The server reads a relative path from the skill folder, so `examples/plans` works from any
+folder. The `skills/plan-review-hub/examples/audits/` directory contains a sample findings
+audit that renders at `/audit/<id>`:
 
 ```bash
-python3 skills/plan-review-hub/scripts/serve.py --audits skills/plan-review-hub/examples/audits --port 8770
+python3 skills/plan-review-hub/scripts/serve.py --audits examples/audits --port 8770
 # open http://localhost:8770/audit/operator-precedence-sweep
 ```
 
@@ -126,7 +168,7 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 ```json
 {
   "port":      8770,
-  "host":      "0.0.0.0",
+  "host":      null,
   "plansDir":  "plans",
   "source":    "auto",
   "themePath": "assets/themes/default.css",
@@ -141,47 +183,57 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 | Env var | Description |
 |---------|-------------|
 | `PLAN_HUB_PORT` | TCP port (default: `8770`) |
-| `PLAN_HUB_HOST` | Bind address (default: `0.0.0.0`) |
+| `PLAN_HUB_HOST` | Bind address (default: `0.0.0.0` with a token or `--lan`, else `127.0.0.1`) |
 | `PLAN_HUB_PLANS_DIR` | Plans directory path |
 | `PLAN_HUB_SOURCE` | `auto` / `generic` / `openspec` |
 | `PLAN_HUB_THEME` | Path to CSS theme file |
 | `PLAN_HUB_STATE_DIR` | Feedback + progress state dir (default: `.planning-hub`) |
 | `PLAN_HUB_AUDITS_DIR` | Findings-audit JSON dir (default: `<state>/audits`) |
-| `PLAN_HUB_TOKEN` | Optional shared-secret access token |
+| `PLAN_HUB_TOKEN` | Shared-secret access token (`auto` keeps a generated one in `<state>/token`) |
 
-**CLI flags** (both servers support the same flags):
+**CLI flags:**
 
 ```
 --port    TCP port
 --host    Bind address
+--lan     Listen on all interfaces, even without a token
 --plans   Plans directory
 --source  auto | generic | openspec
 --theme   CSS theme file path
 --state   State directory path
 --audits  Findings-audit JSON directory
---token   Shared-secret token
+--token   Shared-secret token, or auto to generate one into <state>/token
+--token-file  Read the token from a file, keeping it out of process arguments
 ```
 
 ## Theming
 
-All colours and typography are CSS custom properties in `assets/themes/default.css`.
+Colours are semantic CSS custom properties (`--background`, `--foreground`, `--primary`,
+`--border` and so on) in `assets/themes/default.css`, each with a light and a dark value.
 To re-skin the hub, copy the file, change the token values, and pass `--theme`:
 
 ```bash
 python3 skills/plan-review-hub/scripts/serve.py --theme path/to/my-theme.css
 ```
 
+`/_styleguide` on a running hub shows every component in both palettes. A theme file
+written for an earlier version (with `--bg`, `--accent`, `--ink-900` and so on) still
+works; it has one palette, so the hub hides the Light / Dark / System control.
+
 See `skills/plan-review-hub/assets/themes/README.md` for a description of every token.
 
 ## State
 
-Feedback and progress are written to `.planning-hub/` (gitignored by default):
+Feedback, progress and the access token are written to `.planning-hub/`. Add
+`.planning-hub/` to your project's `.gitignore`, so git leaves them out of your commits:
 
 ```
 .planning-hub/
+├── token               # the access token (0600), when the hub uses one
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
+├── hub-id              # random, made once: a page from another hub is refused
 └── progress.json
 ```
 
@@ -191,13 +243,31 @@ Update `progress.json` manually or have the implementing agent update it as plan
 
 | Route | Description |
 |-------|-------------|
-| `/` | Hub index — all plans with status and progress chips (plus any findings audits) |
-| `/plan/<id>` | Single plan — docs, progress card, feedback form |
+| `/` | Hub index — all plans with status, note counts, filters and search (plus any findings audits) |
+| `/plan/<id>` | Single plan — outline, docs, progress card, review panel |
 | `/audit/<id>` | Findings audit — before/after report with a status badge per finding |
 | `/feedback` | JSON dump of all collected feedback |
 | `/audits` | JSON dump of all findings audits |
-| `/assets/...` | Theme CSS and static assets |
-| `/healthz` | Health check — returns `{"status":"ok"}` |
+| `/assets/...` | The hub's stylesheet and script |
+| `/_styleguide` | Every component, in the light and the dark palette |
+| `/healthz` | Health check — `{"status":"ok"}`; with the token, also version, uptime and plan count |
+| `/version?plan=<id>` | A value that changes whenever a file in the plan folder does |
+
+## Slow or unreachable hub
+
+Every save is sent straight away, and no save waits in the browser. A new highlight or
+cut shows at once, marked until the hub has it. If a save fails, the page says why (the hub
+is unreachable, you need to sign in again with the hub link, or the page came from a
+different hub) and never shows it as saved: a note that was not saved stays in the
+Notes panel with Retry and Discard, and an edit keeps its text.
+
+The feedback form is frozen while it is being sent, and keeps your text if the save fails.
+If a newer review of the plan was saved after the page loaded, the form links to it in a
+new tab and asks you to submit again to replace it.
+
+An open plan checks for changes every five seconds while its tab is visible, and offers a
+reload that keeps your place. While something you typed is not saved, leaving or reloading
+the page asks first.
 
 ## Validation
 
@@ -205,10 +275,13 @@ Run the repository-local validation script before publishing skill changes:
 
 ```bash
 python3 skills/plan-review-hub/scripts/validate_skill.py --smoke
+python3 skills/plan-review-hub/scripts/validate_skill.py --bench
 ```
 
-The validator checks skill metadata, Codex UI metadata, JSON plan files, server syntax, and
-an optional Python server smoke test. Node syntax is checked when `node` is installed.
+The validator checks skill metadata, Codex UI metadata, JSON plan files and server syntax.
+With `--smoke` it also starts the server for a smoke test and runs the test suites
+(`scripts/test_hub.py` and `scripts/test_hubctl.py`, standard library only). `--bench` checks
+the speed budgets on a synthetic project (`scripts/bench_hub.py`).
 
 ## Provider notes
 
@@ -228,13 +301,14 @@ Each submitted plan captures:
 
 ## Security
 
-> **The hub binds to `0.0.0.0` by default — it is reachable by everyone on your LAN.**
-> It is designed for a **trusted LAN** (home or office network) only.
-> **Never expose it to the public internet** without a reverse proxy, TLS, and proper
-> authentication.
+> **Without a token the hub listens on `127.0.0.1` only.** `hubctl start` creates a token
+> and listens on your network. Traffic is plain HTTP, so use it directly only on a
+> **trusted LAN** (home or office). **Never expose it to the public internet** without the
+> token and a TLS-terminating tunnel or reverse proxy.
 
-Use `--token mysecret` for light access control within a shared LAN. The first request
-must include `?token=mysecret`; subsequent requests use a session cookie.
+The first request carries `?token=<secret>`; the hub stores it in a cookie and redirects to
+the address without it. See `skills/plan-review-hub/references/remote-review.md` for review
+from a phone or another network.
 
 ## License
 

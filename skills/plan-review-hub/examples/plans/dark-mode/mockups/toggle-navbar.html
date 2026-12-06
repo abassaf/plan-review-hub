@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Theme toggle in the navbar</title>
+<style>
+  :root{--bg:#fff;--ink:#1d1c1a;--muted:#6b6a67;--line:#e5e3df;--surface:#faf9f7;--accent:#c2410c}
+  body.dark{--bg:#17161a;--ink:#f3f2f0;--muted:#a3a19c;--line:#2e2c31;--surface:#1f1e23}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+       background:var(--bg);color:var(--ink);transition:background .18s,color .18s}
+  nav{display:flex;align-items:center;gap:18px;padding:12px 18px;border-bottom:1px solid var(--line)}
+  nav b{font-size:15px}
+  nav a{color:var(--muted);text-decoration:none;font-size:13px}
+  .spacer{margin-left:auto}
+  .toggle{display:flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--surface);
+          color:var(--ink);border-radius:999px;padding:5px 11px;font-size:12.5px;cursor:pointer}
+  .toggle:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  main{padding:20px 18px}
+  h1{font-size:18px;margin:0 0 4px}
+  p{color:var(--muted);margin:0 0 16px;font-size:13px}
+  .card{border:1px solid var(--line);background:var(--surface);border-radius:10px;padding:14px;margin-bottom:10px}
+  .bar{height:8px;border-radius:4px;background:var(--line);margin-top:8px}
+  .bar i{display:block;height:100%;width:62%;border-radius:4px;background:var(--accent)}
+</style>
+</head>
+<body>
+  <nav>
+    <b>Acme</b>
+    <a href="#">Dashboard</a><a href="#">Reports</a><a href="#">Settings</a>
+    <span class="spacer"></span>
+    <button class="toggle" id="t" aria-pressed="false">
+      <span id="icon">&#9789;</span><span id="label">Dark</span>
+    </button>
+  </nav>
+  <main>
+    <h1>Dashboard</h1>
+    <p>Toggle sits in the global navbar — one click from every page.</p>
+    <div class="card">Monthly revenue<div class="bar"><i></i></div></div>
+    <div class="card">Active licences<div class="bar"><i style="width:38%"></i></div></div>
+  </main>
+<script>
+  var b = document.getElementById('t');
+  b.addEventListener('click', function () {
+    var on = document.body.classList.toggle('dark');
+    b.setAttribute('aria-pressed', on);
+    document.getElementById('icon').textContent = on ? '☀' : '☽';
+    document.getElementById('label').textContent = on ? 'Light' : 'Dark';
+  });
+</script>
+</body>
+</html>
