@@ -20,11 +20,22 @@ Location: `<plansDir>/<id>/plan.json`
   "branch":  "feat/api-versioning",    // git branch this plan will be built on
   "effort":  "M — 3 files, ~200 LOC", // free-form effort estimate
   "risk":    "Low (additive only)",    // free-form risk level
-  "headline": "HTML string shown in the 'What the investigation found' box on the plan page.",
+  "headline": "Inline HTML shown in the Overview box on the plan page (see Inline HTML below).",
 
   // Markdown files to render (relative paths inside the plan folder)
   // Rendered in order; each appears in a named collapsible section.
   "docs": ["proposal.md", "tasks.md"],
+
+  // UI mockups — self-contained HTML files inside the plan folder, rendered in a
+  // "Proposed UI" card as sandboxed iframes. Use for screens the plan introduces
+  // or redraws when there is no fork to choose between. Omit for non-UI plans.
+  "mockups": [
+    {
+      "file":    "mockups/orders-screen.html", // relative to the plan folder
+      "title":   "Orders screen",              // optional heading above the frame
+      "caption": "After phase 2."              // optional line under the frame
+    }
+  ],
 
   // Structured decision questions shown in the feedback form
   "decisions": [
@@ -36,7 +47,11 @@ Location: `<plansDir>/<id>/plan.json`
         {
           "v":           "redirect",          // the value stored in feedback JSON
           "label":       "301-redirect for 6 months, then drop",
-          "recommended": true                 // optional: shows a "recommended" hint
+          "recommended": true,                // optional: shows a "recommended" hint
+          // Optional UI mockup for this option. If ANY option in a question has
+          // one, the whole question renders as a side-by-side grid of frames so
+          // the reviewer compares the designs instead of reading about them.
+          "preview":     "mockups/redirect.html"
         },
         { "v": "parallel", "label": "Keep both routes indefinitely" },
         { "v": "gone",     "label": "Return 410 immediately (breaking)" }
@@ -46,6 +61,52 @@ Location: `<plansDir>/<id>/plan.json`
   ]
 }
 ```
+
+A review plan (`"kind": "review"`, one per branch under review) adds a `review`
+object and `docs` entries that are objects with `before` and `after` snapshots.
+`scripts/review_branch.py` writes it, and
+[references/review-mode.md](../references/review-mode.md) defines the contract,
+including the hand-written `before`/`after` entry.
+
+### Mockup files
+
+Served at `/mock/<plan-key>/-/<path>` from the plan folder only — paths that escape it,
+and extensions outside `.html .css .svg .png .jpg .jpeg .webp .gif`, return 404. So do
+absolute paths, `..` segments, backslashes, and a plan folder that is a symlink to somewhere
+outside the plans directory.
+
+Frames are sandboxed with scripts allowed and no same-origin access: mockup JS may drive a
+toggle or tab, but runs in an opaque origin with no access to the hub's cookies, state, or
+parent page. Never add `allow-same-origin` alongside `allow-scripts`. Subresources are
+limited to inline and `data:` content, so mockups must be self-contained. HTML mockups
+opened directly get the same limits from a `Content-Security-Policy` header, and SVG files
+opened directly run no scripts. This limits subresources only: a script can still navigate
+its own frame to another URL. See `SKILL.md` §"UI mockups" for authoring rules.
+
+### Inline HTML
+
+A plan's `headline` and an audit's `why` may contain a little HTML. The hub rebuilds it
+from an allowlist before it shows it, because plan text can come from somewhere you do not
+trust, such as a branch, an issue or a pasted brief.
+
+- Allowed tags: `<p> <br> <strong> <b> <em> <i> <code> <ul> <ol> <li> <a>`.
+- The only attribute kept is `href` on `<a>`, and only for the link schemes Markdown
+  documents allow (below). A link to another scheme keeps its text and loses its `href`.
+  Every other attribute, including `id`, `class`, `style` and `on…` handlers, is dropped.
+- Another tag is dropped and its text kept. These are dropped with everything inside them:
+  `script style template iframe object noscript textarea title svg math xmp noembed
+  noframes plaintext select`. Comments, doctypes, processing instructions and CDATA
+  sections are dropped too.
+- Character references such as `&amp;` and `&lt;` are decoded once and escaped again, so
+  they show as written. A link is decoded as a browser decodes it, so `?a=1&copy=2` keeps
+  its `&copy`. Unclosed tags are closed and stray end tags dropped.
+
+### Markdown documents
+
+Write `plan.json` and Markdown files in UTF-8. (A file in the system's own encoding, as
+older hubs read on Windows, still loads.) Links may be `http:`, `https:`, `mailto:`,
+relative or `#fragment`; a link to any other scheme, such as `javascript:` or `file:`,
+shows as plain text.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
@@ -162,7 +223,7 @@ report with a status badge per finding and headline counts.
     "correct": "(loading || ready) && view()"
   },
 
-  // Optional — the "why this is a bug" info box. May contain inline HTML (e.g. <code>).
+  // Optional — the "why this is a bug" info box. Inline HTML, as for a plan's headline.
   "why": "When loading is truthy, || short-circuits and the guarded block never renders…",
 
   // Optional — footer summary line (falls back to derived counts)

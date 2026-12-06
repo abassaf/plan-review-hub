@@ -31,6 +31,8 @@ existing set of changes):
 3. Use clear, URL-safe IDs (`api-versioning`, `dark-mode`, `rate-limiting`).
 4. Keep plans independent where possible; note explicit dependencies in `proposal.md`.
 5. Populate `decisions` in `plan.json` for any fork-in-the-road choices the reviewer must make.
+6. If a decision is about **what the UI looks like**, attach a mockup to each option so the
+   reviewer compares designs instead of descriptions — see §8.
 
 **From OpenSpec changes (auto-detected):**
 If `openspec/changes/` exists and no `plans/` directory is present, the hub auto-detects
@@ -63,96 +65,92 @@ Prefer leaving `--plans` at the default and letting `auto`/`openspec` load
 
 ## 2. Serve the hub
 
-Start the server **detached from the agent lifecycle**. A harness-managed background task
-dies when the agent session/process exits — the reviewer then sees "could not save" and
-loses typed annotations. Use absolute paths for `--plans` and `--state`:
+Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS) or
+`systemd-run --user` (Linux), or as its own detached process where neither works, so the
+hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
+Python 3.9 or newer and nothing else. In a git repository, the state folder must be
+ignored before `start`, because it holds the token: if
+`git check-ignore -q <state>/token` fails, add the folder to the project's `.gitignore`.
+Use absolute paths:
 
 ```bash
-# Python (recommended — zero dependencies). Detach so the server outlives this session.
-STATE_DIR=/abs/path/to/project/.planning-hub
-mkdir -p "$STATE_DIR"
-nohup python3 /abs/path/to/skills/plan-review-hub/scripts/serve.py \
-  --plans /abs/path/to/project/plans \
-  --state "$STATE_DIR" \
-  --port 8770 \
-  > "$STATE_DIR/server.log" 2>&1 & disown
+HUBCTL=/abs/path/to/skills/plan-review-hub/scripts/hubctl.py
+STATE=/abs/path/to/project/.planning-hub
 
-# or Node (built-ins only, no npm needed) — same detach pattern
-# nohup node .../serve.mjs --plans ... --state ... --port 8770 > "$STATE_DIR/server.log" 2>&1 & disown
+python3 "$HUBCTL" start --plans /abs/path/to/project/plans --state "$STATE" --port 8770
+python3 "$HUBCTL" status --state "$STATE"   # must report "health:     ok"
+python3 "$HUBCTL" url --state "$STATE"      # give the reviewer this link
 ```
 
-Verify the listener (not just a one-shot curl):
+- `start` creates a token (`<state>/token`, mode 0600; it never appears in process
+  arguments) and listens on all interfaces, so LAN and phone review work. With
+  `--no-token` the hub listens on `127.0.0.1` only.
+- The links from `url` carry the token, so treat them as passwords and send them
+  privately. The first visit stores a cookie and redirects to the address without the
+  token. A reviewer who taps the link inside another web page may see "401"; the
+  **Continue to the hub** link on that page signs them in.
+- The hub runs until `stop`, logout or reboot. `start --persist` also brings it back after
+  a reboot (`stop --persist` removes that). On Linux, `loginctl enable-linger` keeps it
+  running after logout.
+- `restart` and `logs [-f]` take the same `--state`.
+- For review away from the LAN, follow `references/remote-review.md`. Never share a bare
+  public URL.
 
-```bash
-lsof -nP -iTCP:8770 -sTCP:LISTEN
-curl -s http://localhost:8770/ | grep -oE '[0-9]+ plans|No plans'
-```
-
-The server prints the hub URL and one URL per plan. Share them with the reviewer.
-The hub auto-reloads plan data on every request — edit plans without restarting.
+The hub reloads plan data on every request, so you can edit plans without restarting.
 
 **Smoke-test the annotation save path** (form-encoded bodies only — JSON returns
-`400 {"error": "empty feedback"}` and can mislead debugging):
+`400 {"error": "empty feedback"}` and can mislead debugging). `auth` hands curl the token
+on stdin, which keeps it out of process arguments:
 
 ```bash
+auth() { printf 'header = "Cookie: prh_token=%s"\n' "$(cat "$STATE/token")"; }
+
 # add (expect {"ok": true, "id": ...})
-curl -s -X POST http://localhost:8770/anno-feedback-add \
+auth | curl -s -K - -X POST http://127.0.0.1:8770/anno-feedback-add \
   --data-urlencode 'page=<plan-id>' \
   --data-urlencode 'text=q' \
   --data-urlencode 'comment=smoke'
 
 # remove with the returned id
-curl -s -X POST http://localhost:8770/anno-feedback-remove \
+auth | curl -s -K - -X POST http://127.0.0.1:8770/anno-feedback-remove \
   --data-urlencode 'page=<plan-id>' \
   --data-urlencode 'id=<id-from-add>'
 ```
 
+**What the reviewer sees.** The index lists the plans with status filters, search and a
+"4 of 6 reviewed" bar. A plan page has an outline (documents, headings, read ticks), the
+documents, and a review panel with the verdict, the decisions, notes and Submit; on a
+phone the panel and the notes open from a bottom bar. `?` lists the keyboard shortcuts.
+Light and dark follow the reviewer's system, with a control in the top bar. `/_styleguide`
+shows every component in both palettes.
+
 **Troubleshooting**
 
-- Reviewer reports **"could not save"**: first run `lsof -nP -iTCP:<port> -sTCP:LISTEN`.
-  Usual cause is a **dead server** (session-tied process exited), not permissions. Restart
-  with the `nohup ... & disown` pattern above and re-check `lsof`.
+- Reviewer reports **"could not save"** or a dead link: run `hubctl status`. If health is
+  not `ok`, read `hubctl logs`, then `hubctl restart`.
+- Reviewer sees **401**: send the link from `hubctl url` again.
 - Blank plan documents under OpenSpec: see the `plan.json` / `docs` warning in §1 — do not
   point `--plans` at `openspec/changes` unless every change has an explicit `docs` list.
 
-**GitHub Copilot CLI — special requirements:**
-
-Each `bash` tool call runs in a fresh process; background processes started with `&` are
-killed when that shell exits (`nohup` alone is not enough there). You **must** use
-`mode="async"` with `detach=true`, and **always pass absolute paths** to `--plans` and
-`--state` (relative paths resolve against an unpredictable working directory):
-
-```python
-bash(
-    command='python3 /abs/path/to/skills/plan-review-hub/scripts/serve.py '
-            '--plans /abs/path/to/project/plans '
-            '--state /abs/path/to/project/.planning-hub '
-            '--port 8770',
-    mode='async',
-    detach=True,
-    shellId='plan-hub',
-    initial_wait=5,
-)
-```
-
-Verify in a follow-up call: `lsof -nP -iTCP:8770 -sTCP:LISTEN` and
-`curl -s http://localhost:8770/ | grep -o "[0-9]* plans"`.
-To stop: `lsof -nP -iTCP:8770 -sTCP:LISTEN | awk 'NR>1{print $2}'` then `kill <PID>`
-(`pkill` is not available in the Copilot CLI environment).
-
-See `references/provider-notes.md` for the full Copilot CLI section, including plan
-ordering, LAN IP retrieval, and the GFM table patch for `serve.py`.
-
-**Optional: token-protected access**
+**Running `serve.py` directly** keeps it in the foreground, and it ends with the shell:
 
 ```bash
-python3 scripts/serve.py --token mysecret
-# reviewer opens: http://<ip>:8770/?token=mysecret  (cookie set; subsequent requests need no token)
+python3 /abs/path/to/skills/plan-review-hub/scripts/serve.py \
+  --plans /abs/path/to/project/plans --state /abs/path/to/project/.planning-hub --token auto
 ```
+
+- `--token auto` keeps a generated token in `<state>/token`; `--token-file PATH` reads one
+  from a file. Both keep it out of process arguments, unlike `--token <secret>`.
+- Without a token the server listens on `127.0.0.1` only. `--lan` opens it to the network
+  without one (it prints a warning); `--host` or `PLAN_HUB_HOST` overrides both.
+- `GET /healthz` answers `{"status":"ok"}` to anyone; with the token it adds the version,
+  uptime and plan count.
 
 **Config file:** edit `plan-review-hub.config.json` to set permanent defaults.
 **Env vars:** `PLAN_HUB_PORT`, `PLAN_HUB_HOST`, `PLAN_HUB_PLANS_DIR`, `PLAN_HUB_SOURCE`,
 `PLAN_HUB_THEME`, `PLAN_HUB_STATE_DIR`, `PLAN_HUB_TOKEN`.
+
+For provider-specific notes, see `references/provider-notes.md`.
 
 ---
 
@@ -162,8 +160,8 @@ After the reviewer submits feedback via the hub, each plan's feedback is written
 `.planning-hub/feedback/<id>.json`. Read all of them:
 
 ```bash
-# quick JSON dump of all feedback (while server is running)
-curl http://localhost:8770/feedback | python3 -m json.tool
+# quick JSON dump of all feedback (while the hub is running; `auth` is defined in §2)
+auth | curl -s -K - http://127.0.0.1:8770/feedback | python3 -m json.tool
 
 # or read directly from disk (flat hubs only)
 cat .planning-hub/feedback/*.json
@@ -249,8 +247,8 @@ States: `not_started` | `in_progress` | `done` (extend with project-specific sta
 needed, e.g. `planned`, `ready_to_ship`, `blocked` — each mapped to a status badge).
 
 The hub reflects this live — the hub index shows a progress chip per plan, and each plan
-page shows a "Completed / Remaining" card. The reviewer can watch progress at
-`http://<ip>:8770/`.
+page shows a "Completed / Remaining" card. The reviewer can watch progress through the
+link from `hubctl url`.
 
 ### Keep the hub current — update it after EVERY status change (not just at the end)
 
@@ -275,7 +273,7 @@ each of these transitions:
 
 Also surface each plan's **open decisions** on its page (don't leave the decisions block
 empty) so the reviewer always has something actionable. After any edit: re-run the
-server's syntax check, restart it, and verify the index + the affected plan page render.
+server's syntax check, `hubctl restart`, and verify the index + the affected plan page render.
 
 If you find yourself reporting progress to the user without having updated the hub, that's
 the signal you've drifted — update the hub first, then report.
@@ -348,24 +346,72 @@ To preview the bundled example: `python3 scripts/serve.py --audits examples/audi
 
 ---
 
+## 8. UI mockups (visualise the UI decisions in a plan)
+
+A reviewer cannot judge "filters in a sidebar vs a top bar" from prose. A **mockup** is a
+self-contained HTML file in the plan folder that the hub renders in a sandboxed iframe, so
+the reviewer *sees* the design and picks it with the same radio button that records the
+decision. Two places to attach one:
+
+- **`options[].preview`** — one mockup per option of a decision question. If any option in a
+  question has one, the whole question renders as a side-by-side grid of frames.
+- **`plan.mockups[]`** — a "Proposed UI" card for screens the plan introduces or redraws
+  when there is no fork to choose between.
+
+**Create mockups when** the plan changes a user-visible screen *and* either the reviewer must
+choose between layouts/flows, or the screen is new or substantially redrawn. **Do not** create
+them for backend/API/schema/infra decisions, copy tweaks, a single colour or spacing value, or
+a change that alters no visible layout. When in doubt, skip it — a wrong mockup is worse than
+none, because the reviewer approves the picture, not the plan.
+
+**Steps:**
+
+1. Write one file per option under `plans/<id>/mockups/<name>.html`. Rules:
+   - **Self-contained**: inline `<style>` and `<script>`, images and fonts as `data:` URIs;
+     no CDN, no external fonts, no fetch, no sibling files — the browser blocks them.
+   - **Real content**: the actual field labels, statuses, and copy the plan specifies. Never
+     lorem ipsum, never invented data that the plan does not describe.
+   - **Wireframe fidelity is enough** — boxes, type scale, and layout. It communicates the
+     decision; it is not a design deliverable and not production code.
+   - **Readable at 320px** and inside a ~300px-wide frame; the reviewer is often on a phone.
+   - **JS is allowed** for demonstrating an interaction (a toggle, tabs, a hover state), but
+     keep it under ~30 lines, no frameworks, no build step.
+
+   What the hub enforces: frames are sandboxed with scripts allowed and no same-origin
+   access, and subresources are limited to inline and `data:` content. A mockup opened
+   directly ("Open full") gets the same limits from its `Content-Security-Policy` header.
+   This limits subresources only: a script can still navigate its own frame to another URL.
+2. Register them in `plan.json` (`preview` per option and/or `mockups`) — see
+   `docs/plan-format.md`. Nothing renders until they are listed.
+3. **Keep them honest**: when the plan's UI changes, update the mockup in the same edit. A
+   mockup that no longer matches the plan is worse than no mockup. When a decision is settled,
+   delete the losing option's file. Mockups are throwaway review artefacts — never port one
+   into the application.
+
+To preview the bundled example: `python3 scripts/serve.py --plans examples/plans` and open
+the `dark-mode` plan (toggle placement, two live mockups + a "Proposed UI" card).
+
+---
+
 ## Configuration reference
 
 | Config key | Env var | Default | Description |
 |------------|---------|---------|-------------|
 | `port` | `PLAN_HUB_PORT` | `8770` | TCP port |
-| `host` | `PLAN_HUB_HOST` | `0.0.0.0` | Bind address |
+| `host` | `PLAN_HUB_HOST` | `0.0.0.0` with a token or `--lan`, else `127.0.0.1` | Bind address |
 | `plansDir` | `PLAN_HUB_PLANS_DIR` | `plans` | Directory containing plan folders |
 | `source` | `PLAN_HUB_SOURCE` | `auto` | `auto` / `generic` / `openspec` |
 | `themePath` | `PLAN_HUB_THEME` | `assets/themes/default.css` | CSS theme file path |
 | `stateDir` | `PLAN_HUB_STATE_DIR` | `.planning-hub` | Feedback + progress state directory |
 | `auditsDir` | `PLAN_HUB_AUDITS_DIR` | `<stateDir>/audits` | Findings-audit JSON directory |
-| `token` | `PLAN_HUB_TOKEN` | _(none)_ | Optional shared-secret for LAN access control |
+| `token` | `PLAN_HUB_TOKEN` | _(none)_ | Shared secret; `auto` keeps a generated one in `<stateDir>/token` |
 
 ---
 
 ## Security note
 
-The hub binds to `0.0.0.0` by default — it is reachable by everyone on your LAN.
-It is designed for a **trusted LAN** (home or office network) only.
-**Never expose it to the public internet** without a reverse proxy, TLS, and proper authentication.
-Use `--token` for light access control within a shared LAN.
+Without a token the hub listens on `127.0.0.1` only. With one, which `hubctl start` creates
+by default, it listens on your network and every route except the bare `/healthz` needs it.
+Traffic is plain HTTP, so use it directly only on a **trusted LAN** (home or office).
+**Never expose it to the public internet** without the token and a TLS-terminating tunnel or
+reverse proxy; see `references/remote-review.md`.
