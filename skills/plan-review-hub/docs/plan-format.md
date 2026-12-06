@@ -62,6 +62,12 @@ Location: `<plansDir>/<id>/plan.json`
 }
 ```
 
+A review plan (`"kind": "review"`, one per branch under review) adds a `review`
+object and `docs` entries that are objects with `before` and `after` snapshots.
+`scripts/review_branch.py` writes it, and
+[references/review-mode.md](../references/review-mode.md) defines the contract,
+including the hand-written `before`/`after` entry.
+
 ### Mockup files
 
 Served at `/mock/<plan-key>/-/<path>` from the plan folder only — paths that escape it,
