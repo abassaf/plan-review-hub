@@ -3,7 +3,7 @@
 Review mode lets a reviewer read a branch's changes in the hub the way they read
 a plan: one plan folder per branch, the changed files as documents, and the
 usual verdict, decisions and annotations. This file defines the folder that
-`scripts/review_branch.py` writes and the diff engine in `scripts/prh/diff.py`.
+`scripts/review_branch.py` writes.
 A later change folds the contract into `docs/plan-format.md`.
 
 For now the hub shows a review plan's `summary.md` and takes its verdict and
@@ -280,62 +280,16 @@ backslash-escaped. Other characters are written as `\xNN`, `\uNNNN` or
 
 So no value can start a new line. Commit records are split on LF only.
 
-## Diff engine: scripts/prh/diff.py
+## Diff engine (plan 04b)
 
-A pure module: plain data in and out, no HTML and no file or network access.
-The renderer (plan 04b) turns its output into the Changes, Side by side, After
-and Before views.
-
-| Function | Returns |
-| --- | --- |
-| `parse_frontmatter(md)` | `(pairs, body)`: `pairs` is an ordered list of `(key, value)` tuples. Values are strings, or lists of strings for `[a, b]` and `- item` lists. Anything else comes back as `RawText`, a `str` subclass that holds the entry's source lines. It never raises. |
-| `parse_blocks(md)` | Blocks: `frontmatter`, `heading` (with `level`), `paragraph`, `list_item` (with `indent`, `ordered`, `start` and `marker`), `table_row` (with `cells` and `separator`), `fence` (with `lang` and `closed`), `quote` and `hr`. Each block has `text` (its source lines), `content` (the comparable text, with wrapped lines joined; for a fence or frontmatter, the inner lines exactly as written, each with its own line ending and any CR kept), `line` and `end`. Frontmatter counts only when the file opens with `---`, a key/value block with at least one key (an empty or comment-only block does not count) and a closing `---` or `...`; otherwise the `---` lines are rules. A table row starts with `|`, or belongs to a table found by its delimiter row (`Name \| Cost` then `--- \| ---`). |
-| `align(before_blocks, after_blocks)` | Ops in after order: `equal`, `replace` (an edit, with `score`), `insert`, `delete` and `move` (with the old index `a`, the new index `b` and a `score` of 1.0 when the block was not edited). It does not change the blocks it is given. |
-| `word_diff(a, b)` | `[(tag, text)]` tokens, where `tag` is `equal`, `del` or `ins`. Joining the `equal` and `del` text gives `a` exactly; joining the `equal` and `ins` text gives `b` exactly. |
-| `code_diff(before, after, context=3)` | `{too_large, added, removed, hunks, hidden_after}`. Each hunk has the `header` (`@@ -a,b +c,d @@`, as difflib writes it), its starts and counts, and `hidden_before`. Each line has `tag`, `old`, `new`, `text` (the line without its LF; a CR stays, so a CRLF change shows), `words` (changed character ranges) and `noeol`. Within a changed run, removed and added lines pair in order: lines equal apart from indentation first, then lines whose character similarity is at least 0.5. Unpaired lines get `words: null`. The 2,500-pair cap applies only to the similarity pairing: lines equal apart from indentation are matched first and always get highlights, and only the other lines of a sub-run with more than 2,500 possible removed × added pairs get `words: null`. Hunks are grouped as `difflib.unified_diff` groups them, with the anchoring rule below. |
-| `diff_markdown(before, after)` | Runs `parse_blocks`, `align` and the word diffs in one call. Each `replace`, and each edited `move`, carries `words`, or `code` for fences and frontmatter. The code diff runs on the blocks' exact `content`, so a changed line ending, a CR, or a blank line added to an empty fence is a change, and only a real missing newline at the end of the file sets `noeol`. |
-
-Rules:
-
-- **Matching.** Blocks match exactly on type plus whitespace-normalised
-  content. An ordered item's number is ignored, so renumbering a list is not a
-  change, except on the item that opens the list: its number is the list's
-  start, so `1.` to `7.` there is a `replace`. A change of delimiter (`.` or `)`)
-  starts a new list, as in CommonMark, so `1. a` then `7) b` is two lists and
-  `7)` to `8)` there is a `replace`. A fence also matches on whether
-  it is closed, so removing a closing fence is a `replace`. Exact twins left over in different places become moves. Within a
-  changed region, blocks of the same type pair up in order when their
-  word-level similarity (difflib ratio) is at least 0.5. So one edited bullet
-  in a 12-bullet list is one `replace`, and the other 11 stay `equal`. Similar
-  blocks left over in different places become edited moves.
-- **Large files.** Above 5,000 changed lines (`MAX_CHANGED_LINES`, counting
-  removed plus added), `code_diff` and `diff_markdown` return
-  `"too_large": true` and a plain unified diff in `unified` instead of
-  structured data. The same happens when matching the lines would cost too
-  much, which only highly repetitive files reach. A count of lines that
-  differ settles most large diffs before any matching, and the line matcher
-  is metered by work done (not time), so the result is the same on every
-  machine. When either gives up, the lines between the shared prefix and
-  suffix become one coarse replace hunk in `unified`: no unmetered difflib
-  call ever runs. A 12,000-line repetitive file falls back in about 0.4 s on
-  Python 3.9, where it took 30 s. `code_diff`'s fallback is
-  `{too_large, unified, added, removed, hunks: [], hidden_after: 0}`.
-  `diff_markdown`'s is `{too_large, unified, before: [], after: [], ops: []}`,
-  with no line counts: the `plan.json` entry already has them.
-- **Lines.** Text is split into lines on `\n` only, as git and a unified
-  diff do. `\r`, form feeds, U+2028 and the other characters that Python's
-  `splitlines` treats as line ends stay inside their line, and only an
-  unterminated last line gets the `\ No newline at end of file` marker
-  (`noeol` in hunks).
-- **Anchoring.** The shared prefix and suffix are matched before anything
-  else. Next to repeated lines this can place a change differently from
-  `difflib`: with no context, `x` → `y x x` is one hunk adding `y x` at the
-  top, where `difflib` keeps the first `x` and gives two hunks. The lines
-  added and removed are the same; only where they sit differs. Everywhere
-  else the hunks match `difflib.unified_diff` exactly.
-- **Budget.** A 1,000-line resume diff takes about 28 ms through the whole
-  `diff_markdown` on Python 3.9 (about 19 ms on 3.15). The budget is 150 ms,
-  and `test_review.py` asserts it on the full `diff_markdown`.
+The diff engine that turns a `before`/`after` pair into the Changes, Side by
+side, After and Before views comes with the review page in plan 04b. Its
+draft, `scripts/prh/diff.py` with its tests, is in this change's history at
+commit `57c671b`. Before it ships, it must fix one open review finding: a
+fenced block that is both moved and edited (a line ending or an inner
+blank line) is reported as a move with score 1.0 and no code diff, so the
+edit is lost. A score of 1.0 must be kept for moves whose exact key
+matches.
 
 ## Known limits
 
@@ -357,19 +311,12 @@ Rules:
   ignores it; use a new `--id`, or move the folder aside.
 - **No crash guarantee on power loss.** Nothing is `fsync`ed, so the
   write-order guarantee covers a killed process, not a power cut.
-- **Repeated Markdown blocks.** The change budget counts changed lines, not
-  the work of aligning blocks. A long list of identical items with one
-  item replaced took about 1.3 s for 4,000 lines on Python 3.15. The
-  result is still correct.
-- **Prose ignores whitespace.** Headings, paragraphs, list items, quotes
-  and table rows compare with whitespace normalised, so a change to only
-  spacing or line endings there is not shown in the structured view.
-  The file's line counts, and fences and frontmatter, still show it.
-- **The coarse fallback diff** can show matching lines inside the unmatched
-  middle as replaced, and repeated lines can move hunk boundaries (see
-  Anchoring). The unified diff is still valid.
 - **Non-UTF-8 paths are refused** until renamed, both changed files and the
   repository path. So is a repository path that contains a line feed.
+- **Any warning from git refuses a name.** A broken ref that shares a short
+  name (a malformed `refs/tags/main`, say) makes git warn, so `main` is
+  refused even though git could resolve the branch. The message shows git's
+  warning; give the full ref, such as `refs/heads/main`.
 - **A failed clean-up is reported as a failed run.** If the temp name
   cannot be removed after `plan.json` is published, the error says the run
   left no `plan.json`, though `plan.json` is in place.
