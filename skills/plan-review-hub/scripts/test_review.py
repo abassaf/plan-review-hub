@@ -87,7 +87,7 @@ class ParseBlocksTests(unittest.TestCase):
         self.assertEqual((num["ordered"], num["start"], num["marker"]), (True, 3, "3."))
         self.assertTrue(blocks[6]["separator"])
         self.assertEqual(blocks[7]["cells"], ["1", "2 \\| x"])
-        self.assertEqual((blocks[8]["lang"], blocks[8]["content"], blocks[8]["closed"]), ("py", "code()", True))
+        self.assertEqual((blocks[8]["lang"], blocks[8]["content"], blocks[8]["closed"]), ("py", "code()\n", True))
         self.assertEqual(blocks[9]["content"], "quoted more")
         # text is the exact source of each block
         lines = md.split("\n")
@@ -98,7 +98,7 @@ class ParseBlocksTests(unittest.TestCase):
         blocks = diff.parse_blocks("text\n\n~~~\nnot closed\n# not a heading\n")
         self.assertEqual(blocks[-1]["type"], "fence")
         self.assertFalse(blocks[-1]["closed"])
-        self.assertEqual(blocks[-1]["content"], "not closed\n# not a heading")
+        self.assertEqual(blocks[-1]["content"], "not closed\n# not a heading\n")
 
     def test_frontmatter_block(self):
         blocks = diff.parse_blocks("---\ntitle: X\n---\n\nBody\n")
@@ -525,6 +525,32 @@ def check_unified(test, unified, before, after):
         oi, ni = (os_ - 1 if oc else os_), (ns - 1 if nc else ns)
         test.assertEqual(old, a[oi:oi + oc])
         test.assertEqual(new, b[ni:ni + nc])
+
+
+class LineEndingTests(unittest.TestCase):
+    """A change to a line's ending or to a fence's blank lines is a change."""
+
+    def test_a_cr_change_shows_in_code_rows(self):
+        rows = [l for h in diff.code_diff("foo\r\nbar\n", "foo\nbar\n")["hunks"] for l in h["lines"]]
+        changed = [(r["tag"], r["text"], r["words"]) for r in rows if r["tag"] != " "]
+        self.assertEqual(changed, [("-", "foo\r", [[3, 4]]), ("+", "foo", [])])
+        lone = [l for h in diff.code_diff("foo\r", "foo")["hunks"] for l in h["lines"]]
+        self.assertEqual([(r["text"], r["words"]) for r in lone], [("foo\r", [[3, 4]]), ("foo", [])])
+
+    def test_fence_bodies_keep_their_line_endings(self):
+        cases = [("```\n```\n", "```\n\n```\n"),              # a blank line in an empty fence
+                 ("text\n\n```\nx", "text\n\n```\nx\n"),       # a final LF in an unclosed fence
+                 ("```\r\nx\r\n```\r\n", "```\r\nx\n```\r\n"),  # CRLF to LF inside a fence
+                 ("---\na: 1\r\n---\n# T\n", "---\na: 1\n---\n# T\n")]  # and inside frontmatter
+        for before, after in cases:
+            res = diff.diff_markdown(before, after)
+            self.assertNotEqual([op["op"] for op in res["ops"] if op["op"] != "equal"], [], (before, after))
+            code = [op["code"] for op in res["ops"] if "code" in op]
+            if code:
+                rows = [l for h in code[0]["hunks"] for l in h["lines"] if l["tag"] != " "]
+                self.assertTrue(rows, (before, after))
+        self.assertEqual([op["op"] for op in diff.diff_markdown("```\nx\n```\n", "```\nx\n```\n")["ops"]],
+                         ["equal"])
 
 
 class DiffRedesignTests(unittest.TestCase):
@@ -1041,7 +1067,7 @@ class GeneratorTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self._cli_checks()
         self.assertIn("site-refresh", out.getvalue())
-        self.assertIn("'nope' is not a commit", err.getvalue())
+        self.assertIn("'nope' is not exactly one commit", err.getvalue())
 
     def _cli_checks(self):
         branches = os.path.join(self.tmp, "branches.txt")
@@ -1424,6 +1450,38 @@ class GeneratorTests(unittest.TestCase):
                 self.assertEqual(review_branch.main(argv), 0, err.getvalue())
             review = self.load(os.path.join(self.plans, plan_id))["review"]
             self.assertEqual((review["head"], review["headSha"]), (nbsp, sha), args)
+        # a byte-order mark opens the file, not the first ref; U+FEFF + "t3/feature" is another branch
+        self.plumbing_commit("﻿t3/feature", [(b"100644", "blob", b"bom\n", b"bom.md")])
+        with open(branches, "w", encoding="utf-8-sig", newline="") as f:
+            f.write("t3/feature\r\n")
+        self.assertEqual(review_branch.read_branches(branches), [("t3/feature", None)])
+
+    def test_an_ambiguous_ref_is_refused(self):
+        # a tag and a branch both named t3/feature: git would pick the tag and only warn
+        tag_sha = run_git(self.repo, "rev-parse", "main").strip()
+        run_git(self.repo, "update-ref", "refs/tags/t3/feature", tag_sha)
+        run_git(self.repo, "config", "core.warnAmbiguousRefs", "false")  # cannot switch the check off
+        for kw in ({"head": "t3/feature"}, {"head": "refs/heads/t3/feature", "base": "t3/feature"}):
+            with self.assertRaises(review_branch.ReviewError, msg=kw) as cm:
+                self.build(plan_id="amb", **kw)
+            self.assertIn("ambiguous", str(cm.exception))
+            self.assertIn("refs/heads/<name>", str(cm.exception))
+            self.assertFalse(os.path.lexists(self.plans))
+        plan_dir = self.build(head="refs/heads/t3/feature", plan_id="full")
+        self.assertEqual(self.load(plan_dir)["review"]["headSha"],
+                         run_git(self.repo, "rev-parse", "refs/heads/t3/feature").strip())
+
+    def test_hub_fields_show_names_escaped(self):
+        # title, tagline and branch are HTML text in the hub: a look-alike ref must not match another
+        head = "t3/feature͏"
+        self.plumbing_commit(head, [(b"100644", "blob", b"x\n", b"x.md")])
+        plan = self.load(self.build(head=head, plan_id="lookalike"))
+        self.assertEqual(plan["title"], "Review: t3/feature\\u034f")
+        self.assertEqual(plan["branch"], "t3/feature\\u034f")
+        self.assertIn("t3/feature\\u034f against main.", plan["tagline"])
+        self.assertEqual(plan["review"]["head"], head, "the exact ref is kept")
+        self.assertEqual(review_branch.label(":/a  b"), ":/a\\x20\\x20b")
+        self.assertNotEqual(review_branch.label("a\\x20"), review_branch.label("a "))
 
 
 def html_text(page):

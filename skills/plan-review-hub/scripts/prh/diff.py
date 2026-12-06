@@ -298,7 +298,8 @@ def parse_blocks(md):
       line     1-based first line in md; end is the last line
       content  the comparable text: heading text, list item text without its
                marker, a paragraph or quote with wrapped lines joined by one
-               space, a fence's inner code, the frontmatter's inner YAML
+               space; a fence's inner code and the frontmatter's inner YAML
+               exactly as in md, each line with its own ending (CRs kept)
     and per type:
       heading    level (1-6)
       list_item  indent (columns, tabs = 4), ordered (bool), start (int for
@@ -315,17 +316,21 @@ def parse_blocks(md):
     continuation lines must not open another block. Nested items are separate
     blocks with a larger indent. Never raises.
     """
-    lines = md.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
+    raw = md.split("\n")
+    lines = raw[:-1] if raw and raw[-1] == "" else raw[:]
     lines = [l.rstrip("\r") for l in lines]
+
+    def exact(k1, k2):
+        # md's lines k1..k2-1 as written: each with its own "\n", CRs kept
+        return "".join(raw[k] + "\n" if k < len(raw) - 1 else raw[k] for k in range(k1, k2))
+
     blocks = []
     i = 0
     span = _frontmatter_span(md)
     if span is not None:
-        fm_lines, _, n = span
+        _, _, n = span
         pairs, _ = parse_frontmatter(md)
-        blocks.append(_block("frontmatter", lines[:n], 1, "\n".join(fm_lines), pairs=pairs))
+        blocks.append(_block("frontmatter", lines[:n], 1, exact(1, n - 1), pairs=pairs))
         i = n
     while i < len(lines):
         line = lines[i]
@@ -340,9 +345,8 @@ def parse_blocks(md):
             while j < len(lines) and not closer.match(lines[j]):
                 j += 1
             closed = j < len(lines)
-            body = lines[i + 1:j]
             end = j + 1 if closed else j
-            blocks.append(_block("fence", lines[i:end], i + 1, "\n".join(body),
+            blocks.append(_block("fence", lines[i:end], i + 1, exact(i + 1, j),
                                  lang=m.group(3), fence=fence, closed=closed))
             i = end
             continue
@@ -831,7 +835,8 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
           lines         [{"tag": " " | "-" | "+", "old": n | None,
                           "new": n | None, "text": str, "words": [[s, e], ...]
                           | None, "noeol": bool}]
-                        text has no line ending; words are changed character
+                        text is the line without its "\\n" (a "\\r" stays, so a
+                        CRLF change shows); words are changed character
                         ranges for a removed line paired with an added line
                         (pairs keep order within one changed run, and
                         lines equal apart from indentation pair first); noeol
@@ -849,7 +854,7 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
               "hidden_after": 0}
 
     def line(tag, old, new, text, words=None):
-        return {"tag": tag, "old": old, "new": new, "text": text.rstrip("\r\n"),
+        return {"tag": tag, "old": old, "new": new, "text": text[:-1] if text.endswith("\n") else text,
                 "words": words, "noeol": not text.endswith("\n")}
 
     shown_to = 0  # old-side index after the last hunk
@@ -917,19 +922,11 @@ def diff_markdown(before, after, max_changed=MAX_CHANGED_LINES):
     ba, bb = parse_blocks(before), parse_blocks(after)
     ops = align(ba, bb)
 
-    def code_text(blk, source):
-        # Keep the line terminators: every inner line of a closed fence or of
-        # frontmatter ends with one; an open fence's last line ends the file.
-        t = blk["content"]
-        if t and (blk["type"] == "frontmatter" or blk["closed"] or source.endswith("\n")):
-            t += "\n"
-        return t
-
     for op in ops:
         if op["op"] == "replace" or (op["op"] == "move" and op["score"] < 1.0):
             x, y = ba[op["a"]], bb[op["b"]]
-            if x["type"] in ("fence", "frontmatter"):
-                op["code"] = code_diff(code_text(x, before), code_text(y, after))
+            if x["type"] in ("fence", "frontmatter"):  # content keeps its line endings
+                op["code"] = code_diff(x["content"], y["content"])
             else:
                 op["words"] = word_diff(x["content"], y["content"])
     return {"too_large": False, "before": ba, "after": bb, "ops": ops}

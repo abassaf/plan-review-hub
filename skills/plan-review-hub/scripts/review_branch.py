@@ -57,17 +57,19 @@ class GitError(ReviewError):
     pass
 
 
-def git(repo, *args, binary=False):
+def git(repo, *args, binary=False, quiet=False):
     """Run a read-only git command in repo and return its stdout. No pager,
     and replace refs are ignored, so the review shows the commits as stored;
     the per-command flags that neutralise repository config are in _DIFF and
-    the log call."""
+    the log call. With quiet=True, a warning from git (anything on stderr,
+    such as an ambiguous ref name) is an error too."""
     cmd = ["git", "--no-pager", "--no-replace-objects", "-C", repo, "-c", "core.fsmonitor=false",
-           "-c", "core.quotepath=off", "-c", "core.bigFileThreshold=512m", *args]
+           "-c", "core.quotepath=off", "-c", "core.bigFileThreshold=512m",
+           "-c", "core.warnAmbiguousRefs=true", *args]
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_ENV)
     proc = subprocess.run(cmd, capture_output=True, env=env)
-    if proc.returncode != 0:
+    if proc.returncode != 0 or quiet and proc.stderr:
         msg = proc.stderr.decode("utf-8", "replace").strip()
         raise GitError("git %s failed: %s" % (" ".join(args[:3]), msg))
     return proc.stdout if binary else proc.stdout.decode("utf-8", "replace")
@@ -133,6 +135,13 @@ def quote(text, prose=False):
     return '"%s"' % "".join(out)
 
 
+def label(ref):
+    """A ref for the hub's title, tagline and branch fields, which are shown
+    as HTML text: escaped as a name, and spaces too, since HTML merges a run
+    of them. The exact ref is kept in the plan's review object."""
+    return quote(ref)[1:-1].replace(" ", "\\x20")
+
+
 def parse_head(spec):
     """"branch" or "branch=https://pr-url" -> (branch, pr or None). Only
     ASCII whitespace is trimmed: a ref name may hold any other space."""
@@ -146,9 +155,10 @@ def parse_head(spec):
 def read_branches(path):
     """A --branches file: one head per line, "branch", "branch=url" or
     "branch url", split on ASCII whitespace only. Blank lines and lines
-    starting with # are ignored."""
+    starting with # are ignored. A UTF-8 byte-order mark at the start of the
+    file is not part of the first line."""
     heads = []
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip(_ASCII_WS)
             if not line or line.startswith("#"):
@@ -164,11 +174,14 @@ def read_branches(path):
 
 
 def resolve(repo, ref):
+    """The commit ref names. Refused when git warns, as it does when a short
+    name matches more than one ref (a tag and a branch, say)."""
     try:
-        return git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
-    except ReviewError:
-        raise ReviewError("%r is not a commit in %s (no fetch is done; use an existing local ref)"
-                          % (ref, repo))
+        return git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}", quiet=True).strip()
+    except GitError as exc:
+        raise ReviewError("%r is not exactly one commit in %s: %s\nIf the name is ambiguous, give the full "
+                          "ref, such as refs/heads/<name>. No fetch is done, so use an existing local ref."
+                          % (ref, repo, exc))
 
 
 def repo_top(repo):
@@ -470,10 +483,10 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
         e["newMode"] = None if f["new_mode"] == "000000" else f["new_mode"]
         e["generated"] = True
         entries.append(e)
-    plan = {"id": plan_id, "kind": "review", "title": "Review: %s" % head,
+    plan = {"id": plan_id, "kind": "review", "title": "Review: %s" % label(head),
             "tagline": "%d file%s changed, +%d −%d, %s against %s." % (
-                len(files), "" if len(files) == 1 else "s", added, removed, head, base),
-            "branch": head, "review": review, "generatedAt": _now(),
+                len(files), "" if len(files) == 1 else "s", added, removed, label(head), label(base)),
+            "branch": label(head), "review": review, "generatedAt": _now(),
             "docs": ["summary.md"] + entries, "decisions": []}
     outputs["summary.md"] = summary_md(review, files, commits).encode("utf-8")
 

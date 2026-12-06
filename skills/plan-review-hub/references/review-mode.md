@@ -23,7 +23,14 @@ python3 scripts/review_branch.py --repo ~/code/site --base origin/main --head t3
   lines and lines starting with `#` are skipped.
 - A head is used as given. Only ASCII spaces, tabs and line ends are trimmed
   (and separate a `--branches` line's fields), because a ref name may hold
-  any other space, such as U+00A0.
+  any other space, such as U+00A0. A UTF-8 byte-order mark at the start of a
+  `--branches` file is dropped. To name a ref that itself starts with
+  U+FEFF on the first line, write its full name (`refs/heads/…`).
+- **An ambiguous name is refused.** When a short name such as `t3/feature`
+  matches more than one ref (a tag and a branch, say), git would pick one
+  and only warn. The generator turns git's ambiguity warning on whatever
+  the repository's config says, and refuses any head or base that git warns
+  about. Give the full ref instead, such as `refs/heads/t3/feature`.
 - `--id` sets the plan id and needs exactly one head. Use it when the default
   id's folder already exists (see [First run only](#first-run-only)). The
   title is not an option: edit `title` in `plan.json`.
@@ -123,7 +130,7 @@ refused (see [Path safety](#path-safety)).
 {
   "id": "t3-refresh-site",              // the head ref, slugged, or --id
   "kind": "review",
-  "title": "Review: t3/refresh-site",   // edit it by hand if you like
+  "title": "Review: t3/refresh-site",   // edit it by hand if you like; names are escaped (below)
   "tagline": "11 files changed, +103 −51, t3/refresh-site against origin/main.",
   "branch": "t3/refresh-site",
   "generatedAt": "2026-12-06T09:30:00Z",
@@ -169,6 +176,11 @@ refused (see [Path safety](#path-safety)).
 }
 ```
 
+- `title`, `tagline` and `branch` name the head and base escaped as in
+  `summary.md`: every character outside printable ASCII, and every space, is
+  written as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. That's because the hub shows
+  them as HTML text. `review.head` and `review.base` keep the refs exactly
+  as given.
 - `status` is one of `A`, `M`, `D`, `R` or `binary`. Type changes (for example
   a file that became a symbolic link) are reported as `M`.
 - `path` is the file's path in the repository.
@@ -277,11 +289,11 @@ and Before views.
 | Function | Returns |
 | --- | --- |
 | `parse_frontmatter(md)` | `(pairs, body)`: `pairs` is an ordered list of `(key, value)` tuples. Values are strings, or lists of strings for `[a, b]` and `- item` lists. Anything else comes back as `RawText`, a `str` subclass that holds the entry's source lines. It never raises. |
-| `parse_blocks(md)` | Blocks: `frontmatter`, `heading` (with `level`), `paragraph`, `list_item` (with `indent`, `ordered`, `start` and `marker`), `table_row` (with `cells` and `separator`), `fence` (with `lang` and `closed`), `quote` and `hr`. Each block has `text` (its exact source), `content` (the comparable text, with wrapped lines joined), `line` and `end`. Frontmatter counts only when the file opens with `---`, a key/value block with at least one key (an empty or comment-only block does not count) and a closing `---` or `...`; otherwise the `---` lines are rules. A table row starts with `|`, or belongs to a table found by its delimiter row (`Name \| Cost` then `--- \| ---`). |
+| `parse_blocks(md)` | Blocks: `frontmatter`, `heading` (with `level`), `paragraph`, `list_item` (with `indent`, `ordered`, `start` and `marker`), `table_row` (with `cells` and `separator`), `fence` (with `lang` and `closed`), `quote` and `hr`. Each block has `text` (its source lines), `content` (the comparable text, with wrapped lines joined; for a fence or frontmatter, the inner lines exactly as written, each with its own line ending and any CR kept), `line` and `end`. Frontmatter counts only when the file opens with `---`, a key/value block with at least one key (an empty or comment-only block does not count) and a closing `---` or `...`; otherwise the `---` lines are rules. A table row starts with `|`, or belongs to a table found by its delimiter row (`Name \| Cost` then `--- \| ---`). |
 | `align(before_blocks, after_blocks)` | Ops in after order: `equal`, `replace` (an edit, with `score`), `insert`, `delete` and `move` (with the old index `a`, the new index `b` and a `score` of 1.0 when the block was not edited). It does not change the blocks it is given. |
 | `word_diff(a, b)` | `[(tag, text)]` tokens, where `tag` is `equal`, `del` or `ins`. Joining the `equal` and `del` text gives `a` exactly; joining the `equal` and `ins` text gives `b` exactly. |
-| `code_diff(before, after, context=3)` | `{too_large, added, removed, hunks, hidden_after}`. Each hunk has the `header` (`@@ -a,b +c,d @@`, as difflib writes it), its starts and counts, and `hidden_before`. Each line has `tag`, `old`, `new`, `text`, `words` (changed character ranges) and `noeol`. Within a changed run, removed and added lines pair in order: lines equal apart from indentation first, then lines whose character similarity is at least 0.5. Unpaired lines get `words: null`. The 2,500-pair cap applies only to the similarity pairing: lines equal apart from indentation are matched first and always get highlights, and only the other lines of a sub-run with more than 2,500 possible removed × added pairs get `words: null`. Hunks are grouped as `difflib.unified_diff` groups them, with the anchoring rule below. |
-| `diff_markdown(before, after)` | Runs `parse_blocks`, `align` and the word diffs in one call. Each `replace`, and each edited `move`, carries `words`, or `code` for fences and frontmatter. The code diff keeps each inner line's terminator, so only a real missing newline at the end of the file sets `noeol`. |
+| `code_diff(before, after, context=3)` | `{too_large, added, removed, hunks, hidden_after}`. Each hunk has the `header` (`@@ -a,b +c,d @@`, as difflib writes it), its starts and counts, and `hidden_before`. Each line has `tag`, `old`, `new`, `text` (the line without its LF; a CR stays, so a CRLF change shows), `words` (changed character ranges) and `noeol`. Within a changed run, removed and added lines pair in order: lines equal apart from indentation first, then lines whose character similarity is at least 0.5. Unpaired lines get `words: null`. The 2,500-pair cap applies only to the similarity pairing: lines equal apart from indentation are matched first and always get highlights, and only the other lines of a sub-run with more than 2,500 possible removed × added pairs get `words: null`. Hunks are grouped as `difflib.unified_diff` groups them, with the anchoring rule below. |
+| `diff_markdown(before, after)` | Runs `parse_blocks`, `align` and the word diffs in one call. Each `replace`, and each edited `move`, carries `words`, or `code` for fences and frontmatter. The code diff runs on the blocks' exact `content`, so a changed line ending, a CR, or a blank line added to an empty fence is a change, and only a real missing newline at the end of the file sets `noeol`. |
 
 Rules:
 
@@ -345,6 +357,14 @@ Rules:
   ignores it; use a new `--id`, or move the folder aside.
 - **No crash guarantee on power loss.** Nothing is `fsync`ed, so the
   write-order guarantee covers a killed process, not a power cut.
+- **Repeated Markdown blocks.** The change budget counts changed lines, not
+  the work of aligning blocks. A long list of identical items with one
+  item replaced took about 1.3 s for 4,000 lines on Python 3.15. The
+  result is still correct.
+- **Prose ignores whitespace.** Headings, paragraphs, list items, quotes
+  and table rows compare with whitespace normalised, so a change to only
+  spacing or line endings there is not shown in the structured view.
+  The file's line counts, and fences and frontmatter, still show it.
 - **The coarse fallback diff** can show matching lines inside the unmatched
   middle as replaced, and repeated lines can move hunk boundaries (see
   Anchoring). The unified diff is still valid.
