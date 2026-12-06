@@ -306,8 +306,12 @@ def plan_version(plan_dir):
 
 
 def plan_doc_html(plan, filename):
-    """A plan document rendered, or None if it is missing or empty."""
+    """A plan document rendered, or None if it is missing or empty, or the
+    entry is not a file name (a review plan's before/after entry, which only
+    a review-mode page can show)."""
     pdir = plan.get("_dir", "")
+    if not isinstance(filename, str):
+        return None
     path = os.path.join(pdir, filename)
     if not pdir or not os.path.isfile(path) or not os.path.getsize(path):
         return None

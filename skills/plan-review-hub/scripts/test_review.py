@@ -27,7 +27,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from prh import diff, loader, markdown  # noqa: E402
+from prh import diff, loader, markdown, pages  # noqa: E402
 import review_branch  # noqa: E402
 
 PERF_BUDGET_MS = 150   # plan 04 budget for a 1,000-line resume diff on 3.9
@@ -1350,6 +1350,16 @@ class GeneratorTests(unittest.TestCase):
             self.assertIn(tmp, str(cm.exception))
             self.assertFalse(os.path.lexists(os.path.join(plan_dir, "plan.json")))
             self.assertTrue(os.path.isfile(tmp))
+
+    def test_the_hub_page_of_a_generated_plan_shows_its_summary(self):
+        # the before/after entries render in a later change; until then the page shows summary.md
+        self.build()
+        with mock.patch.dict(loader.CFG, {"plansDir": self.plans, "stateDir": os.path.join(self.tmp, "state")}):
+            plans = loader._load_generic(self.plans)
+            page = pages.render_plan(plans[0], plans, "")
+        self.assertIn("Review summary", page)
+        self.assertIn("&quot;t3/feature&quot; at ", page)
+        self.assertEqual(page.count("class='spec-section card'"), 1)
 
     def test_quote_is_one_unambiguous_line(self):
         q = review_branch.quote
