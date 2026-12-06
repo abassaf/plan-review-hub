@@ -7,10 +7,12 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -236,12 +238,25 @@ def smoke_server() -> None:
                 raise CheckError(f"Smoke server did not start:\n{output.strip()}")
             time.sleep(0.02)
 
-        base = f"http://127.0.0.1:{listening.group(1)}"
+        port = int(listening.group(1))
+        base = f"http://127.0.0.1:{port}"
         if fetch_json(f"{base}/healthz").get("status") != "ok":
             raise CheckError("Smoke server did not become healthy")
         index = fetch_text(f"{base}/")
         plan = fetch_text(f"{base}/plan/api-versioning")
         audit = fetch_text(f"{base}/audit/operator-precedence-sweep")
+        for probe in ("/assets/....//SKILL.md", "/assets/themes/....//....//SKILL.md",
+                      "/assets/..././scripts/serve.py"):
+            try:
+                fetch_text(base + probe)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+            raise CheckError(f"Smoke {probe} did not return 404 (path traversal)")
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(b"GET /assets/x\x00y HTTP/1.1\r\nHost: x\r\n\r\n")
+            if not re.match(rb"HTTP/1\.[01] 404 ", sock.makefile("rb").readline()):
+                raise CheckError("Smoke /assets/ path with a NUL did not return 404")
         if "Plan Review Hub" not in index:
             raise CheckError("Smoke index did not render Plan Review Hub")
         if "API versioning strategy" not in plan:
