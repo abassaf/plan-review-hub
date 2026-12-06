@@ -9,6 +9,7 @@ listen on all interfaces for a moment, to check the bind default.
 """
 import concurrent.futures
 import contextlib
+import glob
 import gzip
 import hashlib
 import html
@@ -16,9 +17,12 @@ import http.client
 import importlib.util
 import io
 import json
+import locale
 import os
+import random
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -34,6 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SERVE = os.path.join(HERE, "serve.py")
 TOKEN = "s3cret"
 GONE = "it is gone, perhaps removed in another tab"
+FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 
 
 def load_serve():
@@ -65,7 +70,55 @@ def jsonl(*records):
     return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
 
 
+# A log line with a byte that is not UTF-8
+BAD_LINE = b'{"id": "bad", "op": "add", "srckey": "x", "text": "caf\xe9"}'
+# JSON nested deeper than Python parses, and deeper than Python 3.15 can encode
+DEEP_LINES = ("[" * 1000000,
+              '{"id": "deep", "op": "add", "srckey": "x", "text": ' + "[" * 100000 + "]" * 100000 + "}")
+
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+
+# Renders each input in a child process under a per-input time limit, and prints
+# the ones that hang or raise. The child stops after a few, so a hang stays quick.
+RENDER_CHILD = r"""
+import json, signal, sys
+sys.path.insert(0, sys.argv[1])
+from prh import markdown
+render = getattr(markdown, sys.argv[2])
+
+class Hang(Exception):
+    pass
+
+def stop(*_):
+    raise Hang()
+
+signal.signal(signal.SIGALRM, stop)
+bad = []
+for text in json.load(sys.stdin):
+    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    try:
+        render(text)
+    except Hang:
+        bad.append(["hang", text])
+    except Exception as e:
+        bad.append([type(e).__name__, text])
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    if len(bad) >= 5:
+        break
+print(json.dumps(bad))
+"""
+
+
+def render_in_child(cases, render="md_to_html"):
+    """[[problem, input], ...] for the inputs a prh.markdown renderer hangs or fails on."""
+    if not hasattr(signal, "setitimer"):
+        raise unittest.SkipTest("needs signal.setitimer")
+    done = subprocess.run([sys.executable, "-c", RENDER_CHILD, HERE, render], input=json.dumps(cases),
+                          capture_output=True, text=True, timeout=60)
+    if done.returncode:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
 
 
 def build_project(root):
@@ -117,6 +170,225 @@ class ProjectCase(unittest.TestCase):
         return write(self.state, rel, content)
 
 
+# ─── design system ───────────────────────────────────────────────────────────
+
+ASSETS = os.path.join(serve.REPO, "assets")
+
+# WCAG 2 AA: 4.5:1 for text on its surface, 3:1 for the edge of a control or a focus ring
+TEXT_PAIRS = [(fg, bg) for fg, surfaces in (
+    ("foreground", ("background", "card", "popover", "secondary", "muted",
+                    "success-soft", "warning-soft", "destructive-soft", "info-soft")),
+    ("muted-foreground", ("background", "card", "popover", "secondary", "muted")),
+    ("primary-foreground", ("primary",)),
+    ("background", ("foreground", "destructive")),  # tooltip, destructive button
+    ("success", ("success-soft", "background", "card")),
+    ("warning", ("warning-soft", "background", "card", "popover")),
+    ("destructive", ("destructive-soft", "background", "card", "popover")),
+    ("info", ("info-soft", "background", "card", "popover")),
+) for bg in surfaces]
+UI_PAIRS = [(fg, bg) for fg, surfaces in (
+    ("input", ("background", "card", "popover")),     # field and filter borders, the read tick
+    ("ring", ("background", "card", "popover", "muted")),
+    ("primary", ("background", "card", "muted")),     # checked radio, progress bar, active tab
+    ("success", ("muted",)),                           # review progress on its track
+) for bg in surfaces]
+# --border only separates surfaces, and --secondary only tints one; no text or control depends on them alone
+# What a component draws, read from assets/hub.css: (rule, property) of a mark, of the
+# surface it is seen on, and the ratio it needs. One row for each state of a control.
+RENDERED = [
+    # a segmented control, the theme selector among them: the selected option on the track
+    ((".seg :checked+span", "background"), (".seg", "background"), 3),
+    ((".seg :checked+span", "color"), (".seg :checked+span", "background"), 4.5),
+    ((".seg span", "color"), (".seg", "background"), 4.5),
+    # a filter: at rest, under the pointer and pressed
+    ((".filter", "border"), (".filter", "background"), 3),
+    ((".filter", "border"), (".filter:hover", "background"), 3),
+    ((".filter", "color"), (".filter:hover", "background"), 4.5),
+    ((".filter b", "color"), (".filter:hover", "background"), 4.5),
+    ((".filter[aria-pressed=true]", "background"), (".filter", "background"), 3),
+    ((".filter[aria-pressed=true]", "color"), (".filter[aria-pressed=true]", "background"), 4.5),
+    # an outline button, at rest and under the pointer
+    ((".btn-outline", "border-color"), (".btn-outline", "background"), 3),
+    ((".btn-outline", "border-color"), (".btn-outline:hover", "background"), 3),
+    ((".btn-outline", "color"), (".btn-outline:hover", "background"), 4.5),
+    # a radio card: under the pointer and chosen
+    ((".opt:hover", "border-color"), (".opt", "background"), 3),
+    ((".opt:has(:checked)", "border-color"), (".opt", "background"), 3),
+    # the read tick in the outline, empty and ticked
+    ((".tick input", "border"), (".outline", "background"), 3),
+    ((".tick :checked", "background"), (".outline", "background"), 3),
+    # the chosen tab of a sheet and of the bottom bar, and both progress bars on their track
+    ((".tab.on", "border-bottom-color"), (".sheet", "background"), 3),
+    ((".tabbar [aria-pressed=true]", "border-top-color"), (".tabbar", "background"), 3),
+    (("progress::-webkit-progress-value", "background"), ("progress", "background"), 3),
+    ((".prog ::-webkit-progress-value", "background"), ("progress", "background"), 3),
+    # the focus ring on the page, and the "Not answered" mark
+    ((":focus-visible", "outline"), ("body", "background"), 3),
+    ((".todo .q::after", "color"), (".todo .q::after", "background"), 4.5),
+]
+OLD_TOKENS = """bg surface surface-warm line line-2 ink-900 ink-700 ink-500 accent accent-soft accent-dark
+    green green-bg yellow yellow-bg red red-bg blue blue-bg diff-removed-bg diff-removed-ink
+    diff-added-bg diff-added-ink font-body font-display radius-pill""".split()
+
+
+def css_blocks(name):
+    """[(selector, {token: value})] for a stylesheet, comments and @media wrappers dropped."""
+    text = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, name)), flags=re.S)
+    text = re.sub(r"@media[^{]*\{", "", text)
+    return [(" ".join(sel.split()), dict(re.findall(r"--([\w-]+)\s*:\s*([^;}]+?)\s*[;}]", body + "}")))
+            for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text)]
+
+
+def css_rules(name):
+    """{selector: {property: value}} for a stylesheet. @media wrappers are dropped, so a
+    small-screen rule adds to the rule it overrides."""
+    text = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, name)), flags=re.S)
+    text = re.sub(r"@media[^{]*\{", "", text)
+    rules = {}
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text):
+        declared = {prop.strip(): value.strip() for prop, _, value in
+                    (line.partition(":") for line in body.split(";")) if value}
+        for selector in selectors.split(","):
+            rules.setdefault(" ".join(selector.split()), {}).update(declared)
+    return rules
+
+
+def luminance(colour):
+    digits = colour.lstrip("#")
+    digits = "".join(c * 2 for c in digits) if len(digits) == 3 else digits
+    channels = [int(digits[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    r, g, b = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class DesignSystem(unittest.TestCase):
+    def setUp(self):
+        self.theme = dict(css_blocks("themes/default.css"))
+        self.light = self.theme[":root, [data-theme=light]"]
+        self.dark = self.theme["[data-theme=dark]"]
+
+    def test_token_contrast_in_both_themes(self):
+        self.assertEqual(contrast("#000", "#fff"), 21)
+        self.assertAlmostEqual(contrast("#777", "#ffffff"), 4.48, places=2)
+        for theme, tokens in (("light", self.light), ("dark", self.dark)):
+            for pairs, needed in ((TEXT_PAIRS, 4.5), (UI_PAIRS, 3)):
+                for fg, bg in pairs:
+                    with self.subTest(theme=theme, fg=fg, bg=bg):
+                        self.assertGreaterEqual(contrast(tokens[fg], tokens[bg]), needed)
+
+    def test_rendered_component_states_meet_contrast(self):
+        """The token pairs above say a palette can work. This reads what each component
+        really draws, state by state, so a rule that picks a weak pair fails here."""
+        rules = css_rules("hub.css")
+        token = lambda rule, prop: re.findall(r"var\(--([\w-]+)\)", rules[rule][prop])[-1]
+        for theme, tokens in (("light", self.light), ("dark", self.dark)):
+            for mark, surface, needed in RENDERED:
+                with self.subTest(theme=theme, mark=mark, surface=surface):
+                    self.assertGreaterEqual(contrast(tokens[token(*mark)], tokens[token(*surface)]), needed)
+        # the selected option is told from the others by its fill, not by a shadow or a tint
+        self.assertEqual(token(".seg :checked+span", "background"), "primary")
+        self.assertEqual(token(".seg", "background"), "muted")
+
+    def test_small_screen_targets_are_44_px(self):
+        css = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.css")), flags=re.S)
+        wide, small = css.split("@media (max-width:900px){")
+        tall = [s.strip() for s in re.search(r"([^{}]+)\{min-height:44px\}", small).group(1).split(",")]
+        self.assertLessEqual({".btn", ".filter", ".search", ".seg span"}, set(tall))  # Compare and Notes are .btn
+        self.assertIn(".seg span", re.search(r"([^{}]+)\{min-width:44px\}", small).group(1))
+        # the brand link is its 22 px mark with padding all round
+        mark = re.search(r"\.brand-mark\{[^}]*width:(\d+)px;height:(\d+)px", wide).groups()
+        pad = int(re.search(r"\.brand\{padding:(\d+)px\}", small).group(1))
+        self.assertEqual([int(side) + 2 * pad for side in mark], [44, 44])
+        # the Notes label goes, and only on a small screen; the header tightens on a phone
+        self.assertRegex(small, r",#notes-label\{display:none\}")
+        self.assertNotIn("#notes-label", wide)
+        self.assertIn(".topbar{gap:2px;padding:0 6px}", small.split("@media (max-width:640px){")[1])
+        # a long id or URL in a document, or its lead, wraps at any width (a4f3562 wrapped
+        # on a phone and had a wider column); a wide table still scrolls in its own box
+        self.assertIn(".anno-content,.lead{overflow-wrap:break-word}", wide)
+
+    def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
+        checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}
+        colours = {name for name, value in self.light.items() if value.startswith("#")}
+        self.assertEqual(colours, checked)
+        self.assertEqual(colours, {name for name, value in self.dark.items() if value.startswith("#")})
+        # the system's dark and the toggle's dark are the same palette
+        self.assertEqual(self.theme[":root:not([data-theme=light])"], self.dark)
+        # native scrollbars and form controls follow each palette
+        text = read(os.path.join(ASSETS, "themes/default.css"))
+        self.assertEqual(re.findall(r"(?<![\w-])color-scheme:\s*(\w+)", text), ["light", "dark", "dark"])
+
+    def test_the_built_in_palette_is_the_theme_s_light_palette(self):
+        """assets/hub.css stands alone: with no theme, or one written for an earlier
+        version, every token it uses still has a value."""
+        blocks = css_blocks("hub.css")
+        built_in = dict(blocks)["html"]
+        for name, value in self.light.items():
+            if value.startswith("#"):
+                with self.subTest(token=name):
+                    self.assertEqual(re.findall(r"#[0-9a-f]{3,6}", built_in[name])[-1], value)
+        css = read(os.path.join(ASSETS, "hub.css"))
+        used = set(re.findall(r"var\(--([\w-]+)", css.split("/* ── base ── */")[1]))
+        self.assertEqual(used - set(built_in), {"theme-toggle"})  # set only by a theme with a dark palette
+        # an earlier version's theme: its names are read by the built-in palette...
+        old_names = set(re.findall(r"var\(--([\w-]+)", css.split("/* ── base ── */")[0]))
+        self.assertLessEqual(old_names, set(OLD_TOKENS))
+        self.assertGreaterEqual(old_names, {"bg", "surface", "ink-900", "ink-700", "accent", "line",
+                                            "green", "yellow", "red", "blue", "font-body"})
+        # ...and the default theme still defines every one of them, for plan content
+        aliases = [tokens for sel, tokens in css_blocks("themes/default.css") if sel == ":root"][-1]
+        self.assertLessEqual(set(OLD_TOKENS), set(aliases))
+        # an alias must not point back at a token that reads it (a cycle makes both invalid)
+        for name in old_names:
+            target = re.fullmatch(r"var\(--([\w-]+)\)", aliases[name]).group(1)
+            self.assertTrue(target in self.light or target in aliases, name)
+
+    def test_css_and_js_stay_under_60_kb(self):
+        sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
+                 for name in ("hub.css", "hub.js", "themes/default.css")}
+        self.assertLess(sum(sizes.values()), 60000, sizes)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
+
+    def test_the_theme_is_applied_before_the_first_paint(self):
+        page = serve.render_index([], "")
+        head = page.split("</head>")[0]
+        scripts = re.findall(r"<script>.*?</script>", head, flags=re.S)
+        self.assertEqual(len(scripts), 1)
+        self.assertLess(len(scripts[0]), 400)
+        self.assertLess(head.index(scripts[0]), head.index("<style>"))
+        self.assertIn('localStorage.getItem("prh-theme")', scripts[0])
+        self.assertIn("try{", scripts[0])
+        # earlier builds' outbox keys start "prh:"; nothing reads or writes them
+        for source in (scripts[0], read(os.path.join(ASSETS, "hub.js"))):
+            self.assertNotIn("prh:", source)
+        self.assertEqual(sorted(re.findall(r"[\"'](prh-[\w-]+)", read(os.path.join(ASSETS, "hub.js")))),
+                         ["prh-read-", "prh-reload", "prh-theme", "prh-theme"])
+
+    def test_the_page_script_keeps_to_plain_http_and_text(self):
+        script = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.js")), flags=re.S)
+        lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
+        self.assertGreater(len(lines), 400)
+        # dynamic text is set as text; the hub is plain http, so no secure-context APIs
+        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
+                       "navigator.clipboard", "navigator.locks", "crypto.subtle"):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, "\n".join(lines))
+        # storage can be blocked, so every use of it is inside a try block
+        uses = [i for i, line in enumerate(lines) if "localStorage." in line or "sessionStorage." in line]
+        self.assertGreaterEqual(len(uses), 5)
+        for i in uses:
+            self.assertTrue(any("try {" in line for line in lines[max(0, i - 3):i + 1]), lines[i])
+
+    def test_a_missing_theme_file_falls_back_to_the_built_in_palette(self):
+        with mock.patch.dict(serve.CFG, themePath=os.path.join(ASSETS, "themes", "nope.css")):
+            self.assertEqual(sys.modules[serve.HubHandler.__module__].load_theme_css(), "")
+
+
 # ─── markdown ────────────────────────────────────────────────────────────────
 
 class MarkdownGoldens(ProjectCase):
@@ -165,45 +437,89 @@ class MarkdownGoldens(ProjectCase):
                    "<pre class='code-block'><code>&lt;b&gt; **x**\n  - y</code></pre>\n<p>after</p>")
 
     def test_links(self):
-        self.check("[rel](docs/a.md) [frag](#top) [mail](mailto:a@example.com) [ext](https://example.com/a)",
-                   '<p><a href="docs/a.md">rel</a> <a href="#top">frag</a> '
-                   '<a href="mailto:a@example.com">mail</a> '
+        self.check("[rel](docs/a.md) [ext](https://example.com/a)",
+                   '<p><a href="docs/a.md">rel</a> '
                    '<a href="https://example.com/a" target="_blank" rel="noopener">ext</a></p>')
         self.assertEqual(serve.inline_md("[text](https://example.com)", links=False), "text")
 
-    def test_link_schemes_other_than_http_https_mailto_stay_text(self):
-        for url in ("javascript:alert(1)", "JavaScript:alert(1)", "java\tscript:alert(1)",
-                    " javascript:alert(1)", "java\x01script:alert(1)", "java\x7fscript:x",
-                    "data:text/html,hi", "vbscript:msgbox(1)", "VBScript:x", "file:///etc/passwd",
-                    "x:y"):
+    def test_allowed_link_schemes(self):
+        for source, expected in (
+                ("[**a**](https://x.test/a)", '<a href="https://x.test/a" target="_blank" rel="noopener"><strong>a</strong></a>'),
+                ("[a](HTTP://x.test)", '<a href="HTTP://x.test">a</a>'),
+                ("[a](mailto:me@x.test)", '<a href="mailto:me@x.test">a</a>'),
+                ("[a](docs/a.md)", '<a href="docs/a.md">a</a>'),
+                ("[a](/plan/x)", '<a href="/plan/x">a</a>'),
+                ("[a](#section)", '<a href="#section">a</a>'),
+                ("[a](notes.md#part:two)", '<a href="notes.md#part:two">a</a>')):
+            with self.subTest(source=source):
+                self.check(source, f"<p>{expected}</p>")
+
+    def test_other_link_and_image_schemes_stay_text(self):
+        # the whole construct stays literal: no link, and no markup in its label
+        for url in ("javascript:alert(1)", "JaVaScRiPt:alert(1)", "java\tscript:alert(1)",
+                    " javascript:alert(1)", "java\x01script:alert(1)", "data:text/html,<b>x</b>",
+                    "vbscript:msgbox(1)", "file:///etc/passwd", "ftp://x.test/a"):
+            for source in (f"[**bold** *it*]({url})", f"![alt]({url})", f"[![i](/hub-assets/a.png)]({url})"):
+                with self.subTest(source=source):
+                    self.check(f"see {source} end", f"<p>see {html.escape(source)} end</p>")
+        self.assertEqual(serve.inline_md("[a](javascript:x)", links=False), "[a](javascript:x)")
+        self.check("[a](https://x.test) [b](javascript:x)",
+                   '<p><a href="https://x.test" target="_blank" rel="noopener">a</a> [b](javascript:x)</p>')
+
+    def test_a_pipe_row_with_no_table_never_hangs(self):
+        # a lone "| text |" once kept the renderer looping on the same line
+        cases = ["| plain text |", "| leading only", "trailing only |", "| one |\n| two |",
+                 "> | quoted |", "intro\n| row |\nafter"]
+        self.assertEqual(render_in_child(cases), [])
+        self.check("| one |\n| two |\nnext", "<p>| one |</p>\n<p>| two | next</p>")
+
+    def test_fuzzed_markdown_always_renders(self):
+        rng = random.Random(20261206)
+        pieces = list("|-*_#>`[]()!:\\ \t\n1.xa/") + [
+            "```", "- ", "1. ", "| ", " |", "\n\n", "**", "![", "](", "https://", "javascript:",
+            "[ ]", "[x]", "---", "|---|", "> ", "#### ", "/hub-assets/a.svg"]
+        cases = ["".join(rng.choice(pieces) for _ in range(rng.randint(1, 16))) for _ in range(4000)]
+        self.assertEqual(render_in_child(cases), [])
+
+    def test_a_link_is_never_read_out_of_an_emitted_anchor(self):
+        # the relative-link pass once scanned the anchors the absolute pass had made,
+        # and matched from inside one's label into the text after it
+        for url in ("javascript:alert%281%29", "JaVaScRiPt:x", "data:text/html,x", "vbscript:x"):
+            source = f"[x [y](https://a.test)]({url})"
             with self.subTest(url=url):
-                out = serve.inline_md(f"[t]({url})")
-                self.assertNotIn("<a", out)
-                self.assertTrue(out.startswith("[t]("), out)
-        # entities in the source are escaped, so the browser sees them literally: no scheme
-        self.assertEqual(serve.inline_md("[t](javascript&#58;x)"), '<a href="javascript&amp;#58;x">t</a>')
+                self.check(source, '<p><a href="https://a.test" target="_blank" rel="noopener">x [y</a>'
+                                   f"]({html.escape(url)})</p>")
+
+    def test_fuzzed_links_only_ever_point_at_allowed_schemes(self):
+        rng = random.Random(20261207)
+        pieces = ["[", "]", "(", ")", "![", "](", ")](", "[x [y](", "https://a.test", "http://b.test",
+                  "mailto:m@x.test", "javascript:", "JaVaScRiPt:", "java\tscript:", " javascript:",
+                  "\x01javascript:", "data:", "data:image/", "vbscript:", "file:", "x", "/", "#",
+                  "*", "**", "`", ":", "%28", "&", '"', "'", "<", ">", " ", "\n", "/hub-assets/a.png"]
+        allowed = {"href": ("http", "https", "mailto"), "src": ("http", "https", "data")}
+        for _ in range(6000):
+            source = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 24)))
+            for out in (serve.md_to_html(source), serve.inline_md(source)):
+                for attr, value in re.findall(r'\b(href|src)="([^"]*)"', out):
+                    # as a browser reads it: entities decoded, and the scheme with no
+                    # whitespace or control characters and in any case
+                    url = re.sub(r"[\x00-\x20\x7f-\x9f]", "", html.unescape(value)).lower()
+                    scheme = re.match(r"([a-z][a-z0-9+.-]*):", url)
+                    ok = not scheme or scheme.group(1) in allowed[attr]
+                    if attr == "src" and scheme and scheme.group(1) == "data":
+                        ok = url.startswith("data:image/")
+                    self.assertTrue(ok, (source, out))
 
     def test_accepted_images(self):
-        for src in ("/hub-assets/a.png", "https://example.com/a.png", "http://example.com/a.png",
-                    "relative.png", "#frag"):
+        for src in ("/hub-assets/a.png", "https://example.com/a.png", "data:image/png;base64,AAAA"):
             with self.subTest(src=src):
                 self.check(f"see ![a *b*]({src})",
                            f'<p>see <img class="md-img" src="{src}" alt="a *b*" loading="lazy"></p>')
 
     def test_rejected_images_stay_text(self):
-        for src in ("javascript:alert(1)", "data:text/html,hi", "data:image/png;base64,AAAA",
-                    "mailto:a@example.com", "file:///tmp/a.png", "JAVASCRIPT:x", "java\tscript:x"):
+        for src in ("javascript:alert(1)", "data:text/html,hi", "relative.png"):
             with self.subTest(src=src):
-                self.assertNotIn("<img", serve.md_to_html(f"![alt]({src})"))
-                if "\t" not in src:
-                    self.check(f"![alt]({src})", f"<p>![alt]({src})</p>")
-
-    def test_backslash_escapes_are_literal(self):
-        self.check("\\[x\\](javascript:y) \\*\\*b\\*\\* \\`c\\` \\![i\\](https://e/i.png) `a\\*b`",
-                   "<p>[x](javascript:y) **b** `c` ![i](https://e/i.png) <code>a\\*b</code></p>")
-        self.check("| A | B |\n|---|---|\n| a\\|b | c |",
-                   "<table class='md-table'><thead><tr><th>A</th><th>B</th></tr></thead><tbody>"
-                   "<tr><td>a|b</td><td>c</td></tr></tbody></table>")
+                self.check(f"![alt]({src})", f"<p>![alt]({src})</p>")
 
     def test_html_is_escaped(self):
         self.check("# <i>\n\n<script>alert('x')</script> & \"q\"",
@@ -240,6 +556,17 @@ class RenderCache(ProjectCase):
         write(self.plans, "x/a.md", "second, longer words")
         self.assertIn("<p>second, longer words</p>", self.page())
 
+    def test_an_edit_stat_cannot_see_renders_again(self):
+        # on Windows ctime is when a file was made, so an edit in place that keeps the
+        # size and puts the old mtime back changes nothing os.stat shows
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        path = write(self.plans, "x/a.md", "Alpha words")
+        self.assertIn("<p>Alpha words</p>", self.page())
+        same = os.stat(path)
+        write(self.plans, "x/a.md", "Bravo words")
+        with mock.patch("os.stat", return_value=same):
+            self.assertIn("<p>Bravo words</p>", sys.modules["prh.markdown"].md_file_to_html(path))
+
     def test_an_inline_svg_is_never_stale(self):
         write(self.plans, "x/plan.json", {"docs": ["a.md"]})
         write(self.plans, "x/a.md", "![d](/hub-assets/diagram.svg?inline)")
@@ -247,6 +574,262 @@ class RenderCache(ProjectCase):
         self.assertIn('width="10"', self.page())
         write(self.root, "assets/diagram.svg", SVG.replace('width="10"', 'width="7"'))
         self.assertIn('width="7"', self.page())
+
+
+# ─── inline HTML: a plan's headline and an audit's why ───────────────────────
+
+EXAMPLES = os.path.join(serve.REPO, "examples")
+HTML_TAGS = {"p", "br", "strong", "b", "em", "i", "code", "ul", "ol", "li", "a"}
+
+
+def inline_html_problem(out):
+    """Why sanitised output is unsafe or malformed, or None. Every tag must be an
+    allowed one with no attribute but an <a>'s checked href, nothing else may hold
+    a < or >, and the tags must nest."""
+    stack = []
+    for m in re.finditer(r'<(/?)([a-z]+)( href="([^"<>]*)")?>|[<>]', out):
+        if m.group(0) in "<>" or m.group(2) not in HTML_TAGS:
+            return f"stray markup {m.group(0)!r}"
+        if m.group(3):
+            if m.group(1) or m.group(2) != "a":
+                return f"an attribute on {m.group(0)!r}"
+            # as a browser reads it: entities decoded, and the scheme with no
+            # whitespace or control characters and in any case
+            url = re.sub(r"[\x00-\x20\x7f-\x9f]", "", html.unescape(m.group(4))).lower()
+            scheme = re.match(r"([a-z][a-z0-9+.-]*):", url)
+            if scheme and scheme.group(1) not in ("http", "https", "mailto"):
+                return f"a {scheme.group(1)}: link"
+        if m.group(2) == "br":
+            if m.group(1):
+                return "</br>"
+        elif m.group(1):
+            if not stack or stack.pop() != m.group(2):
+                return f"misnested {m.group(0)!r}"
+        else:
+            stack.append(m.group(2))
+    return f"unclosed {stack}" if stack else None
+
+
+class InlineHtml(ProjectCase):
+    HOSTILE = [
+        ("<script>alert(1)</script>ok", "ok"),
+        ("<SCRIPT >alert(1)", ""),
+        ("<img src=x onerror=alert(1)>ok", "ok"),
+        ('<img src="x" onerror="fetch(\'/submit\',{method:\'POST\'})">ok', "ok"),
+        ("<svg onload=alert(1)><circle r=1 /></svg>ok", "ok"),
+        ("<svg><script>alert(1)</script></svg>ok", "ok"),
+        ("<math><mi xlink:href=javascript:alert(1)>x</mi></math>ok", "ok"),
+        ("<iframe src=/plan/x>fallback</iframe>ok", "ok"),
+        ("<style>body{display:none}</style>ok", "ok"),
+        ("<template><img src=x onerror=alert(1)></template>ok", "ok"),
+        ("<object data=x>fallback</object>ok", "ok"),
+        ("<embed src=x>ok", "ok"),
+        ("<textarea><img src=x onerror=alert(1)></textarea>ok", "ok"),
+        ('<b style="position:fixed;inset:0">x</b>', "<b>x</b>"),
+        ('<p class="card" onclick="alert(1)">x</p>', "<p>x</p>"),
+        ('<p id="doc-0">x</p>', "<p>x</p>"),
+        ('<p id="prev-0">x</p>', "<p>x</p>"),
+        ('<a id="h-0-0" name="h-0-0" href="#doc-0">x</a>', '<a href="#doc-0">x</a>'),
+        ("<b><i>open", "<b><i>open</i></b>"),
+        ("<b><i>x</b>y</i>", "<b><i>x</i></b>y"),
+        ("</b>stray</p></div>", "stray"),
+        ("<a href=/a>a<a href=/b>b</a>c</a>", '<a href="/a">ab</a>c'),
+        ("<p>one<p>two<ul><li>x</ul>", "<p>one</p><p>two</p><ul><li>x</li></ul>"),
+        ("<div><span>kept text</span></div>", "kept text"),
+        ("<!-- <script>alert(1)</script> -->ok", "ok"),
+        ("<!DOCTYPE html><?xml version='1.0'?>ok", "ok"),
+        ("a </script> b", "a  b"),
+        ("<code>&lt;/script&gt;</code>", "<code>&lt;/script&gt;</code>"),
+        ('"><script>alert(1)</script>', '"&gt;'),
+        ("<a href='/x\" onmouseover=\"alert(1)'>x</a>", '<a href="/x&quot; onmouseover=&quot;alert(1)">x</a>'),
+        ('<b title="a>b" onclick=x>t</b>', "<b>t</b>"),
+        ("&amp;lt;script&amp;gt;", "&amp;lt;script&amp;gt;"),
+        ("&lt;img src=x onerror=alert(1)&gt;", "&lt;img src=x onerror=alert(1)&gt;"),
+    ]
+    # each stays text in an <a> with no href
+    HOSTILE_URLS = [
+        "javascript:alert(1)", "JaVaScRiPt:alert(1)", " javascript:alert(1)",
+        "java\tscript:alert(1)", "java\nscript:alert(1)", "java\x01script:alert(1)",
+        "\x00javascript:alert(1)", "java&#x09;script:alert(1)", "java&Tab;script:alert(1)",
+        "&#106;avascript:alert(1)", "&#x6A;&#x61;vascript:alert(1)", "javascript&colon;alert(1)",
+        "data:text/html,<script>alert(1)</script>", "DATA:text/html;base64,PHNjcmlwdD4=",
+        "vbscript:msgbox(1)", "file:///etc/passwd",
+    ]
+    # each must come out safe, though the text kept differs between parser versions
+    TRICKY = [
+        "<!--><script>alert(1)</script>-->", "<!--!><script>alert(1)</script>-->",
+        "<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\"></noscript>",
+        "<svg><title></svg><img src=x onerror=alert(1)>", "<![CDATA[<script>alert(1)</script>]]>",
+        "<![x[<script>alert(1)</script>", "<scr<script>ipt>alert(1)</script>", "<a href=\"javascript:x",
+        "<p <img src=x onerror=alert(1)>>", "<b/onclick=alert(1)>x", "<a\thref=javascript:x>y</a>",
+    ]
+
+    def headline(self, source):
+        write(self.plans, "x/plan.json", {"headline": source})
+        plans = serve.load_plans()
+        page = serve.render_plan(plans[0], plans, "")
+        return re.search(r"<div class='headline-box'>(.*?)</div></div>", page, re.S).group(1)
+
+    def why(self, source):
+        self.state_file("audits/a.json", {"id": "a", "title": "A", "why": source})
+        page = serve.render_audit(serve.load_audits()[0], "")
+        return re.search(r"<div class='alert alert-info'>(.*?)</div>\n  <div class='anno-content'", page, re.S).group(1)
+
+    def test_hostile_markup_is_rebuilt_from_the_allowlist(self):
+        cases = self.HOSTILE + [(f'<a href="{u}">x</a>', "<a>x</a>") for u in self.HOSTILE_URLS]
+        cases += [(f"<a href='{u}'>x</a>", "<a>x</a>") for u in self.HOSTILE_URLS if "'" not in u]
+        for render in (self.headline, self.why):
+            for source, expected in cases:
+                with self.subTest(field=render.__name__, source=source):
+                    self.assertEqual(render(source), expected)
+
+    def test_tricky_markup_comes_out_safe(self):
+        for render in (self.headline, self.why):
+            for source in self.TRICKY:
+                with self.subTest(field=render.__name__, source=source):
+                    out = render(source)
+                    self.assertIsNone(inline_html_problem(out), out)
+                    self.assertNotIn("alert(1)<", out)
+
+    def test_page_anchors_cannot_be_claimed(self):
+        write(self.plans, "x/plan.json", {"headline": '<p id="doc-0">a</p><a id="h-0-0" name="prev-0">b</a>',
+                                          "docs": ["a.md"]})
+        write(self.plans, "x/a.md", "# Heading\n\nbody\n")
+        plans = serve.load_plans()
+        page = serve.render_plan(plans[0], plans, "")
+        for anchor in ("doc-0", "h-0-0", "prev-0"):
+            with self.subTest(anchor=anchor):
+                self.assertLessEqual(len(re.findall(rf"\b(?:id|name)='?\"?{anchor}\b", page)), 1)
+
+    def test_an_unknown_audit_status_is_escaped(self):
+        self.state_file("audits/a.json", {"id": "a", "title": "A", "findings": [
+            {"file": "f", "status": "<img src=x onerror=alert(1)>"}, {"file": "g", "status": 7}]})
+        page = serve.render_audit(serve.load_audits()[0], "")
+        self.assertNotIn("<img", page)
+        self.assertIn("<span class='badge badge-bug'>&lt;img src=x onerror=alert(1)&gt;</span>", page)
+        self.assertIn("<span class='badge badge-bug'>7</span>", page)
+
+    def test_an_audit_reference_links_only_to_an_allowed_scheme(self):
+        refs = [u for u in self.HOSTILE_URLS if "&" not in u]  # a JSON string is not HTML-decoded
+        allowed = ["https://example.com/a?b=1&c=2", "http://x", "mailto:a@b", "docs/x.md#l3", "#top"]
+        self.state_file("audits/a.json", {"id": "a", "title": "A", "findings": [
+            {"file": f"f{n}", "ref": u} for n, u in enumerate(refs + allowed)]})
+        page = serve.render_audit(serve.load_audits()[0], "")
+        links = re.findall(r"<span class='ac-ref'><a href='([^']*)' target='_blank' rel='noopener'>", page)
+        self.assertEqual(links, [html.escape(u) for u in allowed])
+        for u in refs:
+            with self.subTest(ref=u):
+                self.assertIn(f"<span class='ac-ref'>reference: {html.escape(u)}</span>", page)
+
+    def test_supported_formatting_renders_unchanged(self):
+        goldens = [
+            "Plain text with an &amp; and &lt;angle&gt; brackets, “quotes”, \"straight\" ones and don't.",
+            "Uses <code>hex</code> colours and <b>no git branch</b>, <strong>strong</strong>, "
+            "<em>em</em> and <i>i</i>.",
+            "<code>nohup … &amp; disown</code> died; <code>launchctl submit</code> did not.",
+            "<p>One paragraph.</p><p>Two<br>lines.</p>",
+            "<ul><li>one <code>x</code></li><li>two</li></ul><ol><li>first</li></ol>",
+            '<a href="https://example.com/a?b=1&amp;c=2">abs</a> <a href="/plan/x">root</a> '
+            '<a href="docs/a.md">rel</a> <a href="#doc-0">frag</a> <a href="mailto:me@x.test">mail</a>',
+        ]
+        for name in ("api-versioning", "dark-mode", "rate-limiting"):
+            with open(os.path.join(EXAMPLES, "plans", name, "plan.json"), encoding="utf-8") as fh:
+                goldens.append(json.load(fh)["headline"])
+        with open(os.path.join(EXAMPLES, "audits", "operator-precedence-sweep.json"), encoding="utf-8") as fh:
+            goldens.append(json.load(fh)["why"])
+        for render in (self.headline, self.why):
+            for source in goldens:
+                with self.subTest(field=render.__name__, source=source):
+                    self.assertEqual(render(source), source)
+
+    def test_equivalent_markup_is_normalised(self):
+        for source, expected in (("<B>x</B><br/><BR>", "<b>x</b><br><br>"),
+                                 ("<a href=https://x.test/?a=1&b=2>l</a>", '<a href="https://x.test/?a=1&amp;b=2">l</a>'),
+                                 ("&#60;b&#62; &nbsp;", "&lt;b&gt; \xa0"),
+                                 ("<p>a</p></p>", "<p>a</p>")):
+            with self.subTest(source=source):
+                self.assertEqual(serve.sanitise_html(source), expected)
+
+    # (href as written, what a browser decodes it to): a legacy reference with no ";"
+    # stays as written in an attribute when "=", a letter or a digit follows it
+    HREFS = [
+        ("/search?q=x&copy=1", "/search?q=x&copy=1"), ("/s?a&notify=1", "/s?a&notify=1"),
+        ("/s?a&times=2", "/s?a&times=2"), ("/s?&copyright", "/s?&copyright"),
+        ("/s?&ampx;", "/s?&ampx;"), ("/s?a&amp;b", "/s?a&b"), ("/s?a&lt", "/s?a<"),
+        ("/s?a&copy-x", "/s?a\u00a9-x"), ("/s?&#65;", "/s?A"), ("/s?&#65", "/s?A"),
+        ("/s?&#x41;", "/s?A"), ("/s?&#x41", "/s?A"), ("/s?&#128;x", "/s?\u20acx"),
+        ("/s?&#0;", "/s?\ufffd"),
+        # only an ASCII letter or digit keeps a legacy name as written
+        ("/?&copy\u00e9", "/?\u00a9\u00e9"), ("/?&copy\u0662", "/?\u00a9\u0662"),
+        # a browser keeps the controls and noncharacters html.unescape drops
+        ("/a&#1;b", "/a\x01b"), ("/a&#x7F;b", "/a\x7fb"), ("/a&#xFDD0;b", "/a\ufdd0b"),
+        ("/a&#x81;b", "/a\x81b"), ("/a&#x9F;b", "/a\u0178b"), ("/a&#xD800;b", "/a\ufffdb"),
+        ("/a&#x110000;b", "/a\ufffdb"), ("/a&#x0000000041;b", "/aAb"),
+    ]
+
+    def test_link_destinations_decode_as_a_browser_reads_them(self):
+        cases = [(f"<a href='/a\"b'>x</a>", '/a"b')]
+        for raw, decoded in self.HREFS:
+            cases += [(f"<a href='{raw}'>x</a>", decoded), (f'<a href="{raw}">x</a>', decoded),
+                      (f"<a href={raw}>x</a>", decoded)]
+        for render in (self.headline, self.why):
+            for source, decoded in cases:
+                with self.subTest(field=render.__name__, source=source):
+                    self.assertEqual(render(source), f'<a href="{html.escape(decoded)}">x</a>')
+
+    def test_a_numeric_reference_in_a_link_decodes_by_the_html_table(self):
+        # html.unescape holds the HTML standard's table and gives "" only where a
+        # browser keeps the number as it is
+        decode = lambda ref: sys.modules["prh.markdown"]._CHARREF.sub(sys.modules["prh.markdown"]._attr_charref, ref)
+        planes = [p * 0x10000 + low for p in range(17) for low in (0xFFFE, 0xFFFF)]
+        for n in list(range(0x10000)) + planes + [0x10FFFF, 0x110000, 10 ** 12]:
+            want = html.unescape(f"&#{n};") or chr(n)
+            for ref in (f"&#{n};", f"&#x{n:X}", f"&#x000{n:x};"):
+                if decode(ref) != want:
+                    self.fail(f"{ref}: {decode(ref)!r}, not {want!r}")
+
+    def test_a_link_without_the_parser_patterns_keeps_only_its_text(self):
+        # the href is read with two undocumented html.parser names; a Python without
+        # them still renders the page, each link as its text alone
+        for name in ("_TAGFIND", "_ATTRFIND"):
+            with self.subTest(name=name), mock.patch.object(sys.modules["prh.markdown"], name, None):
+                for render in (self.headline, self.why):
+                    self.assertEqual(render('<b>ok</b> <a href="/one">x</a>'), "<b>ok</b> <a>x</a>")
+
+    def test_an_overlong_character_reference_renders_safely(self):
+        # Python 3.11 and later refuse to convert an integer this long
+        ref = "&#" + "9" * 5000 + ";"
+        for render in (self.headline, self.why):
+            for source in (ref, f"<b>{ref}</b>", f'<a href="/{ref}">x</a>'):
+                with self.subTest(field=render.__name__, source=source[:20]):
+                    self.assertIsNone(inline_html_problem(render(source)))
+
+    def test_deep_nesting_takes_linear_work(self):
+        def best(n):
+            source = "<li>" * n + "</i>" * n + "<svg>" * n + "</math>" * n
+            times = []
+            for _ in range(3):
+                start = time.perf_counter()
+                serve.sanitise_html(source)
+                times.append(time.perf_counter() - start)
+            return min(times)
+        # four times the input: about 4 times the work when linear, 16 when quadratic
+        ratio = best(8000) / best(2000)
+        self.assertLess(ratio, 8, f"{ratio:.1f} times slower for 4 times the input")
+
+    def test_fuzzed_tag_soup_is_always_safe_and_well_formed(self):
+        rng = random.Random(20261208)
+        pieces = ["<", ">", "</", "/>", "<!--", "-->", "<!", "<![CDATA[", "]]>", "<?", "<![", "=", '"', "'",
+                  " ", "\t", "\n", "&", "&#", "&#x", ";", "9", "x", "a", "b", "p", "br", "li", "ul", "code",
+                  "script", "style", "svg", "math", "title", "textarea", "noscript", "template", "iframe",
+                  "img", "div", "href", "id", "onerror", "style", "javascript:", "java&#x09;script:",
+                  "&#106;avascript:", "data:", "vbscript:", "https://a.test", "#doc-0", "mailto:", "alert(1)",
+                  "<a href=", "<p id=", "<b>", "</b>", "<script>", "</script>", "<svg>", "</svg>"]
+        cases = ["".join(rng.choice(pieces) for _ in range(rng.randint(1, 30))) for _ in range(6000)]
+        self.assertEqual(render_in_child(cases, "sanitise_html"), [])  # always returns, quickly
+        for source in cases:
+            out = serve.sanitise_html(source)
+            self.assertIsNone(inline_html_problem(out), (source, out))
 
 
 # ─── SVG sanitiser ───────────────────────────────────────────────────────────
@@ -379,6 +962,55 @@ class StateRoundTrips(ProjectCase):
                 with open(serve.removed_path(key), encoding="utf-8") as fh:
                     self.assertEqual(len(fh.readlines()), 5)
 
+    def test_a_record_cut_short_never_swallows_the_next(self):
+        # a crash or a full disk can leave the last record without its newline, or
+        # half written; the next append still starts a line of its own
+        note = lambda n: json.dumps({"id": f"fb_{n}", "srckey": "x", "text": str(n)})
+        cut = lambda n: json.dumps({"op": "add", "id": f"c{n}", "srckey": "x", "text": str(n)})
+        for make, path, append, load in (
+                (note, serve.annotation_path("x"), lambda n: sys.modules["prh.state"].append_annotation("x", json.loads(note(n))),
+                 lambda: [n["text"] for n in serve.load_annotations("x")]),
+                (cut, serve.removed_path("x"), lambda n: serve._append_removed_event("x", json.loads(cut(n))),
+                 lambda: [c["text"] for c in serve.load_removed("x")])):
+            for tail, kept in ((make(1), ["1"]), (make(1)[:14], [])):
+                with self.subTest(path=os.path.basename(os.path.dirname(path)), tail=tail):
+                    write(self.root, path, make(0) + "\n" + tail)
+                    append(2)
+                    append(3)
+                    self.assertEqual(load(), ["0"] + kept + ["2", "3"])
+                    self.assertTrue(read(path).endswith("\n"))
+
+    def test_corrupt_lines_are_skipped_and_the_records_after_them_kept(self):
+        note = lambda n: json.dumps({"id": f"fb_{n}", "srckey": "x", "text": str(n)})
+        cut = lambda n: json.dumps({"op": "add", "id": f"c{n}", "srckey": "x", "text": str(n)})
+        for make, path, load in ((note, serve.annotation_path("x"), lambda: serve.load_annotations("x")),
+                                 (cut, serve.removed_path("x"), lambda: serve.load_removed("x"))):
+            with self.subTest(path=path):
+                write(self.root, path, "\n".join([
+                    make(1), make(9)[:12], "\0\0\0\0", make(8) + make(7), "", "}{",
+                    "null", "5", "[1]", '"s"', make(2)]) + "\n")
+                self.assertEqual([r["text"] for r in load()], ["1", "2"])
+
+    def test_the_cut_replay_skips_ids_it_cannot_use(self):
+        # over random logs with junk lines and list or object ids, the replay never
+        # raises and lists exactly the usable ids an add left live
+        rng = random.Random(19)
+        ids = ["a", "b", "", None, 7, ["a"], {"a": 1}]
+        path = serve.removed_path("x")
+        for _ in range(500):
+            events = [{"op": rng.choice(["add", "remove", "edit"]), "id": rng.choice(ids),
+                       "cid": rng.choice(["x", "y", None, [], {}]), "srckey": "x", "text": "t"}
+                      for _ in range(rng.randrange(10))]
+            events = [e if rng.random() < 0.8 else rng.choice(["null", "[1]", "{"]) for e in events]
+            write(self.root, path, "".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in events))
+            live = []
+            for e in (e for e in events if isinstance(e, dict)):
+                if e["id"] in ("a", "b", 7) and e["op"] in ("add", "remove") and e["id"] in live:
+                    live.remove(e["id"])
+                if e["id"] in ("a", "b", 7) and e["op"] == "add":
+                    live.append(e["id"])
+            self.assertEqual(sorted(map(str, (c["id"] for c in serve.load_removed("x")))), sorted(map(str, live)))
+
     def test_legacy_bare_id_state_loads_unchanged(self):
         review = {"verdict": "approve", "notes": "old"}  # no planId, no decisionNotes
         self.state_file("feedback/x.json", review)
@@ -474,6 +1106,401 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual(serve.remove_annotation("a_leaf", "n"), 1)
         self.assertEqual([n["text"] for n in serve.load_annotations("a/leaf")], ["nested"])
 
+    def write_lines(self, path, *lines):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(b"".join((l if isinstance(l, bytes) else l.encode("utf-8")) + b"\n" for l in lines))
+        return path
+
+    def raw(self, path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def test_an_undecodable_line_is_skipped_and_kept_byte_for_byte(self):
+        state = sys.modules["prh.state"]
+        note = lambda i: json.dumps({"id": i, "srckey": "x", "text": i})
+        cut = lambda i: json.dumps({"op": "add", "id": i, "srckey": "x", "text": i})
+        path = self.write_lines(serve.annotation_path("x"), note("n1"), BAD_LINE, note("n2"))
+        self.assertEqual([n["id"] for n in serve.load_annotations("x")], ["n1", "n2"])
+        self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
+        self.assertEqual(serve.remove_annotation("x", "n2"), 1)
+        state.append_annotation("x", {"id": "n3", "srckey": "x", "text": "n3"}, "c" * 24)
+        self.assertEqual([n["text"] for n in serve.load_annotations("x")], ["changed", "n3"])
+        nl = os.linesep.encode()  # a rewrite writes the platform's line end, as at 6a9f9af
+        self.assertIn(nl + BAD_LINE + nl, self.raw(path))
+
+        path = self.write_lines(serve.removed_path("x"), cut("c1"), BAD_LINE)
+        serve._append_removed_event("x", {"op": "add", "id": "c2", "srckey": "x", "text": "c2", "cid": "k"})
+        serve._append_removed_event("x", {"op": "edit", "id": "c1", "reason": "why"})
+        self.assertEqual([(c["id"], c["reason"]) for c in serve.load_removed("x")], [("c1", "why"), ("c2", "")])
+        self.assertIn(b"\n" + BAD_LINE + b"\n", self.raw(path))
+
+    def test_cr_and_crlf_line_ends_are_read_as_at_base(self):
+        # universal newlines, as at 6a9f9af: a lone CR or a CRLF ends a line
+        state = sys.modules["prh.state"]
+        for end in (b"\r", b"\r\n"):
+            for key, name in (("x", "x"), ("a/leaf", "a_leaf")):  # a nested key reads the flattened log
+                with self.subTest(end=end, key=key):
+                    shutil.rmtree(self.state, True)
+                    for folder, recs in (
+                            ("annotations", ({"id": "n1", "srckey": key, "text": "one", "cids": ["note"]},
+                                             {"id": "n2", "srckey": key, "text": "two"})),
+                            ("annotations-removed", ({"op": "add", "id": "c1", "srckey": key, "text": "one", "cid": "cut"},
+                                                     {"op": "add", "id": "c2", "srckey": key, "text": "two"}))):
+                        os.makedirs(os.path.join(self.state, folder))
+                        with open(os.path.join(self.state, folder, name + ".jsonl"), "wb") as fh:
+                            fh.write(b"".join(json.dumps(r).encode() + end for r in recs))
+                    if key != "x":  # the bare page cannot undo the nested page's cut
+                        self.assertIsNone(serve._append_removed_event(name, {"op": "remove", "id": "c1"}))
+                    self.assertEqual([n["id"] for n in serve.load_annotations(key)], ["n1", "n2"])
+                    self.assertEqual([c["id"] for c in serve.load_removed(key)], ["c1", "c2"])
+                    self.assertEqual(state.append_annotation(key, {"id": "new", "srckey": key, "text": "x"}, "note")["id"], "n1")
+                    self.assertEqual(serve._append_removed_event(
+                        key, {"op": "add", "id": "new", "srckey": key, "text": "x", "cid": "cut"})["id"], "c1")
+                    self.assertEqual(serve.edit_annotation(key, "n1", "edited"), 1)
+                    self.assertEqual(serve.remove_annotation(key, "n2"), 1)
+                    self.assertIsNotNone(serve._append_removed_event(key, {"op": "remove", "id": "c2"}))
+                    self.assertEqual([n["text"] for n in serve.load_annotations(key)], ["edited"])
+                    self.assertEqual([c["id"] for c in serve.load_removed(key)], ["c1"])
+
+    def test_a_rewrite_ends_every_line_with_a_newline(self):
+        # A rewrite keeps the content of a line it cannot read byte for byte. Line
+        # ends become the platform's ("\n", or "\r\n" on Windows), as at 6a9f9af,
+        # and a last line without one gets one.
+        note = lambda i: json.dumps({"id": i, "srckey": "x", "text": i}).encode()
+        path = serve.annotation_path("x")
+        with open(path, "wb") as fh:
+            fh.write(note("n1") + b"\r\n" + note("n2") + b"\r" + BAD_LINE)
+        self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
+        self.assertEqual(self.raw(path).split(os.linesep.encode())[1:], [note("n2"), BAD_LINE, b""])
+
+    def test_the_depth_cut_off_counts_containers_only(self):
+        # 99 arrays and objects in all, the record itself included, are a record to
+        # every reader whatever the innermost one holds; 100 are a record to none
+        state = sys.modules["prh.state"]
+        cases = [(f"d{n}{'s' if leaf else 'e'}", n, leaf) for n in (99, 100) for leaf in ("0", "")]
+
+        def rec(i, n, leaf):
+            return '{"id": "%s", "op": "add", "srckey": "x", "text": "t", "cid": "k_%s", "cids": ["k_%s"], "x": %s}' % (
+                i, i, i, "[" * (n - 1) + leaf + "]" * (n - 1))
+
+        for folder in ("annotations", "annotations-removed"):
+            self.write_lines(os.path.join(self.state, folder, "x.jsonl"), *(rec(*c) for c in cases))
+        self.assertEqual([c["id"] for c in serve.load_removed("x")], ["d99s", "d99e"])
+        self.assertEqual([n["id"] for n in serve.load_annotations("x")], ["d99s", "d99e"])
+        for i, n, leaf in cases:
+            with self.subTest(id=i):
+                again = dict(json.loads(rec(i, n, leaf)), id="new")
+                stored = "new" if n == 100 else i  # a retry of a line that is no record is saved anew
+                self.assertEqual(serve._append_removed_event("x", again)["id"], stored)
+                self.assertEqual(state.append_annotation("x", again, "k_" + i)["id"], stored)
+                write(serve.feedback_dir(), "x.json", json.loads(rec(i, n, leaf).replace('"id"', '"planId": "x", "y"')))
+                self.assertEqual(serve.get_feedback("x") is None, n == 100)
+
+    def test_a_legacy_log_with_an_undecodable_line_is_carried_over(self):
+        # the nested key's own records move to its new file; the flattened file is left as it was
+        state = sys.modules["prh.state"]
+        own = {"op": "add", "id": "c1", "srckey": "a/leaf", "text": "c1"}
+        bare = {"op": "add", "id": "b1", "srckey": "a_leaf", "text": "b1"}
+        for folder, append, load in (
+                ("annotations-removed", lambda: serve._append_removed_event(
+                    "a/leaf", {"op": "add", "id": "c2", "srckey": "a/leaf", "text": "c2", "cid": "k"}),
+                 serve.load_removed),
+                ("annotations", lambda: state.append_annotation(
+                    "a/leaf", {"id": "c2", "srckey": "a/leaf", "text": "c2"}, "k" * 24),
+                 serve.load_annotations)):
+            with self.subTest(folder=folder):
+                legacy = self.write_lines(os.path.join(self.state, folder, "a_leaf.jsonl"),
+                                          json.dumps(own), BAD_LINE, json.dumps(bare))
+                before = self.raw(legacy)
+                append()
+                self.assertEqual([r["text"] for r in load("a/leaf")], ["c1", "c2"])
+                self.assertEqual([r["text"] for r in load("a_leaf")], ["b1"])
+                self.assertEqual(self.raw(legacy), before)
+
+    def test_a_write_cut_short_leaves_the_old_state_whole(self):
+        # a full disk part way through a carry-over or a rewrite: the legacy log or the
+        # old file still serves its records, and no partial or temporary file is left
+        state = sys.modules["prh.state"]
+        real_open = open
+
+        class HalfWritten:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+
+            def write(self, text):
+                self.fh.write(text[:len(text) // 2])
+                self.fh.flush()
+                raise OSError(28, "No space left on device")
+
+        def half_open(file, mode="r", *args, **kwargs):
+            fh = real_open(file, mode, *args, **kwargs)
+            return HalfWritten(fh) if "w" in mode or "x" in mode else fh
+
+        own = {"op": "add", "id": "c1", "srckey": "a/leaf", "text": "c1"}
+        for folder, name, call, load in (
+                ("annotations-removed", "cut carry-over", lambda: serve._append_removed_event(
+                    "a/leaf", {"op": "add", "id": "c2", "srckey": "a/leaf", "text": "c2"}), serve.load_removed),
+                ("annotations", "note carry-over", lambda: state.append_annotation(
+                    "a/leaf", {"id": "c2", "srckey": "a/leaf", "text": "c2"}), serve.load_annotations),
+                ("annotations", "rewrite", lambda: serve.remove_annotation("a/leaf", "c1"), serve.load_annotations)):
+            with self.subTest(name=name):
+                shutil.rmtree(os.path.join(self.state, folder), True)
+                self.write_lines(os.path.join(self.state, folder, "a_leaf.jsonl"), json.dumps(own))
+                with mock.patch.object(state, "open", half_open, create=True), self.assertRaises(OSError):
+                    call()
+                self.assertEqual([r["text"] for r in load("a/leaf")], ["c1"])
+                self.assertEqual(os.listdir(os.path.join(self.state, folder)), ["a_leaf.jsonl"])
+
+    def test_an_add_is_saved_exactly_when_its_page_shows_it(self):
+        # over page keys plain, unsafe, cut short and nested, each with a legacy log
+        # under its safe name, and srckeys of every owner: an add that is not refused
+        # shows on its page, and a refused one writes no note or cut file
+        state = sys.modules["prh.state"]
+        keys = ["x", "p_q", "p+q", "", "general", "y" * 121, "team/leaf", "team_leaf"]
+        for key in keys:
+            for srckey in [key, "", "other", "team/leaf", "p_q"]:
+                with self.subTest(key=key, srckey=srckey):
+                    shutil.rmtree(self.state, True)
+                    for folder in ("annotations", "annotations-removed"):
+                        self.write_lines(os.path.join(self.state, folder, state._safe_key(key) + ".jsonl"),
+                                         json.dumps({"op": "add", "id": "old", "srckey": "", "text": "old"}))
+                    before = {p: read(p) for p in glob.glob(os.path.join(self.state, "*", "*"))}
+                    note = state.append_annotation(key, {"id": "n", "srckey": srckey, "text": "t"}, "c" * 24)
+                    cut = serve._append_removed_event(key, {"op": "add", "id": "n", "srckey": srckey, "text": "t"})
+                    shown = lambda load: "n" in [r["id"] for r in load(key)]
+                    self.assertEqual(note is not None, shown(serve.load_annotations))
+                    self.assertEqual(cut is not None, shown(serve.load_removed))
+                    self.assertEqual(note is None, cut is None)
+                    if note is None:
+                        self.assertEqual({p: read(p) for p in glob.glob(os.path.join(self.state, "*", "*"))}, before)
+
+    def test_a_folder_at_the_old_temporary_name_does_not_block_a_rewrite(self):
+        state = sys.modules["prh.state"]
+        path = serve.annotation_path("x")
+        self.write_lines(path, json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        for blocked in (path, serve.feedback_file_path("x"), os.path.join(self.state, "hub-id")):
+            os.makedirs(blocked + ".tmp")
+        self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
+        self.assertEqual([n["text"] for n in serve.load_annotations("x")], ["changed"])
+        self.assertEqual(state.save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+        self.assertEqual(serve.get_feedback("x")["verdict"], "hold")
+        self.assertRegex(state.hub_id(), "^[0-9a-f]{16}$")
+
+    def test_a_write_stopped_before_it_starts_leaves_nothing_behind(self):
+        # an interrupt as the temporary file is made: the old file stands, and no
+        # temporary file or open descriptor is left
+        state = sys.modules["prh.state"]
+        real_open = open
+        path = self.write_lines(serve.annotation_path("x"), json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        before = self.raw(path)
+
+        def interrupted(file, mode="r", *args, **kwargs):
+            if "w" in mode or "x" in mode:
+                raise KeyboardInterrupt()
+            return real_open(file, mode, *args, **kwargs)
+
+        fds = lambda: len(os.listdir("/dev/fd"))
+        if not os.path.isdir("/dev/fd"):
+            raise unittest.SkipTest("needs /dev/fd")
+        open_before = fds()
+        with mock.patch.object(state, "open", interrupted, create=True), self.assertRaises(KeyboardInterrupt):
+            serve.edit_annotation("x", "n1", "changed")
+        self.assertEqual(fds(), open_before)
+        self.assertEqual(self.raw(path), before)
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["x.jsonl"])
+
+    def test_a_rewrite_gives_the_mode_a_new_file_gets(self):
+        # as at 60a802e: a rewritten log or review is not made owner-only
+        probe = os.path.join(self.root, "probe")
+        open(probe, "w").close()
+        path = serve.annotation_path("x")
+        self.write_lines(path, json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
+        self.assertEqual(sys.modules["prh.state"].save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+        for p in (path, serve.feedback_file_path("x")):
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), stat.S_IMODE(os.stat(probe).st_mode), p)
+
+    def test_a_rewrite_keeps_the_mode_of_the_file_it_replaces(self):
+        # as a4f3562's in-place writes did: under umask 022 a private review or log
+        # stays private, and the temporary file is never made wider than the file
+        state = sys.modules["prh.state"]
+        path = self.write_lines(serve.annotation_path("x"), json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        review = serve.feedback_file_path("x")
+        self.assertEqual(state.save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+        self.addCleanup(os.umask, os.umask(0o022))
+        for mode in (0o600, 0o640, 0o664):
+            for p in (path, review):
+                os.chmod(p, mode)
+            with mock.patch("os.open", wraps=os.open) as made:
+                self.assertEqual(serve.edit_annotation("x", "n1", "v%o" % mode), 1)
+                self.assertEqual(state.save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+            for p in (path, review):
+                with self.subTest(mode=oct(mode), path=p):
+                    self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), mode)
+            self.assertEqual([c[0][2] for c in made.call_args_list], [mode, mode])
+
+    def test_on_windows_a_rewrite_leaves_the_read_only_flag_behind(self):
+        # Windows has no mode but a read-only flag: on the temporary file it would stop
+        # both the replace and the cleanup, and leave the pending write on disk
+        state = sys.modules["prh.state"]
+        path = write(self.root, "state.jsonl", "old\n")
+        os.chmod(path, 0o444)
+        with mock.patch.object(state.os, "name", "nt"), mock.patch("os.open", wraps=os.open) as made, \
+                mock.patch("os.chmod") as chmod:
+            state._replace_file(path, "new\n")
+        self.assertEqual(made.call_args[0][2], 0o666)
+        chmod.assert_not_called()
+
+    def test_a_rewrite_never_removes_a_temporary_file_it_did_not_make(self):
+        # another writer's file at the same temporary name: the exclusive create
+        # fails, and both that file and the destination stay as they were
+        state = sys.modules["prh.state"]
+        fixed = state.uuid.UUID(int=int("2" * 32, 16))
+        path = write(self.root, "state.jsonl", "old\n")
+        other = write(self.root, f".{fixed.hex}.tmp", "other write")
+        with mock.patch.object(state.uuid, "uuid4", return_value=fixed), self.assertRaises(FileExistsError):
+            state._replace_file(path, "new\n")
+        self.assertEqual((read(path), read(other)), ("old\n", "other write"))
+
+    def test_a_line_nested_too_deep_is_skipped(self):
+        # Python 3.9 parses neither line; 3.15 parses the second but cannot write it out again.
+        # A record with brackets in its text is not deep.
+        state = sys.modules["prh.state"]
+        note = lambda i: json.dumps({"id": i, "op": "add", "srckey": "x", "text": "[{" * 100})
+        for path in (serve.annotation_path("x"), serve.removed_path("x")):
+            self.write_lines(path, note("a"), *DEEP_LINES, note("b"))
+        self.assertEqual([n["id"] for n in serve.load_annotations("x")], ["a", "b"])
+        self.assertEqual([c["id"] for c in serve.load_removed("x")], ["a", "b"])
+        self.assertEqual(serve.edit_annotation("x", "a", "changed"), 1)
+        self.assertEqual(serve.remove_annotation("x", "b"), 1)
+        state.append_annotation("x", {"id": "c", "srckey": "x", "text": "c"}, "c" * 24)
+        serve._append_removed_event("x", {"op": "remove", "id": "a", "cid": "u"})
+        self.assertEqual([n["text"] for n in serve.load_annotations("x")], ["changed", "c"])
+        self.assertEqual([c["id"] for c in serve.load_removed("x")], ["b"])
+        for path in (serve.annotation_path("x"), serve.removed_path("x")):
+            self.assertIn("\n".join(DEEP_LINES), read(path))
+
+    def test_every_reader_of_a_log_agrees_on_which_lines_are_records(self):
+        # A padded or non-finite line is a record to every reader, the duplicate
+        # checks of a retried add included; an undecodable, deep or non-object line is
+        # a record to none, so a retry naming its client id is saved as a new one.
+        state = sys.modules["prh.state"]
+
+        def rec(i, srckey="x"):
+            return {"op": "add", "id": i, "srckey": srckey, "text": i, "cid": "k_" + i, "cids": ["k_" + i]}
+
+        def lines(srckey="x"):
+            pad = "\xa0" + json.dumps(rec("pad", srckey)) + " "
+            inf = json.dumps(rec("inf", srckey)).replace('"text"', '"gstart": 1e400, "gend": NaN, "text"')
+            bad = BAD_LINE.replace(b'"text"', b'"cid": "k_bad", "cids": ["k_bad"], "text"')
+            deep = DEEP_LINES[1].replace('"text"', '"cid": "k_deep", "cids": ["k_deep"], "text"')
+            return pad, inf, bad, DEEP_LINES[0], deep, '[{"cid": "k_list"}]', "null"
+
+        for key in ("x", "a/leaf"):
+            with self.subTest(key=key):
+                shutil.rmtree(self.state, True)
+                name = "x" if key == "x" else "a_leaf"  # a nested key reads the legacy flattened log
+                logs = [self.write_lines(os.path.join(self.state, folder, name + ".jsonl"), *lines(key))
+                        for folder in ("annotations-removed", "annotations")]
+                self.assertEqual([c["id"] for c in serve.load_removed(key)], ["pad", "inf"])
+                self.assertEqual([n["id"] for n in serve.load_annotations(key)], ["pad", "inf"])
+                for i in ("pad", "inf"):  # a retry finds the record it made
+                    self.assertEqual(serve._append_removed_event(key, rec(i, key))["id"], i)
+                    self.assertEqual(state.append_annotation(key, dict(rec(i, key), id="new"), "k_" + i)["id"], i)
+                for i in ("bad", "deep", "list"):  # these lines hold no record, so the add is new
+                    self.assertEqual(serve._append_removed_event(key, rec(i, key))["id"], i)
+                    self.assertEqual(state.append_annotation(key, rec(i, key), "k_" + i)["id"], i)
+                self.assertEqual([c["id"] for c in serve.load_removed(key)], ["pad", "inf", "bad", "deep", "list"])
+                self.assertEqual([n["id"] for n in serve.load_annotations(key)], ["pad", "inf", "bad", "deep", "list"])
+                self.assertEqual(serve.edit_annotation(key, "pad", "edited"), 1)
+                self.assertEqual(serve.remove_annotation(key, "inf"), 1)
+                self.assertEqual([n["text"] for n in serve.load_annotations(key)], ["edited", "bad", "deep", "list"])
+                for path in logs:  # a bare key's rewrite keeps the lines it cannot read, byte for byte
+                    for line in lines(key)[2:]:
+                        self.assertIn(line if isinstance(line, bytes) else line.encode("utf-8"), self.raw(path))
+
+
+# Run under a non-UTF-8 locale: loads a project's non-ASCII files and saves a review.
+LOCALE_CHILD = r"""
+import importlib.util, json, locale, sys
+spec = importlib.util.spec_from_file_location("serve_child", sys.argv[1])
+serve = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(serve)
+root = sys.argv[2]
+serve.CFG.update(plansDir=root + "/plans", stateDir=root + "/state", source="generic",
+                 auditsDir=None, token=None)
+state = sys.modules["prh.state"]
+plans = serve.load_plans()
+progress = serve.get_progress()["cafe"]["label"]  # before the save mirrors its verdict
+state.save_feedback("cafe", {"planId": "cafe", "verdict": "hold", "notes": "naïve 東京"})
+state.append_annotation("cafe", {"id": "fb_1", "srckey": "cafe", "text": "naïve 東京"})
+print(json.dumps({
+    "encoding": locale.getpreferredencoding(False),
+    "titles": [p["title"] for p in plans],
+    "doc": sys.modules["prh.loader"].plan_doc_html(plans[0], "proposal.md"),
+    "audits": [a["title"] for a in serve.load_audits()],
+    "progress": progress,
+    "review": serve.get_feedback("cafe")["notes"],
+    "note": serve.load_annotations("cafe")[0]["text"],
+}))
+"""
+
+
+class Encoding(ProjectCase):
+    """Every text file is UTF-8 whatever the locale. Windows' cp1252 read café as cafÃ©
+    and dropped a plan titled 東京 (its UTF-8 holds a byte cp1252 leaves undefined)."""
+
+    def test_utf8_files_under_a_non_utf8_locale(self):
+        write(self.plans, "cafe/plan.json", json.dumps({"title": "café"}, ensure_ascii=False))
+        write(self.plans, "cafe/proposal.md", "# Café\n\nnaïve — 東京\n")
+        write(self.plans, "tokyo/plan.json", json.dumps({"title": "東京"}, ensure_ascii=False))
+        self.state_file("audits/a.json", json.dumps({"title": "Ünïcode"}, ensure_ascii=False))
+        self.state_file("progress.json", json.dumps({"cafe": {"label": "Prêt"}}, ensure_ascii=False))
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("PLAN_HUB_", "PYTHONUTF8", "PYTHONIOENCODING", "LC_"))}
+        env.update(LC_ALL="en_US.ISO8859-1", LANG="en_US.ISO8859-1")
+        done = subprocess.run([sys.executable, "-X", "utf8=0", "-c", LOCALE_CHILD, SERVE, self.root],
+                              env=env, capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        seen = json.loads(done.stdout.decode("ascii").splitlines()[-1])
+        if "utf" in seen["encoding"].lower().replace("-", ""):
+            self.skipTest("no non-UTF-8 locale on this machine")
+        self.assertEqual(seen["titles"], ["café", "東京"])
+        self.assertIn("<p>naïve — 東京</p>", seen["doc"])
+        self.assertEqual((seen["audits"], seen["progress"], seen["review"], seen["note"]),
+                         (["Ünïcode"], "Prêt", "naïve 東京", "naïve 東京"))
+
+    def test_a_file_in_the_locale_encoding_still_loads(self):
+        # older builds read plans, documents, audits and progress in the locale's
+        # encoding, so a cp1252 file that loaded on Windows still does: strictly
+        def cp1252(rel, text):
+            path = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(text.encode("cp1252"))
+
+        cp1252("plans/old/plan.json", '{"title": "café “quoted”", "docs": ["proposal.md"]}')
+        cp1252("plans/old/proposal.md", "# Café\n\nnaïve “quoted”\n")
+        cp1252("state/audits/a.json", '{"title": "Ünïcode"}')
+        cp1252("state/progress.json", '{"old": {"label": "Prêt"}}')
+        with open(os.path.join(self.root, "plans/old/neither.md"), "wb") as fh:
+            fh.write(b"caf\xc3 \x81")  # invalid UTF-8, and 0x81 is undefined in cp1252
+        with mock.patch("locale.getpreferredencoding", return_value="cp1252"):
+            plan, = serve.load_plans()
+            self.assertEqual(plan["title"], "café “quoted”")
+            self.assertIn("<p>naïve “quoted”</p>", sys.modules["prh.loader"].plan_doc_html(plan, "proposal.md"))
+            self.assertEqual([a["title"] for a in serve.load_audits()], ["Ünïcode"])
+            self.assertEqual(serve.get_progress()["old"]["label"], "Prêt")
+            with self.assertRaises(UnicodeDecodeError):  # never decoded lossily
+                sys.modules["prh.loader"].plan_doc_html(plan, "neither.md")
+
 
 class Receipts(ProjectCase):
     """What a copied hub or a retried save finds in the state directory."""
@@ -523,6 +1550,70 @@ class InProcess(ProjectCase):
         self.assertRegex(reply, rb"^HTTP/1\.1 408 ")
         self.assertIn(b"Connection: close", reply)
         self.assertEqual(serve.load_annotations("alpha"), [])
+
+    def serve_in_process(self, handler):
+        server = serve.HubServer(("127.0.0.1", 0), handler)
+        server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return server.server_address
+
+    def post(self, address, path, **fields):
+        conn = http.client.HTTPConnection(*address, timeout=3)
+        with contextlib.closing(conn):
+            conn.request("POST", path, urllib.parse.urlencode(fields))
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+
+    def test_a_filesystem_timeout_is_answered_like_any_storage_error(self):
+        # on Python 3.10 and later socket.timeout is TimeoutError, which a state
+        # folder on a network mount can raise too: it is a storage error all the same
+        address = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
+        handler = sys.modules["prh.handler"]
+        stalled = mock.Mock(side_effect=TimeoutError(60, "timed out", "/state/annotations/alpha-marker.jsonl"))
+        routes = (("/anno-feedback-add", "append_annotation", dict(comment="marker words")),
+                  ("/anno-feedback-remove", "remove_annotation", dict(id="fb_marker")),
+                  ("/anno-feedback-edit", "edit_annotation", dict(id="fb_marker", text="marker words")),
+                  ("/anno-removed-add", "_append_removed_event", dict(id="r_marker", text="marker words")),
+                  ("/anno-removed-undo", "_append_removed_event", dict(id="r_marker")),
+                  ("/anno-removed-edit", "_append_removed_event", dict(id="r_marker", reason="marker")),
+                  ("/anno-removed-add", "load_removed", dict(id="r_marker2", text="marker words")),
+                  ("/anno-feedback-add", "hub_id", dict(comment="marker words")))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            for path, call, fields in routes:
+                with self.subTest(path=path, call=call), mock.patch.object(handler, call, stalled):
+                    self.assertEqual(self.post(address, path, page="alpha-marker", **fields),
+                                     (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual(out.getvalue(), "  [annotation] could not save\n" * len(routes))
+
+    def test_a_reply_that_cannot_be_written_is_never_sent_twice(self):
+        import errno
+        for error in (BrokenPipeError(errno.EPIPE, "broken pipe"),
+                      ConnectionResetError(errno.ECONNRESET, "reset"),
+                      OSError(errno.ENOTCONN, "not connected")):  # a transport error as a plain OSError
+            sent = []
+
+            class Failing(serve.HubHandler):
+                log_message = lambda *args: None
+
+                def send_response(self, code, message=None):
+                    sent.append(code)
+                    super().send_response(code, message)
+
+                def flush_headers(self, error=error):
+                    raise error
+
+            address = self.serve_in_process(Failing)
+            out = io.StringIO()
+            with self.subTest(error=type(error).__name__), contextlib.redirect_stdout(out):
+                with self.assertRaises((http.client.HTTPException, OSError)):
+                    self.post(address, "/anno-feedback-add", page="alpha", comment="hi")
+                self.assertEqual(sent, [200])
+                self.assertNotIn("could not save", out.getvalue())
+                self.assertEqual(len(serve.load_annotations("alpha")), 1)
+            os.remove(serve.annotation_path("alpha"))
 
     def test_a_reader_never_sees_half_an_append(self):
         state = sys.modules["prh.state"]
@@ -686,7 +1777,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_token(self):
         for path in ("/", "/feedback", "/?token=wrong", "/plan/alpha", "/assets/hub.css",
-                     "/healthz/x", "/healthzz"):
+                     "/_styleguide", "/healthz/x", "/healthzz"):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path, auth=False)[0], 401)
         self.assertEqual(self.submit({"planId": "alpha"}, auth=False)[0], 401)
@@ -1066,6 +2157,175 @@ class HttpSmoke(unittest.TestCase):
                               b"Cookie: prh_token=" + TOKEN.encode() + b"\r\n\r\n")
             self.assertRegex(conn.sock.makefile("rb").readline(), rb"^HTTP/1\.[01] 404 ")
 
+    def test_styleguide_shows_every_component_in_both_themes(self):
+        self.assertEqual(self.get("/_styleguide", auth=False)[0], 401)
+        shell = self.page("/_styleguide")
+        page = shell[shell.index("<div class='sg'>"):shell.index("</main>")]
+        for theme in ("light", "dark"):
+            self.assertEqual(page.count(f"data-theme='{theme}'"), 1)
+        for component in ("btn btn-secondary", "btn btn-outline", "btn btn-ghost", "btn btn-destructive",
+                          "btn-icon", "badge badge-success", "class='card'", "class='input'", "<textarea",
+                          "class='opt'", "class='seg'", "class='tabs'", "sheet-head", "class='popover'",
+                          "popover toast", "<kbd>", "class='tooltip'", "alert alert-warning",
+                          "class='breadcrumb'", "class='skeleton'", "class='sep'", "<progress"):
+            with self.subTest(component=component):
+                self.assertEqual(page.count(component) % 2, 0)
+                self.assertIn(component, page)
+        icons = re.findall(r"<symbol id='i-([a-z]+)'", shell)
+        self.assertGreaterEqual(len(icons), 15)
+        self.assertEqual(set(re.findall(r"href='#i-([a-z]+)'", page)), set(icons))
+
+    def test_plan_page_has_three_zones(self):
+        page = self.page("/plan/alpha")
+        for landmark in ('<a class="skip" href="#main">', '<header class="topbar">',
+                         "<nav class='outline sheet' id='outline' aria-label='Plan outline'",
+                         "<main id='main' class='centre'>",
+                         "<aside class='panel sheet' id='review' aria-label='Review'",
+                         '<nav class="tabbar" aria-label="Plan sections">'):
+            with self.subTest(landmark=landmark):
+                self.assertEqual(page.count(landmark), 1)
+        self.assertEqual(page.count("<main"), 1)
+        # the small-screen menu and bottom bar open the three sheets
+        for sheet in ("outline", "review", "cut-tray"):
+            self.assertRegex(page, r"<button[^>]* data-sheet=['\"]%s['\"]" % sheet)
+            self.assertRegex(page, r"<(nav|aside) [^>]*\bid=['\"]%s['\"]" % sheet)
+        # the outline: a document with its read tick, and a link to each heading
+        self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
+        self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
+        self.assertIn("<li><a href='#h-0-0'>Proposal</a></li>", page)
+        self.assertIn("<h3 class='md-h' id='h-0-0'>Proposal</h3>", page)
+        self.assertEqual(page.count("0 of 1 docs read"), 2)
+        # the verdict and each decision stay real radio inputs, inside the form
+        form = page[page.index("<form id='fbform'"):page.index("</form>")]
+        self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='verdict' ", form)), 4)
+        self.assertEqual(len(re.findall(r"<label class='opt[^']*'><input type='radio' name='dec__d1' ", form)), 2)
+        self.assertIn("<div id='receipt' class='receipt' role='status'>", form)
+        # a decision with mockups says in words where they are, in the document
+        # column: no link, so no id that headline HTML or a fragment could match
+        self.assertIn("<div class='help-text'></div><div class='help-text'>Its mockups are near the top of the plan."
+                      "</div><label class='opt'>", form)
+        self.assertIn("<div class='card'><h2>Which layout?</h2><div class='mock-grid'>",
+                      page[:page.index("<form id='fbform'")])
+        self.assertNotIn("prev-", page)
+        # hub.js closes the sheet a link is in, then focuses and scrolls to its target
+        script = read(os.path.join(ASSETS, "hub.js"))
+        self.assertIn("all('.sheet a[href^=\"#\"]')", script)
+        self.assertRegex(script, r"opener = sheet\(''\);\s+to\.focus\(\);\s+to\.scrollIntoView\(\);")
+        self.assertIn(".md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}", read(os.path.join(ASSETS, "hub.css")))
+
+    def test_the_notes_button_is_named_by_its_label_and_count(self):
+        for path in ("/docs/notes", "/plan/alpha"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                # the name comes from both spans, so it survives a small screen hiding the label
+                self.assertIn("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
+                              "aria-pressed='false' aria-labelledby='notes-label notes-total'>", page)
+                self.assertIn("</svg><span id='notes-label'>Notes</span> "
+                              "<span class='anno-total' id='notes-total'>0</span></button>", page)
+                for unique in ("id='notes-label'", "id='notes-total'"):
+                    self.assertEqual(page.count(unique), 1)
+        for path in ("/", "/_styleguide"):  # no notes on these pages
+            self.assertNotIn("notes-label", self.page(path))
+
+    def test_decision_count_and_the_next_plan_to_review(self):
+        page = self.page("/plan/alpha")
+        self.assertIn("<p class='xs muted' id='dec-count'>0 of 1 decisions answered</p>"
+                      "<progress id='dec-bar' max='1' value='0' aria-label='Decisions answered'></progress>", page)
+        self.assertIn("<p class='xs muted' id='dec-warn' hidden></p>", page)
+        # the only plan at this level: nothing else is waiting. The link says no more
+        # than that; hub.js makes the claim once this plan's own verdict is saved
+        done = "All plans reviewed: back to the hub"
+        self.assertIn(f"<a class='btn btn-outline' id='next-plan' href='/' data-done='{done}' hidden>Back to the hub</a>", page)
+        self.assertEqual(page.count(done), 1)
+        self.assertIn("if (v.verdict && next.dataset.done) next.textContent = next.dataset.done;",
+                      read(os.path.join(ASSETS, "hub.js")))
+        self.assertNotIn("dec-count", self.page("/hub/team/plan/leaf"))  # a plan with no decisions
+
+        write(self.root, "plans/beta/plan.json", {"title": "Beta plan", "decisions": [
+            {"id": "d1", "q": "Now?", "default": "y", "options": [{"v": "y", "label": "Yes"}, {"v": "n", "label": "No"}]}]})
+        write(self.root, "plans/gamma/plan.json", {"title": "Gamma plan"})
+        nxt = lambda path: re.search(r"id='next-plan' href='([^']*)'(?: data-done='([^']*)')? hidden>([^<]*)",
+                                     self.page(path)).groups()
+        self.assertEqual(nxt("/plan/alpha"), ("/plan/beta", None, "Next plan to review "))
+        self.assertEqual(nxt("/plan/gamma"), ("/plan/alpha", None, "Next plan to review "))  # wraps round
+        self.assertIn("1 of 1 decisions answered", self.page("/plan/beta"))  # a default is an answer
+        self.submit({"planId": "beta", "verdict": "hold"})
+        self.assertEqual(nxt("/plan/alpha")[0], "/plan/gamma")
+        self.submit({"planId": "gamma", "verdict": "approve"})
+        self.assertEqual(nxt("/plan/alpha"), ("/", done, "Back to the hub"))
+        self.assertEqual(nxt("/plan/beta")[0], "/plan/alpha")
+        # notes with no verdict leave this plan unreviewed, and the page still claims nothing
+        self.assertEqual(self.submit({"planId": "alpha", "notes": "only notes"})[0], 200)
+        self.assertIn("<span>2 of 3 reviewed</span>", self.page("/"))
+        self.assertEqual(nxt("/plan/alpha"), ("/", done, "Back to the hub"))
+        self.assertEqual(nxt("/plan/beta")[0], "/plan/alpha")
+        self.submit({"planId": "alpha", "verdict": "approve", "decisions": {"d1": "b"}})
+        self.assertIn("1 of 1 decisions answered", self.page("/plan/alpha"))
+        # within a sub-hub the next plan and the way back stay at that level
+        self.assertEqual(nxt("/hub/team/plan/leaf"), ("/hub/team", done, "Back to the hub"))
+
+    def test_shortcut_list_is_on_every_page(self):
+        for path in ("/", "/plan/alpha", "/docs/notes", "/_styleguide"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                dialog = page[page.index("<dialog id='keys'"):page.index("</dialog>")]
+                self.assertEqual(page.count("<dialog"), 1)
+                self.assertEqual(re.findall(r"<kbd>([^<]+)</kbd>", dialog),
+                                 ["j", "k", "[", "]", "r", "Ctrl or ⌘", "Enter", "Esc", "?"])
+                self.assertIn("<form method='dialog'><button class='btn btn-outline'>Close</button></form>", dialog)
+                self.assertIn("<button class='btn btn-ghost btn-icon keys-open' type='button' aria-label='Keyboard shortcuts'", page)
+                self.assertIn("Single keys do nothing while a field has the focus.", dialog)
+        # every kind of field, a radio or a checkbox included, keeps its single keys
+        script = read(os.path.join(ASSETS, "hub.js"))
+        self.assertIn("t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;", script)
+        self.assertNotIn("radio|checkbox", script)
+
+    def test_heading_ids_leave_the_annotated_text_alone(self):
+        write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")
+        page = self.page("/plan/alpha")
+        self.assertIn("<h3 class='md-h' id='h-0-0'>One <em>two</em></h3>", page)
+        self.assertIn("<li><a href='#h-0-0'>One two</a></li><li><a href='#h-0-1'>Three</a></li></ul>", page)
+        self.assertNotIn("h-0-2", page)  # the outline stops at the second level
+
+    def test_index_filters_progress_and_note_counts(self):
+        page = self.page("/")
+        self.assertIn("<progress max='1' value='0' aria-label='Plans reviewed'></progress><span>0 of 1 reviewed</span>", page)
+        self.assertIn("data-f='' aria-pressed='true'>All <b>1</b>", page)
+        self.assertEqual(re.findall(r"data-f='(\w+)' aria-pressed='false'>([\w ]+) <b>(\d)</b>", page),
+                         [("needs", "Needs review", "1"), ("approved", "Approved", "0"), ("hold", "Hold", "0"),
+                          ("progress", "In progress", "0"), ("done", "Done", "0")])
+        self.assertIn("<input class='input search' type='search'", page)
+        self.assertIn("href='/plan/alpha' data-s='needs'>", page)
+        self.assertIn("href='/hub/team' data-s=''>", page)  # a sub-hub is in no status
+        self.assertIn("<span>No notes</span>", page)
+
+        self.submit({"planId": "alpha", "verdict": "reject"})
+        self.form("/anno-feedback-add", page="alpha", srckey="alpha", text="quote", comment="note", gstart="1", gend="6")
+        self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut", gstart="1", gend="4")
+        page = self.page("/")
+        self.assertIn("value='1' aria-label='Plans reviewed'></progress><span>1 of 1 reviewed</span>", page)
+        self.assertIn("data-f='rejected' aria-pressed='false'>Rejected <b>1</b>", page)
+        self.assertIn("href='/plan/alpha' data-s='rejected'>", page)
+        self.assertIn("<span>2 notes</span>", page)
+        # a sub-hub level has its own list and controls
+        level = self.page("/hub/team")
+        self.assertIn("<span>0 of 1 reviewed</span>", level)
+        self.assertIn("href='/hub/team/plan/leaf' data-s='needs'>", level)
+
+    def test_every_page_has_the_shell_landmarks(self):
+        write(self.root, "state/audits/sweep.json", {"id": "sweep", "title": "Sweep", "findings": []})
+        for path in ("/", "/hub/team", "/plan/alpha", "/docs/notes", "/audit/sweep", "/_styleguide"):
+            with self.subTest(path=path):
+                page = self.page(path)
+                self.assertEqual(page.count("<main id='main'"), 1)
+                self.assertEqual(page.count('<a class="skip" href="#main">'), 1)
+                self.assertEqual(page.count('<header class="topbar">'), 1)
+                self.assertIn("aria-label='Theme'", page)
+                self.assertNotIn("style='color", page)
+        status, _, missing = self.get("/plan/nope")
+        self.assertEqual(status, 404)
+        self.assertIn("<main id='main' class='page'>", missing)
+
     def test_research_docs(self):
         self.assertIn("href='/docs/notes'", self.page("/"))
         doc = self.page("/docs/notes")
@@ -1203,6 +2463,25 @@ class HttpSmoke(unittest.TestCase):
         write(self.root, "plans/alpha/mockups/c.html", "<p>new</p>")
         self.assertNotEqual(self.get_json("/version?plan=alpha")["version"], version)
         self.assertEqual(self.get_json("/version?plan=team%2Fleaf")["version"], leaf)
+        # a4f3562 read each document on every request: a document replaced, or
+        # rewritten in place, with its old size and mtime still shows anew
+        doc = write(self.root, "plans/alpha/proposal.md", "# Proposal\n\nAlpha text.\n")
+        self.assertIn(b"Alpha text.", self.fetch("/plan/alpha")[2])
+        for how, word in (("replaced", "Bravo"), ("rewritten in place", "Delta")):
+            with self.subTest(how=how):
+                tag = self.fetch("/plan/alpha")[1]["ETag"]
+                version = self.get_json("/version?plan=alpha")["version"]
+                old = os.stat(doc)
+                target = os.path.join(os.path.dirname(doc), ".proposal.new") if how == "replaced" else doc
+                with open(target, "w", encoding="utf-8") as fh:
+                    fh.write("# Proposal\n\n%s text.\n" % word)
+                os.utime(target, ns=(old.st_atime_ns, old.st_mtime_ns))
+                os.replace(target, doc)
+                self.assertEqual((os.stat(doc).st_size, os.stat(doc).st_mtime_ns), (old.st_size, old.st_mtime_ns))
+                status, _, body = self.fetch("/plan/alpha", {"If-None-Match": tag})
+                self.assertEqual(status, 200)
+                self.assertIn(("%s text." % word).encode(), body)
+                self.assertNotEqual(self.get_json("/version?plan=alpha")["version"], version)
         self.assert_404("/version", "/version?plan=team", "/version?plan=nope",
                         "/version?plan=..%2Falpha", "/version?plan=plan%2Fhidden")
         self.assertNotIn("/version", read(self.log))
@@ -1390,6 +2669,366 @@ class HttpSmoke(unittest.TestCase):
         for private in ("Traceback", "Error", "feedback/", ".json", "deep", "marker"):
             self.assertNotIn(private, log)
 
+    def test_an_unreadable_review_is_never_replaced(self):
+        refused = (500, '{"ok": false, "error": "could not read the saved review"}')
+        broken = ['{"planId": "alpha", "verd', "[1, 2]", "null", "7", b"\xff\xfe{}"]
+        nested = sys.modules["prh.state"]._state_name("team/leaf")  # its own file, not the legacy one
+        for key, name, page in (("alpha", "alpha", "/plan/alpha"),
+                                ("team/leaf", nested, "/hub/team/plan/leaf")):
+            path = os.path.join(self.state, "feedback", name + ".json")
+            for content in broken:
+                with self.subTest(key=key, content=content):
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "wb") as fh:
+                        fh.write(content if isinstance(content, bytes) else content.encode())
+                    for rev in ({}, {"rev": serve.review_rev(None)}):  # what a blank form sends
+                        self.assertEqual(self.submit(dict({"planId": key, "verdict": "approve"}, **rev)), refused)
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), content if isinstance(content, bytes) else content.encode())
+                    # the other readers still see no review, as before
+                    self.assertIsNone(self.get_json("/feedback")[key])
+                    self.assertEqual(self.get("/")[0], 200)
+                    self.assertEqual(self.get(page)[0], 200)
+            os.remove(path)
+        path = os.path.join(self.state, "feedback", "alpha.json")
+        refusals = 2 * 2 * len(broken)
+        if os.geteuid() != 0:  # root reads a file whatever its mode
+            write(self.state, "feedback/alpha.json", {"planId": "alpha", "verdict": "hold"})
+            os.chmod(path, 0)
+            self.addCleanup(os.chmod, path, 0o600)
+            self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"}), refused)
+            refusals += 1
+        self.assertFalse(os.path.exists(os.path.join(self.state, "progress.json")))
+        log = read(self.log)
+        self.assertEqual(log.count("\n  [feedback] could not read the saved review\n"), refusals)
+        for private in ("Traceback", "Error", "feedback/", ".json"):
+            self.assertNotIn(private, log)
+
+    def test_an_annotation_that_cannot_be_written_is_not_saved(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write to a read-only folder")
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="marker one")[0], 200)
+        note = self.get_json("/anno-feedback?page=alpha")["items"][0]["id"]
+        self.assertEqual(self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha",
+                                   text="marker cut")[0], 200)
+        for folder in ("annotations", "annotations-removed"):
+            folder = os.path.join(self.state, folder)
+            for name in os.listdir(folder):
+                os.chmod(os.path.join(folder, name), 0o400)
+            os.chmod(folder, 0o500)
+            self.addCleanup(os.chmod, folder, 0o700)
+        before = (self.get_json("/anno-feedback?page=alpha"), self.get_json("/anno-removed?page=alpha"))
+        for path, fields in (
+                ("/anno-feedback-add", {"comment": "marker two"}),
+                ("/anno-feedback-edit", {"id": note, "text": "marker edit"}),
+                ("/anno-feedback-remove", {"id": note}),
+                ("/anno-removed-add", {"id": "r_2", "srckey": "alpha", "text": "marker cut two"}),
+                ("/anno-removed-undo", {"id": "r_1"}),
+                ("/anno-removed-edit", {"id": "r_1", "reason": "marker reason"})):
+            with self.subTest(path=path):
+                self.assertEqual(self.form(path, page="alpha", **fields),
+                                 (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual((self.get_json("/anno-feedback?page=alpha"), self.get_json("/anno-removed?page=alpha")),
+                         before)
+        log = read(self.log)  # one line per failure, naming no page, id, text or file
+        log = log[log.index("\n\n", log.index("  HUB ")):]  # the start-up lines list the plans
+        self.assertEqual(log.count("\n  [annotation] could not save\n"), 6)
+        for private in ("Traceback", "Error", "annotations", ".jsonl", "alpha", "marker", "r_1", "r_2"):
+            self.assertNotIn(private, log)
+
+    def test_a_log_cut_short_still_saves_the_next_note_and_cut(self):
+        note = json.dumps({"id": "fb_old", "srckey": "alpha", "text": "old"})
+        cut = json.dumps({"op": "add", "id": "r_old", "srckey": "alpha", "text": "old"})
+        write(self.state, "annotations/alpha.jsonl", note + "\n" + note[:15])  # a crash mid-append
+        write(self.state, "annotations-removed/alpha.jsonl", cut)  # a full disk took the newline
+        cid = "a" * 24
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", srckey="alpha", comment="new", cid=cid),
+                         (200, {"ok": True, "id": "fb_" + cid}))
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=alpha")["items"]], ["old", "new"])
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["r_old", "r_new"])
+
+    def test_a_save_after_a_record_that_is_not_an_object_reads_back_and_shows(self):
+        # JSON that is not an object is skipped by every replay alike, so a save's
+        # read-back and the page's GET agree: a 200 is always visible on reload
+        junk = ["null", "5", "[1]", '"s"', "{"]
+        write(self.state, "annotations/alpha.jsonl", "\n".join(junk) + "\n")
+        write(self.state, "annotations-removed/alpha.jsonl", "\n".join(junk) + "\n")
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["r_new"])
+        cid = "b" * 24
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", srckey="alpha", comment="new", cid=cid),
+                         (200, {"ok": True, "id": "fb_" + cid}))
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=alpha")["items"]], ["new"])
+        # an edit or a removal rewrites the log: the lines it cannot read stay as they were
+        self.assertEqual(self.form("/anno-feedback-edit", page="alpha", id="fb_" + cid, text="newer")[0], 200)
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=alpha")["items"]], ["newer"])
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[0], 200)
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha")["items"], [])
+        self.assertEqual(read(os.path.join(self.state, "annotations", "alpha.jsonl")).split("\n")[:len(junk)], junk)
+
+    def test_a_cut_saved_after_ids_no_replay_can_use_reads_back_and_shows(self):
+        # an add, undo or edit whose id is a list or an object names no cut to any
+        # replay, so the save is confirmed and shown; a legacy number id still shows
+        write(self.state, "annotations-removed/alpha.jsonl", jsonl(
+            {"op": "add", "id": ["r_new"], "srckey": "alpha", "text": "x"},
+            {"op": "add", "id": {"a": 1}, "srckey": "alpha", "text": "x"},
+            {"op": "remove", "id": ["r_new"]}, {"op": "edit", "id": {"a": 1}, "reason": "x"},
+            {"op": "add", "id": 7, "srckey": "alpha", "text": "legacy"}))
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_new", srckey="alpha", text="new", cid="c1")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], [7, "r_new"])
+
+    def strict_json(self, body):
+        """body parsed as JSON.parse would: NaN and Infinity are not JSON."""
+        def refuse(word):
+            raise ValueError(word)
+        return json.loads(body, parse_constant=refuse)
+
+    def test_a_damaged_log_still_serves_its_records(self):
+        note = json.dumps({"id": "n1", "srckey": "alpha", "text": "kept"})
+        cut = json.dumps({"op": "add", "id": "r_1", "srckey": "alpha", "text": "kept"})
+        for folder, line in (("annotations", note), ("annotations-removed", cut)):
+            path = write(self.state, f"{folder}/alpha.jsonl", "")
+            with open(path, "wb") as fh:
+                fh.write(b"\n".join([BAD_LINE] + [l.encode() for l in DEEP_LINES] + [line.encode()]) + b"\n")
+        for route in ("/anno-feedback?page=alpha", "/anno-removed?page=alpha"):
+            with self.subTest(route=route):
+                self.assertEqual([r["text"] for r in self.strict_json(self.page(route))["items"]], ["kept"])
+        self.assertEqual(self.form("/anno-feedback-edit", page="alpha", id="n1", text="edited")[1],
+                         {"ok": True, "edited": 1})
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_2", srckey="alpha", text="new", cid="c2")
+        self.assertEqual((status, reply.get("deleted")), (200, None))
+        self.assertEqual(self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")[1], {"ok": True})
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=alpha")["items"]], ["r_2"])
+
+    def test_a_review_nested_too_deep_is_unreadable(self):
+        # Python 3.15 parses it, then cannot write it out: it is shown as no review,
+        # and like any review that cannot be read, a save never replaces it
+        review = '{"planId": "alpha", "verdict": "hold", "x": %s}' % ("[" * 100000 + "]" * 100000)
+        path = write(self.state, "feedback/alpha.json", review)
+        self.assertIsNone(self.strict_json(self.page("/feedback"))["alpha"])
+        self.page("/plan/alpha")
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"})[0], 500)
+        self.assertEqual(read(path), review)
+
+    def test_submit_refuses_a_review_too_deep_to_read_back(self):
+        # the hub never writes a review it would then hide and refuse to replace
+        def nest(n):
+            x = 0
+            for _ in range(n):
+                x = [x]
+            return x
+
+        status, body = self.submit({"planId": "alpha", "verdict": "hold", "notes": "retained", "x": nest(99)})
+        self.assertEqual(status, 400, body)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "feedback", "alpha.json")))
+        status, body = self.submit({"planId": "alpha", "verdict": "hold", "notes": "retained", "x": nest(98)})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.get_json("/feedback")["alpha"]["notes"], "retained")
+        self.assertIn("retained", self.page("/plan/alpha"))
+        status, body = self.submit({"planId": "alpha", "verdict": "approve", "rev": json.loads(body)["rev"]})
+        self.assertEqual(status, 200, body)
+
+    def test_a_deep_review_of_another_plan_does_not_block_this_one(self):
+        # a flattened file holding a nested plan's review: it is moved to the nested
+        # plan's own name, as at 6a9f9af, however deep it is, and the bare plan saves
+        write(self.root, "plans/team_leaf/plan.json", {"title": "Bare team_leaf"})
+        nested = '{"planId": "team/leaf", "verdict": "hold", "x": %s}' % ("[" * 99 + "0" + "]" * 99)
+        write(self.state, "feedback/team_leaf.json", nested)
+        status, body = self.submit({"planId": "team_leaf", "verdict": "approve"})
+        self.assertEqual(status, 200, body)
+        moved = "team_leaf~%s.json" % hashlib.sha1(b"team/leaf").hexdigest()[:12]
+        self.assertEqual(read(os.path.join(self.state, "feedback", moved)), nested)
+        self.assertEqual(self.get_json("/feedback")["team_leaf"]["verdict"], "approve")
+
+    def test_a_legacy_note_is_carried_over_past_a_stray_tmp_folder(self):
+        write(self.state, "annotations/team_leaf.jsonl", jsonl({"id": "n_old", "srckey": "team/leaf", "text": "old"}))
+        os.makedirs(os.path.join(self.state, "annotations",
+                                 "team_leaf~%s.jsonl.tmp" % hashlib.sha1(b"team/leaf").hexdigest()[:12]))
+        status, reply = self.form("/anno-feedback-add", page="team/leaf", srckey="team/leaf", comment="new")
+        self.assertEqual((status, reply["ok"]), (200, True))
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=team/leaf")["items"]], ["old", "new"])
+
+    def test_a_save_trims_its_page_key_as_at_base(self):
+        # every save trims page and srckey, as at 60a802e (a GET does not, a known
+        # limit: no page the hub serves has a padded key). So a padded key's retry
+        # of a deleted note or an undone cut still settles, and a padded srckey saves
+        note = dict(page="alpha ", srckey="alpha ", comment="note", cid="d" * 24)
+        cut = dict(page="alpha ", srckey="alpha ", id="r_1", text="cut", cid="c1")
+        nid = self.form("/anno-feedback-add", **note)[1]["id"]
+        self.assertEqual(self.form("/anno-removed-add", **cut)[0], 200)
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha ", id=nid)[0], 200)
+        self.assertEqual(self.form("/anno-removed-undo", page="alpha ", id="r_1", cid="u1")[0], 200)
+        logs = lambda: {p: read(p) for p in glob.glob(os.path.join(self.state, "annotations*", "*"))}
+        before = logs()
+        for path, fields in (("/anno-feedback-add", note), ("/anno-removed-add", cut)):
+            status, reply = self.form(path, **fields)
+            self.assertEqual((status, reply.get("deleted")), (200, True), path)
+        self.assertEqual(logs(), before)
+        for path, fields in (("/anno-feedback-add", dict(comment="padded", cid="e" * 24)),
+                             ("/anno-removed-add", dict(id="r_2", text="padded", cid="c2"))):
+            self.assertEqual(self.form(path, page="alpha", srckey="alpha ", **fields)[0], 200, path)
+        for route in ("/anno-feedback", "/anno-removed"):
+            self.assertEqual([r["srckey"] for r in self.get_json(route + "?page=alpha")["items"]], ["alpha"])
+
+    def test_an_add_its_page_would_not_show_is_refused_unwritten(self):
+        # a bare page shows only its own records and unowned ones: a note or cut
+        # under another owner is refused before anything is written
+        for path, fields in (("/anno-feedback-add", dict(comment="note", cid="d" * 24)),
+                             ("/anno-removed-add", dict(id="r_1", text="cut", cid="c1"))):
+            with self.subTest(path=path):
+                self.assertEqual(self.form(path, page="alpha", srckey="team/leaf", **fields),
+                                 (500, {"ok": False, "error": "could not save"}))
+        for folder in ("annotations", "annotations-removed"):
+            self.assertFalse(os.path.exists(os.path.join(self.state, folder, "alpha.jsonl")))
+        for route in ("/anno-feedback?page=alpha", "/anno-removed?page=alpha"):
+            self.assertEqual(self.get_json(route), {"items": []})
+
+    def test_every_page_type_saves_under_the_key_it_reads(self):
+        # each page's one annotated container names the key its body sends, so a
+        # save from the real page is never refused, and its page reads it back
+        write(self.state, "audits/a1.json", {"title": "Audit", "findings": []})
+        write(self.root, "plans/p+q/plan.json", {"title": "Unsafe id"})
+        for url in ("/plan/alpha", "/hub/team/plan/leaf", "/audit/a1", "/docs/notes", "/plan/p+q"):
+            with self.subTest(url=url):
+                body = self.page(url)
+                page = html.unescape(re.search(r'<body data-page="([^"]*)"', body).group(1))
+                srckey, = map(html.unescape, re.findall(r"data-srckey='([^']*)'", body))
+                self.assertEqual(srckey, page)
+                status, reply = self.form("/anno-feedback-add", page=page, srckey=srckey, comment="note")
+                self.assertEqual((status, reply["ok"]), (200, True))
+                status, reply = self.form("/anno-removed-add", page=page, srckey=srckey, id="r_1", text="cut")
+                self.assertEqual((status, reply.get("deleted")), (200, None))
+                query = "?page=" + urllib.parse.quote(page)
+                self.assertEqual([n["text"] for n in self.get_json("/anno-feedback" + query)["items"]], ["note"])
+                self.assertEqual([c["text"] for c in self.get_json("/anno-removed" + query)["items"]], ["cut"])
+
+    def test_a_retried_add_answers_as_its_first_save_did(self):
+        # a resend with the same client id is looked up before the owner check, so it
+        # is answered from the stored note or cut, as at 60a802e, whatever its srckey
+        cid = "e" * 24
+        note = dict(page="alpha", srckey="alpha", comment="note", cid=cid)
+        cut = dict(page="alpha", srckey="alpha", id="r_1", text="cut", cid="c1")
+        self.assertEqual(self.form("/anno-feedback-add", **note)[0], 200)
+        self.assertEqual(self.form("/anno-removed-add", **cut)[0], 200)
+        resend = lambda path, fields: self.form(path, **dict(fields, srckey="team/leaf"))
+        self.assertEqual(resend("/anno-feedback-add", note), (200, {"ok": True, "id": "fb_" + cid}))
+        status, reply = resend("/anno-removed-add", cut)
+        self.assertEqual((status, reply["id"], reply.get("deleted")), (200, "r_1", None))
+        self.assertEqual(self.form("/anno-feedback-remove", page="alpha", id="fb_" + cid)[0], 200)
+        self.assertEqual(self.form("/anno-removed-undo", page="alpha", id="r_1", cid="u1")[0], 200)
+        self.assertEqual(resend("/anno-feedback-add", note), (200, {"ok": True, "id": "fb_" + cid, "deleted": True}))
+        status, reply = resend("/anno-removed-add", cut)
+        self.assertEqual((status, reply["id"], reply.get("deleted")), (200, "r_1", True))
+
+    def test_a_plan_id_near_the_name_limit_saves_its_review(self):
+        # a bare id keeps its exact review filename: the temporary name must not add to it
+        pid = "p" * 214
+        write(self.root, f"plans/{pid}/plan.json", {"title": "Long id"})
+        status, body = self.submit({"planId": pid, "verdict": "hold"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.get_json("/feedback")[pid]["verdict"], "hold")
+        self.assertEqual(self.form("/anno-feedback-add", page=pid, srckey=pid, comment="one", cid="f" * 24)[0], 200)
+        self.assertEqual(self.form("/anno-feedback-edit", page=pid, id="fb_" + "f" * 24, text="two")[1],
+                         {"ok": True, "edited": 1})
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=" + pid)["items"]], ["two"])
+
+    def test_page_keys_sharing_a_safe_name_keep_their_own_records(self):
+        # p+q and p_q were both stored in p_q.jsonl, each seeing the other's unowned records
+        first = dict(page="p_q", srckey="p_q", id="a", cid="c", text="first")
+        self.assertEqual(self.form("/anno-removed-add", **first)[0], 200)
+        self.assertEqual(self.form("/anno-removed-add", page="p+q", srckey="", id="b", cid="c", text="second")[0], 200)
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=p_q")["items"]], ["a"])
+        self.assertEqual([c["id"] for c in self.get_json("/anno-removed?page=p%2Bq")["items"]], ["b"])
+        status, reply = self.form("/anno-removed-add", **first)  # a retry answers its own cut
+        self.assertEqual((status, reply["text"], reply.get("deleted")), (200, "first", None))
+        self.assertEqual(self.form("/anno-feedback-add", page="p+q", srckey="", comment="theirs")[0], 200)
+        self.assertEqual(self.form("/anno-feedback-add", page="p_q", srckey="", comment="mine")[0], 200)
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=p_q")["items"]], ["mine"])
+        self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=p%2Bq")["items"]], ["theirs"])
+        # a key cut short to the same 120 characters is kept apart too
+        long_a, long_b = "x" * 120 + "a", "x" * 120 + "b"
+        for key in (long_a, long_b):
+            self.assertEqual(self.form("/anno-feedback-add", page=key, srckey=key, comment=key[-1])[0], 200)
+        for key in (long_a, long_b):
+            self.assertEqual([n["text"] for n in self.get_json("/anno-feedback?page=" + key)["items"]], [key[-1]])
+
+    def test_a_shared_legacy_log_stays_whole_and_is_carried_over(self):
+        # p_q.jsonl from before keeps its name and bytes; p+q reads its records from
+        # it until its first save copies them to its own log
+        legacy = write(self.state, "annotations/p_q.jsonl", jsonl(
+            {"id": "n1", "srckey": "p_q", "text": "bare"},
+            {"id": "n2", "srckey": "p+q", "text": "unsafe"},
+            {"id": "n3", "text": "unowned"}))
+        before = read(legacy)
+        texts = lambda q: [n["text"] for n in self.get_json("/anno-feedback?page=" + q)["items"]]
+        self.assertEqual((texts("p_q"), texts("p%2Bq")), (["bare", "unowned"], ["unsafe", "unowned"]))
+        self.assertEqual(self.form("/anno-feedback-add", page="p+q", srckey="p+q", comment="new")[0], 200)
+        self.assertEqual(self.form("/anno-feedback-remove", page="p+q", id="n2")[1], {"ok": True, "removed": 1})
+        self.assertEqual((texts("p_q"), texts("p%2Bq")), (["bare", "unowned"], ["unowned", "new"]))
+        self.assertEqual(read(legacy), before)
+
+    def test_an_id_less_note_with_a_lone_surrogate_is_served(self):
+        # its id is a hash of its text; an ordinary note's hash is the one it always had
+        with open(write(self.state, "annotations/alpha.jsonl", ""), "wb") as fh:
+            fh.write(b'{"srckey":"alpha","text":"\\ud800"}\n{"srckey":"alpha","text":"plain"}\n')
+        ids = [n["id"] for n in self.get_json("/anno-feedback?page=alpha")["items"]]
+        self.assertRegex(ids[0], "^f_[0-9a-f]{12}$")
+        self.assertEqual(ids[1], "f_803069c774bf")
+        self.page("/")
+
+    def test_no_reply_holds_a_number_json_cannot(self):
+        # hand-edited state can hold NaN, Infinity or a number too big for a float;
+        # every JSON reply carries null for it, as JSON.parse refuses the others
+        write(self.state, "annotations/alpha.jsonl",
+              '{"id": "n1", "srckey": "alpha", "text": "t", "gstart": 1e400, "gend": NaN}\n'
+              '{"id": NaN, "srckey": "alpha", "text": "u", "cids": ["%s"]}\n' % ("d" * 24))
+        write(self.state, "annotations-removed/alpha.jsonl",
+              '{"op": "add", "id": "r_1", "srckey": "alpha", "text": "cut", "gstart": -Infinity, '
+              '"ts": Infinity, "cid": "c1"}\n')
+        write(self.state, "feedback/alpha.json", '{"planId": "alpha", "verdict": "hold", "score": NaN}')
+        audits = os.path.join(self.root, "audits")
+        write(audits, "a1.json", '{"title": "Audit", "score": -1e999, "findings": [{"n": NaN}]}')
+        notes = self.strict_json(self.page("/anno-feedback?page=alpha"))["items"]
+        self.assertEqual([(n["id"], n["gstart"], n["gend"]) for n in notes], [("n1", None, None), (None, None, None)])
+        self.assertEqual(self.strict_json(self.page("/anno-removed?page=alpha"))["items"][0]["gstart"], None)
+        self.assertEqual(self.strict_json(self.page("/feedback"))["alpha"]["score"], None)
+        # a retried add answers from the stored record
+        status, _, body = self.request("POST", "/anno-removed-add", urllib.parse.urlencode(dict(
+            page="alpha", id="r_1", srckey="alpha", text="cut", cid="c1")), FORM)
+        self.assertEqual((status, self.strict_json(body)["ts"]), (200, None))
+        status, _, body = self.request("POST", "/anno-feedback-add", urllib.parse.urlencode(dict(
+            page="alpha", srckey="alpha", comment="u", cid="d" * 24)), FORM)
+        self.assertEqual((status, self.strict_json(body)), (200, {"ok": True, "id": None}))
+        # the stored review can still be read, so it can be replaced
+        self.page("/plan/alpha")
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"})[0], 200)
+        _, port, _ = launch(self, self.root, "--host", "127.0.0.1", "--token", TOKEN, "--audits", audits)
+        status, _, body = fetch(port, "/audits", headers=self.cookie_header())
+        self.assertEqual(self.strict_json(body)["a1"]["score"], None)
+
+    def test_a_retried_cut_whose_record_has_no_time_is_answered(self):
+        write(self.state, "annotations-removed/alpha.jsonl",
+              json.dumps({"op": "add", "id": "r_1", "srckey": "alpha", "text": "cut me", "cid": "c1"}) + "\n")
+        status, reply = self.form("/anno-removed-add", page="alpha", id="r_1", srckey="alpha", text="cut me", cid="c1")
+        self.assertEqual((status, reply["id"], reply["ts"]), (200, "r_1", ""))
+
+    def test_a_lone_surrogate_is_sent_as_a_replacement_character(self):
+        # "\ud800" in a JSON file is a string Python holds but cannot encode as UTF-8
+        write(self.root, "plans/lone/plan.json", '{"title": "Lone \\ud800 plan", "headline": "<p>a \\udfff b</p>"}')
+        write(self.state, "feedback/alpha.json",
+              '{"planId": "alpha", "verdict": "hold", "decisionNotes": {"d1": "why \\ud800"}}')
+        write(self.state, "annotations/alpha.jsonl", '{"id": "n1", "srckey": "alpha", "text": "x \\ud800"}\n')
+        for path, expect in (("/", "Lone \ufffd plan"), ("/plan/lone", "a \ufffd b"), ("/plan/alpha", "why \ufffd")):
+            with self.subTest(path=path):
+                status, headers, body = self.fetch(path)
+                self.assertEqual(status, 200)
+                self.assertIn(expect, body.decode("utf-8"))
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha")["items"][0]["text"], "x \ud800")
+
     def test_the_log_keeps_no_submitted_field(self):
         status, _ = self.submit({"planId": "team/deep/core", "verdict": "hold",
                                  "title": "Marker title", "notes": "marker note"})
@@ -1537,6 +3176,19 @@ class BindDefault(unittest.TestCase):
     def test_an_explicit_host_wins(self):
         _, _, log = launch(self, self.root, "--token", TOKEN, env_extra={"PLAN_HUB_HOST": "127.0.0.1"})
         self.assertIn("running on 127.0.0.1:", read(log))
+
+    def test_a_read_only_state_folder_still_serves_without_a_token(self):
+        # as at a4f3562: a hub with no token writes nothing new to a used state on start.
+        # The state is made by hand, holding only what a hub before this one wrote.
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores the folder's mode")
+        os.makedirs(os.path.join(self.state, "feedback"))
+        write(self.state, "hub-id", "0123456789abcdef")
+        serve.hubctl.mark_made_for(self.state, "hub-id")
+        os.chmod(self.state, 0o555)
+        self.addCleanup(os.chmod, self.state, 0o755)
+        _, port, _ = launch(self, self.root)
+        self.assertEqual(fetch(port, "/")[0], 200)
 
     def test_healthz_without_a_token_gives_no_details(self):
         _, port, _ = launch(self, self.root)

@@ -434,6 +434,21 @@ class LifecycleTests(Case):
         self.assertEqual(code, 1)
         self.assertIn("not running", out)
 
+    def test_windows_is_refused_with_the_server_command(self):
+        # Windows has no os.getuid; a4f3562's quickstart ran serve.py, which still works there
+        saved = os.getuid
+        del os.getuid
+        try:
+            host = hubctl.Host(platform="win32", home=self.home)
+        finally:
+            os.getuid = saved
+        for command in ("start", "status", "url", "stop"):
+            with self.subTest(command=command):
+                code, _, err = self.cli(host, command)
+                self.assertEqual(code, 1)
+                self.assertIn("serve.py --plans", err)
+        self.assertFalse(os.path.exists(self.state))
+
     def test_refuses_when_a_healthy_hub_is_running(self):
         host, runner = self.host()
         self.start(host)

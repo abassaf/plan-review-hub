@@ -1,5 +1,6 @@
 """Reviewer state under stateDir: feedback, progress (with the verdict mirror), and
 the per-page annotation and removed-cut logs, including their legacy file names."""
+import contextlib
 import datetime
 import hashlib
 import io
@@ -7,12 +8,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import uuid
 
 import hubctl  # made_for: the token's binding to its state directory
 
-from .config import CFG, _abs
+from .config import CFG, _abs, read_text
 
 
 # ─── state helpers ─────────────────────────────────────────────────────────────
@@ -35,7 +37,14 @@ def feedback_file_path(key):
     return os.path.join(feedback_dir(), f"{name}.json")
 
 
-def get_feedback(plan_id):
+class UnreadableReview(Exception):
+    """A saved review exists but cannot be read or parsed."""
+
+
+def get_feedback(plan_id, strict=False):
+    """A plan's saved review, or None when it has none. A file that cannot be read
+    or parsed counts as none too, unless strict: then it raises UnreadableReview,
+    so a save never replaces a review it could not see."""
     path = feedback_file_path(plan_id)
     legacy = "/" in str(plan_id) and not os.path.isfile(path)
     if legacy:
@@ -43,8 +52,10 @@ def get_feedback(plan_id):
     if not os.path.isfile(path):
         return None
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):  # null, a list or a scalar is no review
+            raise ValueError("not a review")
         # a bare or legacy flattened name can be shared: only accept this plan's own
         # review (an unowned one counts as the bare plan's)
         if legacy:
@@ -52,9 +63,15 @@ def get_feedback(plan_id):
         elif "/" not in str(plan_id):
             owners = (plan_id, None, "")
         else:
-            return data
-        return data if data.get("planId") in owners else None
+            owners = None  # a nested plan's own file
+        if owners and data.get("planId") not in owners:
+            return None
+        if not _shallow(data):  # too deep to write out again (/submit refuses one)
+            raise ValueError("not a review")
+        return data
     except Exception:
+        if strict:
+            raise UnreadableReview() from None
         return None
 
 
@@ -63,7 +80,7 @@ def preserve_shared_feedback(key):
     review, copy that review to its owner's own file, unless it already has one."""
     path = feedback_file_path(key)
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             owner = json.load(f).get("planId")
     except (OSError, ValueError, AttributeError):
         return
@@ -75,11 +92,31 @@ def preserve_shared_feedback(key):
         os.replace(dest + ".tmp", dest)
 
 
-def _replace_file(path, text, encoding=None):
-    """Rewrite path in one step, so a reader on another thread never sees half a file."""
-    with open(path + ".tmp", "w", encoding=encoding) as fh:
-        fh.write(text)
-    os.replace(path + ".tmp", path)
+def _replace_file(path, text, encoding="utf-8"):
+    """Rewrite path in one step, so a reader on another thread never sees half a file,
+    and a write cut short leaves the old one as it was. The temporary file has a name
+    of its own, so a stray folder or another writer cannot block it. Bytes a log was
+    read with as surrogate escapes go back as they were. A file that exists keeps its
+    mode, as an in-place write keeps it, so a private review stays private."""
+    mode = None  # made as open() makes any file: 0666 less the umask
+    if os.name != "nt":  # Windows has only a read-only flag, which would block the replace
+        with contextlib.suppress(FileNotFoundError):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+    # a fixed length whatever path's name, so a name near the limit still fits;
+    # "x" makes it only if new, never wider than the file it replaces
+    tmp = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.tmp")
+    fh = open(tmp, "x", encoding=encoding, errors="surrogateescape",  # if this fails, tmp is not ours
+              opener=lambda p, flags: os.open(p, flags, 0o666 if mode is None else mode))
+    try:
+        with fh:
+            if mode is not None:
+                os.chmod(tmp, mode)  # the umask may have narrowed it
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
 
 
 _feedback_lock = threading.Lock()
@@ -96,7 +133,7 @@ def save_feedback(key, data, rev=None):
     (True, the saved review's rev), or (False, the stored review's rev), changing
     nothing, when rev is given and the stored review is no longer the one it names."""
     with _feedback_lock:
-        current = review_rev(get_feedback(key))
+        current = review_rev(get_feedback(key, strict=True))
         if rev is not None and rev != current:
             return False, current
         preserve_shared_feedback(key)
@@ -122,7 +159,7 @@ def hub_id():
             os.makedirs(sd, exist_ok=True)
             _replace_file(path, uuid.uuid4().hex[:16])
             hubctl.mark_made_for(sd, "hub-id")
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             return fh.read().strip()
 
 
@@ -131,9 +168,8 @@ def get_progress():
     if not os.path.isfile(path):
         return {}
     try:
-        with open(path) as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
+        data = json.loads(read_text(path))  # agents write it too
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -156,7 +192,7 @@ def write_progress(progress):
     path = os.path.join(state_dir(), "progress.json")
     os.makedirs(state_dir(), exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(progress, f, indent=2)
         f.write("\n")
     os.replace(tmp, path)
@@ -205,35 +241,41 @@ def _safe_key(key):
     return re.sub(r"[^A-Za-z0-9._-]", "_", (key or "general"))[:120]
 
 
-def _state_name(key):
-    """State filename stem. Bare keys keep their original name; nested keys add a
-    hash of the full key so flattening or truncation cannot merge two plans."""
+def _hashed(key):
+    """Whether key's logs have a name of their own: a nested key, or a bare one that
+    _safe_key changes, so two keys could share its _safe_key name."""
     k = str(key or "")
-    if "/" not in k:
-        return _safe_key(k)
+    return "/" in k or _safe_key(k) != k
+
+
+def _state_name(key):
+    """State filename stem. A bare key _safe_key leaves as it is keeps its original
+    name; any other key adds a hash of the full key, so flattening or truncation
+    cannot merge two pages. Its _safe_key name is its legacy log."""
+    k = str(key or "")
+    if not _hashed(k):
+        return k
     return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
 
 
 def _owns_record(rec, key):
-    """Whether a change made on page key may touch rec. A bare key's file is kept
-    whole and can still hold a nested plan's records from the old flattened naming;
-    a nested key only ever rewrites its own."""
-    return "/" in str(key) or rec.get("srckey") in (key, None, "")
+    """Whether page key owns rec: whether its page shows rec once rec is in its log,
+    and so whether a change made on it may touch rec. A plain bare key's file is
+    kept whole and can still hold other keys' records from the old flattened
+    naming; a hashed key only ever writes its own file."""
+    return _hashed(key) or rec.get("srckey") in (key, None, "")
 
 
 def _owned_lines(lines, key):
-    """The lines of a shared log (a bare key's file, or the legacy flattened one a
-    nested key falls back to) that belong to key. Records are owned by their
-    srckey, and count as the bare plan's without one; an older cut undo or edit
+    """The lines of a shared log (a bare key's file, or the legacy one a hashed key
+    falls back to) that belong to key. Records are owned by their srckey, and count
+    as any bare key's without one (which of the bare keys sharing a legacy name
+    wrote it is not recorded, so each still sees it); an older cut undo or edit
     event without one follows the nearest add of that id before it."""
     owners = (key,) if "/" in str(key) else (key, None, "")
     owned, cuts = [], {}
     for line in lines:
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            rec = None
-        rec = rec if isinstance(rec, dict) else {}
+        rec = _record(line) or {}
         owner = rec.get("srckey")
         if rec.get("op") == "add":
             cuts[str(rec.get("id"))] = owner
@@ -246,15 +288,17 @@ def _owned_lines(lines, key):
 
 def _open_jsonl(path, key, rewrite=False):
     """A page's jsonl log as a file object (empty if none), minus other keys'
-    records. A nested key with no file yet falls back to the legacy flattened one.
-    rewrite=True keeps a bare file whole, so rewriting it loses nothing."""
-    nested = "/" in str(key)
+    records. A hashed key with no file yet falls back to its legacy one, its
+    _safe_key name. rewrite=True keeps a bare file whole, so rewriting it loses nothing."""
+    nested = _hashed(key)
     legacy = nested and not os.path.isfile(path)
     if legacy:
         path = os.path.join(os.path.dirname(path), f"{_safe_key(key)}.jsonl")
     if not os.path.isfile(path):
         return io.StringIO()
-    with open(path, encoding="utf-8") as fh:
+    # a byte that is not UTF-8 is read as a surrogate escape, so the line can be
+    # skipped (_record) and still be written back as it was (_replace_file)
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
         lines = fh.read().split("\n")
     if legacy or not (nested or rewrite):
         lines = _owned_lines(lines, key)
@@ -263,11 +307,22 @@ def _open_jsonl(path, key, rewrite=False):
 
 def _carry_legacy_log(path, key):
     """Before the first append under the new name, copy any legacy records across."""
-    if "/" in str(key) and not os.path.isfile(path):
+    if _hashed(key) and not os.path.isfile(path):
         text = _open_jsonl(path, key).read().strip()
         if text:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(text + "\n")
+            _replace_file(path, text + "\n")
+
+
+def _append_line(path, line):
+    """Append one record to a jsonl log. A last record left without its newline (a
+    crash or a full disk mid-append) is ended first, so the two never run together."""
+    if os.path.isfile(path) and os.path.getsize(path):
+        with open(path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
 
 
 def annotations_dir():
@@ -303,11 +358,50 @@ def _anno_id(rec):
         rec.get("ts", ""), rec.get("kind", ""), rec.get("text", ""),
         rec.get("selection", ""), rec.get("srckey", ""),
     ))
-    return "f_" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:12]
+    # surrogatepass: text with a lone surrogate ("\ud800") hashes too; other text as before
+    return "f_" + hashlib.sha1(basis.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
 def new_anno_id():
     return "fb_" + uuid.uuid4().hex[:12]
+
+
+def _shallow(obj):
+    """Whether the object or array obj nests at most 99 arrays and objects deep, obj
+    itself included; what the innermost one holds does not count. Python 3.15 parses
+    JSON far deeper than it can write out again, so deeper is not taken as a record."""
+    level = [obj]
+    for _ in range(99):
+        level = [v for o in level for v in (o.values() if isinstance(o, dict) else o)
+                 if isinstance(v, (dict, list))]
+        if not level:
+            return True
+    return False
+
+
+def _record(line):
+    """The JSON object on one jsonl line, or None. Every reader of a log (a page's
+    GET, a retry's duplicate check, a rewrite, the owner filter) asks this, so they
+    all agree on which lines are records. A blank or unparseable line is none, and
+    so is one that is not UTF-8 (read as surrogate escapes), one nested too deep to
+    parse or write out, and JSON that is not an object."""
+    try:
+        line.encode("utf-8")
+        rec = json.loads(line.strip())
+    except (ValueError, RecursionError):  # UnicodeEncodeError is a ValueError
+        return None
+    if not isinstance(rec, dict):
+        return None
+    # fewer than 100 brackets cannot make 100 arrays and objects, so most lines skip the walk
+    return rec if line.count("[") + line.count("{") < 100 or _shallow(rec) else None
+
+
+def _records(fh):
+    """The records in a jsonl log, as _record reads them."""
+    for line in fh:
+        rec = _record(line)
+        if rec is not None:
+            yield rec
 
 
 def load_annotations(key, tombstones=False):
@@ -316,14 +410,7 @@ def load_annotations(key, tombstones=False):
     p = annotation_path(key)
     notes = []
     with _anno_lock, _open_jsonl(p, key) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for rec in _records(fh):
             if not rec.get("deleted"):
                 rec["id"] = _anno_id(rec)
             elif not tombstones:
@@ -333,18 +420,20 @@ def load_annotations(key, tombstones=False):
 
 
 def append_annotation(key, rec, cid=""):
-    """Append one feedback note to a page's log, and return it. The note keeps the
+    """Append one feedback note to a page's log, and return it, or None, writing
+    nothing, when the page would not show it (see _owns_record). The note keeps the
     browser's client ids for it in "cids", so a retried add returns the note it
     made the first time instead of adding another, even once the note is deleted."""
     with _anno_lock:
         for note in load_annotations(key, tombstones=True) if cid else ():
             if cid in note.get("cids", ()):
                 return note
+        if not _owns_record(rec, key):  # its page would not show it
+            return None
         if cid:
             rec = dict(rec, cids=[cid])
         _carry_legacy_log(annotation_path(key), key)
-        with open(annotation_path(key), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        _append_line(annotation_path(key), json.dumps(rec))
     return rec
 
 
@@ -358,22 +447,16 @@ def remove_annotation(key, rid):
         kept, removed, foreign, cids, owner = [], 0, False, [], None
         with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except json.JSONDecodeError:
-                    kept.append(s)
-                    continue
-                if _anno_id(rec) == rid:
+                rec = _record(line)
+                if rec is not None and _anno_id(rec) == rid:
                     if _owns_record(rec, key):
                         removed += 1
                         cids += rec.get("cids", [])
                         owner = rec.get("srckey")
                         continue
                     foreign = True
-                kept.append(s)
+                if line.strip():  # kept as it is, like any line it cannot read
+                    kept.append(line.rstrip("\n"))
         if cids:
             kept.append(json.dumps({"id": rid, "deleted": True, "srckey": owner, "cids": cids}))
         if removed:
@@ -391,15 +474,8 @@ def edit_annotation(key, rid, new_text, cid=""):
         out, edited = [], 0
         with _open_jsonl(p, key, rewrite=True) as fh:
             for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except json.JSONDecodeError:
-                    out.append(s)
-                    continue
-                if _owns_record(rec, key) and _anno_id(rec) == rid:
+                rec = _record(line)
+                if rec is not None and _owns_record(rec, key) and _anno_id(rec) == rid:
                     edited += 1
                     if cid in rec.get("cids", ()):
                         return edited
@@ -408,8 +484,8 @@ def edit_annotation(key, rid, new_text, cid=""):
                     if cid:
                         rec["cids"] = rec.get("cids", []) + [cid]
                     out.append(json.dumps(rec))
-                else:
-                    out.append(s)
+                elif line.strip():  # kept as it is, like any line it cannot read
+                    out.append(line.rstrip("\n"))
         if edited:
             _replace_file(p, ("\n".join(out) + "\n") if out else "", "utf-8")
     return edited
@@ -419,19 +495,16 @@ def _is_foreign_cut(path, key, rid):
     """True when page key's log holds the cut rid only for other owners."""
     owned = []
     with _open_jsonl(path, key, rewrite=True) as fh:
-        for line in fh:
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and rec.get("op") == "add" and str(rec.get("id")) == rid:
+        for rec in _records(fh):
+            if rec.get("op") == "add" and str(rec.get("id")) == rid:
                 owned.append(_owns_record(rec, key))
     return bool(owned) and not any(owned)
 
 
 def _append_removed_event(key, ev):
     """Append-only event log for removed/cut passages (add / remove-undo), per page.
-    Returns the event written, or None for an undo or edit of another owner's cut.
+    Returns the event written, or None for an undo or edit of another owner's cut,
+    or an add its page would not show (see _owns_record).
     An event with a client id ("cid") already in the log is not written again; the
     first one is returned. A new edit needs a live cut, or it returns None too."""
     ev = dict(ev)
@@ -446,38 +519,28 @@ def _append_removed_event(key, ev):
         if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
             return None
         with _open_jsonl(path, key) as fh:
-            for line in fh if ev.get("cid") else ():
-                try:
-                    old = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(old, dict) and old.get("cid") == ev["cid"]:
+            for old in _records(fh) if ev.get("cid") else ():
+                if old.get("cid") == ev["cid"]:
                     return old
+        if ev.get("op") == "add" and not _owns_record(ev, key):  # its page would not show it
+            return None
         if ev.get("op") == "edit" and not any(str(c["id"]) == str(ev.get("id")) for c in load_removed(key)):
             return None
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(ev) + "\n")
+        _append_line(path, json.dumps(ev))
     return ev
 
 
 def load_removed(key):
     """Replay one page's removed-cut event log into its current ordered set."""
-    p = removed_path(key)
-    items, order = {}, []
-    with _removed_lock, _open_jsonl(p, key) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
+    items = {}  # a dict keeps insertion order: a re-add of a live cut keeps its place
+    with _removed_lock, _open_jsonl(removed_path(key), key) as fh:
+        for ev in _records(fh):
+            op, i = ev.get("op"), ev.get("id")
             try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            op = ev.get("op")
-            if op == "add":
-                i = ev.get("id")
-                if not i:
-                    continue
+                hash(i)
+            except TypeError:
+                continue  # an id that cannot be a key (a list or an object) names no cut
+            if op == "add" and i:
                 items[i] = {
                     "id": i,
                     "srckey": ev.get("srckey", ""),
@@ -488,16 +551,8 @@ def load_removed(key):
                     "reason": ev.get("reason", ""),
                     "ts": ev.get("ts", ""),
                 }
-                if i not in order:
-                    order.append(i)
             elif op == "remove":
-                i = ev.get("id")
-                if i in items:
-                    del items[i]
-                    if i in order:
-                        order.remove(i)
-            elif op == "edit":
-                i = ev.get("id")
-                if i in items:
-                    items[i]["reason"] = ev.get("reason", "")
-    return [items[i] for i in order if i in items]
+                items.pop(i, None)
+            elif op == "edit" and i in items:
+                items[i]["reason"] = ev.get("reason", "")
+    return list(items.values())

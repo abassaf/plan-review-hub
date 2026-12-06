@@ -48,7 +48,7 @@ import hubctl  # its token file functions: one format, one generator
 from prh.config import CFG, HERE, REPO, _abs, load_config
 from prh.handler import HubHandler, HubServer
 from prh.loader import hub_url, load_audits, load_plans, plan_url, resolve_hub
-from prh.markdown import inline_md, md_to_html, sanitise_svg
+from prh.markdown import inline_md, md_to_html, sanitise_html, sanitise_svg
 from prh.pages import render_audit, render_doc, render_index, render_plan
 from prh.state import (_append_removed_event, annotation_path, apply_verdict_to_progress,
                        edit_annotation, feedback_dir, feedback_file_path, get_feedback,

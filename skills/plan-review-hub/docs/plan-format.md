@@ -20,7 +20,7 @@ Location: `<plansDir>/<id>/plan.json`
   "branch":  "feat/api-versioning",    // git branch this plan will be built on
   "effort":  "M — 3 files, ~200 LOC", // free-form effort estimate
   "risk":    "Low (additive only)",    // free-form risk level
-  "headline": "HTML string shown in the 'What the investigation found' box on the plan page.",
+  "headline": "Inline HTML shown in the Overview box on the plan page (see Inline HTML below).",
 
   // Markdown files to render (relative paths inside the plan folder)
   // Rendered in order; each appears in a named collapsible section.
@@ -82,6 +82,31 @@ limited to inline and `data:` content, so mockups must be self-contained. HTML m
 opened directly get the same limits from a `Content-Security-Policy` header, and SVG files
 opened directly run no scripts. This limits subresources only: a script can still navigate
 its own frame to another URL. See `SKILL.md` §"UI mockups" for authoring rules.
+
+### Inline HTML
+
+A plan's `headline` and an audit's `why` may contain a little HTML. The hub rebuilds it
+from an allowlist before it shows it, because plan text can come from somewhere you do not
+trust, such as a branch, an issue or a pasted brief.
+
+- Allowed tags: `<p> <br> <strong> <b> <em> <i> <code> <ul> <ol> <li> <a>`.
+- The only attribute kept is `href` on `<a>`, and only for the link schemes Markdown
+  documents allow (below). A link to another scheme keeps its text and loses its `href`.
+  Every other attribute, including `id`, `class`, `style` and `on…` handlers, is dropped.
+- Another tag is dropped and its text kept. These are dropped with everything inside them:
+  `script style template iframe object noscript textarea title svg math xmp noembed
+  noframes plaintext select`. Comments, doctypes, processing instructions and CDATA
+  sections are dropped too.
+- Character references such as `&amp;` and `&lt;` are decoded once and escaped again, so
+  they show as written. A link is decoded as a browser decodes it, so `?a=1&copy=2` keeps
+  its `&copy`. Unclosed tags are closed and stray end tags dropped.
+
+### Markdown documents
+
+Write `plan.json` and Markdown files in UTF-8. (A file in the system's own encoding, as
+older hubs read on Windows, still loads.) Links may be `http:`, `https:`, `mailto:`,
+relative or `#fragment`; a link to any other scheme, such as `javascript:` or `file:`,
+shows as plain text.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
@@ -198,7 +223,7 @@ report with a status badge per finding and headline counts.
     "correct": "(loading || ready) && view()"
   },
 
-  // Optional — the "why this is a bug" info box. May contain inline HTML (e.g. <code>).
+  // Optional — the "why this is a bug" info box. Inline HTML, as for a plan's headline.
   "why": "When loading is truthy, || short-circuits and the guarded block never renders…",
 
   // Optional — footer summary line (falls back to derived counts)

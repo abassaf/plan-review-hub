@@ -1,7 +1,7 @@
 # Theme tokens
 
-Every visual property of the hub is driven by CSS custom properties defined in the theme file.
-To re-skin the hub, copy `default.css`, change the values, and launch with:
+The hub's colours are CSS custom properties, set by the theme file. To re-skin the hub, copy
+`default.css`, change the values, and launch with:
 
 ```
 python3 scripts/serve.py --theme path/to/my-theme.css
@@ -9,51 +9,80 @@ python3 scripts/serve.py --theme path/to/my-theme.css
 PLAN_HUB_THEME=path/to/my-theme.css python3 scripts/serve.py
 ```
 
-## Token reference
+`/_styleguide` on a running hub shows every component in the light and the dark palette.
+
+## How a theme is read
+
+- The theme file is placed in the page ahead of `assets/hub.css`.
+- `hub.css` carries a built-in light palette, on `html`. A theme's `:root` outranks it, so a theme
+  only needs to set the tokens it changes.
+- `default.css` sets each colour three times: light on `:root, [data-theme=light]`; dark inside
+  `@media (prefers-color-scheme: dark)` for a dark system; and the same dark values on
+  `[data-theme=dark]` for the Light / Dark / System toggle in the top bar. Keep the two dark
+  blocks identical.
+- The toggle shows only when the theme sets `--theme-toggle: inline-flex`. A theme with one
+  palette leaves it out, and the hub then stays in that palette whatever the system says.
+- `color-scheme` is set with each palette, so native scrollbars and form controls follow it.
+
+## Colour tokens
+
+| Token | Light | Dark | Purpose |
+|-------|-------|------|---------|
+| `--background` | `#fff` | `#09090b` | Page canvas, inputs |
+| `--foreground` | `#09090b` | `#fafafa` | Body text |
+| `--card` | `#fff` | `#111113` | Cards, the review panel, sheets |
+| `--popover` | `#fff` | `#18181b` | Popups, toasts, dialogs |
+| `--primary` | `#18181b` | `#fafafa` | Primary buttons, selected radio cards and segments, active tabs |
+| `--primary-foreground` | `#fafafa` | `#18181b` | Text on `--primary` |
+| `--secondary` | `#f4f4f5` | `#27272a` | Secondary buttons, hover and current-item tint |
+| `--muted` | `#f4f4f5` | `#1f1f23` | Code, table headers, progress tracks, plain badges |
+| `--muted-foreground` | `#52525b` | `#a1a1aa` | Secondary text |
+| `--border` | `#e4e4e7` | `#27272a` | Separators and card edges (decorative) |
+| `--input` | `#8a8a93` | `#71717a` | The edge of fields, filters and outline buttons (3:1 on the page) |
+| `--ring` | `#2563eb` | `#60a5fa` | The 2 px focus outline |
+| `--success`, `--success-soft` | `#15803d`, `#dcfce7` | `#4ade80`, `#052e16` | Approved, done, added lines |
+| `--warning`, `--warning-soft` | `#a16207`, `#fef9c3` | `#facc15`, `#2d2305` | Hold, unanswered decisions |
+| `--destructive`, `--destructive-soft` | `#b91c1c`, `#fee2e2` | `#f87171`, `#3b0d0d` | Reject, cuts, failed saves, removed lines |
+| `--info`, `--info-soft` | `#1d4ed8`, `#dbeafe` | `#93c5fd`, `#0c1f45` | Comments, in progress, recommended |
+| `--shadow`, `--shadow-lg` | soft | deeper | Tooltip; popups and sheets |
+
+`scripts/test_hub.py` checks the WCAG contrast of every text and control pair in both palettes
+(4.5:1 for text, 3:1 for control edges and the focus ring). If you change the default theme, run it.
+
+## Scales and type
+
+These are set once in `assets/hub.css` and can be overridden by a theme.
 
 | Token | Default | Purpose |
 |-------|---------|---------|
-| `--bg` | `#f5f6f8` | Page canvas background |
-| `--surface` | `#ffffff` | Card / panel background |
-| `--surface-warm` | `#fafaf9` | Slightly warm inset used for the headline block |
-| `--line` | `#e4e7ec` | Default border colour |
-| `--line-2` | `#d0d5dd` | Slightly stronger border for emphasis |
-| `--ink-900` | `#111827` | Primary body text |
-| `--ink-700` | `#374151` | Secondary / muted text |
-| `--ink-500` | `#6b7280` | Placeholder / helper text |
-| `--accent` | `#4f46e5` | Primary interactive colour (links, buttons, active chips) |
-| `--accent-soft` | `#eef2ff` | Subtle accent tint for selected states |
-| `--accent-dark` | `#3730a3` | Hover / active state for accent elements |
-| `--green` | `#059669` | Success / done text |
-| `--green-bg` | `#d1fae5` | Success chip background |
-| `--yellow` | `#d97706` | Warning / in-progress text |
-| `--yellow-bg` | `#fef3c7` | Warning chip background |
-| `--red` | `#dc2626` | Danger / reject text |
-| `--red-bg` | `#fee2e2` | Danger chip background |
-| `--blue` | `#2563eb` | Info text |
-| `--blue-bg` | `#dbeafe` | Info chip background |
-| `--diff-removed-bg` | `rgba(220,38,38,.10)` | Findings-audit "before" line background |
-| `--diff-removed-ink` | `#b42318` | Findings-audit "before" line text |
-| `--diff-added-bg` | `rgba(5,150,105,.12)` | Findings-audit "after" line background |
-| `--diff-added-ink` | `#067647` | Findings-audit "after" line text |
-| `--font-body` | system-ui stack | Body typeface |
-| `--font-display` | same as body | Heading typeface — override with a web font |
-| `--font-mono` | ui-monospace stack | Code / monospace typeface |
-| `--radius-sm` | `8px` | Small element corner radius |
-| `--radius` | `12px` | Default corner radius |
-| `--radius-lg` | `16px` | Large card corner radius |
-| `--radius-pill` | `999px` | Pill / badge corner radius |
-| `--shadow-sm` | subtle | Card drop shadow |
+| `--font-sans` | system UI stack | Every typeface except code |
+| `--font-mono` | system monospace stack | Code |
+| `--text-xs` … `--text-2xl` | 12, 13, 15, 17, 21, 28 px | Type scale |
+| `--space-1` … `--space-6` | 4, 8, 12, 16, 24, 32 px | Layout gaps and gutters |
+| `--radius-sm`, `--radius`, `--radius-lg` | 6, 10, 14 px | Corner radii |
+| `--shadow-sm` | subtle | Card shadow |
 
-## Example: swapping the accent to teal
+## Themes written for earlier versions
+
+Earlier versions used other names: `--bg`, `--surface`, `--surface-warm`, `--line`, `--line-2`,
+`--ink-900`, `--ink-700`, `--ink-500`, `--accent`, `--accent-soft`, `--accent-dark`, `--green`,
+`--yellow`, `--red` and `--blue` (each with a `-bg`), `--diff-*`, `--font-body`, `--font-display`
+and `--radius-pill`.
+
+- **An old theme file still works.** The built-in palette reads each old name where one is set,
+  so `--theme old.css` renders in the old colours. An old theme has one palette, so it has no
+  dark mode and no toggle.
+- **`--accent` keeps its old meaning**, the interactive colour. It maps to `--primary`. It is
+  not a hover tint, as it is in some other token sets; the hub uses `--secondary` for that.
+- **Plan content that uses the old names still works** under the default theme, which defines
+  each old name as an alias of the new token.
+
+## Example: a teal primary
 
 ```css
-:root {
-  --accent:      #0d9488;
-  --accent-soft: #ccfbf1;
-  --accent-dark: #0f766e;
-}
+:root { --primary: #0f766e; --ring: #0f766e; }
 ```
 
-Only the tokens that differ need to be set — the rest inherit from `default.css` (or from the
-server's built-in fallback values).
+Only the tokens that differ need to be set; the rest come from the built-in light palette.
+A short theme like this has one palette, so the toggle is hidden. For a theme with a dark
+palette as well, copy `default.css` whole and edit its three blocks.

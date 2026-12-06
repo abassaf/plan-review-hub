@@ -1,75 +1,227 @@
-"""Markdown to HTML, the SVG sanitiser, and the contained file lookups they rely on."""
+"""Markdown to HTML, the inline HTML and SVG sanitisers, and the contained file lookups they rely on."""
+import collections
 import functools
 import hashlib
 import html
+import html.entities
+import html.parser
 import os
 import re
 import xml.etree.ElementTree as ET
 
-from .config import CFG, _abs
+from .config import CFG, _abs, read_text
 
 
 # ─── markdown renderer ─────────────────────────────────────────────────────────
 
-def safe_url(url, image=False):
-    """True for an http:, https: or (links only) mailto: URL, or one with no
-    scheme (relative, or a #fragment). url is as found in the HTML-escaped
-    source; the scheme is read the way a browser reads it, ignoring case,
-    whitespace and control characters."""
-    clean = re.sub(r"[\x00-\x20\x7f-\x9f]", "", html.unescape(url))
-    m = re.match(r"([^/?#]*):", clean)
-    return not m or m.group(1).lower() in (("http", "https") if image else ("http", "https", "mailto"))
+def _allowed_link(url):
+    """True for a link with no scheme (a relative path or #fragment) or an http:,
+    https: or mailto: one. The scheme is read case-insensitively, ignoring any
+    whitespace and control characters in it, as a browser does at least."""
+    m = re.match(r"([a-z][a-z0-9+.-]*):", re.sub(r"[\x00-\x20\x7f-\x9f\s]", "", url), re.I)
+    return not m or m.group(1).lower() in ("http", "https", "mailto")
 
 
 def inline_md(s, links=True):
     """Render inline markdown (bold, italic, code, links) to HTML. Escapes HTML first.
-    A backslash before ASCII punctuation (outside code spans) makes it literal.
     Pass links=False to collapse [text](url) to just the text — use inside <a> containers
     to avoid invalid nested anchors."""
     s = html.escape(s.replace("\0", ""))
 
-    # Literal text is held aside so no later rule can add markup to it:
-    # backslash-escaped punctuation, and markdown images ![alt](src). An
-    # image's src must pass safe_url; a rejected one stays literal text,
-    # never a link.
-    held = []
-
-    def hold_escape(m):
-        if m.group(1) is None:  # a code span, left whole for the code rule
-            return m.group(0)
-        held.append(m.group(1))
-        return f"\0{len(held) - 1}\0"
+    # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
+    # http(s), or data:image). A rejected one stays literal text, never a link.
+    # Both are held aside so later rules cannot add markup to alt or src, or turn
+    # a rejected image into a link.
+    held, raw = [], []  # raw: each held item as written
 
     def hold(m):
         alt, src = m.group(1), m.group(2)
-        if re.fullmatch(r"[^\s]+", src) and safe_url(src, image=True):
+        raw.append(m.group(0))
+        if re.fullmatch(r"(?:/|https?://|data:image/)[^\s]+", src):
             held.append(f'<img class="md-img" src="{src}" alt="{alt}" loading="lazy">')
         else:
             held.append(m.group(0))
         return f"\0{len(held) - 1}\0"
 
-    s = re.sub(r"`[^`]+`|\\([!-/:-@\[-`{-~])", hold_escape, s)
     s = re.sub(r"!\[([^\]]*)\]\(([^)\0]*)\)", hold, s)
+
+    # a link to any other scheme (javascript:, data:, file:...) stays literal text,
+    # its label included, held aside before a rule could add markup to the label
+    def hold_link(m):
+        if _allowed_link(m.group(2)):
+            return m.group(0)
+        raw.append(re.sub(r"\0(\d+)\0", lambda r: raw[int(r.group(1))], m.group(0)))
+        held.append(raw[-1])
+        return f"\0{len(held) - 1}\0"
+
+    s = re.sub(r"\[([^\]]+)\]\(([^)\0]+)\)", hold_link, s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     # italics: a single * pair, not part of a ** run, wrapping non-space text
     s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
-    # markdown links [text](url): http(s) opens in a new tab; mailto and
-    # relative links in the same tab; any other scheme stays literal text
+    # markdown links [text](url)
     if links:
-        def link(m):
-            text, url = m.group(1), m.group(2)
-            if not safe_url(url):
-                return m.group(0)
-            if re.match(r"https?://", url):
-                return f'<a href="{url}" target="_blank" rel="noopener">{text}</a>'
-            return f'<a href="{url}">{text}</a>'
+        # Each anchor is held aside as it is made, so a later scan cannot read a new
+        # link out of one and the text beside it. Its destination is checked here
+        # too, the last gate before an href is written.
+        def anchor(attrs):
+            def emit(m):
+                if not _allowed_link(m.group(2)):
+                    return m.group(0)
+                raw.append(m.group(0))
+                held.append(re.sub(r"\0(\d+)\0", lambda r: held[int(r.group(1))],
+                                   f'<a href="{m.group(2)}"{attrs}>{m.group(1)}</a>'))
+                return f"\0{len(held) - 1}\0"
+            return emit
 
-        s = re.sub(r"\[([^\]]+)\]\(([^)\0]+)\)", link, s)
+        # absolute http/https links — open in a new tab
+        s = re.sub(r"\[([^\]]+)\]\((https?://[^)\0]+)\)", anchor(' target="_blank" rel="noopener"'), s)
+        # relative and mailto: links, open in the same tab
+        s = re.sub(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)", anchor(""), s)
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     return re.sub(r"\0(\d+)\0", lambda m: held[int(m.group(1))], s)
+
+
+# ─── inline HTML sanitiser ─────────────────────────────────────────────────────
+# A plan's headline and an audit's why are HTML from whoever wrote the plan, and
+# that may be an untrusted branch, issue or brief. They are rebuilt from an
+# allowlist: these tags, no attribute but a checked href on <a>, and the text.
+
+_HTML_TAGS = frozenset("p br strong b em i code ul ol li a".split())
+# never shown, so dropped with everything inside them, not just the tag
+_HTML_DROP = frozenset("script style template iframe object noscript textarea title svg math "
+                       "xmp noembed noframes plaintext select".split())
+# a browser closes an open <p> before these, and would then read the </p> after
+# them as a new, empty paragraph
+_HTML_CLOSES_P = frozenset("p ul ol li".split())
+# a character reference, as html.unescape finds one
+_CHARREF = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+# the parser's own start-tag patterns, to read an href as it read the tag. They are
+# not documented, so a Python without them leaves each link its text and no href
+_TAGFIND, _ATTRFIND = (getattr(html.parser, n, None) for n in ("tagfind_tolerant", "attrfind_tolerant"))
+
+
+def _attr_charref(m):
+    """A reference in an attribute value decoded as a browser decodes it. A legacy
+    name with no ";" (the longest that fits, as in &copy) decodes only when no "=",
+    ASCII letter or digit follows it, so &copy=1 in a link stays as written."""
+    name = m.group(1)
+    if name[0] == "#":
+        return _charref_number(name)
+    if name in html.entities.html5:
+        return html.unescape(m.group(0))
+    for n in range(len(name) - 1, 1, -1):
+        if name[:n] in html.entities.html5:
+            after = name[n]
+            return (m.group(0) if after == "=" or (after.isascii() and after.isalnum())
+                    else html.entities.html5[name[:n]] + name[n:])
+    return m.group(0)
+
+
+def _charref_number(ref):
+    """A numeric reference ("#65;", "#x41") as a browser decodes it: 0, a surrogate
+    or past U+10FFFF is U+FFFD, the C1 range maps as windows-1252 where that has a
+    character, and any other number is kept, the controls and noncharacters
+    html.unescape drops too."""
+    hexa = ref[1] in "xX"
+    digits = ref[1 + hexa:].rstrip(";").lstrip("0")
+    n = int(digits or "0", 16 if hexa else 10) if len(digits) < 9 else 0x110000  # never int()'s digit limit
+    if n == 0 or n > 0x10FFFF or 0xD800 <= n <= 0xDFFF:
+        return "�"
+    if 0x80 <= n <= 0x9F:
+        try:
+            return bytes([n]).decode("cp1252")
+        except UnicodeDecodeError:
+            pass  # 81, 8D, 8F, 90 and 9D stay as they are
+    return chr(n)
+
+
+class _InlineHtml(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)  # references in text are decoded once
+        # open: the allowed elements still open; skip: the dropped ones being skipped.
+        # count says how many of each tag either holds, so no check scans them.
+        self.out, self.open, self.skip, self.count = [], [], [], collections.Counter()
+
+    def _pop_to(self, stack, tag):
+        """Pop stack down to the last tag (all of it for None), closing what it held
+        if it is the open stack."""
+        while stack:
+            last = stack.pop()
+            self.count[last] -= 1
+            if stack is self.open:
+                self.out.append(f"</{last}>")
+            if last == tag:
+                return
+
+    def _raw_href(self):
+        """The first href in this start tag as written, found with the running
+        parser's own patterns, or None. The parser's decoded value is not used:
+        before Python 3.14 it decodes &copy=1 in an attribute, where a browser does not."""
+        if _TAGFIND is None or _ATTRFIND is None:
+            return None
+        text = self.get_starttag_text()
+        k = _TAGFIND.match(text, 1).end()
+        while k < len(text):
+            m = _ATTRFIND.match(text, k)
+            if not m:
+                return None
+            name, rest, value = m.group(1, 2, 3)
+            if name.lower() == "href":
+                if not rest:
+                    return None
+                return value[1:-1] if value[:1] in ("'", '"') and value[:1] == value[-1:] else value
+            k = m.end()
+        return None
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip or tag in _HTML_DROP:
+            if tag in _HTML_DROP:
+                self.skip.append(tag)
+                self.count[tag] += 1
+            return
+        if tag not in _HTML_TAGS or (tag == "a" and self.count["a"]):
+            return  # the tag goes, its text stays
+        if tag in _HTML_CLOSES_P and self.count["p"]:
+            self._pop_to(self.open, "p")
+        if tag == "br":
+            self.out.append("<br>")
+            return
+        href = self._raw_href() if tag == "a" else None
+        if href is not None:  # what a browser reads, checked and then written out again
+            href = _CHARREF.sub(_attr_charref, href)
+        self.out.append(f'<a href="{html.escape(href)}">' if href is not None and _allowed_link(href)
+                        else f"<{tag}>")
+        self.open.append(tag)
+        self.count[tag] += 1
+
+    def handle_endtag(self, tag):
+        if tag in _HTML_DROP:
+            if self.count[tag]:
+                self._pop_to(self.skip, tag)
+        elif self.count[tag] and not self.skip:
+            self._pop_to(self.open, tag)
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(html.escape(data, quote=False))
+
+
+def sanitise_html(source):
+    """Well-formed inline HTML from source, keeping only allowlisted tags. Comments,
+    doctypes and processing instructions are dropped, and text is escaped again."""
+    parser = _InlineHtml()
+    try:
+        parser.feed(str(source))
+        parser.close()
+    # how 3.9 to 3.12 reject a bad <![ section, and how int() refuses a reference
+    # with more digits than Python 3.11 and later convert: show it all as text
+    except (AssertionError, NotImplementedError, ValueError):
+        return html.escape(str(source), quote=False)
+    parser._pop_to(parser.open, None)
+    return "".join(parser.out)
 
 
 def contained_file(root, rel):
@@ -364,8 +516,8 @@ def md_to_html(text):
 
         # GFM table: header row | separator row | data rows
         if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
-            def split_row(r):  # an escaped \| stays in its cell
-                return [c.strip() for c in re.split(r"(?<!\\)\|", r.strip().strip("|"))]
+            def split_row(r):
+                return [c.strip() for c in r.strip().strip("|").split("|")]
             headers = split_row(lines[i])
             i += 2  # skip header + separator
             cells = []
@@ -393,8 +545,11 @@ def md_to_html(text):
                 continue
             # fall through to normal handling if the asset is missing/invalid
 
-        # paragraph: reflow wrapped lines until a blank line or a new block
-        parts = []
+        # paragraph: reflow wrapped lines until a blank line or a new block. Its
+        # first line is always taken, so one that only looks like the start of a
+        # block (a pipe row with no table separator) cannot stall the loop.
+        parts = [stripped]
+        i += 1
         while i < n and lines[i].strip() and not block_starts(lines[i]):
             parts.append(lines[i].strip())
             i += 1
@@ -406,19 +561,13 @@ def md_to_html(text):
 # ─── render cache ──────────────────────────────────────────────────────────────
 
 @functools.lru_cache(maxsize=256)
-def _render_version(path, mtime_ns, size, encoding):
-    """HTML of one version of a markdown file, or None when it uses hub assets:
-    an inline SVG pulls in a file this key cannot see, so it renders every time."""
-    with open(path, encoding=encoding) as f:
-        text = f.read()
-    return None if "/hub-assets/" in text else md_to_html(text)
+def _render_text(text):
+    return md_to_html(text)
 
 
 def md_file_to_html(path, encoding=None):
-    """md_to_html of a file, rendered once per (path, mtime, size)."""
-    st = os.stat(path)
-    cached = _render_version(path, st.st_mtime_ns, st.st_size, encoding)
-    if cached is not None:
-        return cached
-    with open(path, encoding=encoding) as f:
-        return md_to_html(f.read())
+    """md_to_html of a file, rendered once per distinct text, so an edit shows whatever
+    it does to the file's size, times or inode. Text that uses hub assets renders every
+    time: an inline SVG pulls in a file the text does not hold."""
+    text = read_text(path, encoding)
+    return md_to_html(text) if "/hub-assets/" in text else _render_text(text)

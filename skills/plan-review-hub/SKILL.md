@@ -67,8 +67,11 @@ Prefer leaving `--plans` at the default and letting `auto`/`openspec` load
 
 Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS) or
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
-hub outlives the agent session. It needs Python 3.9 or newer and nothing else. Use
-absolute paths:
+hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
+Python 3.9 or newer and nothing else. In a git repository, the state folder must be
+ignored before `start`, because it holds the token: if
+`git check-ignore -q <state>/token` fails, add the folder to the project's `.gitignore`.
+Use absolute paths:
 
 ```bash
 HUBCTL=/abs/path/to/skills/plan-review-hub/scripts/hubctl.py
@@ -113,6 +116,13 @@ auth | curl -s -K - -X POST http://127.0.0.1:8770/anno-feedback-remove \
   --data-urlencode 'page=<plan-id>' \
   --data-urlencode 'id=<id-from-add>'
 ```
+
+**What the reviewer sees.** The index lists the plans with status filters, search and a
+"4 of 6 reviewed" bar. A plan page has an outline (documents, headings, read ticks), the
+documents, and a review panel with the verdict, the decisions, notes and Submit; on a
+phone the panel and the notes open from a bottom bar. `?` lists the keyboard shortcuts.
+Light and dark follow the reviewer's system, with a control in the top bar. `/_styleguide`
+shows every component in both palettes.
 
 **Troubleshooting**
 

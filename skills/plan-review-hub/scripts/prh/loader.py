@@ -6,7 +6,7 @@ import os
 import re
 import sys
 
-from .config import CFG, REPO, _abs
+from .config import CFG, REPO, _abs, read_text
 from .markdown import md_file_to_html
 from .state import state_dir
 
@@ -121,8 +121,7 @@ def hub_title(segments):
     pjson = os.path.join(pdir, "plan.json")
     if os.path.isfile(pjson):
         try:
-            with open(pjson) as f:
-                t = (json.load(f) or {}).get("title")
+            t = (json.loads(read_text(pjson)) or {}).get("title")
             if t:
                 return t
         except Exception:
@@ -188,8 +187,7 @@ def _load_generic(plans_dir):
         p = {}
         if has_json:
             try:
-                with open(pjson) as f:
-                    p = json.load(f)
+                p = json.loads(read_text(pjson))
             except Exception:
                 # a leaf with unreadable plan.json is skipped (as before); a sub-hub
                 # still renders using defaults so the level stays navigable
@@ -244,8 +242,7 @@ def _load_openspec(changes_dir):
         p = {}
         if os.path.isfile(pjson_path):
             try:
-                with open(pjson_path) as f:
-                    p = json.load(f)
+                p = json.loads(read_text(pjson_path))
             except Exception:
                 p = {}
         # infer title/tagline from proposal.md if not set
@@ -253,8 +250,7 @@ def _load_openspec(changes_dir):
         if "title" not in p or "tagline" not in p:
             proposal_text = ""
             if os.path.isfile(proposal_path):
-                with open(proposal_path) as f:
-                    proposal_text = f.read()
+                proposal_text = read_text(proposal_path)
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
             p.setdefault("tagline", inf_tagline)
@@ -283,8 +279,16 @@ def find_plan(key, root_plans):
     return leaf_plans(load_plans(segs) if segs else root_plans).get(leaf)
 
 
+def file_version(st):
+    """What tells one version of a file from the next without reading it: a file
+    replaced with text of the same size and its old mtime has a new inode, and one
+    rewritten in place and given its old mtime back has a new ctime (not on Windows,
+    where ctime is when the file was made)."""
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+
+
 def plan_version(plan_dir):
-    """Short hash of the names, sizes and mtimes in a plan folder (dot files aside),
+    """Short hash of the names and file versions in a plan folder (dot files aside),
     so an open page can tell that the plan changed without rendering it."""
     seen = []
     for root, dirs, files in os.walk(plan_dir):
@@ -297,7 +301,7 @@ def plan_version(plan_dir):
                 st = os.stat(path)
             except OSError:
                 continue
-            seen.append(f"{os.path.relpath(path, plan_dir)} {st.st_mtime_ns} {st.st_size}")
+            seen.append(f"{os.path.relpath(path, plan_dir)} {file_version(st)}")
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
@@ -344,8 +348,7 @@ def load_audits():
             continue
         path = os.path.join(d, name)
         try:
-            with open(path) as f:
-                a = json.load(f)
+            a = json.loads(read_text(path))
         except Exception:
             continue
         if not isinstance(a, dict):

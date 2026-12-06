@@ -21,10 +21,11 @@ from .loader import (find_plan, get_audit, get_research_doc, hub_plans_dir, hub_
 from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
-from .shell import load_theme_css
-from .state import (_append_removed_event, append_annotation, edit_annotation, get_feedback,
-                    hub_id, load_annotations, load_removed, new_anno_id, remove_annotation,
-                    save_feedback)
+from .shell import crumbs, load_theme_css, page_shell
+from .state import (UnreadableReview, _append_removed_event, _shallow, append_annotation,
+                    edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
+                    new_anno_id, remove_annotation, save_feedback)
+from .styleguide import render_styleguide
 
 
 # ─── token / cookie auth ───────────────────────────────────────────────────────
@@ -107,6 +108,16 @@ def nested_feedback(plans, segments=(), seen=()):
     return data
 
 
+def _json_text(data, **kw):
+    """data as JSON. A hand-edited state file can hold NaN, Infinity or a number too
+    big for a float (1e400), which Python reads as infinity; JSON.parse refuses all
+    three, so each goes out as null."""
+    try:
+        return json.dumps(data, allow_nan=False, **kw)
+    except ValueError:
+        return json.dumps(json.loads(json.dumps(data), parse_constant=lambda _: None), **kw)
+
+
 def _to_int(s):
     try:
         return int(s)
@@ -123,9 +134,26 @@ IMMUTABLE = "private, max-age=31536000, immutable"
 
 
 OTHER_HUB = {"ok": False, "error": "this page is from a different hub"}
+ANNOTATION_POSTS = ("/anno-feedback-add", "/anno-feedback-remove", "/anno-feedback-edit",
+                    "/anno-removed-add", "/anno-removed-undo", "/anno-removed-edit")
 # a retried add whose first try was saved, and whose note or cut was deleted since:
 # the browser drops it, rather than showing it as saved
 GONE_ADD = {"deleted": True}
+
+
+class _NotSaved(Exception):
+    """An annotation write's state call failed. Raised before any reply is written."""
+
+
+def _stored(call, *args):
+    """call(*args), a state call of an annotation write. Any OSError, a TimeoutError
+    from a network-mounted state folder included, becomes _NotSaved: the stock 500,
+    with no traceback to print a file name made from the page. Reading the request
+    and writing the reply stay outside, so their errors are never taken for it."""
+    try:
+        return call(*args)
+    except OSError:
+        raise _NotSaved() from None
 
 
 def _accepts_gzip(header):
@@ -185,7 +213,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         No body holds the hub token (it only travels in the Set-Cookie header), so
         compression cannot leak it."""
         if isinstance(body, str):
-            body = body.encode("utf-8")
+            try:
+                body = body.encode("utf-8")
+            except UnicodeEncodeError:  # a lone surrogate, say "\ud800" in a plan's JSON
+                body = re.sub("[\ud800-\udfff]", "\ufffd", body).encode("utf-8")
         headers = {"Content-Type": ctype, "Cache-Control": cache}
         headers.update(extra_headers or {})
         text = ctype.startswith(TEXT_TYPES)
@@ -215,7 +246,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body[i:i + 65536])
 
     def _json(self, code, data, extra_headers=None):
-        self._send(code, json.dumps(data), "application/json", extra_headers)
+        self._send(code, _json_text(data), "application/json", extra_headers)
 
     def _changed(self, ok, **reply):
         """The reply to a change of an existing note or cut."""
@@ -235,7 +266,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                         "<p>Followed a token link from another page? <a href=''>Continue to the hub</a></p>")
 
     def _404(self, msg="404 Not Found"):
-        self._send(404, f"<div style='font-family:sans-serif;padding:40px'><h1>404</h1><p>{html.escape(msg)}</p><a href='/'>Back to hub</a></div>")
+        # only reached past the auth gate, so the page may link the hub's assets
+        body = ("<main id='main' class='page'><div class='empty-state'><h1 class='page-title'>404</h1>"
+                f"<p>{html.escape(msg)}</p><p><a class='btn btn-outline' href='/'>Back to hub</a></p></div></main>")
+        self._send(404, page_shell("404 Not Found", crumbs(("Hub", "/"), ("Not found", None)), body, load_theme_css()))
 
     def do_HEAD(self):  # GET's headers, auth included, without the body (_send)
         self.do_GET()
@@ -269,6 +303,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         if path in ("", "/"):
             return self._page(render_index(plans, theme_css), extra_headers)
 
+        if path == "/_styleguide":  # behind the auth gate, like every page
+            return self._page(render_styleguide(theme_css), extra_headers)
+
         if path == "/version":
             plan = find_plan(params.get("plan", [""])[0], plans)
             if not plan:
@@ -280,11 +317,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             # a sub-hub must not be dispatched
             data = {p["id"]: get_feedback(p["id"]) for p in plans if not p.get("_is_hub")}
             data.update(nested_feedback(plans))
-            return self._send(200, json.dumps(data, indent=2), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text(data, indent=2), "application/json", extra_headers=extra_headers)
 
         if path == "/audits":
             data = {a["id"]: a for a in load_audits()}
-            return self._send(200, json.dumps(data, indent=2), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text(data, indent=2), "application/json", extra_headers=extra_headers)
 
         if path == "/anno-feedback":
             key = params.get("page", [""])[0]
@@ -295,11 +332,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "selection": n.get("selection", ""), "text": n.get("text", ""),
                 "ts": n.get("ts", ""),
             } for n in load_annotations(key)]
-            return self._send(200, json.dumps({"items": anns}), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text({"items": anns}), "application/json", extra_headers=extra_headers)
 
         if path == "/anno-removed":
             key = params.get("page", [""])[0]
-            return self._send(200, json.dumps({"items": load_removed(key)}), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text({"items": load_removed(key)}), "application/json", extra_headers=extra_headers)
 
         if path.startswith("/docs/"):
             did = path[len("/docs/"):].strip("/")
@@ -412,6 +449,13 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, body, HUB_ASSET_TYPES[ext], headers, cache=REVALIDATE)
 
     def do_POST(self):
+        try:
+            return self._post()
+        except _NotSaved:  # as /submit, and the browser does not take the hub for unreachable
+            print("  [annotation] could not save")
+            return self._json(500, {"ok": False, "error": "could not save"})
+
+    def _post(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
 
@@ -419,14 +463,13 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._401()
 
         # ── annotation / review layer endpoints (form-encoded) ──
-        if path in ("/anno-feedback-add", "/anno-feedback-remove", "/anno-feedback-edit",
-                    "/anno-removed-add", "/anno-removed-undo", "/anno-removed-edit"):
+        if path in ANNOTATION_POSTS:
             raw = self._read_body()
             if raw is None:  # never save half a note; the reviewer can send it again
                 return self._json(408, {"ok": False, "error": "incomplete request body"})
             form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
             f = lambda name: form.get(name, [""])[0]
-            if f("hub") not in ("", hub_id()):
+            if f("hub") not in ("", _stored(hub_id)):
                 return self._json(409, OTHER_HUB)
             cid = f("cid")
 
@@ -449,7 +492,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
                 }
-                saved = append_annotation(page, rec, cid)
+                saved = _stored(append_annotation, page, rec, cid)
+                if saved is None:  # its page would not show it: nothing was written
+                    raise _NotSaved()
                 print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
                 # a retried add whose note was deleted since: settled, but not saved
                 return self._json(200, dict({"ok": True, "id": saved["id"]}, **(GONE_ADD if saved.get("deleted") else {})))
@@ -459,7 +504,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 rid = f("id").strip()
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                removed = remove_annotation(page, rid)  # None: another page's note
+                removed = _stored(remove_annotation, page, rid)  # None: another page's note
                 return self._changed(removed is not None, removed=removed or 0)
 
             if path == "/anno-feedback-edit":
@@ -468,7 +513,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 text = f("text")
                 if not rid:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                edited = edit_annotation(page, rid, text, cid)
+                edited = _stored(edit_annotation, page, rid, text, cid)
                 print(f"  [annotation-edit] {len(text)} chars")
                 return self._changed(edited > 0, edited=edited)
 
@@ -487,17 +532,19 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gend": _to_int(f("gend")),
                     "reason": f("reason"),
                 }
-                ev = _append_removed_event(page, {"op": "add", **item, "cid": cid})
+                ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
+                if ev is None:  # its page would not show it: nothing was written
+                    raise _NotSaved()
+                live = any(c["id"] == i for c in _stored(load_removed, page))  # not when undone since
                 print(f"  [removed] {len(text)} chars")
-                live = any(c["id"] == i for c in load_removed(page))  # not when undone since
-                return self._json(200, dict(item, ts=ev["ts"], **({} if live else GONE_ADD)))
+                return self._json(200, dict(item, ts=ev.get("ts", ""), **({} if live else GONE_ADD)))
 
             if path == "/anno-removed-undo":
                 page = f("page").strip()
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                ev = _append_removed_event(page, {"op": "remove", "id": i, "cid": cid})
+                ev = _stored(_append_removed_event, page, {"op": "remove", "id": i, "cid": cid})
                 return self._changed(ev is not None)
 
             if path == "/anno-removed-edit":
@@ -505,7 +552,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 i = f("id").strip()
                 if not i:
                     return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                ev = _append_removed_event(page, {"op": "edit", "id": i, "reason": f("reason"), "cid": cid})
+                ev = _stored(_append_removed_event, page, {"op": "edit", "id": i, "reason": f("reason"), "cid": cid})
                 print("  [removed-edit]")
                 return self._changed(ev is not None)
 
@@ -534,6 +581,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
+            if not _shallow(data):  # get_feedback could not read it back
+                raise ValueError("the review is nested too deep")
             # sent by the plan page, and not part of the saved review
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
@@ -542,6 +591,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._json(409, OTHER_HUB)
         try:
             saved, rev = save_feedback(pid, data, rev)
+        except UnreadableReview:  # replacing it would lose a review nobody has seen
+            print("  [feedback] could not read the saved review")
+            return self._json(500, {"ok": False, "error": "could not read the saved review"})
         except OSError:  # the default traceback would print a path named after the plan
             print("  [feedback] could not save")
             return self._json(500, {"ok": False, "error": "could not save"})

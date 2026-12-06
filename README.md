@@ -25,20 +25,23 @@ provider). The `--copy` flag copies the files so you can edit them locally.
 
 ### Manual install (fallback)
 
-If `npx skills` is not available, install directly into the provider's skills directory:
+If `npx skills` is not available, clone the repository anywhere and copy its
+`skills/plan-review-hub` folder into the provider's skills directory:
+
+```bash
+git clone https://github.com/abassaf/plan-review-hub.git /tmp/plan-review-hub
+```
 
 **Codex:**
 ```bash
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
-git clone https://github.com/abassaf/plan-review-hub.git \
-  "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"
+cp -R /tmp/plan-review-hub/skills/plan-review-hub "${CODEX_HOME:-$HOME/.codex}/skills/"
 ```
 
 **Claude Code:**
 ```bash
 mkdir -p .claude/skills
-git clone https://github.com/abassaf/plan-review-hub.git \
-  .claude/skills/plan-review-hub
+cp -R /tmp/plan-review-hub/skills/plan-review-hub .claude/skills/
 ```
 
 Codex reads `SKILL.md` for trigger metadata and `agents/openai.yaml` for optional UI
@@ -52,12 +55,30 @@ metadata.
    Claude Code users can also say:
    > "Read SKILL.md and create plans for [your work]"
 
-2. **Start the hub:**
+2. **Start the hub** from your project folder. If the project uses git, first add
+   `.planning-hub/` to its `.gitignore`: that folder holds the access token and your
+   reviews. The loop finds the folder the skill was installed into:
    ```bash
-   python3 skills/plan-review-hub/scripts/hubctl.py start --plans "$PWD/plans" --state "$PWD/.planning-hub"
-   python3 skills/plan-review-hub/scripts/hubctl.py url --state "$PWD/.planning-hub"
+   for SKILL in .claude/skills/plan-review-hub .agents/skills/plan-review-hub \
+       "$HOME/.claude/skills/plan-review-hub" "$HOME/.agents/skills/plan-review-hub" \
+       "${CODEX_HOME:-$HOME/.codex}/skills/plan-review-hub"; do
+     [ -d "$SKILL" ] && break
+   done
+   python3 "$SKILL/scripts/hubctl.py" start --plans "$PWD/plans" --state "$PWD/.planning-hub"
+   python3 "$SKILL/scripts/hubctl.py" url --state "$PWD/.planning-hub"
    ```
    Open a printed link. It carries the access token, so treat it as a password.
+
+   `hubctl.py` runs on macOS and Linux. On Windows, run the server itself, which listens
+   on this computer only, and open `http://127.0.0.1:8770/`. In PowerShell:
+   ```powershell
+   $SKILL = ".claude\skills\plan-review-hub", ".agents\skills\plan-review-hub",
+     "$HOME\.claude\skills\plan-review-hub", "$HOME\.agents\skills\plan-review-hub",
+     "$HOME\.codex\skills\plan-review-hub" |
+     Where-Object { Test-Path $_ } | Select-Object -First 1
+   python "$SKILL\scripts\serve.py" --plans "$PWD\plans" --state "$PWD\.planning-hub"
+   ```
+   The server reads a relative path from the skill folder, so give it absolute paths.
 
 3. **Review each plan**, answer the decision questions, set a verdict, submit.
 
@@ -66,21 +87,43 @@ metadata.
 
 5. **Track progress** - the hub shows live implementation status as the agent works.
 
+## Reviewing in the browser
+
+- **Hub index.** A bar shows how many plans are reviewed ("4 of 6 reviewed"). Filter the
+  list by status (All, Needs review, Approved, Hold, In progress, Done) or search it. Each
+  plan shows its status and how many notes it has.
+- **Plan page.** Three zones: an outline on the left (documents, headings and a "read" tick
+  for each document), the documents in the centre, and a review panel on the right that
+  stays in view while you read. A document is ticked when you reach its end, or by hand.
+- **Review panel.** The verdict, the decisions, notes and Submit. It counts the decisions
+  answered ("2 of 4 decisions answered") and warns when one is not, but never blocks the
+  submit. After a submit, **Next plan to review** opens the next plan with no verdict.
+- **Notes.** Select text in a document to comment on it or cut it. The Notes button lists
+  the comments and cuts for the page.
+- **Small screens.** Below 900 px the outline folds into a menu, and a bottom bar offers
+  **Read · Review · Notes**. Review and Notes open as sheets, with Submit pinned.
+- **Theme.** Light and dark follow the system. The Light / Dark / System control in the top
+  bar overrides it, and the choice is kept in that browser.
+- **Keyboard.** `j` / `k` next and previous heading, `[` / `]` previous and next plan,
+  `r` review panel, `?` the list of shortcuts, Ctrl or Cmd + Enter to submit, Esc to close
+  a popup or sheet. Single keys do nothing while a field has the focus.
+
 ## Try the examples
 
 The `skills/plan-review-hub/examples/plans/` directory contains 3 realistic plans (API versioning, dark mode,
 rate limiting) that render out-of-the-box:
 
 ```bash
-python3 skills/plan-review-hub/scripts/serve.py --plans skills/plan-review-hub/examples/plans --port 8770
+python3 skills/plan-review-hub/scripts/serve.py --plans examples/plans --port 8770
 # open http://localhost:8770/
 ```
 
-The `skills/plan-review-hub/examples/audits/` directory contains a sample findings audit that renders at
-`/audit/<id>`:
+The server reads a relative path from the skill folder, so `examples/plans` works from any
+folder. The `skills/plan-review-hub/examples/audits/` directory contains a sample findings
+audit that renders at `/audit/<id>`:
 
 ```bash
-python3 skills/plan-review-hub/scripts/serve.py --audits skills/plan-review-hub/examples/audits --port 8770
+python3 skills/plan-review-hub/scripts/serve.py --audits examples/audits --port 8770
 # open http://localhost:8770/audit/operator-precedence-sweep
 ```
 
@@ -165,21 +208,28 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 
 ## Theming
 
-All colours and typography are CSS custom properties in `assets/themes/default.css`.
+Colours are semantic CSS custom properties (`--background`, `--foreground`, `--primary`,
+`--border` and so on) in `assets/themes/default.css`, each with a light and a dark value.
 To re-skin the hub, copy the file, change the token values, and pass `--theme`:
 
 ```bash
 python3 skills/plan-review-hub/scripts/serve.py --theme path/to/my-theme.css
 ```
 
+`/_styleguide` on a running hub shows every component in both palettes. A theme file
+written for an earlier version (with `--bg`, `--accent`, `--ink-900` and so on) still
+works; it has one palette, so the hub hides the Light / Dark / System control.
+
 See `skills/plan-review-hub/assets/themes/README.md` for a description of every token.
 
 ## State
 
-Feedback and progress are written to `.planning-hub/` (gitignored by default):
+Feedback, progress and the access token are written to `.planning-hub/`. Add
+`.planning-hub/` to your project's `.gitignore`, so git leaves them out of your commits:
 
 ```
 .planning-hub/
+├── token               # the access token (0600), when the hub uses one
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
@@ -193,22 +243,23 @@ Update `progress.json` manually or have the implementing agent update it as plan
 
 | Route | Description |
 |-------|-------------|
-| `/` | Hub index — all plans with status and progress chips (plus any findings audits) |
-| `/plan/<id>` | Single plan — docs, progress card, feedback form |
+| `/` | Hub index — all plans with status, note counts, filters and search (plus any findings audits) |
+| `/plan/<id>` | Single plan — outline, docs, progress card, review panel |
 | `/audit/<id>` | Findings audit — before/after report with a status badge per finding |
 | `/feedback` | JSON dump of all collected feedback |
 | `/audits` | JSON dump of all findings audits |
-| `/assets/...` | Theme CSS and static assets |
+| `/assets/...` | The hub's stylesheet and script |
+| `/_styleguide` | Every component, in the light and the dark palette |
 | `/healthz` | Health check — `{"status":"ok"}`; with the token, also version, uptime and plan count |
 | `/version?plan=<id>` | A value that changes whenever a file in the plan folder does |
 
 ## Slow or unreachable hub
 
-Every save is sent straight away, and nothing is kept in the browser. A new highlight or
+Every save is sent straight away, and no save waits in the browser. A new highlight or
 cut shows at once, marked until the hub has it. If a save fails, the page says why (the hub
 is unreachable, you need to sign in again with the hub link, or the page came from a
 different hub) and never shows it as saved: a note that was not saved stays in the
-Feedback panel with Retry and Discard, and an edit keeps its text.
+Notes panel with Retry and Discard, and an edit keeps its text.
 
 The feedback form is frozen while it is being sent, and keeps your text if the save fails.
 If a newer review of the plan was saved after the page loaded, the form links to it in a
