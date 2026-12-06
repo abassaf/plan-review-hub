@@ -308,6 +308,9 @@ class DesignSystem(unittest.TestCase):
         self.assertRegex(small, r",#notes-label\{display:none\}")
         self.assertNotIn("#notes-label", wide)
         self.assertIn(".topbar{gap:2px;padding:0 6px}", small.split("@media (max-width:640px){")[1])
+        # a long id or URL in a document, or its lead, wraps at any width (a4f3562 wrapped
+        # on a phone and had a wider column); a wide table still scrolls in its own box
+        self.assertIn(".anno-content,.lead{overflow-wrap:break-word}", wide)
 
     def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
         checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}
@@ -552,6 +555,17 @@ class RenderCache(ProjectCase):
         self.assertIn("<p>first words</p>", self.page())
         write(self.plans, "x/a.md", "second, longer words")
         self.assertIn("<p>second, longer words</p>", self.page())
+
+    def test_an_edit_stat_cannot_see_renders_again(self):
+        # on Windows ctime is when a file was made, so an edit in place that keeps the
+        # size and puts the old mtime back changes nothing os.stat shows
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        path = write(self.plans, "x/a.md", "Alpha words")
+        self.assertIn("<p>Alpha words</p>", self.page())
+        same = os.stat(path)
+        write(self.plans, "x/a.md", "Bravo words")
+        with mock.patch("os.stat", return_value=same):
+            self.assertIn("<p>Bravo words</p>", sys.modules["prh.markdown"].md_file_to_html(path))
 
     def test_an_inline_svg_is_never_stale(self):
         write(self.plans, "x/plan.json", {"docs": ["a.md"]})
@@ -1312,6 +1326,37 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual(sys.modules["prh.state"].save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
         for p in (path, serve.feedback_file_path("x")):
             self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), stat.S_IMODE(os.stat(probe).st_mode), p)
+
+    def test_a_rewrite_keeps_the_mode_of_the_file_it_replaces(self):
+        # as a4f3562's in-place writes did: under umask 022 a private review or log
+        # stays private, and the temporary file is never made wider than the file
+        state = sys.modules["prh.state"]
+        path = self.write_lines(serve.annotation_path("x"), json.dumps({"id": "n1", "srckey": "x", "text": "one"}))
+        review = serve.feedback_file_path("x")
+        self.assertEqual(state.save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+        self.addCleanup(os.umask, os.umask(0o022))
+        for mode in (0o600, 0o640, 0o664):
+            for p in (path, review):
+                os.chmod(p, mode)
+            with mock.patch("os.open", wraps=os.open) as made:
+                self.assertEqual(serve.edit_annotation("x", "n1", "v%o" % mode), 1)
+                self.assertEqual(state.save_feedback("x", {"planId": "x", "verdict": "hold"})[0], True)
+            for p in (path, review):
+                with self.subTest(mode=oct(mode), path=p):
+                    self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), mode)
+            self.assertEqual([c[0][2] for c in made.call_args_list], [mode, mode])
+
+    def test_on_windows_a_rewrite_leaves_the_read_only_flag_behind(self):
+        # Windows has no mode but a read-only flag: on the temporary file it would stop
+        # both the replace and the cleanup, and leave the pending write on disk
+        state = sys.modules["prh.state"]
+        path = write(self.root, "state.jsonl", "old\n")
+        os.chmod(path, 0o444)
+        with mock.patch.object(state.os, "name", "nt"), mock.patch("os.open", wraps=os.open) as made, \
+                mock.patch("os.chmod") as chmod:
+            state._replace_file(path, "new\n")
+        self.assertEqual(made.call_args[0][2], 0o666)
+        chmod.assert_not_called()
 
     def test_a_rewrite_never_removes_a_temporary_file_it_did_not_make(self):
         # another writer's file at the same temporary name: the exclusive create
@@ -2418,6 +2463,25 @@ class HttpSmoke(unittest.TestCase):
         write(self.root, "plans/alpha/mockups/c.html", "<p>new</p>")
         self.assertNotEqual(self.get_json("/version?plan=alpha")["version"], version)
         self.assertEqual(self.get_json("/version?plan=team%2Fleaf")["version"], leaf)
+        # a4f3562 read each document on every request: a document replaced, or
+        # rewritten in place, with its old size and mtime still shows anew
+        doc = write(self.root, "plans/alpha/proposal.md", "# Proposal\n\nAlpha text.\n")
+        self.assertIn(b"Alpha text.", self.fetch("/plan/alpha")[2])
+        for how, word in (("replaced", "Bravo"), ("rewritten in place", "Delta")):
+            with self.subTest(how=how):
+                tag = self.fetch("/plan/alpha")[1]["ETag"]
+                version = self.get_json("/version?plan=alpha")["version"]
+                old = os.stat(doc)
+                target = os.path.join(os.path.dirname(doc), ".proposal.new") if how == "replaced" else doc
+                with open(target, "w", encoding="utf-8") as fh:
+                    fh.write("# Proposal\n\n%s text.\n" % word)
+                os.utime(target, ns=(old.st_atime_ns, old.st_mtime_ns))
+                os.replace(target, doc)
+                self.assertEqual((os.stat(doc).st_size, os.stat(doc).st_mtime_ns), (old.st_size, old.st_mtime_ns))
+                status, _, body = self.fetch("/plan/alpha", {"If-None-Match": tag})
+                self.assertEqual(status, 200)
+                self.assertIn(("%s text." % word).encode(), body)
+                self.assertNotEqual(self.get_json("/version?plan=alpha")["version"], version)
         self.assert_404("/version", "/version?plan=team", "/version?plan=nope",
                         "/version?plan=..%2Falpha", "/version?plan=plan%2Fhidden")
         self.assertNotIn("/version", read(self.log))
@@ -3112,6 +3176,19 @@ class BindDefault(unittest.TestCase):
     def test_an_explicit_host_wins(self):
         _, _, log = launch(self, self.root, "--token", TOKEN, env_extra={"PLAN_HUB_HOST": "127.0.0.1"})
         self.assertIn("running on 127.0.0.1:", read(log))
+
+    def test_a_read_only_state_folder_still_serves_without_a_token(self):
+        # as at a4f3562: a hub with no token writes nothing new to a used state on start.
+        # The state is made by hand, holding only what a hub before this one wrote.
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores the folder's mode")
+        os.makedirs(os.path.join(self.state, "feedback"))
+        write(self.state, "hub-id", "0123456789abcdef")
+        serve.hubctl.mark_made_for(self.state, "hub-id")
+        os.chmod(self.state, 0o555)
+        self.addCleanup(os.chmod, self.state, 0o755)
+        _, port, _ = launch(self, self.root)
+        self.assertEqual(fetch(port, "/")[0], 200)
 
     def test_healthz_without_a_token_gives_no_details(self):
         _, port, _ = launch(self, self.root)

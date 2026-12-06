@@ -561,17 +561,13 @@ def md_to_html(text):
 # ─── render cache ──────────────────────────────────────────────────────────────
 
 @functools.lru_cache(maxsize=256)
-def _render_version(path, mtime_ns, size, encoding):
-    """HTML of one version of a markdown file, or None when it uses hub assets:
-    an inline SVG pulls in a file this key cannot see, so it renders every time."""
-    text = read_text(path, encoding)
-    return None if "/hub-assets/" in text else md_to_html(text)
+def _render_text(text):
+    return md_to_html(text)
 
 
 def md_file_to_html(path, encoding=None):
-    """md_to_html of a file, rendered once per (path, mtime, size)."""
-    st = os.stat(path)
-    cached = _render_version(path, st.st_mtime_ns, st.st_size, encoding)
-    if cached is not None:
-        return cached
-    return md_to_html(read_text(path, encoding))
+    """md_to_html of a file, rendered once per distinct text, so an edit shows whatever
+    it does to the file's size, times or inode. Text that uses hub assets renders every
+    time: an inline SVG pulls in a file the text does not hold."""
+    text = read_text(path, encoding)
+    return md_to_html(text) if "/hub-assets/" in text else _render_text(text)

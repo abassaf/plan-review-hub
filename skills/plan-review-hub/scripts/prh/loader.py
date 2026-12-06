@@ -279,8 +279,16 @@ def find_plan(key, root_plans):
     return leaf_plans(load_plans(segs) if segs else root_plans).get(leaf)
 
 
+def file_version(st):
+    """What tells one version of a file from the next without reading it: a file
+    replaced with text of the same size and its old mtime has a new inode, and one
+    rewritten in place and given its old mtime back has a new ctime (not on Windows,
+    where ctime is when the file was made)."""
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+
+
 def plan_version(plan_dir):
-    """Short hash of the names, sizes and mtimes in a plan folder (dot files aside),
+    """Short hash of the names and file versions in a plan folder (dot files aside),
     so an open page can tell that the plan changed without rendering it."""
     seen = []
     for root, dirs, files in os.walk(plan_dir):
@@ -293,7 +301,7 @@ def plan_version(plan_dir):
                 st = os.stat(path)
             except OSError:
                 continue
-            seen.append(f"{os.path.relpath(path, plan_dir)} {st.st_mtime_ns} {st.st_size}")
+            seen.append(f"{os.path.relpath(path, plan_dir)} {file_version(st)}")
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
