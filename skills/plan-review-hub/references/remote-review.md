@@ -159,7 +159,9 @@ ends with the hub's lines, keeps a new token out of git, but doesn't untrack one
 already tracks. First run
 `git rm --cached --ignore-unmatch -- /abs/.planning-hub/token /abs/.planning-hub/token.for`
 and check that `git ls-files -- /abs/.planning-hub/token /abs/.planning-hub/token.for`
-prints nothing, so the new token isn't committed in its place. Old commits keep the old token, which stops working once rotated.
+prints nothing: git no longer tracks them. That check doesn't cover the new token, which
+git leaves out only while the `.gitignore` ends with the hub's lines, so if the hub warns,
+add them first. Old commits keep the old token, which stops working once rotated.
 
 `server.log` records requested paths without their query strings, so tokens stay
 out of it. A log

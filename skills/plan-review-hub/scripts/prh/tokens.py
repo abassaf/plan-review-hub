@@ -7,7 +7,7 @@ import sys
 
 # The lines that end <state>/.gitignore so git never offers the token for a commit:
 # exact names, anchored to the state folder, so a --state at a project's root hides
-# nothing else. token.tmp-* is the token's temporary write name.
+# nothing else. token.tmp-* is reserved for a temporary token file.
 BLOCK = ("# written by plan-review-hub: keep the hub's token out of git",
          "/token", "/token.for", "/token.tmp-*")
 
