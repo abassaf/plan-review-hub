@@ -81,13 +81,8 @@ def ignore_own_files(state):
         except FileExistsError:  # not the hub's: only read it
             why = _why_not_block(path)
         else:
-            data = ("\n".join(BLOCK) + "\n").encode()
             try:
-                while data:
-                    written = os.write(fd, data)
-                    if not written:
-                        raise OSError(errno.EIO, "a write stopped short")
-                    data = data[written:]
+                _write_all(fd, ("\n".join(BLOCK) + "\n").encode())
             finally:
                 os.close(fd)
             return
@@ -107,8 +102,11 @@ def _why_not_block(path):
         return "it is not a plain file"
     flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)  # not on Windows
     with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
             return "it is not a plain file"
+        if st.st_size > 1 << 20:  # git skips one over 100 MiB; this also bounds the read
+            return "it is too large for the hub to check"
         text = f.read()
     # a BOM, at most one CR per line (as git removes) and trailing blank lines are allowed
     lines = [line[:-1] if line.endswith(b"\r") else line
@@ -118,6 +116,14 @@ def _why_not_block(path):
     if lines[-len(BLOCK):] != [line.encode() for line in BLOCK]:
         return "it does not end with the hub's lines"
     return None
+
+
+def _write_all(fd, data):
+    while data:
+        written = os.write(fd, data)
+        if not written:
+            raise OSError(errno.EIO, "a write stopped short")
+        data = data[written:]
 
 
 def ensure_token(state, fresh=False):

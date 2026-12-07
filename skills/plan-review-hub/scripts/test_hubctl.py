@@ -719,6 +719,23 @@ class GitIgnoreTests(Case):
                     self.assertEqual(self.warned(path), warns)
                     self.assertEqual(self.read(path), before)
 
+    def test_a_gitignore_over_1_mib_gets_a_warning_unread(self):
+        # git skips a .gitignore over 100 MiB, so the hub never trusts a large one
+        os.makedirs(self.state)
+        path = os.path.join(self.state, ".gitignore")
+        for size, warns in ((1 << 20, False), ((1 << 20) - 1, False), ((1 << 20) + 1, True)):
+            with self.subTest(size=size):
+                with open(path, "wb") as f:  # sparse: NULs, then the lines at the very end
+                    f.truncate(size - len(BLOCK) - 1)
+                    f.seek(0, os.SEEK_END)
+                    f.write(b"\n" + BLOCK)
+                self.assertEqual(os.path.getsize(path), size)
+                with open(path, "rb") as f:
+                    before = f.read()
+                self.assertEqual(self.warned(path), warns)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), before)
+
     def test_a_gitignore_that_is_not_a_plain_file_is_never_followed_or_written(self):
         os.makedirs(self.state)
         path, outside = os.path.join(self.state, ".gitignore"), os.path.join(self.root, "outside")
