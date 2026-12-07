@@ -4085,6 +4085,74 @@ class BindDefault(unittest.TestCase):
         self.assertEqual(read(path).strip(), token)  # kept, so reviewers stay signed in
         self.assertNotIn(token, read(again))
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_token_auto_offers_git_no_token_file_and_runs_no_git(self):
+        def git(*args):  # the test's own git, with none of this machine's settings
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CEILING_DIRECTORIES=os.path.dirname(self.root))
+            return subprocess.run(["git", "-c", "maintenance.auto=false", *args], cwd=self.root,
+                                  env=env, capture_output=True, text=True, check=True).stdout
+
+        trap = tempfile.mkdtemp(prefix="prh-no-git-")  # a git that leaves a mark if run
+        self.addCleanup(shutil.rmtree, trap, True)
+        write(trap, "git", f"#!/bin/sh\necho ran >> '{trap}/git-ran'\nexit 1\n")
+        os.chmod(os.path.join(trap, "git"), 0o755)
+        git("init", "-q")
+        launch(self, self.root, "--token", "auto", "--host", "127.0.0.1",
+               env_extra={"PATH": trap + os.pathsep + os.environ["PATH"]})
+        self.assertFalse(os.path.exists(os.path.join(trap, "git-ran")), "serve.py ran git")
+        status = {line[3:] for line in git("status", "--porcelain", "-uall").splitlines()}
+        added = {line[5:-1] for line in git("add", "-A", "--dry-run").splitlines()}
+        self.assertEqual(status, added)
+        self.assertIn("state/.gitignore", status)  # the state folder itself is not hidden
+        self.assertTrue(os.path.isfile(os.path.join(self.state, "token")))
+        self.assertEqual([p for p in status if os.path.basename(p).startswith("token")], [])
+
+    @unittest.skipUnless(shutil.which("git") and os.name == "posix", "needs git and modes")
+    def test_token_auto_gitignore_is_readable_by_git_whatever_the_umask(self):
+        def git(*args):  # the test's own git, with none of this machine's settings
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CEILING_DIRECTORIES=os.path.dirname(self.root))
+            return subprocess.run(["git", "-c", "maintenance.auto=false", *args], cwd=self.root,
+                                  env=env, capture_output=True, text=True, check=True).stdout
+
+        git("init", "-q")
+        os.makedirs(self.state)  # made first, so git can list it under any umask
+        for umask, mode in ((0o400, 0o644), (0o077, 0o600)):
+            with self.subTest(umask=oct(umask)):
+                for name in os.listdir(self.state):  # the last start's files
+                    path = os.path.join(self.state, name)
+                    if os.path.isdir(path):
+                        os.chmod(path, 0o700)
+                        shutil.rmtree(path)
+                    else:
+                        os.remove(path)
+                write(self.root, "server.log", "")  # the test's log, readable by the test
+                old = os.umask(umask)
+                try:
+                    proc, _, _ = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
+                finally:
+                    os.umask(old)
+                stop_server(proc)
+                self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.state, ".gitignore")).st_mode),
+                                 mode)
+                status = {line[3:] for line in git("status", "--porcelain", "-uall").splitlines()}
+                added = {line[5:-1] for line in git("add", "-A", "--dry-run").splitlines()}
+                self.assertEqual(status, added)
+                self.assertIn("state/.gitignore", status)
+                self.assertEqual([p for p in status if os.path.basename(p).startswith("token")], [])
+
+    def test_explicit_tokens_write_no_gitignore(self):
+        secret = write(self.root, "secret", "from-a-file-0123456789\n")
+        for flags, env in ((["--token", TOKEN], {}), (["--token-file", secret], {}),
+                           ([], {"PLAN_HUB_TOKEN": TOKEN})):
+            with self.subTest(flags=flags, env=env):
+                launch(self, self.root, "--host", "127.0.0.1", *flags, env_extra=env)
+                self.assertFalse(os.path.exists(os.path.join(self.state, ".gitignore")))
+                self.assertFalse(os.path.exists(os.path.join(self.state, "token")))
+
     def test_token_file_keeps_the_token_out_of_argv_and_opens_the_lan(self):
         token = "from-a-file-0123456789"
         path = write(self.root, "secret", token + "\n")

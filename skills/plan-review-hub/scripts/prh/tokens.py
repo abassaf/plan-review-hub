@@ -1,6 +1,15 @@
 """The hub's token file: one format, one generator, for serve.py, hubctl and prh.state."""
+import errno
 import os
 import secrets
+import stat
+import sys
+
+# The lines that end <state>/.gitignore so git never offers the token for a commit:
+# exact names, anchored to the state folder, so a --state at a project's root hides
+# nothing else. token.tmp-* is reserved for a temporary token file.
+BLOCK = ("# written by plan-review-hub: keep the hub's token out of git",
+         "/token", "/token.for", "/token.tmp-*")
 
 
 class HubError(Exception):
@@ -46,12 +55,73 @@ def mark_made_for(state, name):
         f.write(os.path.realpath(state) + "\n")
 
 
+def ignore_own_files(state):
+    """Create <state>/.gitignore holding BLOCK when there is none. One that is already
+    there is only read, never written: unless its last lines are BLOCK, the hub warns
+    on every start, naming the lines to add. A link is never followed. No git runs."""
+    path = os.path.join(state, ".gitignore")
+    try:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_BINARY", 0), 0o644)
+        except FileExistsError:  # not the hub's: only read it
+            why = _why_not_block(path)
+        else:
+            try:
+                if os.name == "posix":  # the owner can read it whatever the umask, as git must
+                    os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | 0o600)
+                _write_all(fd, ("\n".join(BLOCK) + "\n").encode())
+            finally:
+                os.close(fd)
+            return
+    except OSError as exc:
+        why = "it cannot be read or made (%s)" % (exc.strerror or exc)
+    if why:
+        print("warning: %s: %s, and the hub never changes a .gitignore it did not just make. "
+              "If this folder is in a git repository, end that file with these lines to keep "
+              "the hub's token out of git:\n%s" % (path, why, "\n".join(BLOCK)), file=sys.stderr)
+
+
+def _why_not_block(path):
+    """None when path is a plain file whose last non-empty lines are BLOCK, else why
+    not. Only reads, never through a link (lstat, then O_NOFOLLOW where there is one),
+    and never waits on a FIFO (O_NONBLOCK)."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        return "it is not a plain file"
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)  # not on Windows
+    with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return "it is not a plain file"
+        if st.st_size > 1 << 20:  # git skips one over 100 MiB; this also bounds the read
+            return "it is too large for the hub to check"
+        text = f.read()
+    # a BOM, at most one CR per line (as git removes) and trailing blank lines are allowed
+    lines = [line[:-1] if line.endswith(b"\r") else line
+             for line in text.removeprefix(b"\xef\xbb\xbf").split(b"\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    if lines[-len(BLOCK):] != [line.encode() for line in BLOCK]:
+        return "it does not end with the hub's lines"
+    return None
+
+
+def _write_all(fd, data):
+    while data:
+        written = os.write(fd, data)
+        if not written:
+            raise OSError(errno.EIO, "a write stopped short")
+        data = data[written:]
+
+
 def ensure_token(state, fresh=False):
     """Create <state>/token (0600) if missing. A token copied from another state
     directory would also open that hub, so it is replaced: when fresh (a foreign
     server.json was found) or when <state>/token.for names another directory.
-    Returns True if an existing token was replaced."""
+    Returns True if an existing token was replaced. First makes git ignore the token
+    files (ignore_own_files), so a new token is never on disk unignored."""
     path = os.path.join(state, "token")
+    ignore_own_files(state)
     # a token from before token.for existed has no record: adopt it
     fresh = fresh or made_for(state, "token") not in (None, os.path.realpath(state))
     replaced = fresh and os.path.exists(path)
