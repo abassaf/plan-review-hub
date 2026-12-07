@@ -147,6 +147,10 @@ text, is shown as written in a code block. The line after the opening `---` must
 blank, and the block needs a closing `---`. Otherwise the opening line is a horizontal
 rule.
 
+A value or list entry must be plain text or one quoted string. Quote it if it starts with
+a character YAML gives a meaning (such as `-`, `?`, `*`, `&` or `@`), holds `: ` or ` #`,
+or ends with `:`. A code fence before the closing `---` also means there is no frontmatter.
+
 #### Diffs
 
 A fence that opens with ` ```diff ` shows `+`, `-` and `@@` lines in colour, with the signs

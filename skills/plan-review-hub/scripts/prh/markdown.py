@@ -462,24 +462,18 @@ _INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)
 
 _FM_KEY = re.compile(r"^(\w[\w .\t-]*):(?:[ \t]+(.*))?$")  # one class up to ":", so no backtracking
 _FM_ITEM = re.compile(r"^[ \t]*-(?:[ \t]+(.*))?$")
+# a plain string does not start with an indicator, nor hold ": " or " #", nor end with ":"
+_FM_NOT_PLAIN = re.compile(r"""^[-?:,\[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#""")
+_FENCE_OPEN = re.compile(r"\s*```| {0,3}~~~")  # "```" at any indent is a fence to this renderer
 _FM_QUOTED = re.compile(r""""[^"\\]*(?:\\.[^"\\]*)*"|'[^']*(?:''[^']*)*'""")  # one string, nothing after it
 
 
 def _fm_scalar(value):
-    """A one-line value as text, or None if it is more than that."""
-    quote = value[:1]
-    if quote in ('"', "'"):
-        if not _FM_QUOTED.fullmatch(value):
-            return None
-        return value[1:-1].replace("''", "'") if quote == "'" else re.sub(r'\\(["\\])', r"\1", value[1:-1])
-    return None if quote in ("{", "[", "|", ">") else value
-
-
-def _fm_entry(value):
-    """A list entry as text, or None if it is more than that, such as a mapping."""
-    if value[:1] not in ('"', "'") and re.search(r":(\s|$)", value):
-        return None
-    return _fm_scalar(value)
+    """The text of a value, or a list entry, that is clearly one string, quoted or plain,
+    else None: YAML could read anything else as something more."""
+    if _FM_QUOTED.fullmatch(value):
+        return value[1:-1].replace("''", "'") if value[0] == "'" else re.sub(r'\\(["\\])', r"\1", value[1:-1])
+    return None if _FM_NOT_PLAIN.search(value) else value
 
 
 def _fm_pairs(lines):
@@ -491,7 +485,7 @@ def _fm_pairs(lines):
             continue
         item = _FM_ITEM.match(line)
         if item and items is not None:
-            items.append(_fm_entry((item.group(1) or "").strip()))
+            items.append(_fm_scalar((item.group(1) or "").strip()))
             if items[-1] is None:
                 return None
             continue
@@ -504,7 +498,9 @@ def _fm_pairs(lines):
         if not raw:
             value = items = []
         elif raw[0] == "[" and raw[-1] == "]":
-            value = [_fm_entry(v.strip()) for v in raw[1:-1].split(",") if v.strip()]
+            # inside [ ] a plain string cannot hold brackets or braces either
+            value = [None if v[0] not in "\"'" and set(v) & set("[]{}") else _fm_scalar(v)
+                     for v in (v.strip() for v in raw[1:-1].split(",")) if v]
         else:
             value = _fm_scalar(raw)
         if value is None or (isinstance(value, list) and None in value):
@@ -564,8 +560,9 @@ def md_to_html(text, document=True):
     i = 0
 
     if document and n > 1 and lines[0].lstrip("\ufeff").rstrip() == "---" and lines[1].strip():
-        end = next((k for k in range(1, n) if lines[k].rstrip() == "---"), 0)
-        if end:
+        # never across a fence: a "---" inside one is code
+        end = next((k for k in range(1, n) if lines[k].rstrip() == "---" or _FENCE_OPEN.match(lines[k])), 0)
+        if end and lines[end].rstrip() == "---":
             card = _frontmatter(lines[1:end])
             if card:
                 out.append(card)

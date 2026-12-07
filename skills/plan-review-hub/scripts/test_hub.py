@@ -524,6 +524,34 @@ class MarkdownGoldens(ProjectCase):
                    "<span class='badge'>a: b</span> <span class='badge'>say &quot;hi&quot;</span> "
                    "<span class='badge'>it&#x27;s</span> <span class='badge'>c:d</span></p></div>")
 
+    def test_frontmatter_values_are_only_ever_plain_or_quoted_strings(self):
+        for value in ("? owner", "&a x", "*a", "!tag x", "%x", "@x", "`x", "- x", ": x", "{a: 1}", "#x", "a #b",
+                      "a: b", "a:", "|", ">-", "'a' 'b'", ",x"):
+            for block in (f"tags: [{value}]", f"tags:\n- {value}", f"owner: {value}"):
+                if value == ",x" and block.endswith("]"):
+                    continue  # in a list that comma only splits it
+                with self.subTest(block=block):
+                    self.check(f"---\n{block}\n---", f"<pre class='code-block'><code>{html.escape(block)}</code></pre>")
+        for block in ("tags: [a] [b]", "tags: [a [b]]", "tags: [a{b}]"):
+            with self.subTest(block=block):
+                self.check(f"---\n{block}\n---", f"<pre class='code-block'><code>{block}</code></pre>")
+        # these are still plain text
+        out = serve.md_to_html("---\nowner: Sam O'Neil\nurl: https://x.test/a#b\n"
+                               "tags: [c#, a?b, x-y, 100%, me@x.test, '- x', \"a #b\"]\n---")
+        self.assertEqual(re.findall(r"<span class='badge'>(.*?)</span>", out),
+                         ["c#", "a?b", "x-y", "100%", "me@x.test", "- x", "a #b"])
+        self.assertIn("<dd>Sam O&#x27;Neil</dd><dt>url</dt><dd>https://x.test/a#b</dd>", out)
+
+    def test_frontmatter_never_reaches_across_a_fence(self):
+        # byte for byte what d105498 rendered, so a note saved there still finds its lines
+        self.check("---\n```text\n---\nlegacy fence anchor\n```\n",
+                   "<hr class='md-hr'>\n<pre class='code-block'><code>---\nlegacy fence anchor</code></pre>")
+        for fence in ("```", "  ```py", "    ```", "~~~", "   ~~~ x"):
+            with self.subTest(fence=fence):
+                out = serve.md_to_html(f"---\na: 1\n{fence}\n---\nb")
+                self.assertTrue(out.startswith("<hr class='md-hr'>"), out)
+        self.assertTrue(serve.md_to_html("---\na: 1\n---\n```\n---\n```").startswith("<div class='fm'>"))
+
     def test_frontmatter_only_opens_a_document(self):
         # a rule with a blank line after it, or with no closing line, is still a rule,
         # and a block further down or inside a quote is not a document's start
