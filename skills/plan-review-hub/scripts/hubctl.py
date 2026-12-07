@@ -600,20 +600,15 @@ def logs(state, lines, follow):
 def listen_on(host, port, token):
     """(host, port) in serve.py's order: a flag, then PLAN_HUB_HOST and PLAN_HUB_PORT,
     then the skill's config file, then 0.0.0.0 with a token (127.0.0.1 without) and 8770."""
-    try:
-        from prh.config import load_config  # reads the environment and the config file
-        config = load_config()
-    except ValueError as exc:
-        raise HubError("PLAN_HUB_PORT is not a whole number (%s)" % exc)
+    from prh.config import load_config, pick_port  # reads the environment and the config file
+    config = load_config()
     host = host if host is not None else config["host"]
-    port = port if port is not None else config["port"]
-    if port is None:
-        port = 8770
     if not isinstance(host, (str, type(None))):
         raise HubError("the config file's host must be a string or null, not %r" % (host,))
-    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
-        raise HubError("the port must be a whole number from 1 to 65535, not %r "
-                       "(set by --port, PLAN_HUB_PORT or the config file)" % (port,))
+    try:
+        port = pick_port(port, config["port"], lowest=1)
+    except ValueError as exc:
+        raise HubError(str(exc))
     return host or ("0.0.0.0" if token else "127.0.0.1"), port
 
 

@@ -1,4 +1,5 @@
 """Settings: built-in defaults < config file < PLAN_HUB_* env vars < CLI flags.
+The port is the one that must be parsed, so pick_port does that, once the winner is known.
 
 CFG is one dict, shared by every module and only ever changed in place."""
 import json
@@ -10,7 +11,8 @@ REPO = os.path.dirname(HERE)  # the skill folder
 
 
 def load_config():
-    """Merge built-in defaults < config file < env vars. CLI flags applied later."""
+    """Merge built-in defaults < config file < env vars. CLI flags, and PLAN_HUB_PORT
+    (see pick_port), are applied later."""
     defaults = {
         "port":      8770,
         "host":      None,  # serve.py picks one: see default_host
@@ -33,21 +35,41 @@ def load_config():
             pass
     # env var overrides
     env_map = {
-        "PLAN_HUB_PORT":      ("port",      int),
-        "PLAN_HUB_HOST":      ("host",      str),
-        "PLAN_HUB_PLANS_DIR": ("plansDir",  str),
-        "PLAN_HUB_SOURCE":    ("source",    str),
-        "PLAN_HUB_THEME":     ("themePath", str),
-        "PLAN_HUB_STATE_DIR": ("stateDir",  str),
-        "PLAN_HUB_AUDITS_DIR":("auditsDir", str),
-        "PLAN_HUB_TOKEN":     ("token",     str),
-        "PLAN_HUB_TITLE":     ("title",     str),
+        "PLAN_HUB_HOST":      "host",
+        "PLAN_HUB_PLANS_DIR": "plansDir",
+        "PLAN_HUB_SOURCE":    "source",
+        "PLAN_HUB_THEME":     "themePath",
+        "PLAN_HUB_STATE_DIR": "stateDir",
+        "PLAN_HUB_AUDITS_DIR":"auditsDir",
+        "PLAN_HUB_TOKEN":     "token",
+        "PLAN_HUB_TITLE":     "title",
     }
-    for env_key, (cfg_key, cast) in env_map.items():
+    for env_key, cfg_key in env_map.items():
         v = os.environ.get(env_key)
         if v is not None:
-            defaults[cfg_key] = cast(v)
+            defaults[cfg_key] = v
     return defaults
+
+
+def pick_port(flag, configured, lowest=0):
+    """The port from the source that wins: a --port flag, then PLAN_HUB_PORT, then
+    configured (the config file's, else the default). Only that value is parsed and
+    checked: a bad one that loses does not matter, and a bad winner raises ValueError.
+    Port 0 lets the system choose, where lowest allows it."""
+    source, port = "--port", flag
+    if port is None:
+        port = os.environ.get("PLAN_HUB_PORT")
+        if port is not None:
+            source = "PLAN_HUB_PORT"
+            try:
+                port = int(port)
+            except ValueError:
+                pass  # refused below, as written
+        else:
+            source, port = "the config file's port", 8770 if configured is None else configured
+    if isinstance(port, bool) or not isinstance(port, int) or not lowest <= port < 65536:
+        raise ValueError("%s must be a whole number from %d to 65535, not %r" % (source, lowest, port))
+    return port
 
 
 def read_text(path, encoding=None):

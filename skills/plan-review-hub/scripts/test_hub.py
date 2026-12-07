@@ -3576,6 +3576,26 @@ class BindDefault(unittest.TestCase):
             self.assertIn("WARNING: no token", serve.access_note(bound))
         self.assertNotIn("WARNING", serve.access_note("127.0.0.1"))
 
+    def test_a_port_flag_beats_a_bad_PLAN_HUB_PORT(self):
+        # launch passes --port 0
+        _, _, log = launch(self, self.root, env_extra={"PLAN_HUB_PORT": "not-a-port"})
+        self.assertIn("running on 127.0.0.1:", read(log))
+
+    def test_a_bad_port_that_wins_is_refused(self):
+        argv = ["serve.py", "--host", "127.0.0.1", "--state", self.state]
+        for env, configured, expected in (
+                ({"PLAN_HUB_PORT": "not-a-port"}, 18801, "PLAN_HUB_PORT must be a whole number"),
+                ({"PLAN_HUB_PORT": "70000"}, 18801, "PLAN_HUB_PORT must be a whole number"),
+                ({}, "18801", "the config file's port must be a whole number")):
+            with self.subTest(env=env, configured=configured), mock.patch.dict(os.environ, env), \
+                    mock.patch.dict(serve.CFG, port=configured), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(serve, "HubServer", side_effect=AssertionError("would listen")):
+                if not env:
+                    os.environ.pop("PLAN_HUB_PORT", None)
+                with self.assertRaises(SystemExit) as caught:
+                    serve.main()
+                self.assertIn("plan-review-hub: " + expected, str(caught.exception.code))
+
     def test_without_a_token_only_this_machine_and_how_to_open_it(self):
         _, _, log = launch(self, self.root)
         output = read(log)

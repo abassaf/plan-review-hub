@@ -372,8 +372,8 @@ class TokenTests(Case):
 
 class IsolationTests(Case):
     def test_the_suite_ignores_this_machines_settings(self):
-        """PLAN_HUB_PORT is read when prh.config is imported: this machine's setting
-        may not reach the tests."""
+        """prh.config reads PLAN_HUB_* settings: this machine's may not reach the
+        tests."""
         env = dict(os.environ, PLAN_HUB_PORT="not-a-port", PLAN_HUB_HOST="192.0.2.1")
         result = subprocess.run(
             [sys.executable, "-m", "unittest", "test_hubctl.ListenTests.test_defaults"],
@@ -417,6 +417,17 @@ class ListenTests(Case):
                 with self.assertRaises(hubctl.HubError) as caught:
                     hubctl.listen_on(None, None, True)
                 self.assertIn(expected, str(caught.exception))
+
+    def test_only_the_winning_port_is_parsed(self):
+        self.config(port="not-a-port")
+        with mock.patch.dict(os.environ, {"PLAN_HUB_PORT": "18802"}):
+            self.assertEqual(hubctl.listen_on(None, None, True)[1], 18802)
+        with mock.patch.dict(os.environ, {"PLAN_HUB_PORT": "http"}):
+            self.assertEqual(hubctl.listen_on(None, 18801, True)[1], 18801)
+            host, runner = self.host()
+            code, _, err = self.start(host)  # passes --port
+            self.assertEqual(code, 0, err)
+            self.assertIn("--port=%d" % self.port, runner.argv)
 
     def test_start_launches_with_the_configured_address(self):
         self.config(host="127.0.0.1", port=1)
