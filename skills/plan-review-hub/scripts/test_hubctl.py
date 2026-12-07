@@ -29,6 +29,7 @@ for _name in [n for n in os.environ if n.startswith("PLAN_HUB_")]:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hubctl  # noqa: E402
 import prh.config  # noqa: E402
+from prh.handler import HubServer  # noqa: E402  (binds without a name lookup)
 
 DEAD_PID = 999999999
 
@@ -56,7 +57,7 @@ class Healthz:
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+        self.server = HubServer(("127.0.0.1", port), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
 

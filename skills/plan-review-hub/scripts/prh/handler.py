@@ -10,6 +10,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import sys
 import time
 import urllib.parse
@@ -181,6 +182,12 @@ class HubServer(http.server.ThreadingHTTPServer):
     # Python 3.9 listens with a backlog of 5, and macOS resets connections past it:
     # a browser opens up to six at once. 3.11 and later use 128.
     request_queue_size = 128
+
+    def server_bind(self):
+        # HTTPServer's own also asks socket.getfqdn() for server_name, which only CGI
+        # reads. With slow DNS that holds up start-up (35 s on GitHub's macOS runners).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
         # a phone dropping its connection is routine, not worth a traceback

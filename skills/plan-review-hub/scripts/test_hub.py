@@ -3596,6 +3596,18 @@ class BindDefault(unittest.TestCase):
                     serve.main()
                 self.assertIn("plan-review-hub: " + expected, str(caught.exception.code))
 
+    def test_start_up_looks_up_no_name(self):
+        # a slow resolver would hold up every start: see HubServer.server_bind
+        argv = ["serve.py", "--host", "127.0.0.1", "--port", "0", "--state", self.state]
+        with mock.patch.dict(serve.CFG, plansDir=os.path.join(self.root, "plans"), token=None), \
+                mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(serve.HubServer, "serve_forever", lambda self: None), \
+                mock.patch.object(socket, "getfqdn", side_effect=AssertionError("looked up a name")) as lookup, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            serve.main()
+        self.assertIn("running on 127.0.0.1:", out.getvalue())
+        lookup.assert_not_called()
+
     def test_without_a_token_only_this_machine_and_how_to_open_it(self):
         _, _, log = launch(self, self.root)
         output = read(log)
