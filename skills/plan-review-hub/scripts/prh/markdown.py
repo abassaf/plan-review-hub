@@ -431,9 +431,87 @@ _QUOTE_MARK = re.compile(r"^\s*>\s?")
 _INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$")
 
 
-def md_to_html(text):
+# ─── frontmatter ───────────────────────────────────────────────────────────────
+# Only what a metadata card needs, not YAML: "key: value" scalars and simple lists.
+
+_FM_KEY = re.compile(r"^(\w[\w .\t-]*):(?:[ \t]+(.*))?$")  # one class up to ":", so no backtracking
+_FM_ITEM = re.compile(r"^[ \t]*-(?:[ \t]+(.*))?$")
+
+
+def _fm_scalar(value):
+    """A one-line value as text, or None if it is more than that."""
+    quote = value[:1]
+    if quote in ('"', "'"):
+        if len(value) < 2 or value[-1] != quote:
+            return None
+        return value[1:-1].replace("''", "'") if quote == "'" else re.sub(r'\\(["\\])', r"\1", value[1:-1])
+    return None if quote in ("{", "[", "|", ">") else value
+
+
+def _fm_pairs(lines):
+    """[(key, text or [text, ...])] of a frontmatter block, or None if any of it
+    is something else, or it holds no key."""
+    pairs, keys, items = [], set(), None  # items: the list a "- " line belongs to
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        item = _FM_ITEM.match(line)
+        if item and items is not None:
+            value = (item.group(1) or "").strip()
+            if value[:1] not in ('"', "'") and (": " in value or value.endswith(":")):
+                return None  # a list of mappings
+            items.append(_fm_scalar(value))
+            if items[-1] is None:
+                return None
+            continue
+        m = _FM_KEY.match(line.rstrip())
+        key = m.group(1).rstrip() if m else ""
+        if not m or key.lower() in keys:
+            return None
+        keys.add(key.lower())
+        raw, items = (m.group(2) or "").strip(), None
+        if not raw:
+            value = items = []
+        elif raw[0] == "[" and raw[-1] == "]":
+            value = [_fm_scalar(v.strip()) for v in raw[1:-1].split(",") if v.strip()]
+        else:
+            value = _fm_scalar(raw)
+        if value is None or (isinstance(value, list) and None in value):
+            return None
+        pairs.append((key, value))
+    return pairs or None
+
+
+def _frontmatter(block):
+    """The lines between a document's opening and closing "---" as a metadata
+    card: title and date first, tags as badges, any other key as a row. A block
+    that is not understood is shown as written, in a code block."""
+    pairs = _fm_pairs(block)
+    if pairs is None:
+        code = html.escape("\n".join(block))
+        return f"<pre class='code-block'><code>{code}</code></pre>" if code.strip() else ""
+    named = {key.lower(): value for key, value in pairs}
+    text = lambda value: html.escape(", ".join(value) if isinstance(value, list) else value)
+    parts = [f"<p class='fm-{key}'>{text(named[key])}</p>" for key in ("title", "date") if named.get(key)]
+    tags = named.get("tags")
+    if tags:
+        tags = tags if isinstance(tags, list) else [tags]
+        badges = " ".join(f"<span class='badge'>{html.escape(tag)}</span>" for tag in tags)
+        parts.append(f"<p class='fm-tags'>{badges}</p>")
+    rows = "".join(f"<dt>{html.escape(key)}</dt><dd>{text(value)}</dd>"
+                   for key, value in pairs if key.lower() not in ("title", "date", "tags"))
+    if rows:
+        parts.append(f"<dl>{rows}</dl>")
+    return f"<div class='fm'>{''.join(parts)}</div>" if parts else ""
+
+
+def md_to_html(text, document=True):
     """
     Minimal Markdown → HTML.
+    A "---" block at the very start of a document (document=False for text quoted
+    inside one) is frontmatter, shown as a metadata card. As in Pandoc, the line
+    after the opening "---" is not blank; without that, or a closing "---", it is
+    a horizontal rule.
     Block-level: ATX headings (#–####), bullet lists (- / *) with wrapped
     continuation lines, blockquotes (>), fenced code blocks, and paragraphs.
     Soft-wrapped source lines within a block are reflowed into one element, so
@@ -453,6 +531,14 @@ def md_to_html(text):
     n = len(lines)
     out = []
     i = 0
+
+    if document and n > 1 and lines[0].lstrip("\ufeff").rstrip() == "---" and lines[1].strip():
+        end = next((k for k in range(1, n) if lines[k].rstrip() == "---"), 0)
+        if end:
+            card = _frontmatter(lines[1:end])
+            if card:
+                out.append(card)
+            i = end + 1
 
     is_heading = _HEADING_START.match
     is_bullet = _BULLET.match
@@ -511,7 +597,7 @@ def md_to_html(text):
             while i < n and is_quote(lines[i]):
                 q_lines.append(_QUOTE_MARK.sub("", lines[i]))
                 i += 1
-            inner = md_to_html("\n".join(q_lines))
+            inner = md_to_html("\n".join(q_lines), document=False)
             out.append(f"<blockquote class='md-quote'>{inner}</blockquote>")
             continue
 

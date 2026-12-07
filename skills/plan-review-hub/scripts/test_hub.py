@@ -435,6 +435,60 @@ class MarkdownGoldens(ProjectCase):
             "<li><span class='chk chk-done'>&#9745;</span> also</li>",
             "</ul>"]))
 
+    def test_frontmatter_becomes_a_metadata_card(self):
+        self.check("---\ntitle: Dark mode\ndate: 2026-01-31\ntags: [ui, 'x, y']\n---\n# Body", "\n".join([
+            "<pre class='code-block'><code>title: Dark mode\ndate: 2026-01-31\ntags: [ui, &#x27;x, y&#x27;]"
+            "</code></pre>", "<h3 class='md-h'>Body</h3>"]))  # a comma inside quotes is more than a simple list
+        self.check("\ufeff---\nowner: Sam\ntags:\n  - ui\n- 'it''s'\n# a comment\n\nTitle: \"A \\\"b\\\"\"\n"
+                   "date: 2026-01-31\nreviewers: [al, bo]\nurl: https://x.test/a\nnote:\n---\n# Body",
+                   "<div class='fm'><p class='fm-title'>A &quot;b&quot;</p><p class='fm-date'>2026-01-31</p>"
+                   "<p class='fm-tags'><span class='badge'>ui</span> <span class='badge'>it&#x27;s</span></p>"
+                   "<dl><dt>owner</dt><dd>Sam</dd><dt>reviewers</dt><dd>al, bo</dd>"
+                   "<dt>url</dt><dd>https://x.test/a</dd><dt>note</dt><dd></dd></dl></div>\n"
+                   "<h3 class='md-h'>Body</h3>")
+        self.check("---\ntags: solo\n---", "<div class='fm'><p class='fm-tags'><span class='badge'>solo</span></p></div>")
+
+    def test_frontmatter_it_cannot_read_stays_a_code_block(self):
+        for block in ("a:\n  b: 1", "a: |\n  text", "a: {b: 1}", "a: \"open", "a:\n- b: 1", "a: [b, [c]]",
+                      "a: [b", "- loose item", "just words", "a:no space", "a: 1\nA: 2", "# only a comment",
+                      "<script>alert(1)</script>"):
+            with self.subTest(block=block):
+                self.check(f"---\n{block}\n---\nafter",
+                           f"<pre class='code-block'><code>{html.escape(block)}</code></pre>\n<p>after</p>")
+        self.check("---\n---\nafter", "<p>after</p>")
+
+    def test_frontmatter_only_opens_a_document(self):
+        # a rule with a blank line after it, or with no closing line, is still a rule,
+        # and a block further down or inside a quote is not a document's start
+        rule = "<hr class='md-hr'>"
+        for source, expected in (
+                ("---\n\na: 1\n---", f"{rule}\n<p>a: 1</p>\n{rule}"),
+                ("---\na: 1", f"{rule}\n<p>a: 1</p>"),
+                ("\n---\na: 1\n---", f"{rule}\n<p>a: 1</p>\n{rule}"),
+                ("> ---\n> a: 1\n> ---", f"<blockquote class='md-quote'>{rule}\n<p>a: 1</p>\n{rule}</blockquote>")):
+            with self.subTest(source=source):
+                self.check(source, expected)
+
+    def test_a_long_frontmatter_line_never_hangs(self):
+        gap = " " * 200000
+        self.assertEqual(render_in_child([f"---\n{line}\n---" for line in
+                                          (f"a{gap}x", f"a{gap}: 1", f"- {gap}x", f"a: [{',' * 200000}]")]), [])
+
+    def test_hostile_frontmatter_is_only_ever_text(self):
+        bad = "\"'><img src=x onerror=alert(1)></dd><script>"
+        out = serve.md_to_html(f"---\ntitle: {bad}\ndate: <b>\ntags:\n- {bad}\nlink: [x](javascript:alert(1))x\n"
+                               f"k: javascript:alert(1)\nl: '<svg onload=x>'\n---")
+        self.assertEqual(out, "<pre class='code-block'><code>" + html.escape(
+            f"title: {bad}\ndate: <b>\ntags:\n- {bad}\nlink: [x](javascript:alert(1))x\n"
+            f"k: javascript:alert(1)\nl: '<svg onload=x>'") + "</code></pre>")
+        out = serve.md_to_html(f"---\ntitle: x{bad}\ntags: [x{bad}]\nk: javascript:alert(1)\n"
+                               f"l: '<a href=\"javascript:x\">y</a>'\n---")
+        tags = set(re.findall(r"<[^>]*>", out))
+        self.assertEqual(tags, {"<div class='fm'>", "<p class='fm-title'>", "</p>", "<p class='fm-tags'>",
+                                "<span class='badge'>", "</span>", "<dl>", "<dt>", "</dt>", "<dd>", "</dd>",
+                                "</dl>", "</div>"})
+        self.assertIn(f"<p class='fm-title'>x{html.escape(bad)}</p>", out)
+
     def test_table(self):
         self.check("| A | B |\n|---|:--|\n| 1 | **2** |\n| <x> | |",
                    "<table class='md-table'><thead><tr><th>A</th><th>B</th></tr></thead><tbody>"
