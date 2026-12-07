@@ -10,8 +10,7 @@
 Without --host or --port, start reads PLAN_HUB_HOST and PLAN_HUB_PORT, then the
 skill's plan-review-hub.config.json, as serve.py does.
 The hub runs until stopped, logout or reboot; --persist also starts it again
-after a reboot. The token lives in <state>/token and never appears in argv; in a
-git work tree, start refuses to keep it where git would track it.
+after a reboot. The token lives in <state>/token and never appears in argv.
 """
 from __future__ import annotations
 
@@ -169,99 +168,12 @@ def mark_made_for(state, name):
         f.write(os.path.realpath(state) + "\n")
 
 
-# What git clears when it enters a submodule (`git rev-parse --local-env-vars`), as the
-# union over git 2.39 to 2.56. Set, as in a hook, they would point the check at another
-# repository, work tree or index.
-GIT_LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
-                 "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
-                 "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
-                 "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
-                 "GIT_INTERNAL_SUPER_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR")
-
-
-def git(folder, *args):
-    """git run in folder, about the repository around it, its messages in English; None
-    when git is not installed. The user's global and system config still apply, but no
-    variable may hide the repository (none of GIT_LOCAL_ENV, no discovery ceiling, and
-    discovery crosses file systems) or change how a path is read."""
-    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV and k not in (
-        "GIT_CEILING_DIRECTORIES", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
-        "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")}
-    env.update(LC_ALL="C", GIT_DISCOVERY_ACROSS_FILESYSTEM="1")
-    try:
-        return subprocess.run(["git", "-C", folder] + list(args), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, errors="replace", timeout=10, env=env)
-    except FileNotFoundError:
-        return None
-    except (OSError, subprocess.SubprocessError) as exc:
-        return subprocess.CompletedProcess(args, 128, "", str(exc))
-
-
-def refuse_tracked_token(state):
-    """Raise HubError unless git says it would leave <state>/token alone. git itself
-    answers, so .gitignore files, info/exclude, core.excludesFile, negations, nested
-    repositories, submodules and worktrees all count as git counts them. With no git
-    (or, on macOS, the stub without the developer tools), or outside any repository,
-    there is nothing to check. Any other failure is refused: the token might be committed."""
-    path = state_file(state, "token")
-    folder = os.path.realpath(state)
-    while True:
-        result = git(folder, "rev-parse", "--is-inside-work-tree", "--absolute-git-dir")
-        first = result and (result.stderr.splitlines() or [""])[0]
-        if result is None or re.match(r"fatal: not a git repository \(or any (of the parent "
-                                      r"directories|parent up to mount point)", first) \
-                or sys.platform == "darwin" and re.match(r"xcrun: error|xcode-select: ", first):
-            return
-        lines = result.stdout.splitlines()
-        if result.returncode != 0 or lines[:1] != ["false"]:
-            break
-        # a bare repository, a .git folder or a submodule's gitdir has no work tree:
-        # the repository around that folder, if any, decides
-        parent = os.path.dirname(os.path.realpath(lines[1]))
-        if not (folder + os.sep).startswith(parent.rstrip(os.sep) + os.sep) or parent == folder:
-            break
-        folder = parent
-    if result.returncode == 0 and lines[:1] == ["true"]:
-        rel = os.path.relpath(os.path.realpath(path), folder).replace(os.sep, "/")
-        if rel.split("/")[0] == ".git":
-            return  # git refuses to add any path inside a .git folder
-        # in the index, even if the file is gone: its next version would be committed
-        result = git(folder, "ls-files", "--error-unmatch", "--", ":(literal)" + rel)
-        if result.returncode == 0:
-            raise HubError("%s is tracked by git, so the token is in its history and must "
-                           "be rotated: run `git rm --cached` on it, delete the file, add "
-                           "the state folder to .gitignore, then start again" % path)
-        if result.returncode == 1:  # not tracked; --no-index: the ignore rules alone
-            result = git(folder, "check-ignore", "-q", "--no-index", "--", rel)
-            if result.returncode == 0:
-                return
-            if result.returncode == 1:
-                where = git(folder, "rev-parse", "--show-prefix", "--git-path", "info/exclude")
-                prefix, exclude = (where.stdout.splitlines() + ["", ""])[:2]
-                # from the top of the work tree, anchored with "/": only these are special
-                entry = "/" + re.sub(r"([*?[\\])", r"\\\1",
-                                     (prefix + rel)[:-len("token")] or "token")
-                raise HubError(
-                    "refusing to keep the token in %s: git would track it. Add the line "
-                    "`/token` to %s, which wins over every other ignore file; or, unless a "
-                    "nearer rule re-includes it, add `%s` to the repository's .gitignore or to "
-                    "%s. Then retry" % (path, os.path.join(state, ".gitignore"), entry,
-                                        os.path.normpath(os.path.join(
-                                            folder, exclude or ".git/info/exclude"))))
-    raise HubError("refusing to keep the token in %s: git failed, so hubctl cannot tell "
-                   "whether git would track it. Fix what git reports, then retry:\n%s"
-                   % (path, result.stderr.strip() or "exit %d" % result.returncode))
-
-
 def ensure_token(state, fresh=False):
     """Create <state>/token (0600) if missing. A token copied from another state
     directory would also open that hub, so it is replaced: when fresh (a foreign
     server.json was found) or when <state>/token.for names another directory.
-    Refuses when git would track the token (see refuse_tracked_token).
     Returns True if an existing token was replaced."""
     path = state_file(state, "token")
-    refuse_tracked_token(state)
     # a token from before token.for existed has no record: adopt it
     fresh = fresh or made_for(state, "token") not in (None, os.path.realpath(state))
     replaced = fresh and os.path.exists(path)
@@ -571,12 +483,11 @@ def start(host, opts, force=False):
     # Check a new port before stopping anything; the old hub's own port after.
     if not previous or previous["port"] != opts["port"]:
         require_free_port(opts)
-    # After the checks, before anything is stopped: refuses when git would track the token.
+    teardown(host, old, remove_unit=True)
+    require_free_port(opts, host.timeout / 2)
     if opts["token"]:
         if ensure_token(state, fresh=copied):
             print("note: new token for this copied state directory (the old one opens the original hub)")
-    teardown(host, old, remove_unit=True)
-    require_free_port(opts, host.timeout / 2)
     log = state_file(state, "server.log")
     os.close(os.open(log, os.O_WRONLY | os.O_CREAT, 0o600))
     os.chmod(log, 0o600)  # logs written by an older serve.py can hold ?token= links

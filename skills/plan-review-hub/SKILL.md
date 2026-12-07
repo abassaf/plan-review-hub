@@ -69,10 +69,8 @@ Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS)
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
 hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
 Python 3.9 or newer and nothing else. In a git repository, the state folder must be
-ignored before `start`, because it holds the token: `start` (and `serve.py --token auto`)
-asks git, and refuses to write the token where git would track it. Add the folder to the
-project's `.gitignore` or `.git/info/exclude`, then retry; hubctl never edits either file.
-A token git already tracks is in its history: rotate it as the message says.
+ignored before `start`, because it holds the token: if
+`git check-ignore -q <state>/token` fails, add the folder to the project's `.gitignore`.
 Use absolute paths:
 
 ```bash

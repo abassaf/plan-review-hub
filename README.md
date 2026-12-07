@@ -57,8 +57,7 @@ metadata.
 
 2. **Start the hub** from your project folder. If the project uses git, first add
    `.planning-hub/` to its `.gitignore`: that folder holds the access token and your
-   reviews, and `start` refuses to write the token where git would track it. The loop
-   finds the folder the skill was installed into:
+   reviews. The loop finds the folder the skill was installed into:
    ```bash
    for SKILL in .claude/skills/plan-review-hub .agents/skills/plan-review-hub \
        "$HOME/.claude/skills/plan-review-hub" "$HOME/.agents/skills/plan-review-hub" \
