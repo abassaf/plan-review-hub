@@ -4,6 +4,7 @@
 Standard library only. Run: python3 -m unittest skills/plan-review-hub/scripts/test_review.py
 """
 
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -66,34 +67,75 @@ RENAMED = "".join("Line %d of a long document that keeps its content when rename
 REFUSED = "already exists. Refresh isn't supported yet: use a new --id, or move the old folder away."
 
 
+SAVED_PATH = []
+
+
+def setUpModule():
+    # On macOS /usr/bin/git only looks up the developer tools' git and runs it,
+    # which doubles the cost of each of the many git calls made here. Skipping it
+    # means this file cannot catch a regression specific to the /usr/bin/git shim.
+    if sys.platform == "darwin" and shutil.which("git") == "/usr/bin/git":
+        real = subprocess.run(["xcrun", "--find", "git"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        SAVED_PATH.append(os.environ["PATH"])
+        os.environ["PATH"] = os.path.dirname(real) + os.pathsep + SAVED_PATH[-1]
+
+
+def tearDownModule():  # not a module cleanup: 3.9 skips those without this function
+    if SAVED_PATH:
+        os.environ["PATH"] = SAVED_PATH.pop()
+
+
 class GeneratorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """The repository every test starts from, built once; each test gets a copy."""
+        cls.template = tempfile.mkdtemp(prefix="prh-review-template-")
+        cls.addClassCleanup(shutil.rmtree, cls.template, ignore_errors=True)
+        cls.build_repo(cls.template)
+
+    @classmethod
+    def build_repo(cls, repo):
+        def write(rel, data):
+            cls.write_file(repo, rel, data)
+
+        def commit(msg):
+            run_git(repo, "add", "-A")
+            run_git(repo, "commit", "-q", "-m", msg)
+
+        run_git(repo, "init", "-q", "-b", "main")
+        write("keep.md", "# Keep\n")
+        write("edit.md", "# Edit\n\n- one\n- two\n")
+        write("gone.md", "bye\n")
+        write("docs/old-name.md", RENAMED)
+        write("img.bin", b"\x89PNG\x00\x01\x02")
+        commit("base")
+        run_git(repo, "checkout", "-q", "-b", "t3/feature")
+        write("edit.md", "# Edit\n\n- one\n- two, edited\n")
+        os.remove(os.path.join(repo, "gone.md"))
+        os.makedirs(os.path.join(repo, "notes"))
+        os.rename(os.path.join(repo, "docs/old-name.md"), os.path.join(repo, "notes/new-name.md"))
+        write("added.md", "new file\n")
+        write("img.bin", b"\x89PNG\x00\x09")
+        commit("feature work")
+        run_git(repo, "checkout", "-q", "main")
+        write("keep.md", "# Keep\n\nmain moved on\n")
+        commit("main moves")
+
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="prh-review-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.repo = os.path.join(self.tmp, "repo")
         self.plans = os.path.join(self.tmp, "plans")
-        os.makedirs(self.repo)
-        run_git(self.repo, "init", "-q", "-b", "main")
-        self.write("keep.md", "# Keep\n")
-        self.write("edit.md", "# Edit\n\n- one\n- two\n")
-        self.write("gone.md", "bye\n")
-        self.write("docs/old-name.md", RENAMED)
-        self.write("img.bin", b"\x89PNG\x00\x01\x02")
-        self.commit("base")
-        run_git(self.repo, "checkout", "-q", "-b", "t3/feature")
-        self.write("edit.md", "# Edit\n\n- one\n- two, edited\n")
-        os.remove(os.path.join(self.repo, "gone.md"))
-        os.makedirs(os.path.join(self.repo, "notes"))
-        os.rename(os.path.join(self.repo, "docs/old-name.md"), os.path.join(self.repo, "notes/new-name.md"))
-        self.write("added.md", "new file\n")
-        self.write("img.bin", b"\x89PNG\x00\x09")
-        self.commit("feature work")
-        run_git(self.repo, "checkout", "-q", "main")
-        self.write("keep.md", "# Keep\n\nmain moved on\n")
-        self.commit("main moves")
+        shutil.copytree(self.template, self.repo, symlinks=True)
+        run_git(self.repo, "update-index", "-q", "--refresh")  # the copied files are new to the index
 
     def write(self, rel, data):
-        path = os.path.join(self.repo, rel)
+        self.write_file(self.repo, rel, data)
+
+    @staticmethod
+    def write_file(repo, rel, data):
+        path = os.path.join(repo, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         mode = "wb" if isinstance(data, bytes) else "w"
         with open(path, mode) as f:
@@ -340,22 +382,30 @@ class GeneratorTests(unittest.TestCase):
         expected = self.files(ref_dir)
         expected_plan = json.loads(expected.pop("plan.json"))
         expected_plan.pop("generatedAt")
-        plan_dir = os.path.join(self.plans, "t3-feature")
-        args = json.dumps([self.repo, "main", "t3/feature", "https://github.com/o/r/pull/17", self.plans])
         finished = []
-        for kill_at in range(1, 100):
+
+        def run_until(kill_at):  # each kill point in its own plans folder
+            plans = os.path.join(self.tmp, "plans-%d" % kill_at)
+            args = json.dumps([self.repo, "main", "t3/feature", "https://github.com/o/r/pull/17", plans])
+            return kill_at, plans, subprocess.run(
+                [sys.executable, "-c", KILL_CHILD, HERE, str(kill_at), args], capture_output=True)
+
+        def runs(batch=min(8, os.cpu_count() or 1)):  # in step order, a batch running at a time
+            with concurrent.futures.ThreadPoolExecutor(batch) as pool:
+                for first in range(1, 100, batch):
+                    yield from pool.map(run_until, range(first, min(first + batch, 100)))
+
+        for kill_at, plans, proc in runs():
             where = "killed after step %d" % kill_at
-            shutil.rmtree(self.plans, ignore_errors=True)
-            proc = subprocess.run([sys.executable, "-c", KILL_CHILD, HERE, str(kill_at), args],
-                                  capture_output=True)
+            plan_dir = os.path.join(plans, "t3-feature")
             if proc.returncode == 0:
                 break
             self.assertEqual(proc.returncode, 9, proc.stderr.decode())
             if os.path.exists(os.path.join(plan_dir, "plan.json")):
                 finished.append(kill_at)
                 continue
-            with mock.patch.dict(loader.CFG, {"plansDir": self.plans}):
-                self.assertEqual(loader._load_generic(self.plans), [], where)
+            with mock.patch.dict(loader.CFG, {"plansDir": plans}):
+                self.assertEqual(loader._load_generic(plans), [], where)
             if not os.path.lexists(plan_dir):  # killed after making plans/
                 continue
             got = self.files(plan_dir)
@@ -364,11 +414,11 @@ class GeneratorTests(unittest.TestCase):
                     rel, data = "plan.json", json.loads(data)
                     data.pop("generatedAt")
                 self.assertEqual(data, expected_plan if rel == "plan.json" else expected[rel], where)
-            state = self.tree(self.plans)
+            state = self.tree(plans)
             with self.assertRaises(review_branch.ReviewError) as cm:
-                self.build()
+                self.build(plans=plans)
             self.assertIn(REFUSED, str(cm.exception), where)
-            self.assertEqual(self.tree(self.plans), state, where)
+            self.assertEqual(self.tree(plans), state, where)
         self.assertGreater(kill_at, 12)
         # plan.json appears at the link, the last step but one; the last removes the temp name
         self.assertEqual(finished, [kill_at - 2, kill_at - 1], "plan.json appeared before the link")
@@ -376,10 +426,10 @@ class GeneratorTests(unittest.TestCase):
         plan = json.loads(got.pop("plan.json"))
         plan.pop("generatedAt")
         self.assertEqual((got, plan), (expected, expected_plan))
-        with mock.patch.dict(loader.CFG, {"plansDir": self.plans}):
-            self.assertEqual([p["id"] for p in loader._load_generic(self.plans)], ["t3-feature"])
+        with mock.patch.dict(loader.CFG, {"plansDir": plans}):
+            self.assertEqual([p["id"] for p in loader._load_generic(plans)], ["t3-feature"])
         # a write that fails part way says what is left and how to go on
-        shutil.rmtree(self.plans)
+        plan_dir = os.path.join(self.plans, "t3-feature")
         with mock.patch.object(review_branch, "write_new", side_effect=OSError("disk full")), \
                 self.assertRaises(review_branch.ReviewError) as cm:
             self.build()

@@ -1696,12 +1696,9 @@ class InProcess(ProjectCase):
     """What needs a server or a writer paused in a set place."""
 
     def test_a_stalled_body_gets_408(self):
-        server = serve.HubServer(("127.0.0.1", 0), type("Quick", (serve.HubHandler,), {
+        address = self.serve_in_process(type("Quick", (serve.HubHandler,), {
             "timeout": 0.3, "log_message": lambda *args: None}))
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
-        sock = socket.create_connection(server.server_address, timeout=3)
+        sock = socket.create_connection(address, timeout=3)
         self.addCleanup(sock.close)
         sock.sendall(b"POST /anno-feedback-add HTTP/1.1\r\nHost: x\r\nContent-Length: 90\r\n\r\npage=alpha")
         reply = sock.makefile("rb").read()  # ends because the server closes
@@ -1713,7 +1710,8 @@ class InProcess(ProjectCase):
         server = serve.HubServer(("127.0.0.1", 0), handler)
         server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # shutdown() waits for the next poll, which is half a second away by default
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(server.shutdown)
         return server.server_address
 
@@ -1920,13 +1918,13 @@ class InProcess(ProjectCase):
                 self.assertEqual(seen, [2])
 
 
-def spawn(root, *flags, env_extra=None):
+def spawn(root, *flags, env_extra=None, log_name="server.log"):
     """Start serve.py on a free port; (process, log path)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"  # the log holds every line written before a kill
     env.update(env_extra or {})
-    log = os.path.join(root, "server.log")
+    log = os.path.join(root, log_name)
     with open(log, "wb") as out:
         proc = subprocess.Popen(
             [sys.executable, SERVE, "--port", "0", "--plans", os.path.join(root, "plans"),
@@ -1954,7 +1952,7 @@ def launch(case, root, *flags, env_extra=None):
             return proc, int(listening.group(1)), log
         if proc.poll() is not None or time.time() > deadline:
             case.fail("server did not start:\n" + output)
-        time.sleep(0.02)
+        time.sleep(0.005)
 
 
 def fetch(port, path, method="GET", headers=None, body=None):
@@ -2133,7 +2131,7 @@ class HttpSmoke(unittest.TestCase):
                 self.assertRegex(reply, rf"^HTTP/1\.[01] {code} ")
                 self.assertIn("Connection: close\r\n", reply)
                 self.assertIn("Referrer-Policy: no-referrer\r\n", reply)
-        time.sleep(0.2)
+        time.sleep(0.2)  # for anything logged after the last connection closed
         self.assertNotIn(TOKEN, read(self.log))
 
     def test_headerless_http09_get_still_gets_a_reply(self):
@@ -2192,9 +2190,13 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn(b"Referrer-Policy: no-referrer", reply)
 
     def test_the_log_never_holds_the_token(self):
-        self.get(f"/plan/alpha?token={TOKEN}", auth=False)
-        self.get(f"/healthz?token={TOKEN}", auth=False)
-        time.sleep(0.2)
+        for path in (f"/plan/alpha?token={TOKEN}", f"/healthz?token={TOKEN}"):
+            sock = self.connect(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+            with contextlib.closing(http.client.HTTPResponse(sock, method="GET")) as reply:
+                reply.begin()
+                reply.read()  # raises if the reply is cut short
+            self.assertEqual(sock.recv(1), b"")  # the server has closed
+        time.sleep(0.2)  # for anything logged after that
         log = read(self.log)
         self.assertIn('"GET /plan/alpha HTTP/1.1" 302', log)
         self.assertNotIn(TOKEN, log)
@@ -3506,17 +3508,21 @@ class BindDefault(unittest.TestCase):
 
     def test_a_bad_token_file_never_yields_an_open_hub(self):
         empty = write(self.root, "empty", "\n")
+        hubs = []  # started together, each with its own log
         for flags, env in ((["--token-file", empty], {}),
                            (["--token-file", empty + ".missing"], {}),
                            (["--token-file", self.root], {}),  # unreadable: a directory
                            (["--token-file", empty, "--token", "x"], {}),
                            (["--token-file", ""], {}),
                            (["--token-file="], {"PLAN_HUB_TOKEN": "inherited"})):
+            # loopback, so a regression here never opens a hub to the network
+            proc, log = spawn(self.root, "--host", "127.0.0.1", *flags, env_extra=env,
+                              log_name=f"server{len(hubs)}.log")
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            hubs.append((flags, proc, log))
+        for flags, proc, log in hubs:
             with self.subTest(flags=flags):
-                # loopback, so a regression here never opens a hub to the network
-                proc, log = spawn(self.root, "--host", "127.0.0.1", *flags, env_extra=env)
-                self.addCleanup(proc.wait)
-                self.addCleanup(proc.kill)
                 self.assertNotEqual(proc.wait(timeout=5), 0)
                 self.assertNotIn("running on", read(log))
                 if "--token" not in flags:  # argparse refuses that pair itself
