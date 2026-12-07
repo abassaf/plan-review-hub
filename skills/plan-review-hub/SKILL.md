@@ -124,7 +124,9 @@ auth | curl -s -K - -X POST http://127.0.0.1:8770/anno-feedback-remove \
 **What the reviewer sees.** The index lists the plans with status filters, search and a
 "4 of 6 reviewed" bar. A plan page has an outline (documents, headings, read ticks), the
 documents, and a review panel with the verdict, the decisions, notes and Submit; on a
-phone the panel and the notes open from a bottom bar. `?` lists the keyboard shortcuts.
+phone the panel and the notes open from a bottom bar. Selecting text shows a toolbar:
+Comment, Cite (into the notes field last used), Cut and Copy link (a `#q=` link that
+opens the page and highlights the passage). `?` lists the keyboard shortcuts.
 Light and dark follow the reviewer's system, with a control in the top bar. `/_styleguide`
 shows every component in both palettes.
 
@@ -180,8 +182,20 @@ Interpret each file:
 - `decisions`: map of decision-id → chosen option value
 - `decisionNotes`: optional map of decision-id → the reviewer's note on that decision
 - `notes`: free-text guidance; apply these instructions to the implementation
+- `citations`: optional map of `cN` → a passage the reviewer cited into `notes` or a
+  decision note (see below)
 - `priority`: ordering hint (e.g. `high`, `1`, `urgent`)
 - `assignee`: optional routing hint
+
+**Citations.** A reviewer can select text in a plan and press Cite. Their note then holds
+a markdown link such as `[Proposal › Scope: “keep one port”](#cite=c2)`, and
+`citations.c2` holds the passage: `target` (`notes` or `decisionNotes.<decision id>`),
+`label` (document › heading path) and `anchor`. To act on it, open the plan file named by
+`anchor.doc`, find `anchor.exact` where it follows `anchor.prefix` and precedes
+`anchor.suffix` (whitespace runs count as one space), and apply the note to that passage.
+If the text is no longer there, say so instead of guessing; the link text still quotes it.
+Comments and cuts made in the plan carry the same `anchor`. `docs/plan-format.md` has the
+details.
 
 Plans with `approve` or `approve_with_changes` proceed to dispatch.
 Plans with `hold` wait for further discussion.

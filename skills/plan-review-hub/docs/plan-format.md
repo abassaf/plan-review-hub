@@ -139,14 +139,71 @@ Location: `<stateDir>/feedback/<id>.json`
     "version_header":  "header"
   },
 
-  "notes":       "Proceed with redirect; set Sunset to 2026-12-31.",
+  // Optional notes on single decisions — keys are decision IDs
+  "decisionNotes": {
+    "compat_strategy": "Redirect, as [Proposal › Risks: “clients pin v1”](#cite=c2) says."
+  },
+
+  "notes":       "Proceed with redirect; [Proposal › Rollout: “Sunset header on v1”](#cite=c1) should say 2026-12-31.",
   "priority":    "high",       // free text or a number; whatever the reviewer enters
   "assignee":    "alice",      // free text
+
+  // Optional: the passages cited in notes and decisionNotes (see Citations below)
+  "citations": {
+    "c1": {
+      "target": "notes",
+      "label":  "Proposal › Rollout",
+      "anchor": {"v": 1, "doc": "proposal.md", "section": "proposal/rollout",
+                 "exact": "Sunset header on v1", "prefix": "Send a ", "suffix": " responses.",
+                 "start": 812, "end": 831}
+    },
+    "c2": {"target": "decisionNotes.compat_strategy", "label": "Proposal › Risks", "anchor": {"v": 1, "…": "…"}}
+  },
 
   "submittedAt": "2026-06-06T10:30:00.000Z",
   "ua":          "Mozilla/5.0 …"   // user-agent string (diagnostic only)
 }
 ```
+
+### Citations
+
+A reviewer cites a passage by selecting it and pressing Cite. The notes field then holds a
+chip, stored in the text as a markdown link to `#cite=<id>`:
+
+```text
+[<document> › <heading path>: “<quote, up to 280 characters>”](#cite=c1)
+```
+
+`[`, `]` and `\` in the link text are escaped with `\`, so the text reads on its own
+even without the `citations` map. `citations` keeps an entry only while its link is
+still in its `target` field: a chip the reviewer deleted is dropped when they submit.
+
+An `anchor` is a text-quote selector on one document's rendered text, with each run of
+whitespace counted as one space:
+
+| Field | Meaning |
+|---|---|
+| `v` | Anchor format version, `1` |
+| `doc` | The document's file name from `plan.json` `docs` |
+| `section` | The heading part of each heading id (below), from the top heading down, joined with `/` |
+| `exact` | The cited text, up to 8,000 characters |
+| `prefix`, `suffix` | Up to 32 characters before and after it |
+| `start`, `end` | Its offsets in the document's whitespace-normalised text when cited |
+
+To find the passage, look for `exact` with `prefix` before it and `suffix` after it. If
+that matches more than one place, the offsets pick it only when they still match exactly;
+otherwise use the one place `exact` occurs. If none of these settles it, treat the
+passage as changed: the hub marks such a chip "text changed" and never guesses.
+
+Comments and cuts made on a plan page save the same `anchor` beside their older fields.
+Older records without one are found by their saved text.
+
+**Heading ids.** Each document's headings get ids of the form `<doc>--<heading>`, where
+both parts are lower-case slugs and `<doc>` is the file name without `.md`
+(`proposal.md`'s "Risks & rollout" is `proposal--risks-rollout`). A repeated heading
+adds `-1`, `-2`, as does a second document whose name gives the same slug. They depend only on the
+document's name and the heading text, so they survive edits elsewhere. `#cite=c1` and
+`#q=<anchor as URL-encoded JSON>` links open a plan page at the cited passage.
 
 ---
 
