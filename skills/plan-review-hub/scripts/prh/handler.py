@@ -1,23 +1,25 @@
 """HTTP: token auth, GET and POST routes, and file serving."""
 import datetime
+import functools
 import gzip
 import hashlib
 import hmac
 import html
 import http.server
+import io
 import json
 import os
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 
 from . import VERSION, cookie_value
 from .config import CFG, REPO
-from .loader import (find_plan, get_audit, get_research_doc, hub_plans_dir, hub_url,
-                     is_sub_hub_name, leaf_plans, load_audits, load_plans, plan_version,
-                     resolve_hub, scoped_key)
+from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
+                     load_research_docs, plan_dir, plan_version, resolve_hub, scoped_key)
 from .markdown import hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
@@ -165,6 +167,20 @@ def _accepts_gzip(header):
     return False
 
 
+_one_at_a_time = threading.Lock()  # see HubHandler.do_GET
+
+
+def _gzipped(body):
+    """body gzipped. A page fetched again unchanged, as each open tab does, costs a
+    lookup instead of compressing it again; a big file (a mockup, say) is not kept."""
+    return _gzipped_page(body) if len(body) <= 1 << 20 else gzip.compress(body, 6)
+
+
+@functools.lru_cache(maxsize=32)  # 32 MiB of pages at most, and what they compress to
+def _gzipped_page(body):
+    return gzip.compress(body, 6)
+
+
 class HubServer(http.server.ThreadingHTTPServer):
     """One daemon thread per connection, so a stalled client only holds up itself."""
     # Python 3.9 listens with a backlog of 5, and macOS resets connections past it:
@@ -230,7 +246,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 code, body = 304, None
         if body is not None:
             if text and _accepts_gzip(self.headers.get("Accept-Encoding", "")):
-                body = gzip.compress(body, 6)
+                body = _gzipped(body)
                 headers["Content-Encoding"] = "gzip"
             headers["Content-Length"] = str(len(body))
         if self.close_connection:
@@ -239,14 +255,16 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
-        if self.command == "HEAD":
-            return
-        # in pieces, so the timeout limits a stall rather than a whole slow download
-        for i in range(0, len(body or b""), 65536):
-            self.wfile.write(body[i:i + 65536])
+        if self.command != "HEAD" and body:
+            self._write(body)
 
-    def _json(self, code, data, extra_headers=None):
-        self._send(code, _json_text(data), "application/json", extra_headers)
+    def _write(self, data):
+        # in pieces, so the timeout limits a stall rather than a whole slow download
+        for i in range(0, len(data), 65536):
+            self.wfile.write(data[i:i + 65536])
+
+    def _json(self, code, data):
+        self._send(code, _json_text(data), "application/json")
 
     def _changed(self, ok, **reply):
         """The reply to a change of an existing note or cut."""
@@ -254,8 +272,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             reply["error"] = "it is gone, perhaps removed in another tab"
         return self._json(200, dict(reply, ok=ok))
 
-    def _page(self, body, extra_headers):
-        self._send(200, body, extra_headers=extra_headers, cache=REVALIDATE)
+    def _page(self, body):
+        self._send(200, body, cache=REVALIDATE)
 
     def _401(self):
         # A SameSite=Strict cookie is withheld while a link from another site is
@@ -294,34 +312,44 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, json.dumps(status, separators=(",", ":")), "application/json")
         if not authed:
             return self._401()
+        # One route at a time, its reply kept in memory and sent once the next may
+        # start: requests run side by side only contend for the GIL and the file
+        # system (20 clients took four times the CPU of one), and a slow client
+        # still holds up only itself.
+        wfile, self.wfile = self.wfile, io.BytesIO()
+        try:
+            with _one_at_a_time:
+                self._route(path, params)
+        finally:
+            reply, self.wfile = self.wfile.getvalue(), wfile
+        self._write(reply)
 
-        # reload plans on every request so file changes are picked up without restart
-        plans = load_plans()
-        theme_css = load_theme_css()
-        extra_headers = {}
-
+    def _route(self, path, params):
+        # Each route reads what it shows from disk, so file changes show without a
+        # restart; a route reads only that, so the version poll and assets skip the plans.
         if path in ("", "/"):
-            return self._page(render_index(plans, theme_css), extra_headers)
+            return self._page(render_index(load_plans(), load_theme_css()))
 
         if path == "/_styleguide":  # behind the auth gate, like every page
-            return self._page(render_styleguide(theme_css), extra_headers)
+            return self._page(render_styleguide(load_theme_css()))
 
         if path == "/version":
-            plan = find_plan(params.get("plan", [""])[0], plans)
-            if not plan:
-                return self._json(404, {"ok": False, "error": "unknown plan"}, extra_headers)
-            return self._json(200, {"version": plan_version(plan["_dir"])}, extra_headers)
+            folder = plan_dir(params.get("plan", [""])[0])
+            if not folder:
+                return self._json(404, {"ok": False, "error": "unknown plan"})
+            return self._json(200, {"version": plan_version(folder)})
 
         if path == "/feedback":
             # sub-hubs are not reviewable: a verdict left from before a plan became
             # a sub-hub must not be dispatched
+            plans = load_plans()
             data = {p["id"]: get_feedback(p["id"]) for p in plans if not p.get("_is_hub")}
             data.update(nested_feedback(plans))
-            return self._send(200, _json_text(data, indent=2), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text(data, indent=2), "application/json")
 
         if path == "/audits":
             data = {a["id"]: a for a in load_audits()}
-            return self._send(200, _json_text(data, indent=2), "application/json", extra_headers=extra_headers)
+            return self._send(200, _json_text(data, indent=2), "application/json")
 
         if path == "/anno-feedback":
             key = params.get("page", [""])[0]
@@ -332,35 +360,27 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "selection": n.get("selection", ""), "text": n.get("text", ""),
                 "ts": n.get("ts", ""),
             } for n in load_annotations(key)]
-            return self._send(200, _json_text({"items": anns}), "application/json", extra_headers=extra_headers)
+            return self._json(200, {"items": anns})
 
         if path == "/anno-removed":
-            key = params.get("page", [""])[0]
-            return self._send(200, _json_text({"items": load_removed(key)}), "application/json", extra_headers=extra_headers)
+            return self._json(200, {"items": load_removed(params.get("page", [""])[0])})
 
         if path.startswith("/docs/"):
             did = path[len("/docs/"):].strip("/")
-            doc = get_research_doc(did)
+            doc = next((d for d in load_research_docs() if d["id"] == did), None)
             if not doc:
                 return self._404(f"Unknown research doc '{did}'")
-            return self._page(render_doc(doc, theme_css), extra_headers)
+            return self._page(render_doc(doc, load_theme_css()))
 
         if path.startswith("/audit/"):
             aid = path[len("/audit/"):].strip("/")
-            audit = get_audit(aid)
+            audit = next((a for a in load_audits() if a["id"] == aid), None)
             if not audit:
                 return self._404(f"Unknown audit '{aid}'")
-            return self._page(render_audit(audit, theme_css), extra_headers)
+            return self._page(render_audit(audit, load_theme_css()))
 
         if path.startswith("/plan/"):
-            pid = path[len("/plan/"):].strip("/")
-            plan = leaf_plans(plans).get(pid)
-            if not plan:
-                # a root entry that is really a sub-hub belongs at its own level
-                if is_sub_hub_name(plans, pid):
-                    return self._redirect(hub_url((pid,)), extra_headers)
-                return self._404(f"Unknown plan '{pid}'")
-            return self._page(render_plan(plan, plans, theme_css), extra_headers)
+            return self._leaf((), path[len("/plan/"):].strip("/"))
 
         # ── nested hubs: /hub/<a>/<b> (level index) and /hub/<a>/<b>/plan/<leaf> ──
         if path.startswith("/hub/"):
@@ -369,22 +389,13 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if "/plan/" in rest:
                 hub_raw, leaf = rest.rsplit("/plan/", 1)
                 segs = resolve_hub(hub_raw)
-                leaf = leaf.strip("/")
                 if segs is None:
                     return self._404(f"Unknown hub '{hub_raw}'")
-                sub_plans = load_plans(segs)
-                sub_plan = leaf_plans(sub_plans).get(leaf)
-                if not sub_plan:
-                    if is_sub_hub_name(sub_plans, leaf):
-                        return self._redirect(hub_url(segs + (leaf,)), extra_headers)
-                    return self._404(f"Unknown plan '{leaf}' in hub '{hub_raw}'")
-                return self._page(render_plan(sub_plan, sub_plans, theme_css, segments=segs),
-                                  extra_headers)
+                return self._leaf(segs, leaf.strip("/"), f" in hub '{hub_raw}'")
             segs = resolve_hub(rest)
             if segs is None:
                 return self._404(f"Unknown hub '{rest}'")
-            return self._page(render_index(load_plans(segs), theme_css, segments=segs),
-                              extra_headers)
+            return self._page(render_index(load_plans(segs), load_theme_css(), segments=segs))
 
         # ── UI mockups: /mock/<scoped-plan-key>/-/<file inside the plan folder> ──
         if path.startswith("/mock/"):
@@ -392,7 +403,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if "/-/" not in rest:
                 return self._404("Malformed mockup URL (expected /mock/<plan>/-/<file>)")
             key_raw, rel = rest.split("/-/", 1)
-            plan = find_plan(key_raw, plans)
+            plan = find_plan(key_raw)
             if not plan:
                 return self._404(f"Unknown plan '{key_raw}'")
             full = resolve_mock_path(plan.get("_dir"), rel)
@@ -404,12 +415,23 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, body, MOCK_TYPES[ext], file_security_headers(ext))
 
         if path.startswith("/assets/"):
-            return self._serve_asset(path[len("/assets/"):], params.get("v", [""])[0], extra_headers)
+            return self._serve_asset(path[len("/assets/"):], params.get("v", [""])[0])
 
         if path.startswith("/hub-assets/"):
-            return self._serve_hub_asset(path[len("/hub-assets/"):], extra_headers)
+            return self._serve_hub_asset(path[len("/hub-assets/"):])
 
         return self._404()
+
+    def _leaf(self, segs, leaf, where=""):
+        """A leaf plan's page at hub level segs; a sub-hub's name redirects to its level."""
+        plans = load_plans(segs)
+        plan = leaf_plans(plans).get(leaf)
+        if plan:
+            return self._page(render_plan(plan, plans, load_theme_css(), segments=segs))
+        # a level's entry that is really a sub-hub belongs at its own level
+        if any(p.get("_is_hub") and p["id"] == leaf for p in plans):
+            return self._redirect(hub_url(segs + (leaf,)))
+        return self._404(f"Unknown plan '{leaf}'{where}")
 
     def _redirect(self, location, extra_headers=None):
         self.send_response(302)
@@ -422,7 +444,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
 
-    def _serve_asset(self, rel, version, extra_headers=None):
+    def _serve_asset(self, rel, version):
         # realpath containment: no "..", absolute path or symlink may leave assets/.
         # NUL, backslashes and drive colons are refused before they reach the filesystem.
         base = os.path.realpath(os.path.join(REPO, "assets"))
@@ -435,9 +457,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             body = f.read()
         # cache for good only under the URL that names these exact bytes (asset_url)
         current = version == hashlib.sha1(body).hexdigest()[:8]
-        self._send(200, body, ctype, extra_headers, cache=IMMUTABLE if current else REVALIDATE)
+        self._send(200, body, ctype, cache=IMMUTABLE if current else REVALIDATE)
 
-    def _serve_hub_asset(self, rel, extra_headers=None):
+    def _serve_hub_asset(self, rel):
         # image assets from <plansDir>/../assets only; realpath-contained, ext-whitelisted
         full = hub_asset_file(urllib.parse.unquote(rel))
         ext = os.path.splitext(full or "")[1].lower()
@@ -445,8 +467,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(404, "not found", "text/plain")
         with open(full, "rb") as f:
             body = f.read()
-        headers = dict(file_security_headers(ext), **(extra_headers or {}))
-        self._send(200, body, HUB_ASSET_TYPES[ext], headers, cache=REVALIDATE)
+        self._send(200, body, HUB_ASSET_TYPES[ext], file_security_headers(ext), cache=REVALIDATE)
 
     def do_POST(self):
         try:
@@ -471,14 +492,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             f = lambda name: form.get(name, [""])[0]
             if f("hub") not in ("", _stored(hub_id)):
                 return self._json(409, OTHER_HUB)
-            cid = f("cid")
+            page, rid, cid = f("page").strip(), f("id").strip(), f("cid")
+            if path == "/anno-removed-add" and not (rid and f("text").strip()):
+                return self._json(400, {"ok": False, "error": "missing id or text"})
+            if path not in ("/anno-feedback-add", "/anno-removed-add") and not rid:
+                return self._json(400, {"ok": False, "error": "missing id"})
 
             if path == "/anno-feedback-add":
-                page = f("page").strip()
                 selection = f("text")
                 comment = f("comment").strip()
                 if not comment and not selection.strip():
-                    return self._send(400, json.dumps({"ok": False, "error": "empty feedback"}), "application/json")
+                    return self._json(400, {"ok": False, "error": "empty feedback"})
                 rec = {
                     # a browser that sends a client id names the note, so it can show
                     # it before this reply arrives, and Retry is applied once
@@ -500,31 +524,19 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, dict({"ok": True, "id": saved["id"]}, **(GONE_ADD if saved.get("deleted") else {})))
 
             if path == "/anno-feedback-remove":
-                page = f("page").strip()
-                rid = f("id").strip()
-                if not rid:
-                    return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
                 removed = _stored(remove_annotation, page, rid)  # None: another page's note
                 return self._changed(removed is not None, removed=removed or 0)
 
             if path == "/anno-feedback-edit":
-                page = f("page").strip()
-                rid = f("id").strip()
                 text = f("text")
-                if not rid:
-                    return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
                 edited = _stored(edit_annotation, page, rid, text, cid)
                 print(f"  [annotation-edit] {len(text)} chars")
                 return self._changed(edited > 0, edited=edited)
 
             if path == "/anno-removed-add":
-                page = f("page").strip()
-                i = f("id").strip()
                 text = f("text")
-                if not i or not text.strip():
-                    return self._send(400, json.dumps({"ok": False, "error": "missing id or text"}), "application/json")
                 item = {
-                    "id": i,
+                    "id": rid,
                     "srckey": f("srckey").strip(),
                     "srclabel": f("srclabel").strip(),
                     "text": text,
@@ -535,29 +547,21 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
                 if ev is None:  # its page would not show it: nothing was written
                     raise _NotSaved()
-                live = any(c["id"] == i for c in _stored(load_removed, page))  # not when undone since
+                live = any(c["id"] == rid for c in _stored(load_removed, page))  # not when undone since
                 print(f"  [removed] {len(text)} chars")
                 return self._json(200, dict(item, ts=ev.get("ts", ""), **({} if live else GONE_ADD)))
 
             if path == "/anno-removed-undo":
-                page = f("page").strip()
-                i = f("id").strip()
-                if not i:
-                    return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                ev = _stored(_append_removed_event, page, {"op": "remove", "id": i, "cid": cid})
+                ev = _stored(_append_removed_event, page, {"op": "remove", "id": rid, "cid": cid})
                 return self._changed(ev is not None)
 
-            if path == "/anno-removed-edit":
-                page = f("page").strip()
-                i = f("id").strip()
-                if not i:
-                    return self._send(400, json.dumps({"ok": False, "error": "missing id"}), "application/json")
-                ev = _stored(_append_removed_event, page, {"op": "edit", "id": i, "reason": f("reason"), "cid": cid})
-                print("  [removed-edit]")
-                return self._changed(ev is not None)
+            # /anno-removed-edit
+            ev = _stored(_append_removed_event, page, {"op": "edit", "id": rid, "reason": f("reason"), "cid": cid})
+            print("  [removed-edit]")
+            return self._changed(ev is not None)
 
         if path != "/submit":
-            return self._send(404, json.dumps({"ok": False, "error": "not found"}), "application/json")
+            return self._json(404, {"ok": False, "error": "not found"})
 
         raw = self._read_body()
         if raw is None:
@@ -586,7 +590,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             # sent by the plan page, and not part of the saved review
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
-            return self._send(status, json.dumps({"ok": False, "error": str(e)}), "application/json")
+            return self._json(status, {"ok": False, "error": str(e)})
         if hub not in ("", hub_id()):
             return self._json(409, OTHER_HUB)
         try:

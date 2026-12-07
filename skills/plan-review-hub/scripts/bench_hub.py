@@ -3,7 +3,7 @@
 
 Builds 30 plans of 5 documents (about 600 lines each), gives plan-00 a 1,000-line
 diff document and 60 saved annotations, then times what a request does. Render
-times are cold: the markdown cache is emptied before every run. Exits 1 when a
+times are cold: the markdown and outline caches are emptied before every run. Exits 1 when a
 budget is missed. Run directly or through `validate_skill.py --bench`.
 """
 import gzip
@@ -17,7 +17,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from prh import markdown  # noqa: E402
+from prh import markdown, pages  # noqa: E402
 from prh.config import CFG  # noqa: E402
 from prh.loader import load_plans  # noqa: E402
 from prh.pages import render_index, render_plan  # noqa: E402
@@ -117,6 +117,7 @@ def main():
 
         def cold_plan_page():
             markdown._render_text.cache_clear()
+            pages._outlined.cache_clear()
             plan_page()
 
         with open(os.path.join(root, "plans/plan-00/changes.md"), encoding="utf-8") as fh:

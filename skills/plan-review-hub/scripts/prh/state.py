@@ -24,9 +24,9 @@ def state_dir():
 
 
 def feedback_dir():
-    d = os.path.join(state_dir(), "feedback")
-    os.makedirs(d, exist_ok=True)
-    return d
+    # Paths only: a reader never makes a folder. _replace_file and _append_line
+    # make the one they write into.
+    return os.path.join(state_dir(), "feedback")
 
 
 def feedback_file_path(key):
@@ -98,6 +98,7 @@ def _replace_file(path, text, encoding="utf-8"):
     of its own, so a stray folder or another writer cannot block it. Bytes a log was
     read with as surrogate escapes go back as they were. A file that exists keeps its
     mode, as an in-place write keeps it, so a private review stays private."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     mode = None  # made as open() makes any file: 0666 less the umask
     if os.name != "nt":  # Windows has only a read-only flag, which would block the replace
         with contextlib.suppress(FileNotFoundError):
@@ -316,6 +317,7 @@ def _carry_legacy_log(path, key):
 def _append_line(path, line):
     """Append one record to a jsonl log. A last record left without its newline (a
     crash or a full disk mid-append) is ended first, so the two never run together."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.isfile(path) and os.path.getsize(path):
         with open(path, "rb") as fh:
             fh.seek(-1, os.SEEK_END)
@@ -325,25 +327,13 @@ def _append_line(path, line):
         fh.write(line + "\n")
 
 
-def annotations_dir():
-    d = os.path.join(state_dir(), "annotations")
-    os.makedirs(d, exist_ok=True)
-    return d
-
-
 def annotation_path(key):
-    return os.path.join(annotations_dir(), f"{_state_name(key)}.jsonl")
-
-
-def removed_dir():
-    d = os.path.join(state_dir(), "annotations-removed")
-    os.makedirs(d, exist_ok=True)
-    return d
+    return os.path.join(state_dir(), "annotations", f"{_state_name(key)}.jsonl")
 
 
 def removed_path(key):
     """Per-page removed/cut event log (decision: removed_scope = per_page)."""
-    return os.path.join(removed_dir(), f"{_state_name(key)}.jsonl")
+    return os.path.join(state_dir(), "annotations-removed", f"{_state_name(key)}.jsonl")
 
 
 def _anno_id(rec):

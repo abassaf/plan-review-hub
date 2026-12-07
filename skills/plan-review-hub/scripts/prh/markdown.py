@@ -22,11 +22,25 @@ def _allowed_link(url):
     return not m or m.group(1).lower() in ("http", "https", "mailto")
 
 
+_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\0]*)\)")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)\0]+)\)")
+_MD_CODE = re.compile(r"`([^`]+)`")
+_MD_BOLD = re.compile(r"\*\*([^*]+)\*\*")
+# italics: a single * pair, not part of a ** run, wrapping non-space text
+_MD_ITALIC = re.compile(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
+_MD_ABSOLUTE = re.compile(r"\[([^\]]+)\]\((https?://[^)\0]+)\)")
+_MD_RELATIVE = re.compile(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)")
+_MD_ANY_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_HELD = re.compile(r"\0(\d+)\0")  # a held item's placeholder
+
+
 def inline_md(s, links=True):
     """Render inline markdown (bold, italic, code, links) to HTML. Escapes HTML first.
     Pass links=False to collapse [text](url) to just the text — use inside <a> containers
     to avoid invalid nested anchors."""
     s = html.escape(s.replace("\0", ""))
+    if "[" not in s and "`" not in s and "*" not in s:
+        return s  # nothing any rule below can match: most lines of prose
 
     # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
     # http(s), or data:image). A rejected one stays literal text, never a link.
@@ -43,22 +57,21 @@ def inline_md(s, links=True):
             held.append(m.group(0))
         return f"\0{len(held) - 1}\0"
 
-    s = re.sub(r"!\[([^\]]*)\]\(([^)\0]*)\)", hold, s)
+    s = _MD_IMAGE.sub(hold, s)
 
     # a link to any other scheme (javascript:, data:, file:...) stays literal text,
     # its label included, held aside before a rule could add markup to the label
     def hold_link(m):
         if _allowed_link(m.group(2)):
             return m.group(0)
-        raw.append(re.sub(r"\0(\d+)\0", lambda r: raw[int(r.group(1))], m.group(0)))
+        raw.append(_HELD.sub(lambda r: raw[int(r.group(1))], m.group(0)))
         held.append(raw[-1])
         return f"\0{len(held) - 1}\0"
 
-    s = re.sub(r"\[([^\]]+)\]\(([^)\0]+)\)", hold_link, s)
-    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
-    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
-    # italics: a single * pair, not part of a ** run, wrapping non-space text
-    s = re.sub(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<em>\1</em>", s)
+    s = _MD_LINK.sub(hold_link, s)
+    s = _MD_CODE.sub(r"<code>\1</code>", s)
+    s = _MD_BOLD.sub(r"<strong>\1</strong>", s)
+    s = _MD_ITALIC.sub(r"<em>\1</em>", s)
     # markdown links [text](url)
     if links:
         # Each anchor is held aside as it is made, so a later scan cannot read a new
@@ -69,19 +82,19 @@ def inline_md(s, links=True):
                 if not _allowed_link(m.group(2)):
                     return m.group(0)
                 raw.append(m.group(0))
-                held.append(re.sub(r"\0(\d+)\0", lambda r: held[int(r.group(1))],
-                                   f'<a href="{m.group(2)}"{attrs}>{m.group(1)}</a>'))
+                held.append(_HELD.sub(lambda r: held[int(r.group(1))],
+                                      f'<a href="{m.group(2)}"{attrs}>{m.group(1)}</a>'))
                 return f"\0{len(held) - 1}\0"
             return emit
 
         # absolute http/https links — open in a new tab
-        s = re.sub(r"\[([^\]]+)\]\((https?://[^)\0]+)\)", anchor(' target="_blank" rel="noopener"'), s)
+        s = _MD_ABSOLUTE.sub(anchor(' target="_blank" rel="noopener"'), s)
         # relative and mailto: links, open in the same tab
-        s = re.sub(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)", anchor(""), s)
+        s = _MD_RELATIVE.sub(anchor(""), s)
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
-        s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    return re.sub(r"\0(\d+)\0", lambda m: held[int(m.group(1))], s)
+        s = _MD_ANY_LINK.sub(r"\1", s)
+    return _HELD.sub(lambda m: held[int(m.group(1))], s)
 
 
 # ─── inline HTML sanitiser ─────────────────────────────────────────────────────
@@ -377,6 +390,19 @@ def inline_svg_asset(name):
         return ""
 
 
+_CHECKBOX = re.compile(r"^\[([xX ])\]\s*")
+_HEADING_START = re.compile(r"^#{1,4}\s+")
+_HEADING = re.compile(r"^(#{1,4})\s+(.+)$")
+_BULLET = re.compile(r"^\s*[-*]\s+")
+_BULLET_ITEM = re.compile(r"^\s*[-*]\s+(.*)$")
+_OLIST = re.compile(r"^\s*\d+\.\s+")
+_OLIST_ITEM = re.compile(r"^\s*\d+\.\s+(.*)$")
+_TABLE_SEP = re.compile(r"^\s*\|[\s\|\-:]+\|\s*$")
+_HR = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
+_QUOTE_MARK = re.compile(r"^\s*>\s?")
+_INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$")
+
+
 def md_to_html(text):
     """
     Minimal Markdown → HTML.
@@ -389,34 +415,25 @@ def md_to_html(text):
     Checkboxes: [ ] → ☐  [x]/[X] → ☑  (rendered AFTER html.escape so the
     span is never escaped).
     """
-    def inline(s):
-        return inline_md(s)
+    inline = inline_md
 
-    def checkbox(rendered):
-        # html.escape has already run; inject the span safely
-        return re.sub(
-            r"^\[([xX ])\]\s*",
-            lambda mm: (
-                "<span class='chk chk-done'>&#9745;</span> "
-                if mm.group(1) in "xX"
-                else "<span class='chk'>&#9744;</span> "
-            ),
-            rendered,
-        )
+    def checkbox(rendered):  # html.escape has already run; inject the span safely
+        return _CHECKBOX.sub(lambda mm: "<span class='chk chk-done'>&#9745;</span> " if mm.group(1) in "xX"
+                             else "<span class='chk'>&#9744;</span> ", rendered)
 
     lines = text.splitlines()
     n = len(lines)
     out = []
     i = 0
 
-    is_heading = lambda s: re.match(r"^#{1,4}\s+", s)
-    is_bullet = lambda s: re.match(r"^\s*[-*]\s+", s)
-    is_olist = lambda s: re.match(r"^\s*\d+\.\s+", s)
+    is_heading = _HEADING_START.match
+    is_bullet = _BULLET.match
+    is_olist = _OLIST.match
     is_quote = lambda s: s.lstrip().startswith(">")
     is_fence = lambda s: s.lstrip().startswith("```")
     is_table_row = lambda s: s.strip().startswith("|") and s.strip().endswith("|")
-    is_table_sep = lambda s: bool(re.match(r"^\s*\|[\s\|\-:]+\|\s*$", s))
-    is_hr = lambda s: bool(re.match(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$", s))
+    is_table_sep = lambda s: bool(_TABLE_SEP.match(s))
+    is_hr = lambda s: bool(_HR.match(s))
     # GFM table support — see references/provider-notes.md (GitHub Copilot CLI section)
 
     def block_starts(raw_line):
@@ -448,7 +465,7 @@ def md_to_html(text):
             continue
 
         # heading (single line)
-        m = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        m = _HEADING.match(stripped)
         if m:
             lvl = min(len(m.group(1)) + 2, 6)
             out.append(f"<h{lvl} class='md-h'>{inline(m.group(2))}</h{lvl}>")
@@ -464,20 +481,24 @@ def md_to_html(text):
         if is_quote(line):
             q_lines = []
             while i < n and is_quote(lines[i]):
-                q_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                q_lines.append(_QUOTE_MARK.sub("", lines[i]))
                 i += 1
             inner = md_to_html("\n".join(q_lines))
             out.append(f"<blockquote class='md-quote'>{inner}</blockquote>")
             continue
 
-        # bullet list: each item may wrap across indented continuation lines
-        if is_bullet(line):
-            out.append("<ul class='md-ul'>")
+        # bullet or ordered ("1. ") list: each item may wrap across indented continuation
+        # lines, and a bullet item may start with a checkbox
+        listed = ("ul", _BULLET_ITEM, checkbox) if is_bullet(line) else (
+            ("ol", _OLIST_ITEM, str) if is_olist(line) else None)
+        if listed:
+            tag, item, mark = listed
+            out.append(f"<{tag} class='md-{tag}'>")
             while i < n:
                 cur = lines[i]
                 if not cur.strip():
                     break
-                mm = re.match(r"^\s*[-*]\s+(.*)$", cur)
+                mm = item.match(cur)
                 if not mm:
                     break
                 parts = [mm.group(1).strip()]
@@ -485,27 +506,8 @@ def md_to_html(text):
                 while i < n and lines[i].strip() and not block_starts(lines[i]):
                     parts.append(lines[i].strip())
                     i += 1
-                out.append(f"<li>{checkbox(inline(' '.join(parts)))}</li>")
-            out.append("</ul>")
-            continue
-
-        # ordered list: "1. ", "2. " … each item may wrap across lines
-        if is_olist(line):
-            out.append("<ol class='md-ol'>")
-            while i < n:
-                cur = lines[i]
-                if not cur.strip():
-                    break
-                mm = re.match(r"^\s*\d+\.\s+(.*)$", cur)
-                if not mm:
-                    break
-                parts = [mm.group(1).strip()]
-                i += 1
-                while i < n and lines[i].strip() and not block_starts(lines[i]):
-                    parts.append(lines[i].strip())
-                    i += 1
-                out.append(f"<li>{inline(' '.join(parts))}</li>")
-            out.append("</ol>")
+                out.append(f"<li>{mark(inline(' '.join(parts)))}</li>")
+            out.append(f"</{tag}>")
             continue
 
         # horizontal rule: ---, ***, ___
@@ -535,8 +537,7 @@ def md_to_html(text):
         # contained inline SVG: a standalone image line pointing at a hub-assets .svg
         # with an ?inline flag renders the SVG markup inline (so it inherits the page
         # theme via currentColor) instead of an escaped <img>. Assets-only, .svg-only.
-        m_isvg = re.match(
-            r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$", stripped)
+        m_isvg = _INLINE_SVG.match(stripped)
         if m_isvg:
             svg = inline_svg_asset(m_isvg.group(2))
             if svg:

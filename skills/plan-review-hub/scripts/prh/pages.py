@@ -1,5 +1,6 @@
 """The views: hub index, plan page, findings audit and research doc."""
 import datetime
+import functools
 import html
 import os
 import re
@@ -201,6 +202,7 @@ def render_index(plans, theme_css, segments=()):
 _HEADING = re.compile(r"<h([34]) class='md-h'>(.*?)</h\1>", re.S)
 
 
+@functools.lru_cache(maxsize=256)  # rendered is usually the markdown cache's own string
 def _outlined(rendered, n):
     """A rendered document with ids on its top two heading levels, and the outline
     links to them. Only attributes are added: the text that notes are anchored to

@@ -575,6 +575,92 @@ class RenderCache(ProjectCase):
         write(self.root, "assets/diagram.svg", SVG.replace('width="10"', 'width="7"'))
         self.assertIn('width="7"', self.page())
 
+    def test_an_outline_follows_its_document(self):
+        # outlines are cached by the rendered text they are read from
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "## First heading\n")
+        self.assertIn(">First heading</a>", self.page())
+        write(self.plans, "x/a.md", "## Other heading\n")
+        page = self.page()
+        self.assertIn(">Other heading</a>", page)
+        self.assertNotIn(">First heading</a>", page)
+
+    def test_reading_makes_no_state_folder(self):
+        # only a write makes the folder it writes into
+        write(self.plans, "x/plan.json", {"docs": []})
+        plans = serve.load_plans()
+        serve.render_index(plans, "")
+        serve.render_plan(plans[0], plans, "")
+        for key in ("x", "team/x"):
+            serve.load_annotations(key), serve.load_removed(key), serve.get_feedback(key)
+        folders = ("annotations", "annotations-removed", "feedback")
+        self.assertEqual([f for f in folders if os.path.exists(os.path.join(self.state, f))], [])
+        serve.edit_annotation("x", "n1", "text"), serve.remove_annotation("x", "n1")
+        self.assertEqual([f for f in folders if os.path.exists(os.path.join(self.state, f))], [])
+        self.assertIsNotNone(sys.modules["prh.state"].append_annotation("x", {"id": "n1", "srckey": "x"}))
+        self.assertIsNotNone(serve._append_removed_event("x", {"op": "add", "id": "c1", "srckey": "x"}))
+        self.assertEqual(sys.modules["prh.state"].save_feedback("x", {"planId": "x"})[0], True)
+        self.assertEqual([f for f in folders if os.path.isdir(os.path.join(self.state, f))], list(folders))
+
+
+class PlanDiscovery(ProjectCase):
+    def test_only_folders_inside_the_plans_directory_are_listed(self):
+        outside = os.path.join(self.root, "outside")
+        write(outside, "evil/plan.json", {})
+        write(outside, "hubby/plans/x/plan.json", {})
+        write(self.plans, "real/plan.json", {})
+        write(self.plans, "hub-in/plans/inner/plan.json", {})
+        write(self.plans, "hub-out/plan.json", {})
+        write(self.plans, "plan/plans/z/plan.json", {})
+        os.makedirs(os.path.join(self.plans, "hub-linked"))
+        for target, link in ((os.path.join(outside, "evil"), "out-link"), ("real", "in-link"),
+                             (os.path.join(outside, "hubby"), "hub-link-out"),
+                             (os.path.join(outside, "hubby", "plans"), "hub-out/plans"),
+                             (os.path.join(self.plans, "hub-in", "plans"), "hub-linked/plans")):
+            os.symlink(target, os.path.join(self.plans, link))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            plans = serve.load_plans()
+            outer = sys.modules["prh.loader"]._load_generic(os.path.join(outside, "hubby", "plans"))
+        self.assertEqual([(p["id"], p["_is_hub"], p.get("_child_count")) for p in plans],
+                         [("hub-in", True, 1), ("hub-linked", True, 1), ("in-link", False, None), ("real", False, None)])
+        self.assertEqual(outer, [])
+        for name, reason in (("hub-link-out", "resolves outside"), ("hub-out", "resolves outside"),
+                             ("out-link", "resolves outside"), ("plan", "'plan' is a reserved")):
+            self.assertIn(f"skipping {os.path.join(self.plans, name)}: {reason}", err.getvalue())
+        self.assertIn(f"skipping {os.path.join(outside, 'hubby', 'plans', 'x')}: resolves outside", err.getvalue())
+
+
+class VersionLookup(ProjectCase):
+    """plan_dir, the version poll's lookup, goes by file versions like the poll itself."""
+
+    def test_the_poll_follows_every_change_to_a_level(self):
+        loader = sys.modules["prh.loader"]
+        a, b, c = (os.path.join(self.plans, n) for n in "abc")
+        write(self.plans, "a/plan.json", {"id": "alpha"})
+        write(self.plans, "b/plan.json", {"id": "beta"})
+        self.assertEqual((loader.plan_dir("alpha"), loader.plan_dir("beta"), loader.plan_dir("a")), (a, b, None))
+        # a second poll of an unchanged level reads no plan.json
+        with mock.patch.object(loader, "read_text", side_effect=AssertionError("read")):
+            self.assertEqual(loader.plan_dir("beta"), b)
+        # an id changed in place, at the same size and with its old mtime
+        path = os.path.join(b, "plan.json")
+        old = os.stat(path)
+        with open(path, "r+", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": "betb"}))
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual((os.stat(path).st_size, os.stat(path).st_mtime_ns), (old.st_size, old.st_mtime_ns))
+        self.assertEqual((loader.plan_dir("beta"), loader.plan_dir("betb")), (None, b))
+        # a plan added, one removed, and a leaf that becomes a sub-hub
+        write(self.plans, "c/plan.json", {})
+        self.assertEqual(loader.plan_dir("c"), c)
+        shutil.rmtree(a)
+        self.assertIsNone(loader.plan_dir("alpha"))
+        write(self.plans, "c/plans/x/plan.json", {})
+        self.assertEqual((loader.plan_dir("c"), loader.plan_dir("c/x")), (None, os.path.join(c, "plans", "x")))
+        write(self.plans, "c/plans/x/plan.json", {"id": "y"})
+        self.assertEqual((loader.plan_dir("c/x"), loader.plan_dir("c/y")), (None, os.path.join(c, "plans", "x")))
+
 
 # ─── inline HTML: a plan's headline and an audit's why ───────────────────────
 
@@ -1169,6 +1255,7 @@ class StateRoundTrips(ProjectCase):
         # and a last line without one gets one.
         note = lambda i: json.dumps({"id": i, "srckey": "x", "text": i}).encode()
         path = serve.annotation_path("x")
+        os.makedirs(os.path.dirname(path))  # a path is only a path: no reader makes a folder
         with open(path, "wb") as fh:
             fh.write(note("n1") + b"\r\n" + note("n2") + b"\r" + BAD_LINE)
         self.assertEqual(serve.edit_annotation("x", "n1", "changed"), 1)
@@ -1558,6 +1645,26 @@ class InProcess(ProjectCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         return server.server_address
+
+    def test_a_reply_nobody_reads_holds_up_no_other_request(self):
+        # requests are worked out one at a time, but each reply is sent after that
+        write(self.plans, "alpha/plan.json", {"mockups": ["big.html"]})
+        write(self.plans, "alpha/big.html", "<p>" + "x" * (16 << 20))
+        address = self.serve_in_process(type("Quiet", (serve.HubHandler,), {
+            "timeout": 5, "log_message": lambda *args: None}))
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sock.connect(address)
+        sock.sendall(b"GET /mock/alpha/-/big.html HTTP/1.1\r\nHost: x\r\n\r\n")
+        sock.recv(1)  # the reply has started, and stalls once the buffers are full
+        time.sleep(0.2)
+        started = time.perf_counter()
+        conn = http.client.HTTPConnection(*address, timeout=4)
+        with contextlib.closing(conn):
+            conn.request("GET", "/plan/alpha")
+            self.assertEqual(conn.getresponse().status, 200)
+        self.assertLess(time.perf_counter() - started, 1)
 
     def post(self, address, path, **fields):
         conn = http.client.HTTPConnection(*address, timeout=3)
@@ -2408,6 +2515,16 @@ class HttpSmoke(unittest.TestCase):
                 self.assertEqual(gzip.decompress(packed[2]), plain)
         for path, accept in (("/plan/alpha", "gzip;q=0"), ("/hub-assets/dot.png", "gzip")):
             self.assertNotIn("Content-Encoding", self.fetch(path, {"Accept-Encoding": accept})[1], path)
+
+    def test_a_gzipped_page_follows_an_edit_that_keeps_its_size(self):
+        # gzip output is cached by the page it compresses
+        doc = os.path.join(self.root, "plans/alpha/proposal.md")
+        for word in ("Alpha body.", "Bravo body."):
+            with open(doc, "r+", encoding="utf-8") as fh:
+                fh.write("# Proposal\n\n%s\n" % word)
+            status, headers, body = self.fetch("/plan/alpha", {"Accept-Encoding": "gzip"})
+            self.assertEqual((status, headers["Content-Encoding"]), (200, "gzip"))
+            self.assertIn(word.encode(), gzip.decompress(body))
 
     def test_pages_revalidate_with_an_etag(self):
         status, headers, _ = self.fetch("/plan/alpha")
