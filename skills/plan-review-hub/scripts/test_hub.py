@@ -22,6 +22,7 @@ import ntpath
 import os
 import random
 import re
+import select
 import shutil
 import signal
 import socket
@@ -3617,7 +3618,7 @@ class ServerCleanup(unittest.TestCase):
 
     def test_a_failed_kill_still_ends_the_child(self):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        self.addCleanup(proc.wait)
+        self.addCleanup(proc.wait, timeout=3)
         self.addCleanup(type(proc).kill, proc)
         error = PermissionError("cannot kill")
         with mock.patch.object(proc, "kill", side_effect=error):
@@ -3632,9 +3633,10 @@ class ServerCleanup(unittest.TestCase):
                                  "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                                  "print(flush=True); time.sleep(30)"], stdout=subprocess.PIPE)
         self.addCleanup(proc.stdout.close)
-        self.addCleanup(proc.wait)
+        self.addCleanup(proc.wait, timeout=3)
         self.addCleanup(type(proc).kill, proc)
-        proc.stdout.readline()  # it ignores the signal from here on
+        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "the child never got ready")
+        self.assertEqual(proc.stdout.readline(), b"\n")  # it ignores the signal from here on
         error, kill, calls = OSError("busy"), proc.kill, []
 
         def fails_once():
