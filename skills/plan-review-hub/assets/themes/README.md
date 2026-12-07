@@ -16,13 +16,15 @@ PLAN_HUB_THEME=path/to/my-theme.css python3 scripts/serve.py
 - The theme file is placed in the page ahead of `assets/hub.css`.
 - `hub.css` carries a built-in light palette, on `html`. A theme's `:root` outranks it, so a theme
   only needs to set the tokens it changes.
-- `default.css` sets each colour three times: light on `:root, [data-theme=light]`; dark inside
-  `@media (prefers-color-scheme: dark)` for a dark system; and the same dark values on
-  `[data-theme=dark]` for the Light / Dark / System toggle in the top bar. Keep the two dark
-  blocks identical.
+- `default.css` sets each colour once, as `light-dark(<light>, <dark>)` on `:root`, with
+  `color-scheme: light dark`. The browser picks the side that matches the system, and the
+  Light / Dark / System toggle in the top bar sets `color-scheme` to `light` or `dark` on
+  `[data-theme=light]` or `[data-theme=dark]` to force one. `light-dark()` needs Chrome 123,
+  Safari 17.5 or Firefox 120. A theme written in the older style, with a light block and two
+  dark blocks, still works.
 - The toggle shows only when the theme sets `--theme-toggle: inline-flex`. A theme with one
   palette leaves it out, and the hub then stays in that palette whatever the system says.
-- `color-scheme` is set with each palette, so native scrollbars and form controls follow it.
+- `color-scheme` also makes native scrollbars and form controls follow the palette.
 
 ## Colour tokens
 
@@ -85,4 +87,4 @@ and `--radius-pill`.
 
 Only the tokens that differ need to be set; the rest come from the built-in light palette.
 A short theme like this has one palette, so the toggle is hidden. For a theme with a dark
-palette as well, copy `default.css` whole and edit its three blocks.
+palette as well, copy `default.css` whole and edit both sides of each `light-dark()`.

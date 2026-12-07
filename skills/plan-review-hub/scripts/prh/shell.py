@@ -6,6 +6,7 @@ the script as data-* attributes on <body> and the content containers."""
 import hashlib
 import html
 import os
+import re
 
 from .config import CFG, REPO, _abs
 from .loader import hub_title, hub_url
@@ -51,9 +52,15 @@ ICONS = {
     "info":     "<circle cx='12' cy='12' r='9'/><path d='M12 11v5M12 7.5v.5'/>",
     "book":     "<path d='M5 4h13v16H5zM9 4v16'/>",
 }
-SPRITE = ("<svg hidden width='0' height='0'>"
-          + "".join(f"<symbol id='i-{name}' viewBox='0 0 24 24'>{shape}</symbol>" for name, shape in ICONS.items())
-          + "</svg>")
+SPRITE = "<svg hidden width='0' height='0'></svg>"
+
+
+def with_sprite(page):
+    """The page with the symbols for the icons it uses, in place of SPRITE."""
+    used = set(re.findall(r"href='#i-([a-z]+)'", page))
+    symbols = "".join(f"<symbol id='i-{name}' viewBox='0 0 24 24'>{shape}</symbol>"
+                      for name, shape in ICONS.items() if name in used)
+    return page.replace(SPRITE, SPRITE[:-6] + symbols + "</svg>", 1)
 
 
 def icon(name):
@@ -137,14 +144,16 @@ def render_progress_card(plan_id, progress):
 </div>"""
 
 
-def annotation_ui_html():
-    """Selection popup (comment / cut), hover tooltip, and the notes sheet."""
+def annotation_ui_html(anno_mode="full"):
+    """Selection popup (comment / cut), hover tooltip, and the notes sheet. A research doc
+    (anno_mode "feedback-only") takes comments only, so its cut controls are hidden."""
+    cut = " hidden" if anno_mode == "feedback-only" else ""
     return f"""
 <div id="keep-pop" class="keep-pop popover" hidden>
   <textarea class="kp-comment" placeholder="Feedback..." aria-label="Comment on the selected text"></textarea>
   <div class="kp-row">
     <button type="button" class="btn btn-sm kp-feedback" title="Save as feedback (Cmd/Ctrl+Enter)">{icon('check')}Comment</button>
-    <button type="button" class="btn btn-sm btn-destructive kp-remove" title="Mark as removed/cut (Cmd+Option+Delete)">{icon('x')}Cut</button>
+    <button type="button" class="btn btn-sm btn-destructive kp-remove" title="Mark as removed/cut (Cmd+Option+Delete)"{cut}>{icon('x')}Cut</button>
   </div>
 </div>
 <div id="anno-tip" class="anno-tip tooltip" hidden></div>
@@ -153,7 +162,7 @@ def annotation_ui_html():
   <button type="button" class="btn btn-ghost btn-icon" data-sheet="" aria-label="Close notes">{icon('x')}</button></div>
   <div class="tabs">
     <button type="button" class="tab anno-tab on" data-tab="feedback">Feedback <span class="badge fb-count">0</span></button>
-    <button type="button" class="tab anno-tab" data-tab="removed">Removed <span class="badge cut-count">0</span></button>
+    <button type="button" class="tab anno-tab" data-tab="removed"{cut}>Removed <span class="badge cut-count">0</span></button>
   </div>
   <div class="anno-pane" data-pane="feedback">
     <div class="fb-list"></div>
@@ -214,7 +223,7 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
     notes_btn = ("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
                  f"aria-pressed='false' aria-labelledby='notes-label notes-total'>{icon('message')}"
                  "<span id='notes-label'>Notes</span> <span class='anno-total' id='notes-total'>0</span></button>") if page_key else ""
-    return f"""<!doctype html>
+    return with_sprite(f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -236,9 +245,9 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
   {notes_btn}{KEYS_BTN}{THEME_TOGGLE}
 </header>
 {body_html}
-{annotation_ui_html() if page_key else ""}
+{annotation_ui_html(anno_mode) if page_key else ""}
 {TAB_BAR if bar else ""}
 {SHORTCUTS}
 <script src="{asset_url("hub.js")}" defer></script>
 </body>
-</html>"""
+</html>""")
