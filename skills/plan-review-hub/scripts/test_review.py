@@ -59,8 +59,10 @@ def run_git(repo, *args, input=None):
     env = dict(os.environ, GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.com",
                GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.com",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    return subprocess.run(["git", "-C", repo, *args], input=input, capture_output=True,
-                          check=True, env=env).stdout.decode()
+    # no detached `git maintenance run --auto` (git 2.56 starts one after a commit):
+    # it takes objects/maintenance.lock while a test snapshots .git
+    return subprocess.run(["git", "-C", repo, "-c", "maintenance.auto=false", *args], input=input,
+                          capture_output=True, check=True, env=env).stdout.decode()
 
 
 RENAMED = "".join("Line %d of a long document that keeps its content when renamed.\n" % i for i in range(30))
