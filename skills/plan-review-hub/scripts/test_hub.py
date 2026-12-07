@@ -3560,6 +3560,16 @@ class {name}(unittest.TestCase):
 """
 
 
+# runs a script as a release that passes every -X option on does (3.13.17, 3.15.2)
+PASSES_EVERY_X = """
+import runpy, subprocess, sys
+own = subprocess._args_from_interpreter_flags
+subprocess._args_from_interpreter_flags = lambda: own() + [
+    arg for name, value in sys._xoptions.items() for arg in ("-X", f"{name}={value}")]
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+
+
 class Runner(unittest.TestCase):
     """run_tests.py, on a folder of stand-in test files, and who calls it."""
 
@@ -3569,24 +3579,24 @@ class Runner(unittest.TestCase):
         for module, names in (("test_hub", ("HttpSmoke", "Other")), ("test_more", ("More",))):
             write(root, f"scripts/{module}.py", "import json, os, sys, unittest\n"
                   + "".join(RUNNER_NOTE.format(name=name) for name in names))
-        shutil.copy(os.path.join(HERE, "run_tests.py"), os.path.join(root, "scripts"))
-        for folder in ("notes", "caller"):
-            os.makedirs(os.path.join(root, folder))
-        caller = os.path.join(root, "caller")
-        done = subprocess.run(
-            [sys.executable, "-X", "pycache_prefix=cache", "-X", "cpu_count=3",
-             os.path.join(root, "scripts", "run_tests.py")],
-            cwd=caller, env=dict(os.environ, NOTES=os.path.join(root, "notes")),
-            capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("OK: 2 test files", done.stdout)
-        notes = {name: [json.loads(line) for line in read(os.path.join(root, "notes", name)).splitlines()]
-                 for name in ("HttpSmoke", "Other", "More")}
-        self.assertEqual({name: len(runs) for name, runs in notes.items()}, dict.fromkeys(notes, 1))
-        self.assertEqual(len({runs[0][0] for runs in notes.values()}), 3)  # three processes
-        for name, [(_, prefix, cpus)] in notes.items():
-            with self.subTest(name=name):
-                self.assertEqual((prefix, cpus), (os.path.join(caller, "cache"), "3"))
+        runner = shutil.copy(os.path.join(HERE, "run_tests.py"), os.path.join(root, "scripts"))
+        caller, noted = os.path.join(root, "caller"), os.path.join(root, "notes")
+        os.makedirs(caller)
+        for release, launcher in (("this one", []), ("passes every -X on", ["-c", PASSES_EVERY_X])):
+            with self.subTest(release=release):
+                shutil.rmtree(noted, True)
+                os.makedirs(noted)
+                done = subprocess.run(
+                    [sys.executable, "-X", "pycache_prefix=cache", "-X", "cpu_count=3", *launcher, runner],
+                    cwd=caller, env=dict(os.environ, NOTES=noted), capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("OK: 2 test files", done.stdout)
+                notes = {name: [json.loads(line) for line in read(os.path.join(noted, name)).splitlines()]
+                         for name in ("HttpSmoke", "Other", "More")}
+                self.assertEqual({name: len(runs) for name, runs in notes.items()}, dict.fromkeys(notes, 1))
+                self.assertEqual(len({runs[0][0] for runs in notes.values()}), 3)  # three processes
+                self.assertEqual({(prefix, cpus) for [(_, prefix, cpus)] in notes.values()},
+                                 {(os.path.join(caller, "cache"), "3")})
 
     def test_the_skill_smoke_runs_every_test_file(self):
         spec = importlib.util.spec_from_file_location("validate_skill", os.path.join(HERE, "validate_skill.py"))

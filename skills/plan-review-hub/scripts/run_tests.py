@@ -35,8 +35,14 @@ unittest.main(module=module, argv=["unittest"], testLoader=Loader())
 
 def interpreter_flags():
     """This interpreter's flags, for the test processes."""
-    flags = subprocess._args_from_interpreter_flags()
-    # and the two -X options used here that the line above drops
+    # Releases differ: 3.13.17 and 3.15.2 pass every -X option on, older ones neither
+    # of these two. CPython takes the first of a repeated one, so theirs are dropped.
+    flags = []
+    for flag in subprocess._args_from_interpreter_flags():
+        if flags[-1:] == ["-X"] and flag.split("=")[0] in ("pycache_prefix", "cpu_count"):
+            flags.pop()
+        else:
+            flags.append(flag)
     if sys.pycache_prefix:  # made absolute here: the tests run in another folder
         flags += ["-X", "pycache_prefix=" + os.path.abspath(sys.pycache_prefix)]
     if "cpu_count" in sys._xoptions:
