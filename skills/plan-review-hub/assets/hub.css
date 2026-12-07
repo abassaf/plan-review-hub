@@ -102,7 +102,7 @@ progress::-moz-progress-bar{background:var(--primary)}
 kbd{padding:3px 5px;border:1px solid var(--border);border-radius:4px;font:500 11px/1 var(--font-mono)}
 .popover,dialog{background:var(--popover);box-shadow:var(--shadow-lg)}
 .tooltip{max-width:300px;padding:6px 9px;background:var(--foreground);color:var(--background);box-shadow:var(--shadow)}
-.toasts{position:fixed;left:16px;bottom:calc(var(--bar) + 16px);z-index:40;max-width:calc(100vw - 32px)}
+.toasts{position:fixed;left:16px;bottom:calc(var(--bar) + 16px);z-index:40;max-width:min(440px,calc(100vw - 32px))}
 .toast{flex-wrap:wrap;gap:8px 12px;padding:10px 14px}
 .toast small{flex-basis:100%}
 dialog{max-width:min(440px,calc(100vw - 32px));padding:var(--space-5)}

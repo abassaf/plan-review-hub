@@ -2449,7 +2449,7 @@ class HttpSmoke(unittest.TestCase):
             self.assertEqual(page.count(f"data-theme='{theme}'"), 1)
         for component in ("btn btn-secondary", "btn btn-outline", "btn btn-ghost", "btn btn-destructive",
                           "btn-icon", "badge badge-success", "class='card'", "class='input'", "<textarea",
-                          "class='opt'", "class='seg'", "class='tabs'", "sheet-head", "class='popover'",
+                          "class='opt'", "class='seg'", "class='tabs'", "sheet-head", "class='popover kp-bar'", "class='cite'", "class='cite changed'",
                           "popover toast", "<kbd>", "class='tooltip'", "alert alert-warning",
                           "class='breadcrumb'", "class='skeleton'", "class='sep'", "<progress"):
             with self.subTest(component=component):

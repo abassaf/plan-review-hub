@@ -63,10 +63,17 @@ def _components(theme):
         _part("Breadcrumb", f"<nav class='breadcrumb' aria-label='Example breadcrumb'>"
                             f"{crumbs(('Hub', '#main'), ('Sub-hub', '#main'), ('Plan 02', None))}</nav>"),
         _part("Kbd", "<p><kbd>j</kbd> <kbd>k</kbd> headings &nbsp; <kbd>[</kbd> <kbd>]</kbd> plans &nbsp; <kbd>?</kbd> help</p>"),
-        _part("Popover", f"""<div class='popover' style='max-width:280px;padding:8px'>
-  <textarea placeholder='Feedback...' aria-label='Example comment'></textarea>
-  <div class='kp-row'><button class='btn btn-sm' type='button'>{icon('check')}Comment</button>
-  <button class='btn btn-sm btn-destructive' type='button'>{icon('x')}Cut</button></div></div>"""),
+        _part("Selection toolbar", f"""<div class='popover kp-bar' role='toolbar' aria-label='Example selection actions' style='display:inline-flex'>
+  <button class='btn btn-ghost btn-sm' type='button' aria-expanded='true'>{icon('message')}Comment</button>
+  <button class='btn btn-ghost btn-sm' type='button'>{icon('quote')}Cite</button>
+  <button class='btn btn-ghost btn-sm kp-remove' type='button'>{icon('strike')}Cut</button>
+  <button class='btn btn-ghost btn-sm' type='button'>{icon('link')}Copy link</button></div>
+<div class='popover kp-note' style='margin-top:6px'><textarea placeholder='Comment on this passage…' aria-label='Example comment'></textarea>
+  <div class='kp-row'><span class='xs muted'><kbd>⌘/Ctrl</kbd> <kbd>Enter</kbd></span>
+  <button class='btn btn-sm' type='button'>{icon('check')}Save comment</button></div></div>"""),
+        _part("Citation chip", "<p>Notes: see <span class='cite'><button type='button'>Proposal › Why · “Keep one port”</button></span>"
+                               " and <span class='cite changed'><button type='button'>Tasks · “Ship on Friday”</button></span>"
+                               " (its text changed since it was cited).</p>"),
         _part("Tooltip", "<p><span class='tooltip' style='display:inline-block'>"
                          "<span class='anno-tip-kind'>Feedback</span>Who owns the audit?</span></p>"),
         _part("Toast", """<div class='popover toast' role='status' style='max-width:420px'><span>This plan was updated by the agent</span>

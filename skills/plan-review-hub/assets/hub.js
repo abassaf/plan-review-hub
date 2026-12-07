@@ -405,20 +405,23 @@ function place(ed, node) {
   const r = ed.at && ed.contains(ed.at.endContainer) ? ed.at : doc.createRange();
   if (r !== ed.at) r.selectNodeContents(ed);
   r.collapse(false);
-  const f = new DocumentFragment();
-  f.append(...plain(ed).trim() ? [' '] : [], node, ' ');
+  const f = new DocumentFragment(), before = r.cloneRange();
+  before.setStart(ed, 0);
+  f.append(...(/\S$/.test(before.toString()) ? [' '] : []), node, ' ');
   r.insertNode(f); r.collapse(false);
   ed.at = r; keep(ed);
 }
 function cite() {
   const {anchor, label} = snap, id = 'c' + nextCite++, ch = (cites.set(id, {anchor, label}), chip(id));
   let ed = eds.includes(lastEd) ? lastEd : eds.find(x => x.dataset.target === 'notes');
+  const keys = POP.contains(doc.activeElement);
   hidePop(); getSelection()?.removeAllRanges();
   place(ed, ch);
   const pick = Object.assign(el('select', 'input'), {ariaLabel: 'Move citation ' + id + ' to'});
   pick.append(...eds.map(x => Object.assign(el('option', '', fieldName(x)), {selected: x === ed})));
   pick.onchange = () => { const from = ed; place(ed = eds[pick.selectedIndex], ch); keep(from); };
   toast(6000, el('span', '', 'Cited into'), pick, el('b', '', '[' + id + ']'));
+  if (keys) pick.focus();
 }
 // the clipboard API needs https
 function copyLink() {
