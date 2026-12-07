@@ -10,6 +10,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import sys
 import time
 import urllib.parse
@@ -181,6 +182,12 @@ class HubServer(http.server.ThreadingHTTPServer):
     # Python 3.9 listens with a backlog of 5, and macOS resets connections past it:
     # a browser opens up to six at once. 3.11 and later use 128.
     request_queue_size = 128
+
+    def server_bind(self):
+        # HTTPServer's own also asks socket.getfqdn() for server_name, which only CGI
+        # reads. With slow DNS that holds up start-up (35 s on GitHub's macOS runners).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
         # a phone dropping its connection is routine, not worth a traceback
@@ -577,16 +584,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
             return self._json(status, {"ok": False, "error": str(e)})
-        if hub not in ("", hub_id()):
-            return self._json(409, OTHER_HUB)
         try:
-            saved, rev = save_feedback(pid, data, rev)
+            ours = hub in ("", hub_id())  # reads, and may write, <state>/hub-id
+            if ours:
+                saved, rev = save_feedback(pid, data, rev)
         except UnreadableReview:  # replacing it would lose a review nobody has seen
             print("  [feedback] could not read the saved review")
             return self._json(500, {"ok": False, "error": "could not read the saved review"})
         except OSError:  # the default traceback would print a path named after the plan
             print("  [feedback] could not save")
             return self._json(500, {"ok": False, "error": "could not save"})
+        if not ours:
+            return self._json(409, OTHER_HUB)
         if not saved:  # rev is the stored review's: a resubmit that sends it replaces it
             return self._json(409, {"ok": False, "rev": rev, "error": "a newer review of this "
                                     "plan has been saved since this page loaded"})

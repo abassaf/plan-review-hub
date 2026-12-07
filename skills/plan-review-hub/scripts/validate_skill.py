@@ -186,8 +186,7 @@ def check_server_syntax() -> None:
 
 
 def run_test_suite() -> None:
-    for suite in ("scripts/test_hub.py", "scripts/test_hubctl.py"):
-        run_checked([sys.executable, suite])
+    run_checked([sys.executable, "scripts/run_tests.py"])  # every test_*.py
 
 
 def run_bench() -> None:
@@ -289,6 +288,7 @@ def check_provider_wording() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="start the server, fetch smoke-test pages and run the test suite")
+    parser.add_argument("--no-tests", action="store_true", help="with --smoke, leave the test suite out (CI runs it itself)")
     parser.add_argument("--bench", action="store_true", help="check the speed budgets (scripts/bench_hub.py)")
     args = parser.parse_args()
 
@@ -302,7 +302,8 @@ def main() -> int:
     ]
     if args.smoke:
         checks.append(("Python server smoke", smoke_server))
-        checks.append(("test suite", run_test_suite))
+        if not args.no_tests:
+            checks.append(("test suite", run_test_suite))
     if args.bench:
         checks.append(("speed budgets", run_bench))
 

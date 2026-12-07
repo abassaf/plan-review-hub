@@ -18,9 +18,11 @@ import importlib.util
 import io
 import json
 import locale
+import ntpath
 import os
 import random
 import re
+import select
 import shutil
 import signal
 import socket
@@ -589,6 +591,17 @@ class RenderCache(ProjectCase):
         self.assertIn(">Other heading</a>", page)
         self.assertNotIn(">First heading</a>", page)
 
+    def test_an_oversized_document_is_outlined_but_not_remembered(self):
+        pages = sys.modules["prh.pages"]
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "## Big heading\n\n" + "word " * 40000)
+        pages._outlined.cache_clear()
+        self.assertIn(">Big heading</a>", self.page())
+        self.assertEqual(pages._outlined.cache_info().currsize, 0)
+        write(self.plans, "x/a.md", "## Small heading\n")
+        self.assertIn(">Small heading</a>", self.page())
+        self.assertEqual(pages._outlined.cache_info().currsize, 1)
+
     def test_reading_makes_no_state_folder(self):
         # only a write makes the folder it writes into
         write(self.plans, "x/plan.json", {"docs": []})
@@ -731,6 +744,194 @@ class VersionLookup(ProjectCase):
         write(self.plans, "a/plan.json", {"tagline": "x"})
         loader.plan_dir("a")
         self.assertEqual(loader._parsed.cache_info().currsize, min(size + 1, 256))
+
+    def test_the_metadata_limit_counts_bytes(self):
+        loader = sys.modules["prh.loader"]
+        # 5,000 characters and 20,000 bytes of UTF-8
+        write(self.plans, "a/plan.json", json.dumps({"tagline": "\U0001F600" * 5000}, ensure_ascii=False))
+        loader._parsed.cache_clear()
+        self.assertEqual(loader.plan_dir("a"), os.path.join(self.plans, "a"))
+        self.assertEqual(loader._parsed.cache_info().currsize, 0)
+
+    def test_metadata_that_is_not_an_object_is_skipped(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "good/plan.json", {})
+        write(self.plans, "hub/plans/leaf/plan.json", {})
+        for text in ("[]", "5", '"x"', "null", '[{"id": "bad"}]'):
+            with self.subTest(text=text):
+                write(self.plans, "bad/plan.json", text)
+                write(self.plans, "hub/plan.json", text)
+                self.assertEqual((loader.plan_dir("bad"), loader.plan_dir("good")),
+                                 (None, os.path.join(self.plans, "good")))
+                self.assertEqual([p["id"] for p in serve.load_plans()], ["good", "hub"])
+                write(self.root, "openspec/changes/demo/plan.json", text)
+                write(self.root, "openspec/changes/demo/proposal.md", "# Demo")
+                with mock.patch.dict(serve.CFG, source="openspec"), mock.patch.object(loader, "REPO", self.root):
+                    self.assertEqual([p["title"] for p in serve.load_plans()], ["Demo"])
+
+    def test_a_filesystem_without_file_ids_matches_by_text_only(self):
+        loader = sys.modules["prh.loader"]
+        nameless = mock.Mock(st_ino=0, st_dev=1)  # as some network and FAT volumes answer
+        with mock.patch.object(os, "stat", return_value=nameless):
+            self.assertFalse(loader._within(os.path.join(self.root, "a"), os.path.join(self.root, "b")))
+
+    def test_another_windows_drive_is_outside(self):
+        loader = sys.modules["prh.loader"]
+        with mock.patch.object(os.path, "commonpath", ntpath.commonpath):
+            self.assertFalse(loader._within("C:\\hub\\plans", "D:\\hub\\plans\\a"))
+            self.assertTrue(loader._within("C:\\hub\\plans", "C:\\hub\\plans\\a"))
+
+
+class LinkedFiles(ProjectCase):
+    """A document linked in from outside the folder that lists it is not shown."""
+
+    def link(self, target, rel):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(target, path)
+        return path
+
+    def test_a_plan_document_outside_its_folder_is_left_out(self):
+        loader = sys.modules["prh.loader"]
+        outside = write(self.root, "outside/notes.md", "External words.\n")
+        write(self.plans, "other/plan.json", {})
+        neighbour = write(self.plans, "other/proposal.md", "Neighbour words.\n")
+        write(self.plans, "alpha/plan.json", {})
+        write(self.plans, "alpha/specs/real.md", "Own words.\n")
+        self.link(outside, "plans/alpha/outside.md")
+        self.link(neighbour, "plans/alpha/neighbour.md")
+        self.link(os.path.dirname(outside), "plans/alpha/linked")
+        self.link(os.path.join(self.plans, "alpha", "specs", "real.md"), "plans/alpha/inside.md")
+        plan = loader.find_plan("alpha")
+        for name in ("outside.md", "neighbour.md", "linked/notes.md", "../other/proposal.md",
+                     "../../outside/notes.md", outside):
+            with self.subTest(name=name):
+                self.assertIsNone(loader.plan_doc_html(plan, name))
+        for name in ("inside.md", "specs/real.md"):
+            with self.subTest(name=name):
+                self.assertEqual(loader.plan_doc_html(plan, name), "<p>Own words.</p>")
+        write(self.plans, "alpha/plan.json", {"docs": ["outside.md", "inside.md"]})
+        page = serve.render_plan(loader.find_plan("alpha"), serve.load_plans(), "")
+        self.assertIn("Own words.", page)
+        self.assertNotIn("External words.", page)
+        self.assertNotIn("outside.md", page)
+
+    def test_a_plan_folder_linked_within_the_plans_folder_keeps_its_documents(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "store/alpha/proposal.md", "Own words.\n")
+        write(self.plans, "store/alpha/plan.json", {})
+        self.link(os.path.join(self.plans, "store", "alpha"), "plans/alpha")
+        self.assertEqual(loader.plan_doc_html(loader.find_plan("alpha"), "proposal.md"), "<p>Own words.</p>")
+
+    def test_openspec_documents_linked_from_outside_are_not_read(self):
+        loader = sys.modules["prh.loader"]
+        proposal = write(self.root, "outside/change/proposal.md", "# External title\n\nExternal words.\n")
+        write(self.root, "openspec/changes/own/tasks.md", "Own words.\n")
+        self.link(proposal, "openspec/changes/own/proposal.md")
+        self.link(os.path.dirname(proposal), "openspec/changes/linked")
+        serve.CFG["source"] = "openspec"
+        with mock.patch.object(loader, "REPO", self.root):
+            plans = {p["id"]: p for p in serve.load_plans()}
+            for pid, plan in plans.items():
+                with self.subTest(plan=pid):
+                    self.assertEqual((plan["title"], plan["tagline"]), ("Untitled plan", ""))
+                    self.assertIsNone(loader.plan_doc_html(plan, "proposal.md"))
+            self.assertEqual(loader.plan_doc_html(plans["own"], "tasks.md"), "<p>Own words.</p>")
+
+    def listed_ids(self, folder, suffix, content, load):
+        """The ids load() lists from a folder holding a file, a link to it, and a
+        link to a file outside the folder."""
+        real = write(self.root, f"{folder}/real{suffix}", content("real"))
+        self.link(write(self.root, f"outside/leak{suffix}", content("leak")), f"{folder}/leak{suffix}")
+        self.link(real, f"{folder}/same{suffix}")
+        return [d["id"] for d in load()]
+
+    def test_research_documents_outside_the_folder_are_not_listed(self):
+        loader = sys.modules["prh.loader"]
+        found = self.listed_ids("research", ".md", lambda name: f"# {name}\n", loader.load_research_docs)
+        self.assertEqual(found, ["real", "same"])
+
+    def test_audits_outside_the_folder_are_not_listed(self):
+        found = self.listed_ids("state/audits", ".json", lambda name: {"title": name}, serve.load_audits)
+        self.assertEqual(found, ["real", "same"])
+
+    def test_the_audits_folder_may_itself_be_a_link(self):
+        write(self.root, "shared/real.json", {"title": "Real"})
+        serve.CFG["auditsDir"] = self.link(os.path.join(self.root, "shared"), "audits")
+        self.assertEqual([a["id"] for a in serve.load_audits()], ["real"])
+
+
+class OtherSpellings(ProjectCase):
+    """Where the volume ignores case or accent form, as macOS does by default, a link
+    may spell a folder another way. Containment goes by the folder, not its spelling."""
+
+    NAME = "Caf\u00e9"  # the project's folder, composed
+    VARIANTS = {"case": "CAF\u00c9", "decomposed": "Cafe\u0301"}
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.root, self.NAME)
+        self.plans = os.path.join(self.home, "plans")
+        os.makedirs(self.plans)
+        serve.CFG.update(plansDir=self.plans, stateDir=os.path.join(self.home, "state"))
+        self.variants = {kind: name for kind, name in self.VARIANTS.items()
+                         if os.path.isdir(os.path.join(self.root, name))}
+        if not self.variants:
+            self.skipTest("this volume tells the spellings apart")
+
+    def link(self, variant, target, rel):
+        """A link at rel to target, both under the project, spelling its folder as variant."""
+        path = os.path.join(self.home, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(os.path.join(self.root, variant, target), path)
+
+    def test_links_that_stay_inside_still_work(self):
+        loader, mockups, markdown = (sys.modules["prh." + name] for name in ("loader", "mockups", "markdown"))
+        write(self.home, "plans/alpha/plan.json", {})
+        write(self.home, "plans/alpha/doc.md", "Own words.\n")
+        write(self.home, "plans/alpha/mock.html", "<p>mock</p>")
+        write(self.home, "plans/store/plans/leaf/plan.json", {})
+        write(self.home, "research/real.md", "# Real\n")
+        write(self.home, "state/audits/real.json", {})
+        write(self.home, "assets/real.svg", SVG)
+        for kind, variant in self.variants.items():
+            self.link(variant, "plans/alpha/doc.md", f"plans/alpha/{kind}.md")
+            self.link(variant, "plans/alpha/mock.html", f"plans/alpha/{kind}.html")
+            self.link(variant, "plans/store", f"plans/hub-{kind}")
+            self.link(variant, "plans/alpha", f"plans/same-{kind}")  # a whole plan folder
+            self.link(variant, "research/real.md", f"research/{kind}.md")
+            self.link(variant, "state/audits/real.json", f"state/audits/{kind}.json")
+            self.link(variant, "assets/real.svg", f"assets/{kind}.svg")
+        plan = loader.find_plan("alpha")
+        for kind in self.variants:
+            with self.subTest(kind=kind):
+                self.assertEqual(loader.plan_doc_html(plan, f"{kind}.md"), "<p>Own words.</p>")
+                self.assertIsNotNone(mockups.resolve_mock_path(plan["_dir"], f"{kind}.html"))
+                self.assertEqual(loader.resolve_hub(f"hub-{kind}"), (f"hub-{kind}",))
+                self.assertIn(f"hub-{kind}", [p["id"] for p in serve.load_plans()])
+                self.assertIn(kind, [d["id"] for d in loader.load_research_docs()])
+                self.assertIn(kind, [a["id"] for a in serve.load_audits()])
+                self.assertIsNotNone(markdown.hub_asset_file(f"{kind}.svg"))
+                linked = loader.find_plan(f"same-{kind}")
+                self.assertEqual(loader.plan_doc_html(linked, "doc.md"), "<p>Own words.</p>")
+                self.assertIsNotNone(mockups.resolve_mock_path(linked["_dir"], "mock.html"))
+
+    def test_links_that_leave_are_still_refused(self):
+        loader, mockups = sys.modules["prh.loader"], sys.modules["prh.mockups"]
+        write(self.home, "plans/alpha/plan.json", {})
+        write(self.home, "outside/doc.md", "External words.\n")
+        write(self.home, "outside/mock.html", "<p>external</p>")
+        write(self.home, "outside/plans/leaf/plan.json", {})
+        for kind, variant in self.variants.items():
+            self.link(variant, "outside/doc.md", f"plans/alpha/{kind}.md")
+            self.link(variant, "outside/mock.html", f"plans/alpha/{kind}.html")
+            self.link(variant, "outside", f"plans/hub-{kind}")
+        plan = loader.find_plan("alpha")
+        for kind in self.variants:
+            with self.subTest(kind=kind):
+                self.assertIsNone(loader.plan_doc_html(plan, f"{kind}.md"))
+                self.assertIsNone(mockups.resolve_mock_path(plan["_dir"], f"{kind}.html"))
+                self.assertIsNone(loader.resolve_hub(f"hub-{kind}"))
 
 
 # ─── inline HTML: a plan's headline and an audit's why ───────────────────────
@@ -1707,6 +1908,26 @@ class InProcess(ProjectCase):
         self.assertIn(b"Connection: close", reply)
         self.assertEqual(serve.load_annotations("alpha"), [])
 
+    def test_a_plan_json_that_is_a_list_drops_no_request(self):
+        write(self.plans, "good/plan.json", {})
+        write(self.plans, "bad/plan.json", "[]")
+        _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
+        for path, expected in (("/version?plan=good", 200), ("/version?plan=bad", 404),
+                               ("/", 200), ("/plan/good", 200)):
+            with self.subTest(path=path):
+                self.assertEqual(fetch(port, path)[0], expected)
+
+    def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
+        write(self.plans, "alpha/plan.json", {})
+        _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
+        handler = sys.modules["prh.handler"]
+        with mock.patch.object(handler, "hub_id", side_effect=PermissionError("hub-id")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status, _, body = fetch(port, "/submit", "POST", body=json.dumps({"planId": "alpha"}))
+        self.assertEqual((status, json.loads(body)), (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual(out.getvalue(), "  [feedback] could not save\n")
+        self.assertIsNone(serve.get_feedback("alpha"))
+
     def serve_in_process(self, handler):
         server = serve.HubServer(("127.0.0.1", 0), handler)
         server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
@@ -1934,15 +2155,32 @@ def spawn(root, *flags, env_extra=None, log_name="server.log"):
     return proc, log
 
 
+def stop_server(proc):
+    """Kill and reap a server so it does not outlive its test, retrying what fails a
+    bounded number of times, then raise the first error there was."""
+    errors = []
+
+    def worked(step, **kw):
+        try:
+            step(**kw)
+            return True
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(exc)
+            return False
+
+    if not any(worked(proc.kill) for _ in range(3)):  # any stops at the first success
+        worked(proc.terminate)
+    if not worked(proc.wait, timeout=3):  # reaped whatever kill did; one more round
+        worked(proc.kill)
+        worked(proc.wait, timeout=3)
+    if errors:
+        raise errors[0]
+
+
 def launch(case, root, *flags, env_extra=None):
     """A running server, stopped when the test ends; (process, port, log path)."""
     proc, log = spawn(root, *flags, env_extra=env_extra)
-
-    def stop():
-        proc.kill()
-        proc.wait(timeout=3)
-
-    case.addCleanup(stop)
+    case.addCleanup(stop_server, proc)
     deadline = time.time() + 5
     while True:
         # the server picks its port and prints it once it is listening, and the
@@ -2195,7 +2433,7 @@ class HttpSmoke(unittest.TestCase):
             sock = self.connect(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
             with contextlib.closing(http.client.HTTPResponse(sock, method="GET")) as reply:
                 reply.begin()
-                reply.read()  # raises if the reply is cut short
+                reply.read().decode("utf-8")  # raises if the reply is cut short, or not UTF-8
             self.assertEqual(sock.recv(1), b"")  # the server has closed
         time.sleep(0.2)  # for anything logged after that
         log = read(self.log)
@@ -3364,6 +3602,131 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(os.path.join(self.state, "feedback"))), names)
 
 
+class ServerCleanup(unittest.TestCase):
+    """The server launch() starts is reaped even when stopping it goes wrong."""
+
+    def stop_of(self, proc):
+        """The cleanup launch() registers for a server that is this process."""
+        root = tempfile.mkdtemp(prefix="prh-stop-")
+        self.addCleanup(shutil.rmtree, root, True)
+        log = write(root, "server.log", "running on 127.0.0.1:1\n  HUB x\n\n")
+        case = mock.Mock()
+        with mock.patch(__name__ + ".spawn", return_value=(proc, log)):
+            launch(case, root)
+        (stop, *args), _ = case.addCleanup.call_args
+        return lambda: stop(*args)
+
+    def test_a_failed_kill_still_ends_the_child(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(proc.wait, timeout=3)
+        self.addCleanup(type(proc).kill, proc)
+        error = PermissionError("cannot kill")
+        with mock.patch.object(proc, "kill", side_effect=error):
+            with self.assertRaises(PermissionError) as caught:
+                self.stop_of(proc)()
+        self.assertIs(caught.exception, error)
+        self.assertIsNotNone(proc.returncode)  # reaped, not only signalled
+
+    def test_one_failed_kill_is_retried(self):
+        # terminate cannot stand in for it: this child ignores SIGTERM
+        proc = subprocess.Popen([sys.executable, "-c",
+                                 "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                                 "print(flush=True); time.sleep(30)"], stdout=subprocess.PIPE)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait, timeout=3)
+        self.addCleanup(type(proc).kill, proc)
+        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "the child never got ready")
+        self.assertEqual(proc.stdout.readline(), b"\n")  # it ignores the signal from here on
+        error, kill, calls = OSError("busy"), proc.kill, []
+
+        def fails_once():
+            calls.append(None)
+            if len(calls) == 1:
+                raise error
+            kill()
+
+        with mock.patch.object(proc, "kill", fails_once):
+            with self.assertRaises(OSError) as caught:
+                self.stop_of(proc)()
+        self.assertIs(caught.exception, error)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)  # killed, and reaped
+
+    def test_a_wait_that_times_out_is_retried_once(self):
+        first, second = (subprocess.TimeoutExpired("serve.py", 3) for _ in range(2))
+        for waits in ([first, 0], [first, second]):
+            with self.subTest(waits=waits):
+                proc = mock.Mock(**{"wait.side_effect": list(waits), "poll.return_value": None})
+                with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    self.stop_of(proc)()
+                self.assertIs(caught.exception, first)
+                self.assertEqual((proc.kill.call_count, proc.wait.call_count), (2, 2))
+
+
+# a stand-in test class that notes how its process was started
+RUNNER_NOTE = """
+class {name}(unittest.TestCase):
+    def test_note(self):
+        with open(os.path.join(os.environ["NOTES"], "{name}"), "a") as fh:
+            fh.write(json.dumps([os.getpid(), sys.pycache_prefix, sys._xoptions.get("cpu_count")]) + "\\n")
+"""
+
+
+# runs a script as a release that passes every -X option on does (3.13.17, 3.15.2)
+PASSES_EVERY_X = """
+import runpy, subprocess, sys
+own = subprocess._args_from_interpreter_flags
+subprocess._args_from_interpreter_flags = lambda: own() + [
+    arg for name, value in sys._xoptions.items() for arg in ("-X", f"{name}={value}")]
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+
+
+class Runner(unittest.TestCase):
+    """run_tests.py, on a folder of stand-in test files, and who calls it."""
+
+    def test_one_process_a_file_and_one_for_the_slow_class(self):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="prh-runner-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        for module, names in (("test_hub", ("HttpSmoke", "Other")), ("test_more", ("More",))):
+            write(root, f"scripts/{module}.py", "import json, os, sys, unittest\n"
+                  + "".join(RUNNER_NOTE.format(name=name) for name in names))
+        runner = shutil.copy(os.path.join(HERE, "run_tests.py"), os.path.join(root, "scripts"))
+        caller, noted = os.path.join(root, "caller"), os.path.join(root, "notes")
+        os.makedirs(caller)
+        for release, launcher in (("this one", []), ("passes every -X on", ["-c", PASSES_EVERY_X])):
+            with self.subTest(release=release):
+                shutil.rmtree(noted, True)
+                os.makedirs(noted)
+                done = subprocess.run(
+                    [sys.executable, "-X", "pycache_prefix=cache", "-X", "cpu_count=3", *launcher, runner],
+                    cwd=caller, env=dict(os.environ, NOTES=noted), capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("OK: 2 test files", done.stdout)
+                notes = {name: [json.loads(line) for line in read(os.path.join(noted, name)).splitlines()]
+                         for name in ("HttpSmoke", "Other", "More")}
+                self.assertEqual({name: len(runs) for name, runs in notes.items()}, dict.fromkeys(notes, 1))
+                self.assertEqual(len({runs[0][0] for runs in notes.values()}), 3)  # three processes
+                self.assertEqual({(prefix, cpus) for [(_, prefix, cpus)] in notes.values()},
+                                 {(os.path.join(caller, "cache"), "3")})
+
+    def test_the_skill_smoke_runs_every_test_file(self):
+        spec = importlib.util.spec_from_file_location("validate_skill", os.path.join(HERE, "validate_skill.py"))
+        validate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validate)
+        with mock.patch.object(validate, "run_checked") as run:
+            validate.run_test_suite()
+        run.assert_called_once_with([sys.executable, "scripts/run_tests.py"])
+        # CI has run the suite already, and wants only the server smoke
+        for flags, runs in ((["--smoke"], 1), (["--smoke", "--no-tests"], 0)):
+            with self.subTest(flags=flags), mock.patch.object(sys, "argv", ["validate_skill.py", *flags]), \
+                    mock.patch.object(validate, "run_checked"), \
+                    mock.patch.object(validate, "smoke_server") as smoke, \
+                    mock.patch.object(validate, "run_test_suite") as suite, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(validate.main(), 0)
+                self.assertEqual((smoke.call_count, suite.call_count), (1, runs))
+
+
 def headers_with(cookie=None):
     headers = http.client.HTTPMessage()
     if cookie:
@@ -3434,6 +3797,38 @@ class BindDefault(unittest.TestCase):
         for bound in ("0.0.0.0", "192.0.2.1"):
             self.assertIn("WARNING: no token", serve.access_note(bound))
         self.assertNotIn("WARNING", serve.access_note("127.0.0.1"))
+
+    def test_a_port_flag_beats_a_bad_PLAN_HUB_PORT(self):
+        # launch passes --port 0
+        _, _, log = launch(self, self.root, env_extra={"PLAN_HUB_PORT": "not-a-port"})
+        self.assertIn("running on 127.0.0.1:", read(log))
+
+    def test_a_bad_port_that_wins_is_refused(self):
+        argv = ["serve.py", "--host", "127.0.0.1", "--state", self.state]
+        for env, configured, expected in (
+                ({"PLAN_HUB_PORT": "not-a-port"}, 18801, "PLAN_HUB_PORT must be a whole number"),
+                ({"PLAN_HUB_PORT": "70000"}, 18801, "PLAN_HUB_PORT must be a whole number"),
+                ({}, "18801", "the config file's port must be a whole number")):
+            with self.subTest(env=env, configured=configured), mock.patch.dict(os.environ, env), \
+                    mock.patch.dict(serve.CFG, port=configured), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(serve, "HubServer", side_effect=AssertionError("would listen")):
+                if not env:
+                    os.environ.pop("PLAN_HUB_PORT", None)
+                with self.assertRaises(SystemExit) as caught:
+                    serve.main()
+                self.assertIn("plan-review-hub: " + expected, str(caught.exception.code))
+
+    def test_start_up_looks_up_no_name(self):
+        # a slow resolver would hold up every start: see HubServer.server_bind
+        argv = ["serve.py", "--host", "127.0.0.1", "--port", "0", "--state", self.state]
+        with mock.patch.dict(serve.CFG, plansDir=os.path.join(self.root, "plans"), token=None), \
+                mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(serve.HubServer, "serve_forever", lambda self: None), \
+                mock.patch.object(socket, "getfqdn", side_effect=AssertionError("looked up a name")) as lookup, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            serve.main()
+        self.assertIn("running on 127.0.0.1:", out.getvalue())
+        lookup.assert_not_called()
 
     def test_without_a_token_only_this_machine_and_how_to_open_it(self):
         _, _, log = launch(self, self.root)

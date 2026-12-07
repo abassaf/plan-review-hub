@@ -8,7 +8,7 @@ import re
 import sys
 
 from .config import CFG, REPO, _abs, read_text
-from .markdown import md_file_to_html
+from .markdown import _within, md_file_to_html
 from .state import state_dir
 
 
@@ -57,10 +57,6 @@ def hub_plans_dir(segments):
     for seg in segments:
         d = os.path.join(d, seg, "plans")
     return d
-
-
-def _within(root, real):
-    return os.path.commonpath([root, real]) == root
 
 
 def _within_plans_dir(path):
@@ -190,6 +186,8 @@ def _load_generic(plans_dir):
         if os.path.isfile(pjson):
             try:
                 p = json.loads(read_text(pjson))
+                if not isinstance(p, dict):
+                    raise ValueError("plan.json is not an object")
             except Exception:
                 # a leaf with unreadable plan.json is skipped (as before); a sub-hub
                 # still renders using defaults so the level stays navigable
@@ -230,13 +228,15 @@ def _load_openspec(changes_dir):
         if os.path.isfile(pjson_path):
             try:
                 p = json.loads(read_text(pjson_path))
+                if not isinstance(p, dict):
+                    raise ValueError("plan.json is not an object")
             except Exception:
                 p = {}
         # infer title/tagline from proposal.md if not set
         proposal_path = os.path.join(cdir, "proposal.md")
         if "title" not in p or "tagline" not in p:
             proposal_text = ""
-            if os.path.isfile(proposal_path):
+            if os.path.isfile(proposal_path) and _doc_in_plan(cdir, proposal_path):
                 proposal_text = read_text(proposal_path)
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
@@ -262,7 +262,7 @@ def find_plan(key):
     return leaf_plans(load_plans(segs)).get(leaf)
 
 
-_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB at most; read-only results
+_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB of UTF-8 at most; read-only results
 
 
 def plan_dir(key):
@@ -279,8 +279,10 @@ def plan_dir(key):
             if not is_hub:
                 try:
                     text = read_text(os.path.join(pdir, "plan.json"))
-                    p = _parsed(text) if len(text) <= 16384 else json.loads(text)
+                    p = _parsed(text) if len(text.encode("utf-8")) <= 16384 else json.loads(text)
                 except Exception:  # skipped, as _load_generic skips it
+                    continue
+                if not isinstance(p, dict):  # and so is [] or 5
                     continue
                 dirs[p.get("id", name)] = pdir  # the last of an id wins, as in leaf_plans
             listed = True
@@ -315,15 +317,24 @@ def plan_version(plan_dir):
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
+def _doc_in_plan(pdir, path):
+    """True when a plan's document, links resolved, is inside its plan folder, and
+    that folder inside the directory the plan is listed from, as for mockups."""
+    changes = os.path.join(REPO, "openspec", "changes")
+    listing = changes if os.path.dirname(pdir) == changes else _abs(CFG["plansDir"])
+    folder = os.path.realpath(pdir)
+    return _within(os.path.realpath(listing), folder) and _within(folder, os.path.realpath(path))
+
+
 def plan_doc_html(plan, filename):
-    """A plan document rendered, or None if it is missing or empty, or the
-    entry is not a file name (a review plan's before/after entry, which only
-    a review-mode page can show)."""
+    """A plan document rendered, or None if it is missing or empty, or resolves
+    outside its plan folder, or the entry is not a file name (a review plan's
+    before/after entry, which only a review-mode page can show)."""
     pdir = plan.get("_dir", "")
     if not isinstance(filename, str):
         return None
     path = os.path.join(pdir, filename)
-    if not pdir or not os.path.isfile(path) or not os.path.getsize(path):
+    if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
         return None
     return md_file_to_html(path)
 
@@ -354,10 +365,13 @@ def load_audits():
     if not os.path.isdir(d):
         return []
     audits = []
+    root = os.path.realpath(d)
     for name in sorted(os.listdir(d)):
         if not name.endswith(".json"):
             continue
         path = os.path.join(d, name)
+        if not _within(root, os.path.realpath(path)):  # linked in from outside: not listed
+            continue
         try:
             a = json.loads(read_text(path))
         except Exception:
@@ -391,10 +405,13 @@ def load_research_docs():
     if not os.path.isdir(d):
         return []
     docs = []
+    root = os.path.realpath(d)
     for fname in sorted(os.listdir(d)):
         if not fname.endswith(".md"):
             continue
         fpath = os.path.join(d, fname)
+        if not _within(root, os.path.realpath(fpath)):  # linked in from outside: not listed
+            continue
         try:
             text = read_text(fpath, "utf-8")
         except Exception:

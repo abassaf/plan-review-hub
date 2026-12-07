@@ -4,7 +4,7 @@ import os
 import urllib.parse
 
 from .config import CFG, REPO, _abs
-from .markdown import contained_file
+from .markdown import _within, contained_file
 
 
 # ─── UI mockups ────────────────────────────────────────────────────────────────
@@ -63,7 +63,7 @@ def resolve_mock_path(plan_dir, rel):
     openspec_dir = os.path.join(REPO, "openspec", "changes")
     root = openspec_dir if os.path.dirname(plan_dir) == openspec_dir else _abs(CFG["plansDir"])
     base = os.path.realpath(plan_dir)
-    if not base.startswith(os.path.realpath(root) + os.sep):
+    if not _within(os.path.realpath(root), os.path.dirname(base)):  # strictly inside it
         return None
     full = contained_file(base, str(rel or ""))
     if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES:
