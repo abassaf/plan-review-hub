@@ -71,10 +71,12 @@ on('click', e => {
     opener = s && b;
     s?.focus();
   } else if (a) {
-    // a browser does not scroll to what is hidden
-    const to = byId(a.hash.slice(1)), d = to.closest('details');
+    // a browser does not scroll to what is hidden; an id may be percent-encoded, or gone
+    let to;
+    try { to = byId(decodeURIComponent(a.hash.slice(1))); } catch {}
+    const d = to?.closest('details');
     if (d) d.open = true;
-    opener = sheet(''); to.focus(); to.scrollIntoView();
+    opener = sheet(''); to?.focus(); to?.scrollIntoView();
   } else if (f && search) {
     status = f.dataset.f;
     all('.filter').forEach(x => x.ariaPressed = x === f);
@@ -273,29 +275,13 @@ if (version) {
 const POP = byId('keep-pop'), TIP = byId('anno-tip');
 const pop = q => POP?.querySelector(q), FB = pop('.kp-feedback'), RM = pop('.kp-remove'), COMMENT = pop('.kp-comment');
 const NOTE = pop('.kp-note'), OPEN = pop('.kp-open'), CITE = pop('.kp-cite'), LINK = pop('.kp-link');
-let notes = [], snap, tipFor, selTimer, cpop;  // a cut is a note with _cut
+let notes = [], snap, tipFor, selTimer, cpop, keyAt = 0;  // a cut is a note with _cut
 
-// highlights never change text, so it is read once per container
-const texts = new Map();
-const textOf = c => texts.get(c) ?? texts.set(c, c.textContent).get(c);
 const within = (node, sel) => (node?.nodeType === 3 ? node.parentNode : node)?.closest?.(sel);
 const container = node => within(node, '[data-srckey]');
-function offsetOf(c, node, off) {
-  const r = doc.createRange();
-  r.selectNodeContents(c);
-  try { r.setEnd(node, off); } catch { return 0; }
-  return r.toString().length;
-}
-function segs(c, s, e) {
-  const walker = doc.createTreeWalker(c, NodeFilter.SHOW_TEXT), out = [];
-  for (let pos = 0, node; pos < e && (node = walker.nextNode());) {
-    const start = pos, a = Math.max(s, start), b = Math.min(e, pos += node.nodeValue.length);
-    if (b > a) out.push([node, a - start, b - start]);
-  }
-  return out;
-}
-function rangeOf(c, [s, e]) {
-  const g = segs(c, s, e), r = doc.createRange(), [last] = g.slice(-1);
+// idx: an Anchors.index of a root, read afresh (span marks split its text nodes)
+function rangeOf(idx, [s, e]) {
+  const g = AN.segs(idx, s, e), r = doc.createRange(), [last] = g.slice(-1);
   r.setStart(g[0][0], g[0][1]); r.setEnd(last[0], last[2]);
   return r;
 }
@@ -303,10 +289,10 @@ function rangeOf(c, [s, e]) {
 // Marks: CSS Custom Highlights, or spans in an older browser
 const HL = window.Highlight && CSS.highlights && {}, marks = new Map();
 if (HL) ['fb', 'cut', 'sync', 'pulse', 'fade'].forEach((k, i) => CSS.highlights.set('prh-' + k, HL[k] = Object.assign(new Highlight(), {priority: i})));
-function mark(id, c, at, kind) {
+function mark(id, idx, at, kind) {
   const m = {kind: ''};
-  if (HL) m.range = rangeOf(c, at);
-  else m.spans = segs(c, ...at).reverse().map(([node, from, to]) => {
+  if (HL) m.range = rangeOf(idx, at);
+  else m.spans = AN.segs(idx, ...at).reverse().map(([node, from, to]) => {
     const r = doc.createRange(), sp = el('span');
     r.setStart(node, from); r.setEnd(node, to); r.surroundContents(sp);
     sp.dataset.mark = id;
@@ -328,13 +314,15 @@ function unmark(id) {
   else m.spans.forEach(sp => { const p = sp.parentNode; sp.replaceWith(...sp.childNodes); p.normalize(); });
 }
 
+// [index, at, root] of an anchor, or nothing
 function locate(a) {
-  const root = AN && a && one('[data-doc="' + CSS.escape(a.doc) + '"]'), at = root && AN.resolve(root.textContent, a);
-  return at && [root, at];
+  const root = AN?.valid(a) && one('[data-doc="' + CSS.escape(a.doc) + '"]'), idx = root && AN.index(root, 1);
+  const at = idx && AN.resolve(idx.raw, a);
+  return at && [idx, at, root];
 }
 function anchorOf(root, range) {
-  const off = (node, o) => offsetOf(root, node, o), s = off(range.startContainer, range.startOffset);
-  const a = AN.capture(root.textContent, s, off(range.endContainer, range.endOffset));
+  const idx = AN.index(root, 1), off = (node, o) => AN.pos(idx, node, o), s = off(range.startContainer, range.startOffset);
+  const a = AN.capture(idx.raw, s, off(range.endContainer, range.endOffset));
   if (!a) return;
   const heads = [...root.querySelectorAll('.md-h')].map(h => ({level: +h.tagName[1], slug: h.id.split('--')[1], text: h.textContent, pos: off(h, 0)}));
   const {section, names} = AN.section(heads, s);
@@ -344,17 +332,17 @@ function anchorOf(root, range) {
 function highlight(item) {
   const c = item.srckey && one('[data-srckey="' + CSS.escape(item.srckey) + '"]'), cut = item._cut;
   if (!c || marks.has(item.id)) return;
-  let hit = item.anchor && locate(item.anchor), at;
+  let hit = item.anchor && locate(item.anchor), idx, at;
   if (item.anchor) item._lost = !hit;
-  else if ((at = AN.legacy(textOf(c), (cut ? item.text : item.selection) || '', item.gstart, item.gend))) hit = [c, at];
-  if (hit) mark(item.id, ...hit, cut ? 'cut' : 'fb');
+  else if ((at = AN.legacy((idx = AN.index(c)).raw, (cut ? item.text : item.selection) || '', item.gstart, item.gend))) hit = [idx, at];
+  if (hit) mark(item.id, hit[0], hit[1], cut ? 'cut' : 'fb');
 }
 
 // Jump back: scroll the passage 120 px from the top and pulse it
 let stopPulse = () => {};
-function pulse(root, at) {
+function pulse(idx, at) {
   stopPulse();
-  mark('_p', root, at, 'pulse');
+  mark('_p', idx, at, 'pulse');
   const steps = [[2700, 'fade'], [3300]];
   if (!matchMedia('(prefers-reduced-motion:reduce)').matches) steps.push([400, ''], [800, 'pulse']);
   const timers = steps.map(([ms, k]) => setTimeout(() => k == null ? stopPulse() : recolour('_p', k), ms));
@@ -362,18 +350,15 @@ function pulse(root, at) {
   timers.push(setTimeout(() => types.forEach(t => addEventListener(t, off, true)), 400));
   stopPulse = () => { timers.forEach(clearTimeout); types.forEach(t => removeEventListener(t, off, true)); unmark('_p'); stopPulse = () => {}; };
 }
-const notice = (a, id, label) => toast(0, el('strong', '', a ? '⚠ Text changed since it was cited' : 'This link names no passage here'),
-  ...a ? [el('small', '', (id ? '[' + id + '] · ' : '') + (label || a.doc)), el('blockquote', '', '“' + a.exact + '”'),
-          el('small', '', 'Nothing is highlighted: the hub never guesses.')] : []);
 function jump(a, id, label) {
   const hit = locate(a);
   if (!hit) return notice(a, id, label);
-  const [root, at] = hit, d = root.closest('details'), r = rangeOf(root, at);
+  const [idx, at, root] = hit, d = root.closest('details'), r = rangeOf(idx, at);
   if (d) d.open = true;
   // again once content-visibility sizes docs
   const go = () => scrollTo({top: scrollY + r.getBoundingClientRect().top - 120, behavior: 'instant'});
   go(); requestAnimationFrame(() => requestAnimationFrame(go));
-  pulse(root, at);
+  pulse(idx, at);
 }
 function fromHash() {
   const h = AN?.hash(location.hash), c = cites.get(h?.cite);
@@ -423,18 +408,6 @@ function cite() {
   toast(6000, el('span', '', 'Cited into'), pick, el('b', '', '[' + id + ']'));
   if (keys) pick.focus();
 }
-// the clipboard API needs https
-function copyLink() {
-  const url = location.origin + location.pathname + '#q=' + encodeURIComponent(JSON.stringify(snap.anchor));
-  const field = () => {
-    const i = Object.assign(el('input', 'input'), {value: url, readOnly: true, ariaLabel: 'Link to the passage'});
-    toast(0, el('span', '', 'Copy this link:'), i);
-    i.focus(); i.select();
-  };
-  hidePop();
-  if (isSecureContext && navigator.clipboard) navigator.clipboard.writeText(url).then(() => toast(4000, el('span', '', 'Link copied')), field);
-  else field();
-}
 
 function under(node, rect, gap) {
   const max = scrollX + ROOT.clientWidth - node.offsetWidth - 10;
@@ -450,9 +423,10 @@ function evaluateSelection(target) {
   if (!sel || sel.isCollapsed || !sel.rangeCount) return hidePop();
   const range = sel.getRangeAt(0), c = container(range.commonAncestorContainer);
   if (!c) return hidePop();
-  let a = offsetOf(c, range.startContainer, range.startOffset), b = offsetOf(c, range.endContainer, range.endOffset);
+  const ci = AN.index(c);
+  let a = AN.pos(ci, range.startContainer, range.startOffset), b = AN.pos(ci, range.endContainer, range.endOffset);
   if (b < a) [a, b] = [b, a];
-  const text = textOf(c).substring(a, b), root = AN && within(range.commonAncestorContainer, '[data-doc]');
+  const text = ci.raw.substring(a, b), root = within(range.commonAncestorContainer, '[data-doc]');
   if (!text.trim()) return hidePop();
   snap = {srckey: c.dataset.srckey, srclabel: c.dataset.srclabel || c.dataset.srckey, gstart: a, gend: b, text, ...root && anchorOf(root, range)};
   POP.hidden = false; NOTE.hidden = true; OPEN.ariaExpanded = false; COMMENT.value = '';
@@ -602,6 +576,8 @@ if (POP) {
   on('selectionchange', () => {
     const sel = getSelection(), ed = sel?.rangeCount && within(sel.anchorNode, '.ed');
     if (ed) ed.at = sel.getRangeAt(0).cloneRange();  // where Cite puts a chip
+    // a selection the keyboard collapsed takes its toolbar with it
+    if (sel?.isCollapsed && keyAt > Date.now() - 300 && !docked() && !POP.contains(doc.activeElement)) hidePop();
     clearTimeout(selTimer);
     selTimer = setTimeout(() => {
       const sel = getSelection();
@@ -613,13 +589,20 @@ if (POP) {
   addEventListener('blur', away);
   on('keydown', e => {
     const t = e.target, mod = e.metaKey || e.ctrlKey, field = /^(TEXTAREA|INPUT|SELECT)$/.test(t.tagName) || t.isContentEditable;
+    keyAt = Date.now();
     if (e.key === 'Escape') {
       if (cpop && !cpop.hidden) return void (cpop.hidden = true, cpop.from.focus());
       return void (POP.hidden || hidePop());
     }
     if (POP.hidden || !snap || t !== COMMENT && field) return;
-    // Tab from the selection goes to its toolbar
-    if (e.key === 'Tab' && !e.shiftKey && !POP.contains(t)) e.preventDefault(), pop('button:not([hidden])').focus();
+    const k = e.key, bar = [...pop('.kp-bar').children].filter(b => !b.hidden), i = bar.indexOf(t);
+    const back = k === 'ArrowLeft' || k === 'Tab' && e.shiftKey;
+    // Tab from the selection goes to its toolbar; arrows, and Tab (Safari skips buttons), move along it
+    if (k === 'Tab' && !e.shiftKey && !POP.contains(t)) e.preventDefault(), bar[0].focus();
+    else if (i >= 0 && (/^(Arrow(Left|Right)|Home|End)$/.test(k) || k === 'Tab' && bar[i + (back ? -1 : 1)])) {
+      e.preventDefault();
+      bar[((k === 'Home' ? 0 : k === 'End' ? -1 : i + (back ? -1 : 1)) + bar.length) % bar.length].focus();
+    }
     // Cmd+Option+Delete cuts (Cmd+Delete clears a line), unless Cut is hidden
     else if (mod && e.key === 'Enter') e.preventDefault(), FB.click();
     else if (mod && e.altKey && (e.key === 'Delete' || e.key === 'Backspace')) e.preventDefault(), RM.hidden || RM.click();

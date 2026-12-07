@@ -9,7 +9,8 @@ const quote = (raw, r) => r && raw.slice(r[0], r[1]);
 const cite = (raw, exact, nth = 0) => {
   let s = -1;
   for (let i = 0; i <= nth; i++) s = raw.indexOf(exact, s + 1);
-  return A.capture(raw, s, s + exact.length);
+  const a = A.capture(raw, s, s + exact.length);
+  return a && {v: 1, doc: 'd.md', section: '', ...a};
 };
 
 test('whitespace runs count as one space, and map back to the raw text', () => {
@@ -138,7 +139,7 @@ test('a citation token carries its label and up to 280 characters of quote', () 
 });
 
 test('deep links: #cite=cN and #q=<anchor>', () => {
-  const a = {v: 1, doc: 'p.md', exact: 'x', prefix: '', suffix: '', start: 0, end: 1};
+  const a = {v: 1, doc: 'p.md', section: '', exact: 'x', prefix: '', suffix: '', start: 0, end: 1};
   assert.deepEqual(A.hash('#cite=c12'), {cite: 'c12'});
   assert.deepEqual(A.hash('#q=' + encodeURIComponent(JSON.stringify(a))), {anchor: a});
   assert.deepEqual(A.hash('#q=%7Bbroken'), {});
@@ -160,4 +161,78 @@ test('old annotations: saved offsets while they hold the quote, then the first p
   assert.deepEqual(A.legacy(page, 'first', null, null), [page.indexOf('first'), page.indexOf('first') + 5]);
   assert.equal(A.legacy(page, '', 0, 0), null);
   assert.equal(A.legacy(page, 'gone', 1, 5), null);
+});
+
+test('never guesses: a rewritten quote does not fall back on its twin', () => {
+  const raw = 'Alpha says: ship it on Friday. Beta says: ship it on Friday.';
+  const a = cite(raw, 'ship it on Friday', 0);
+  assert.equal(a.unique, false);
+  // the cited copy is rewritten; the one left is the other team's
+  assert.equal(A.resolve(raw.replace('Alpha says: ship it on Friday', 'Alpha says: ship it on Monday'), a), null);
+  // an anchor that does not say it was unique gets no such fallback either
+  const b = cite('Old context. The unique phrase. Old tail.', 'The unique phrase');
+  assert.equal(b.unique, true);
+  assert.equal(A.resolve('New! The unique phrase. New!', {...b, unique: undefined}), null);
+});
+
+test('the saved offsets count only while the context there still matches', () => {
+  const raw = 'Ann says do it now. Bob says do it now.';
+  const a = cite(raw, 'do it now', 1);  // Bob's
+  const swapped = 'Bob says do it now. Ann says do it now.';
+  assert.equal(swapped.lastIndexOf('do it now'), a.start);  // Ann's now sits at Bob's old offsets
+  assert.equal(A.resolve(swapped, a), null);
+});
+
+test('a broken or hostile anchor is refused, never looped on', () => {
+  const ok = {v: 1, doc: 'p.md', section: '', exact: 'x', prefix: '', suffix: '', start: 0, end: 1};
+  assert.equal(A.valid(ok), true);
+  for (const bad of [null, 'x', [], {...ok, v: true}, {...ok, v: '1'}, {...ok, exact: ''}, {...ok, exact: 5},
+                     {...ok, exact: ['x']}, {...ok, exact: {}}, {...ok, prefix: 'p'.repeat(33)}, {...ok, suffix: null},
+                     {...ok, start: 1, end: 1}, {...ok, start: -1}, {...ok, end: 1.5}, {...ok, end: 1e9}, {...ok, doc: ''},
+                     {...ok, section: 3}, {...ok, unique: 'yes'}, {...ok, exact: 'e'.repeat(8001)}]) {
+    assert.equal(A.valid(bad), false, JSON.stringify(bad));
+    assert.equal(A.resolve('x x', bad), null);
+  }
+  const q = a => '#q=' + encodeURIComponent(JSON.stringify(a));
+  assert.deepEqual(A.hash(q(ok)), {anchor: ok});
+  for (const h of [q({...ok, exact: 7}), q({...ok, v: true}), q([1, 2]), q('x'), '#q=', '#q=%E0%A4%A', '#q=null',
+                   '#q=' + '%7B'.repeat(40000), '#cite=', '#cite=c', '#cite=c١', '#cite=c1234567', '#cite=c1%22', '#cite=x1']) {
+    assert.deepEqual(A.hash(h), {}, h.slice(0, 40));
+  }
+  assert.deepEqual(A.hash('#cite=c123456'), {cite: 'c123456'});
+});
+
+test('clipping never splits an emoji', () => {
+  // offsets are UTF-16 code units, as in the DOM: an emoji is two
+  const raw = '😀' + 'z'.repeat(31) + 'Q' + 'z'.repeat(31) + '😀' + 'end';
+  const a = A.capture(raw, 33, 34);
+  assert.equal(a.exact, 'Q');
+  assert.equal(a.prefix, 'z'.repeat(31));
+  assert.equal(a.suffix, 'z'.repeat(31));
+  const long = 'q'.repeat(7999) + '😀' + 'tail';
+  const b = A.capture(long, 0, long.length);
+  assert.equal(b.exact, 'q'.repeat(7999));
+  assert.equal(b.suffix.slice(0, 2), '😀');
+  assert.equal(quote(long, A.resolve(long, {v: 1, doc: 'd', section: '', ...b})), 'q'.repeat(7999));
+});
+
+test('a table cell, list item or code line reads apart from the next', () => {
+  const cell = T('Cell 😀 漢字'), after = T('after');
+  const table = E('DIV', T('Intro'), E('TABLE', E('TBODY', E('TR', E('TD', cell), E('TD', after)))));
+  const idx = A.index(table, true);
+  // what a browser copies, a tab between the cells, normalised
+  const a = A.capture(idx.raw, A.pos(idx, cell, 0), A.pos(idx, after, 5));
+  assert.equal(a.exact, 'Cell 😀 漢字 after');
+  assert.equal(a.prefix, 'Intro ');
+  const at = A.resolve(idx.raw, {v: 1, doc: 't.md', section: '', ...a});
+  assert.deepEqual(A.segs(idx, ...at).map(([n, s, e]) => n.nodeValue.slice(s, e)), ['Cell 😀 漢字', 'after']);
+  const ul = E('UL', E('LI', T('one')), E('LI', T('two')));
+  const list = E('DIV', ul, E('PRE', E('CODE', T('a = 1\nb = 2'))), E('P', T('next')));
+  const li = A.index(list, true);
+  assert.equal(A.norm(li.raw).text.trim(), 'one two a = 1 b = 2 next');
+  // a boundary between elements: before the second item, and after the list
+  assert.ok(li.raw.slice(A.pos(li, ul, 1)).startsWith('two'));
+  assert.equal(li.raw.slice(0, A.pos(li, ul, 2)).trim(), 'one\n\ntwo');
+  // without breaks: the plain text that older notes' offsets count in
+  assert.equal(A.index(list).raw, 'onetwoa = 1\nb = 2next');
 });

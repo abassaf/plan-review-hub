@@ -372,9 +372,20 @@ class DesignSystem(unittest.TestCase):
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         # raised from 50,400 for plan 03 (citations, the selection toolbar, highlights)
         self.assertLess(sum(sizes.values()), 60000, sizes)
-        # loaded only by the pages that take notes, so it has a budget of its own
-        self.assertLess(os.path.getsize(os.path.join(ASSETS, "anchors.js")), 5000)
+        # loaded only by the pages that take notes, so it has a budget of its own: raised from
+        # 5,000 for plan 03's review fixes (anchor checks, the block-aware text index, and the
+        # notice and Copy link moved here from hub.js)
+        self.assertLess(os.path.getsize(os.path.join(ASSETS, "anchors.js")), 8000)
         self.assertEqual(sorted(os.listdir(ASSETS)), ["anchors.js", "hub.css", "hub.js", "themes"])
+
+    def test_a_browser_without_highlight_pseudo_elements_keeps_the_span_rules(self):
+        # a browser that cannot parse ::highlight() drops every rule whose selector list has one
+        css = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.css")), flags=re.S)
+        for selectors in re.findall(r"([^{}]+)\{", css):
+            if "::highlight(" in selectors:
+                self.assertTrue(all("::highlight(" in s for s in selectors.split(",")), selectors)
+        for name in ("anno-pulse", "anno-fade", "anno-fb", "anno-cut"):
+            self.assertRegex(css, r"(^|\})\s*\." + name + r"\{", name)
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -401,11 +412,13 @@ class DesignSystem(unittest.TestCase):
                            "navigator.locks", "crypto.subtle"):
                 with self.subTest(banned=banned):
                     self.assertNotIn(banned, source)
-        # Copy link uses the clipboard only over https, and offers a field to copy from otherwise
-        uses = [line for line in lines if "navigator.clipboard" in line]
+        # Copy link (in anchors.js) uses the clipboard only over https, and offers a field to copy
+        # from otherwise
+        both = script + read(os.path.join(ASSETS, "anchors.js"))
+        uses = [line for line in both.splitlines() if "navigator.clipboard" in line]
         self.assertEqual(len(uses), 1)
         self.assertIn("if (isSecureContext && navigator.clipboard) navigator.clipboard.writeText(url).then(", uses[0])
-        self.assertIn("else field();", script)
+        self.assertIn("else field();", both)
         # storage can be blocked, so every use of it is inside a try block
         uses = [i for i, line in enumerate(lines) if "localStorage." in line or "sessionStorage." in line]
         self.assertGreaterEqual(len(uses), 5)
@@ -2494,7 +2507,10 @@ class HttpSmoke(unittest.TestCase):
         # hub.js closes the sheet a link is in, then focuses and scrolls to its target
         script = read(os.path.join(ASSETS, "hub.js"))
         self.assertIn("closest('.sheet a[href^=\"#\"]')", script)
-        self.assertRegex(script, r"opener = sheet\(''\);\s+to\.focus\(\);\s+to\.scrollIntoView\(\);")
+        self.assertRegex(script, r"opener = sheet\(''\);\s+to\?\.focus\(\);\s+to\?\.scrollIntoView\(\);")
+        # an id with letters beyond ASCII comes back percent-encoded; a missing one throws nothing
+        self.assertIn("try { to = byId(decodeURIComponent(a.hash.slice(1))); } catch {}", script)
+        self.assertIn("const d = to?.closest('details');", script)
         self.assertIn(".md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}", read(os.path.join(ASSETS, "hub.css")))
 
     def test_the_notes_button_is_named_by_its_label_and_count(self):
@@ -2620,6 +2636,13 @@ class HttpSmoke(unittest.TestCase):
         # a research doc takes comments only
         self.assertRegex(self.page("/docs/notes"), r'class="btn btn-ghost btn-sm kp-remove"[^>]* hidden>')
         self.assertIn("<label class='q' for='notes' id='notes-q'>Notes</label>", page)
+        # arrows, and Tab (Safari's Tab skips buttons), move along the toolbar; a selection the
+        # keyboard collapses takes the toolbar, and what it would cite, with it
+        script = read(os.path.join(ASSETS, "hub.js"))
+        self.assertIn("/^(Arrow(Left|Right)|Home|End)$/.test(k) || k === 'Tab' && bar[i + (back ? -1 : 1)]", script)
+        self.assertIn("if (sel?.isCollapsed && keyAt > Date.now() - 300 && !docked() && !POP.contains(doc.activeElement))"
+                      " hidePop();", script)
+        self.assertIn("const hidePop = () => { POP.hidden = true; snap = null; };", script)
 
     def test_a_review_keeps_the_citations_whose_chips_are_still_in_their_fields(self):
         anchor = {"v": 1, "doc": "proposal.md", "section": "proposal", "exact": "Alpha body.",
