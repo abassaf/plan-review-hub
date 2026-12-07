@@ -48,6 +48,12 @@ jobs:
     name: browser smoke (Chromium, WebKit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Playwright's own image already holds both browsers and their system libraries, so
+    # nothing comes from the Ubuntu mirror, whose slow apt downloads stalled the old
+    # `install --with-deps` step (#45). Its version must match the pip pin below.
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.65.3-noble@sha256:480ed4660a817474a498c4d4f8cd58871a6d4354e57aa048d8ed53c3f2cc17f6
+      options: --user 1001
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -57,9 +63,7 @@ jobs:
           python-version: "3.13"
       # Test-only: Playwright never ships with the skill, which stays stdlib only.
       - name: Install Playwright
-        run: |
-          python -m pip install playwright==1.65.3
-          python -m playwright install --with-deps chromium webkit
+        run: python -m pip install playwright==1.65.3
       - name: Load the hub's pages in both browsers
         run: python .github/scripts/browser_smoke.py
       - name: The same check fails on a server that answers every page with an empty 200
