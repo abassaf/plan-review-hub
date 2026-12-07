@@ -389,9 +389,8 @@ class TokenTests(Case):
     def test_a_filesystem_without_hard_links_still_gets_a_token(self):
         os.makedirs(self.state)
         path = os.path.join(self.state, "token")
-        # any failure to link but "already exists" falls back: EINVAL is Windows FAT's
-        for code in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL,
-                     errno.EIO, errno.EACCES):
+        # where os.link can't make a hard link: EINVAL is Windows FAT's
+        for code in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL):
             with self.subTest(errno.errorcode[code]):
                 for name in ("token", "token.for"):
                     with contextlib.suppress(FileNotFoundError):
@@ -405,8 +404,20 @@ class TokenTests(Case):
                 self.assertEqual(len(self.token()), 24)
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
                 self.assertEqual(sorted(os.listdir(self.state)), [".gitignore", "token", "token.for"])
+        # any other error fails the start, as before, leaving no token and no temporary file
+        for code in (errno.EIO, errno.EACCES):
+            with self.subTest(errno.errorcode[code]):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+                failure = OSError(code, os.strerror(code))
+                with mock.patch.object(os, "link", side_effect=failure), \
+                        self.assertRaises(OSError) as raised:
+                    hubctl.ensure_token(self.state)
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(sorted(os.listdir(self.state)), [".gitignore", "token.for"])
         # the note only follows a write that happened: here another start got there first
-        os.remove(path)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
 
         def another_start_first(*args):
             with open(path, "w", encoding="utf-8") as f:
@@ -426,37 +437,68 @@ class TokenTests(Case):
                 f.write("theirs\n")
             raise FileExistsError(errno.EEXIST, "File exists")
 
+        made = []
+        real_write_private = tokens._write_private
         with mock.patch.object(os, "link", side_effect=theirs_in_place), \
-                mock.patch.object(tokens, "_write_new") as fallback, \
+                mock.patch.object(tokens, "_write_private",
+                                  lambda p, d: (made.append(p), real_write_private(p, d))), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             hubctl.ensure_token(self.state)
-        fallback.assert_not_called()
+        self.assertNotIn(path, made)  # no fallback write
         self.assertEqual(err.getvalue(), "")
         self.assertEqual(self.token(), "theirs")
 
-    def test_without_hard_links_an_interrupted_write_can_leave_an_empty_token(self):
-        # Pins an accepted limit (#34): the fallback is main's own write, so an
-        # interruption there can leave an empty token, which the next start refuses.
+    def test_without_hard_links_a_killed_start_can_leave_an_empty_token(self):
+        # Pins an accepted limit (#34): the fallback is main's own write, so a start
+        # killed while it writes can leave an empty token, which the next start refuses.
         os.makedirs(self.state)
-        path, real_write = os.path.join(self.state, "token"), os.write
-        linked = []
+        child = subprocess.run([sys.executable, "-c", """
+import errno, os, sys
+sys.path.insert(0, sys.argv[1])
+import hubctl
+real_write, linked = os.write, []
+
+def no_links(*args):
+    linked.append(None)
+    raise OSError(errno.ENOTSUP, "no links")
+
+def killed_in_the_fallback(fd, data):
+    if linked:  # the fallback's write, after the link failed
+        os._exit(9)
+    return real_write(fd, data)
+
+os.link, os.write = no_links, killed_in_the_fallback
+hubctl.ensure_token(sys.argv[2])
+""", os.path.dirname(os.path.abspath(hubctl.__file__)), self.state], timeout=15)
+        self.assertEqual(child.returncode, 9)
+        self.assertEqual(os.path.getsize(os.path.join(self.state, "token")), 0)
+        with self.assertRaisesRegex(hubctl.HubError, "is empty; delete it and start again"):
+            hubctl.ensure_token(self.state)
+
+    def test_without_hard_links_a_start_at_the_same_moment_can_read_part_of_the_token(self):
+        # Pins an accepted limit (#34): in the fallback, as on main, another start can
+        # read the token while it is written in place.
+        os.makedirs(self.state)
+        real_write, linked, seen = os.write, [], []
 
         def no_links(*args):
             linked.append(None)
             raise OSError(errno.ENOTSUP, "no links")
 
-        def interrupted_in_the_fallback(fd, data):
-            if linked:  # the fallback's write, after the link failed
-                raise KeyboardInterrupt
+        def short_write_then_another_start_reads(fd, data):
+            if linked and not seen:  # the fallback's first write
+                written = real_write(fd, data[:5])
+                seen.append(tokens.read_token(self.state))
+                return written
             return real_write(fd, data)
 
         with mock.patch.object(os, "link", no_links), \
-                mock.patch.object(os, "write", interrupted_in_the_fallback), \
-                self.assertRaises(KeyboardInterrupt):
+                mock.patch.object(os, "write", short_write_then_another_start_reads), \
+                contextlib.redirect_stderr(io.StringIO()):
             hubctl.ensure_token(self.state)
-        self.assertEqual(os.path.getsize(path), 0)
-        with self.assertRaisesRegex(hubctl.HubError, "is empty; delete it and start again"):
-            hubctl.ensure_token(self.state)
+        self.assertEqual(len(seen[0]), 5)
+        self.assertEqual(len(self.token()), 24)
+        self.assertTrue(self.token().startswith(seen[0]))
 
     def test_two_first_starts_at_once_keep_one_token(self):
         # the other start runs whole while this one writes, or puts its token in place
@@ -484,44 +526,53 @@ class TokenTests(Case):
                 self.assertEqual(sorted(os.listdir(self.state)), [".gitignore", "token", "token.for"])
 
     def test_a_start_never_reads_the_record_half_written(self):
-        # A start pauses while it makes token.for; another start meanwhile must not
-        # take the state for a copy and replace the token the first one serves.
+        # A start pauses while it makes token.for: when its file is made but empty, and
+        # when it is written whole but not yet in place. Another start meanwhile still
+        # reads the old record, whole, so it never takes the state for a copy and
+        # replaces the token the first one serves.
         os.makedirs(self.state)
         hubctl.ensure_token(self.state)
         token = self.token()
-        paused, go = os.path.join(self.root, "paused"), os.path.join(self.root, "go")
-        child = subprocess.Popen([sys.executable, "-c", """
+        for where in ("write", "replace"):
+            with self.subTest(pause_before=where):
+                paused = os.path.join(self.root, "paused-" + where)
+                go = os.path.join(self.root, "go-" + where)
+                child = subprocess.Popen([sys.executable, "-c", """
 import os, sys, time
 sys.path.insert(0, sys.argv[1])
 import hubctl
-state, paused, go = sys.argv[2:]
-real = os.path.realpath
+state, where, paused, go = sys.argv[2:]
+real = getattr(os, where)
 
-def pause_in_mark_made_for(path):
-    if sys._getframe(1).f_code.co_name == "mark_made_for":
+def pause_in_mark_made_for(*args):
+    frame = sys._getframe(1)
+    while frame and frame.f_code.co_name != "mark_made_for":
+        frame = frame.f_back
+    if frame and not os.path.exists(paused):
         open(paused, "w").close()
         deadline = time.time() + 10
         while not os.path.exists(go) and time.time() < deadline:
             time.sleep(0.01)
-    return real(path)
+    return real(*args)
 
-os.path.realpath = pause_in_mark_made_for
+setattr(os, where, pause_in_mark_made_for)
 hubctl.ensure_token(state)
-""", os.path.dirname(os.path.abspath(hubctl.__file__)), self.state, paused, go])
-        self.addCleanup(child.wait, 15)
-        try:
-            for _ in range(1000):
-                if os.path.exists(paused) or child.poll() is not None:
-                    break
-                threading.Event().wait(0.01)
-            self.assertTrue(os.path.exists(paused), "the first start never paused")
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertFalse(hubctl.ensure_token(self.state))
-        finally:
-            open(go, "w").close()
-        self.assertEqual(child.wait(15), 0)
-        self.assertEqual(self.token(), token)
-        self.assertEqual(tokens.made_for(self.state, "token"), self.state)
+""", os.path.dirname(os.path.abspath(hubctl.__file__)), self.state, where, paused, go])
+                self.addCleanup(child.wait, 15)
+                try:
+                    for _ in range(1000):
+                        if os.path.exists(paused) or child.poll() is not None:
+                            break
+                        threading.Event().wait(0.01)
+                    self.assertTrue(os.path.exists(paused), "the first start never paused")
+                    self.assertEqual(tokens.made_for(self.state, "token"), self.state)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertFalse(hubctl.ensure_token(self.state))
+                finally:
+                    open(go, "w").close()
+                self.assertEqual(child.wait(15), 0)
+                self.assertEqual(self.token(), token)
+                self.assertEqual(tokens.made_for(self.state, "token"), self.state)
 
     def test_a_record_writer_never_touches_a_file_it_did_not_make(self):
         os.makedirs(self.state)
@@ -616,6 +667,18 @@ hubctl.ensure_token(state)
                 self.assertEqual(os.listdir("/dev/fd"), before)
                 self.assertEqual(sorted(closed), sorted(opened))
                 self.assertEqual([n for n in os.listdir(self.state) if ".tmp-" in n], [])
+
+    def test_no_fchmod_on_windows(self):
+        # Windows' os.fchmod (3.13+) needs a handle that can read attributes, which a
+        # write-only one can't; its modes can't say 0600 anyway
+        os.makedirs(self.state)
+        called = []
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os, "fchmod", lambda *args: called.append(args), create=True):
+            hubctl.ensure_token(self.state, fresh=True)
+            tokens.mark_made_for(self.state, "hub-id")
+        self.assertEqual(called, [])
+        self.assertEqual(len(self.token()), 24)
 
     def test_empty_token_file_refused(self):
         os.makedirs(self.state)

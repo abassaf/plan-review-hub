@@ -58,9 +58,8 @@ def mark_made_for(state, name):
     file already at the temporary name is never touched: making it fails instead."""
     record = (os.path.realpath(state) + "\n").encode("utf-8")
     tmp = os.path.join(state, "%s.tmp-%s" % (name, secrets.token_hex(8)))  # see BLOCK
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    _write_private(tmp, record)  # a file already at that name makes it fail, untouched
     try:
-        _write_private(fd, record)
         os.replace(tmp, os.path.join(state, name + ".for"))
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -155,15 +154,14 @@ def _put_new_token(path):
     replaces: a concurrent start that got there first keeps its token."""
     token = (secrets.token_urlsafe(18) + "\n").encode()
     tmp = "%s.tmp-%s" % (path, secrets.token_hex(8))  # ignored, see BLOCK
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    _write_private(tmp, token)
     try:
-        _write_private(fd, token)
         try:
             os.link(tmp, path)
-        except FileExistsError:
-            raise
-        except OSError as exc:  # no hard links here (FAT, exFAT, some network filesystems)
-            _write_new(path, token)
+        except OSError as exc:
+            if exc.errno not in _CANNOT_LINK:  # FileExistsError included: kept below
+                raise
+            _write_private(path, token)  # only if new: a concurrent start's token stays
             print("note: the new token could not be linked into place (%s), so it was "
                   "written in place, not atomically" % (exc.strerror or exc), file=sys.stderr)
     except FileExistsError:
@@ -173,21 +171,29 @@ def _put_new_token(path):
             os.remove(tmp)
 
 
-def _write_new(path, token):
-    """The write without a link: create path only if new (a concurrent start that got
-    there first keeps its token), then write it."""
+# what os.link raises where it can't make a hard link (FAT, exFAT, some network
+# filesystems; Windows FAT says EINVAL). Any other error fails the start.
+_CANNOT_LINK = {errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                errno.EXDEV, errno.EINVAL}
+
+
+def _write_private(path, data):
+    """Make path, only if new (FileExistsError otherwise, and that file is left alone),
+    and write data whole to it, synced to disk. If anything fails after path is made,
+    it is removed, so only a killed process leaves it short. It is 0600 whatever the
+    umask: on POSIX the mode is set on the descriptor, never by a name that could
+    meanwhile be a link. Windows can't say 0600, and its os.fchmod needs a handle that
+    can read attributes."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-    _write_private(fd, token)
-
-
-def _write_private(fd, data):
-    """Write data whole to fd, a file this start just made, sync it to disk and close
-    fd. The file is 0600 whatever the umask: the mode is set on the descriptor, never
-    by a name that could meanwhile be a link."""
     try:
-        if hasattr(os, "fchmod"):  # not on Windows before 3.13, where 0600 means nothing
-            os.fchmod(fd, 0o600)
-        _write_all(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        raise
