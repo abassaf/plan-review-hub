@@ -17,21 +17,22 @@ import bench_hub  # noqa: E402  (builds the synthetic bench project)
 
 def serve(plans, state, *extra):
     """A hub on 127.0.0.1 and a free port; (process, base URL)."""
-    log = open(state + ".log", "w+")
+    log = state + ".log"
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
-    proc = subprocess.Popen([sys.executable, "-u", os.path.join(SCRIPTS, "serve.py"), "--host=127.0.0.1",
-                             "--port=0", "--plans=" + plans, "--state=" + state, *extra],
-                            stdout=log, stderr=subprocess.STDOUT, env=env)
+    with open(log, "w") as out:  # the child's own handle: reading never moves its offset
+        proc = subprocess.Popen([sys.executable, "-u", os.path.join(SCRIPTS, "serve.py"),
+                                 "--host=127.0.0.1", "--port=0", "--plans=" + plans,
+                                 "--state=" + state, *extra], stdout=out, stderr=subprocess.STDOUT, env=env)
     deadline = time.time() + 10
     while time.time() < deadline:
-        log.seek(0)
-        found = re.search(r"running on 127\.0\.0\.1:(\d+)\n", log.read())
+        with open(log) as f:
+            output = f.read()
+        found = re.search(r"running on 127\.0\.0\.1:(\d+)\n", output)
         if found:
             return proc, "http://127.0.0.1:%s" % found.group(1)
         time.sleep(0.05)
     proc.kill()
-    log.seek(0)
-    sys.exit("hub did not start:\n" + log.read())
+    sys.exit("hub did not start:\n" + output)
 
 
 def main():

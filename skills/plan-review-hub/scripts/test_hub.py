@@ -1597,8 +1597,9 @@ serve.CFG.update(plansDir=root + "/plans", stateDir=root + "/state", source="gen
 state = sys.modules["prh.state"]
 plans = serve.load_plans()
 progress = serve.get_progress()["cafe"]["label"]  # before the save mirrors its verdict
-state.save_feedback("cafe", {"planId": "cafe", "verdict": "hold", "notes": "naïve 東京"})
-state.append_annotation("cafe", {"id": "fb_1", "srckey": "cafe", "text": "naïve 東京"})
+# escapes, not literals: argv must decode in any locale, even one this machine lacks
+state.save_feedback("cafe", {"planId": "cafe", "verdict": "hold", "notes": "na\u00efve \u6771\u4eac"})
+state.append_annotation("cafe", {"id": "fb_1", "srckey": "cafe", "text": "na\u00efve \u6771\u4eac"})
 print(json.dumps({
     "encoding": locale.getpreferredencoding(False),
     "titles": [p["title"] for p in plans],
