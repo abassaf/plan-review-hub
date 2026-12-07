@@ -22,7 +22,8 @@ Usage:
 
 With a token, /healthz is the only public route; authorised requests to it also get
 the version, uptime and plan count.
---token auto keeps a generated token in <state>/token. The hub listens on
+--token auto keeps a generated token outside the project, in a folder of this
+user's keyed by the hub id (see prh/tokens.py). The hub listens on
 127.0.0.1 unless a token is set or --lan is passed; --host or PLAN_HUB_HOST wins.
 To keep it running after this shell exits, start it with scripts/hubctl.py.
 
@@ -82,7 +83,7 @@ def parse_args():
     p.add_argument("--audits", dest="auditsDir", default=None)
     p.add_argument("--lan",    action="store_true", help="listen on all interfaces, even without a token")
     token = p.add_mutually_exclusive_group()
-    token.add_argument("--token", default=None, help="secret, or 'auto' to keep one in <state>/token")
+    token.add_argument("--token", default=None, help="secret, or 'auto' to keep one outside the project")
     token.add_argument("--token-file", dest="tokenFile", help="read the token from this file")
     p.add_argument("--title",  default=None)
     return p.parse_args()
@@ -105,9 +106,7 @@ def main():
             CFG["token"] = tokens.token_from_file(args.tokenFile)
         elif CFG.get("token") == "auto":
             os.makedirs(state_dir(), exist_ok=True)
-            if tokens.ensure_token(state_dir()):
-                print("note: new token for this copied state directory (the old one opens the original hub)")
-            token_kept = os.path.join(state_dir(), "token")
+            token_kept = tokens.ensure_token(state_dir(), plans=_abs(CFG["plansDir"]))
             CFG["token"] = tokens.token_from_file(token_kept)
     except (tokens.HubError, OSError) as exc:
         sys.exit(f"plan-review-hub: {exc}")

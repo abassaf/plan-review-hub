@@ -10,7 +10,8 @@
 Without --host or --port, start reads PLAN_HUB_HOST and PLAN_HUB_PORT, then the
 skill's plan-review-hub.config.json, as serve.py does.
 The hub runs until stopped, logout or reboot; --persist also starts it again
-after a reboot. The token lives in <state>/token and never appears in argv.
+after a reboot. The token is kept outside the project (see prh/tokens.py) and
+never appears in argv.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ import time
 import urllib.parse
 
 from prh import VERSION, cookie_value, lan_ip
+from prh import tokens
 from prh.tokens import HubError, ensure_token, read_token, token_from_file
 
 HUBCTL = os.path.abspath(__file__)
@@ -159,13 +161,12 @@ def unit_path(host, info):
     return None
 
 
-def serve_command(opts):
+def serve_command(opts, token_path):
     flags = ["--plans=" + opts["plans"], "--state=" + opts["state"],
              "--port=%d" % opts["port"], "--host=" + opts["host"]]
     if opts.get("title"):
         flags.append("--title=" + opts["title"])
     if opts["token"]:
-        token_path = state_file(opts["state"], "token")
         return [sys.executable, "-u", HUBCTL, "_exec", token_path, SERVE] + flags
     # An explicit empty token overrides any PLAN_HUB_TOKEN the hub would inherit.
     return [sys.executable, "-u", SERVE] + flags + ["--token="]
@@ -179,7 +180,7 @@ def systemd_quote(value):
 
 def launch(host, info):
     opts, label = info["args"], info["label"]
-    argv = serve_command(opts)
+    argv = serve_command(opts, info.get("token_file"))
     log = state_file(opts["state"], "server.log")
     unit = unit_path(host, info)
     if opts["persist"]:
@@ -340,7 +341,10 @@ def health(host, info):
     pid = current_pid(host, info)
     if not pid or not alive(pid):
         return pid, "process is not running", {}
-    token = read_token(opts["state"]) if opts["token"] else ""
+    try:
+        token = read_token(opts["state"], token_file(info)) if opts["token"] else ""
+    except HubError as exc:
+        return pid, str(exc), {}
     if opts["token"] and not token:  # an unauthenticated probe would get the public "ok"
         return pid, "token file is missing or empty; run `hubctl restart` (delete an empty file first)", {}
     return (pid,) + healthz(probe_host(opts["host"]), opts["port"], token)
@@ -375,17 +379,36 @@ def tail(f, lines):
     return redact("".join(collections.deque(f, lines)))
 
 
+def token_file(info):
+    """The token file a hub with a token uses: the one server.json records, only if it
+    has the shape of one made for this state directory, else <state>/token from an
+    older version, or where a start would keep it."""
+    state, recorded = info["args"]["state"], info.get("token_file")
+    if recorded and recorded != state_file(state, "token") and not tokens.recorded_root(recorded, state):
+        raise HubError("server.json names %r as the token file, which is not one this hub "
+                       "made; run `hubctl stop`, then `hubctl start`" % recorded)
+    return recorded or tokens.find_token(state)
+
+
 def start(host, opts, force=False):
     state = opts["state"]
+    previous = load_info(state, ignore_foreign=True)
+    root = None
+    if opts["token"]:
+        # a restart keeps the folder the hub was started with, even if XDG_STATE_HOME
+        # has changed since; a token deleted there to rotate it is made again there
+        recorded = token_file(previous) if previous and previous.get("token_file") else None
+        root = (tokens.recorded_root(recorded, state)
+                if recorded and recorded != state_file(state, "token") else tokens.user_folder())
     # A line break would add directives to a systemd unit; serve_command holds
-    # every path and string that goes into a unit or plist.
-    for value in serve_command(opts):
+    # every path and string that goes into a unit or plist. The rest of the token's
+    # path is a hub id, which is hex.
+    for value in serve_command(opts, root and os.path.join(root, "0" * 16, "token")):
         if "\n" in value or "\r" in value:
             raise HubError("line breaks are not allowed in paths, --title or --host: %r" % value)
     if not os.path.isdir(opts["plans"]):
         raise HubError("plans directory not found: %s" % opts["plans"])
     os.makedirs(state, exist_ok=True)
-    previous = load_info(state, ignore_foreign=True)
     copied = previous is None and os.path.exists(state_file(state, "server.json"))
     if previous and not force:
         pid, problem, _ = health(host, previous)
@@ -407,8 +430,7 @@ def start(host, opts, force=False):
     teardown(host, old, remove_unit=True)
     require_free_port(opts, host.timeout / 2)
     if opts["token"]:
-        if ensure_token(state, fresh=copied):
-            print("note: new token for this copied state directory (the old one opens the original hub)")
+        info["token_file"] = ensure_token(state, fresh=copied, plans=opts["plans"], root=root)
     log = state_file(state, "server.log")
     os.close(os.open(log, os.O_WRONLY | os.O_CREAT, 0o600))
     os.chmod(log, 0o600)  # logs written by an older serve.py can hold ?token= links
@@ -447,6 +469,11 @@ def status(host, state):
     print("supervisor: %s (%s)%s" % (info["supervisor"], info["label"],
                                      ", persisted" if unit and os.path.exists(unit) else ""))
     print("url:        %s" % info["url"])
+    if info["args"]["token"]:
+        try:
+            print("token file: %s" % token_file(info))
+        except HubError as exc:
+            print("token file: %s" % exc)
     print("health:     %s" % ("ok" if problem is None else "FAILED, " + problem))
     for key, unit_name in (("version", ""), ("uptime", "s"), ("plans", "")):
         if key in details:
@@ -460,7 +487,7 @@ def urls(state):
         raise HubError("not running: no server.json in %s" % state)
     opts, suffix = info["args"], ""
     if opts["token"]:
-        token = read_token(state)
+        token = read_token(state, token_file(info))
         if not token:
             raise HubError("token file is missing; run `restart` to create a new token")
         suffix = "?token=" + urllib.parse.quote(token, safe="")

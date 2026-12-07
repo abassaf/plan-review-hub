@@ -7,6 +7,7 @@ touched besides functions is serve.CFG, which is only ever mutated in place.
 Requests only go to 127.0.0.1. Two start-up tests have a token-protected hub
 listen on all interfaces for a moment, to check the bind default.
 """
+import atexit
 import concurrent.futures
 import contextlib
 import glob
@@ -38,6 +39,12 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVE = os.path.join(HERE, "serve.py")
+# The per-user token folder (prh/tokens.py) is a temporary one for this file and every
+# server it starts (spawn copies this environment). This user's is never used.
+USER = tempfile.mkdtemp(prefix="prh-test-user-")
+atexit.register(shutil.rmtree, USER, True)
+os.environ.update(XDG_STATE_HOME=os.path.join(USER, "state"), HOME=os.path.join(USER, "home"),
+                  LOCALAPPDATA=os.path.join(USER, "local"))
 TOKEN = "s3cret"
 GONE = "it is gone, perhaps removed in another tab"
 FORM = {"Content-Type": "application/x-www-form-urlencoded"}
@@ -3902,11 +3909,15 @@ class BindDefault(unittest.TestCase):
 
     def test_token_auto(self):
         _, port, log = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
-        path = os.path.join(self.state, "token")
+        folder = os.path.join(USER, "state", "plan-review-hub", read(os.path.join(self.state, "hub-id")))
+        path = os.path.join(folder, "token")
+        self.assertIn("kept in %s\n" % path, read(log))
+        self.assertFalse(os.path.lexists(os.path.join(self.state, "token")))
         token = read(path).strip()
         self.assertEqual(len(token), 24)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-        self.assertEqual(read(path + ".for").strip(), os.path.realpath(self.state))
+        self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+        self.assertEqual(read(os.path.join(folder, "token.for")).strip(), os.path.realpath(self.state))
         self.assertEqual(tokens.read_token(self.state), token)
         self.assertEqual(fetch(port, "/")[0], 401)
         status, headers, _ = fetch(port, "/?token=" + token)
@@ -3916,6 +3927,45 @@ class BindDefault(unittest.TestCase):
         _, _, again = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
         self.assertEqual(read(path).strip(), token)  # kept, so reviewers stay signed in
         self.assertNotIn(token, read(again))
+
+    def test_token_auto_in_a_git_project_leaves_no_token_there_and_runs_no_git(self):
+        if not shutil.which("git"):
+            self.skipTest("git is not installed")
+
+        def git(*args):  # an observer only, with none of this machine's settings
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(HOME=self.root, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            return subprocess.run(["git", "-c", "maintenance.auto=false", *args], cwd=self.root,
+                                  env=env, check=True, capture_output=True, text=True).stdout
+        git("init", "-q")
+        # a git first on the server's PATH records any call
+        fake = os.path.join(self.root, "bin")
+        write(fake, "git", "#!/bin/sh\necho \"$@\" >> %s\nexit 1\n" % os.path.join(self.root, "git-ran"))
+        os.chmod(os.path.join(fake, "git"), 0o755)
+        _, port, log = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1",
+                              env_extra={"PATH": fake + os.pathsep + os.environ.get("PATH", "")})
+        token = tokens.read_token(self.state)
+        self.assertEqual(fetch(port, "/", headers={"Cookie": "prh_token=" + token})[0], 200)
+        listed = git("status", "--porcelain", "--ignored", "--untracked-files=all")
+        self.assertIn("state/hub-id", listed)  # git does see the state folder
+        names = [os.path.basename(line[3:]) for line in listed.splitlines()]
+        self.assertFalse({"token", "token.for"} & set(names), listed)
+        for folder, dirs, files in os.walk(self.root):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as f:
+                    self.assertNotIn(token.encode("ascii"), f.read(), name)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "git-ran")))
+
+    def test_token_auto_refuses_a_token_folder_inside_the_project(self):
+        proc, log = spawn(self.root, "--host", "127.0.0.1", "--token", "auto",
+                          env_extra={"XDG_STATE_HOME": os.path.join(self.root, "state-home")})
+        self.addCleanup(stop_server, proc)
+        self.assertNotEqual(proc.wait(timeout=10), 0)
+        self.assertIn("where it could be committed; set XDG_STATE_HOME to a folder outside the "
+                      "project", read(log))
+        self.assertNotIn("running on", read(log))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "state-home")))
 
     def test_token_file_keeps_the_token_out_of_argv_and_opens_the_lan(self):
         token = "from-a-file-0123456789"

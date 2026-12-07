@@ -6,13 +6,18 @@ Each process's output is printed as soon as it finishes. Interpreter flags are
 passed on, so `python3 -X dev run_tests.py` checks all of them that way; a relative
 -X pycache_prefix is read from the caller's folder.
 There is no timeout here: the caller sets the overall one (t3-verify or CI).
-Exits 1 if any process fails.
+Exits 1 if any process fails, or if this user's real token folder
+(~/.local/state/plan-review-hub, see prh/tokens.py) changed during the run: the tests
+point the processes they start at temporary ones (XDG_STATE_HOME, HOME and
+LOCALAPPDATA), and so does this runner.
 """
 import concurrent.futures
 import glob
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APART = {"test_hub": "HttpSmoke"}  # a test class that gets a process of its own
@@ -55,7 +60,66 @@ def run(module, apart, which):
                           cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
+def user_folders():
+    """This user's real token folders: the default one under the home folder (from
+    HOME and from the password database), and the ones XDG_STATE_HOME and
+    LOCALAPPDATA name now."""
+    homes = {os.path.expanduser("~")}
+    try:
+        import pwd
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError):
+        pass
+    folders = {os.path.join(home, ".local", "state", "plan-review-hub") for home in homes}
+    for name in ("XDG_STATE_HOME", "LOCALAPPDATA"):
+        if os.path.isabs(os.environ.get(name, "")):
+            folders.add(os.path.join(os.environ[name], "plan-review-hub"))
+    return sorted(folders)
+
+
+def snapshot(folder):
+    """What is in folder, from metadata alone (no file is opened), or None if it is not
+    there."""
+    try:
+        info = os.lstat(folder)
+    except FileNotFoundError:
+        return None
+    seen = {".": (info.st_mode, info.st_mtime_ns, info.st_ino)}
+    for top, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            path = os.path.join(top, name)
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:  # removed while this ran
+                seen[os.path.relpath(path, folder)] = None
+                continue
+            seen[os.path.relpath(path, folder)] = (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ino)
+    return seen
+
+
+def isolated(scratch):
+    """The environment that points the test processes at scratch, not this user's folders."""
+    return {"XDG_STATE_HOME": os.path.join(scratch, "state"), "HOME": os.path.join(scratch, "home"),
+            "LOCALAPPDATA": os.path.join(scratch, "local")}
+
+
 def main():
+    guarded = {folder: snapshot(folder) for folder in user_folders()}
+    scratch = tempfile.mkdtemp(prefix="prh-test-user-")  # for the processes started here
+    os.environ.update(isolated(scratch))
+    try:
+        failed, count = run_all()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    changed = [folder for folder, before in guarded.items() if snapshot(folder) != before]
+    for folder in changed:
+        print(f"FAILED: {folder} changed during the run; a test reached this user's real "
+              "token folder (or a real hub started meanwhile: run again)")
+    print("FAILED: " + ", ".join(sorted(failed)) if failed else f"OK: {count} test files")
+    return 1 if failed or changed else 0
+
+
+def run_all():
     modules = sorted(os.path.basename(p)[:-3] for p in glob.glob(os.path.join(HERE, "test_*.py")))
     jobs = {}  # label: run's arguments
     for module in modules:
@@ -75,8 +139,7 @@ def main():
             sys.stdout.buffer.flush()
             if done.returncode:
                 failed.append(label)
-    print("FAILED: " + ", ".join(sorted(failed)) if failed else f"OK: {len(modules)} test files")
-    return 1 if failed else 0
+    return failed, len(modules)
 
 
 if __name__ == "__main__":

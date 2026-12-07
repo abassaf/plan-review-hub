@@ -3,7 +3,9 @@
 service is ever launched; a tiny in-process http.server stands in for the hub."""
 from __future__ import annotations
 
+import atexit
 import contextlib
+import errno
 import http.server
 import io
 import json
@@ -26,6 +28,12 @@ from unittest import mock
 # this machine reaches the tests or the processes they start.
 for _name in [n for n in os.environ if n.startswith("PLAN_HUB_")]:
     del os.environ[_name]
+# The per-user token folder (prh/tokens.py) is a temporary one for this file and every
+# process it starts; each test also gets its own (Case.setUp). This user's is never used.
+_USER = tempfile.mkdtemp(prefix="prh-test-user-")
+atexit.register(shutil.rmtree, _USER, True)
+os.environ.update(XDG_STATE_HOME=os.path.join(_USER, "state"), HOME=os.path.join(_USER, "home"),
+                  LOCALAPPDATA=os.path.join(_USER, "local"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hubctl  # noqa: E402
 import prh.config  # noqa: E402
@@ -33,6 +41,15 @@ from prh import tokens  # noqa: E402
 from prh.handler import HubServer  # noqa: E402  (binds without a name lookup)
 
 DEAD_PID = 999999999
+
+
+def git(cwd, *args):
+    """git as an observer only (no code under test runs it), with none of this
+    machine's settings."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(HOME=cwd, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return subprocess.run(["git", "-c", "maintenance.auto=false"] + list(args), cwd=cwd, env=env,
+                          check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout
 
 
 def free_port():
@@ -138,6 +155,15 @@ class Case(unittest.TestCase):
         config = mock.patch.object(prh.config, "REPO", self.root)
         config.start()
         self.addCleanup(config.stop)
+        # this user's folders, outside the project (self.root holds the state folder)
+        user = tempfile.TemporaryDirectory(prefix="prh-test-user-")
+        self.addCleanup(user.cleanup)
+        self.user = os.path.realpath(user.name)
+        self.xdg = os.path.join(self.user, "state")
+        env = mock.patch.dict(os.environ, XDG_STATE_HOME=self.xdg, HOME=os.path.join(self.user, "home"),
+                              LOCALAPPDATA=os.path.join(self.user, "local"))
+        env.start()
+        self.addCleanup(env.stop)
 
     def host(self, platform="darwin", timeout=2.0, **fake):
         runner = FakeSupervisor(**fake)
@@ -162,6 +188,11 @@ class Case(unittest.TestCase):
     def token(self):
         return hubctl.read_token(self.state)
 
+    def token_path(self, state=None):
+        """Where the token for state (self.state by default) is kept."""
+        with open(os.path.join(state or self.state, "hub-id"), encoding="utf-8") as f:
+            return os.path.join(self.xdg, "plan-review-hub", f.read().strip(), "token")
+
     def only(self, runner, *prefix):
         found = [c for c in runner.commands if c[:len(prefix)] == list(prefix)]
         self.assertEqual(len(found), 1, runner.commands)
@@ -171,7 +202,7 @@ class Case(unittest.TestCase):
 class CommandTests(Case):
     def hub_argv(self, tail):
         self.assertEqual(tail[:6], [sys.executable, "-u", hubctl.HUBCTL, "_exec",
-                                    os.path.join(self.state, "token"), hubctl.SERVE])
+                                    self.token_path(), hubctl.SERVE])
         self.assertEqual(tail[6:], ["--plans=" + self.plans, "--state=" + self.state,
                                     "--port=%d" % self.port, "--host=127.0.0.1"])
 
@@ -315,17 +346,21 @@ class TokenTests(Case):
         os.makedirs(self.state)
         old = os.umask(0)
         try:
-            hubctl.ensure_token(self.state)
+            self.assertEqual(hubctl.ensure_token(self.state), self.token_path())
         finally:
             os.umask(old)
-        path = os.path.join(self.state, "token")
+        path = self.token_path()
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        for folder in (os.path.dirname(path), os.path.dirname(os.path.dirname(path))):
+            self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
         token = self.token()
         self.assertEqual(len(token), 24)
         os.chmod(path, 0o644)
+        os.chmod(os.path.dirname(path), 0o755)
         hubctl.ensure_token(self.state)
         self.assertEqual(self.token(), token)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
 
     def test_empty_token_file_refused(self):
         os.makedirs(self.state)
@@ -338,8 +373,7 @@ class TokenTests(Case):
 
     def test_launcher_passes_token_by_environment_only(self):
         os.makedirs(self.state)
-        hubctl.ensure_token(self.state)
-        path = os.path.join(self.state, "token")
+        path = hubctl.ensure_token(self.state)
         with mock.patch.dict(os.environ), mock.patch.object(os, "execv") as execv:
             hubctl.main(["_exec", path, hubctl.SERVE, "--port=1"])
             self.assertEqual(os.environ["PLAN_HUB_TOKEN"], self.token())
@@ -372,6 +406,405 @@ class TokenTests(Case):
         self.assertIn("--host=0.0.0.0", runner.argv)
 
 
+class ProjectCase(Case):
+    def project(self):
+        """A git repository holding the plans and the state folder."""
+        if not shutil.which("git"):
+            self.skipTest("git is not installed")
+        project = os.path.join(self.root, "project")
+        self.plans = os.path.join(project, "plans")
+        self.state = os.path.join(project, ".planning-hub")
+        os.makedirs(self.plans)
+        git(project, "init", "-q")
+        return project
+
+    def assert_no_token_in(self, project, token):
+        listed = git(project, "status", "--porcelain", "--ignored", "--untracked-files=all")
+        self.assertIn(".planning-hub/hub-id", listed)  # git does see the state folder
+        names = [os.path.basename(line[3:]) for line in listed.splitlines() if line[:2] != " D"]
+        self.assertFalse({"token", "token.for"} & set(names), listed)
+        for folder, dirs, files in os.walk(project):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as f:
+                    self.assertNotIn(token.encode("ascii"), f.read(), name)
+
+    def two_first_starts(self):
+        """A real second process chooses the hub id while this one waits to; both must
+        end with the same id, folder and token."""
+        os.makedirs(self.state)
+        paused, go = os.path.join(self.root, "paused"), os.path.join(self.root, "go")
+        child = subprocess.Popen(
+            [sys.executable, "-c", """if 1:
+                import os, sys, time
+                sys.path.insert(0, sys.argv[1])
+                from prh import tokens
+                real = tokens._write
+                def write(path, *args, **kw):
+                    if os.path.basename(path) == "hub-id":  # about to publish its id
+                        open(sys.argv[3], "w").close()
+                        end = time.monotonic() + 30
+                        while not os.path.exists(sys.argv[4]) and time.monotonic() < end:
+                            time.sleep(0.01)
+                    return real(path, *args, **kw)
+                tokens._write = write
+                print(tokens.ensure_token(sys.argv[2], say=lambda line: None))
+                """, os.path.dirname(os.path.abspath(__file__)), self.state, paused, go],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.assertTrue(hubctl.wait_for(lambda: os.path.exists(paused), 30))
+        mine = []
+        here = threading.Thread(target=lambda: mine.append(tokens.ensure_token(self.state, say=lambda line: None)))
+        here.start()
+        here.join(0.5)  # this start now waits (or, unguarded, publishes its own id)
+        open(go, "w").close()
+        out = child.communicate(timeout=30)[0]
+        here.join(30)
+        self.assertEqual(child.returncode, 0, out)
+        self.assertEqual(mine, [out.splitlines()[-1]])  # one id, one folder
+        self.assertEqual(mine[0], self.token_path())
+        self.assertEqual(len(self.token()), 24)
+
+
+class OutsideTests(ProjectCase):
+    """The token is kept in a folder of this user's outside every project (#34)."""
+
+    def test_start_in_a_git_project_leaves_no_token_there(self):
+        project = self.project()
+        host, runner = self.host()
+        code, out, err = self.start(host)
+        self.assertEqual(code, 0, err)
+        token = self.token()
+        self.assertTrue(token)
+        self.assert_no_token_in(project, token)
+        self.assertEqual(self.info()["token_file"], self.token_path())
+        self.assertIn("token file: %s\n" % self.token_path(), self.cli(host, "status")[1])
+        self.assertEqual(self.cli(host, "url")[1],
+                         "local: http://127.0.0.1:%d/?token=%s\n" % (self.port, token))
+
+    def test_the_folder_is_XDG_STATE_HOME_then_the_home_folder(self):
+        home = os.environ["HOME"]  # a temporary one (setUp)
+        default = os.path.join(home, ".local", "state", "plan-review-hub")
+        for value in (self.xdg, None, "", "relative/state", "~/state"):
+            with self.subTest(XDG_STATE_HOME=value):
+                os.environ.pop("XDG_STATE_HOME", None)
+                if value is not None:
+                    os.environ["XDG_STATE_HOME"] = value
+                self.assertEqual(tokens.user_folder(), os.path.join(self.xdg, "plan-review-hub")
+                                 if value == self.xdg else default)
+        del os.environ["XDG_STATE_HOME"]
+        os.makedirs(self.state)
+        self.assertEqual(tokens.ensure_token(self.state),
+                         os.path.join(default, tokens.hub_id(self.state), "token"))
+        # no home folder: never a relative path, which would be inside the project
+        with mock.patch.object(os.path, "expanduser", return_value="~"):
+            with self.assertRaisesRegex(hubctl.HubError, "set XDG_STATE_HOME or HOME"):
+                tokens.user_folder()
+        self.assertFalse(os.path.exists(self.xdg))
+
+    def test_windows_needs_a_full_LOCALAPPDATA(self):
+        with mock.patch.object(sys, "platform", "win32"):
+            for value in ("C:\\Users\\me\\AppData\\Local", "\\\\server\\share\\me", "\\\\server\\share"):
+                with self.subTest(LOCALAPPDATA=value), mock.patch.dict(os.environ, LOCALAPPDATA=value):
+                    self.assertEqual(tokens.user_folder(), value + "\\plan-review-hub")
+            # Python 3.9 calls a \rooted path absolute, but it has no drive
+            # a share needs both its parts; the check is the same on every Python version
+            for value in ("\\rooted\\folder", "relative\\folder", "/posix/folder", "\\\\server",
+                          "\\\\server\\", "//server/", "\\\\\\share"):
+                with self.subTest(LOCALAPPDATA=value), mock.patch.dict(os.environ, LOCALAPPDATA=value):
+                    with self.assertRaisesRegex(hubctl.HubError, "LOCALAPPDATA to a full path with a drive"):
+                        tokens.user_folder()
+            del os.environ["LOCALAPPDATA"]
+            with mock.patch.object(os.path, "expanduser", return_value="C:\\Users\\me"):
+                self.assertEqual(tokens.user_folder(), "C:\\Users\\me\\AppData\\Local\\plan-review-hub")
+            with self.assertRaisesRegex(hubctl.HubError, "LOCALAPPDATA"):  # HOME here is a POSIX path
+                tokens.user_folder()
+
+    def test_a_state_folder_without_a_hub_id_gets_one(self):
+        os.makedirs(self.state)
+        path = tokens.ensure_token(self.state)
+        with open(os.path.join(self.state, "hub-id"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"\A[0-9a-f]{16}\Z")
+        self.assertEqual(tokens.made_for(self.state, "hub-id"), self.state)
+        self.assertEqual(path, self.token_path())
+        self.assertEqual(tokens.made_for(os.path.dirname(path), "token"), self.state)
+
+    def test_a_hub_id_that_is_not_a_plain_name_is_refused(self):
+        os.makedirs(self.state)
+        path = os.path.join(self.state, "hub-id")
+        for bad in ("../../escape", "a/b", "", ".", "..", "0123456789ABCDEF", "0123456789abcde/",
+                    " 0123456789abcdef", "0123456789abcdef ", "0123456789abcdef\n\n",
+                    "0123456789abcdef\r\n", "\n0123456789abcdef"):
+            for bound in (True, False):  # without a record it is refused too, not replaced
+                with self.subTest(hub_id=bad, bound=bound):
+                    with open(path, "w", encoding="utf-8", newline="") as f:
+                        f.write(bad)
+                    if bound:
+                        tokens.mark_made_for(self.state, "hub-id")
+                    else:
+                        os.remove(path + ".for")
+                    host, runner = self.host()
+                    code, _, err = self.start(host)
+                    self.assertEqual(code, 1)
+                    self.assertIn("not a hub id; delete it and start again", err)
+                    self.assertIsNone(runner.argv)
+                    self.assertFalse(os.path.exists(self.xdg))
+                    with open(path, encoding="utf-8", newline="") as f:
+                        self.assertEqual(f.read(), bad)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("0123456789abcdef\n")  # one newline, as an editor leaves it
+        tokens.mark_made_for(self.state, "hub-id")
+        self.assertEqual(tokens.ensure_token(self.state),
+                         os.path.join(self.xdg, "plan-review-hub", "0123456789abcdef", "token"))
+
+    def test_two_state_folders_never_share_a_token(self):
+        host, runner = self.host()
+        self.assertEqual(self.start(host)[0], 0)
+        first, first_token, first_path = self.state, self.token(), self.token_path()
+        # a second state folder that claims the same hub id as its own
+        self.state = os.path.join(self.root, "other")
+        os.makedirs(self.state)
+        shutil.copy(os.path.join(first, "hub-id"), self.state)
+        tokens.mark_made_for(self.state, "hub-id")
+        self.port = free_port()
+        code, out, err = self.start(self.host()[0])
+        self.assertEqual(code, 0, err)
+        self.assertIn(tokens.COPIED, out)
+        self.assertNotEqual(self.token_path(), first_path)
+        self.assertNotEqual(self.token(), first_token)
+        self.assertEqual(tokens.read_token(first), first_token)
+        self.assertEqual(tokens.made_for(os.path.dirname(first_path), "token"), first)
+        self.assertEqual(tokens.made_for(os.path.dirname(self.token_path()), "token"), self.state)
+
+    def test_an_old_token_that_is_a_link_or_a_folder_is_not_followed(self):
+        outside = os.path.join(self.root, "outside")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("outside-the-project\n")
+        old = os.path.join(self.state, "token")
+        for make in (lambda: os.symlink(outside, old), lambda: os.mkdir(old)):
+            with self.subTest(make=make):
+                os.makedirs(self.state, exist_ok=True)
+                make()
+                host, runner = self.host()
+                code, _, err = self.start(host)
+                self.assertEqual(code, 1)
+                self.assertIn("is a link or not a file; it is not followed", err)
+                self.assertIsNone(runner.argv)
+                self.assertTrue(os.path.islink(old) or os.path.isdir(old))
+                with open(outside, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "outside-the-project\n")
+                self.assertFalse(os.path.exists(self.xdg))
+                os.remove(old) if os.path.islink(old) else os.rmdir(old)
+
+    def test_no_code_path_runs_git(self):
+        project = self.project()
+        ran = []
+        real = subprocess.Popen.__init__
+
+        def record(popen, args, *rest, **kw):
+            ran.append(args)
+            return real(popen, args, *rest, **kw)
+        host, runner = self.host()
+        with mock.patch.object(subprocess.Popen, "__init__", record):
+            for command in ("start", "status", "url", "restart", "stop"):
+                code, _, err = (self.start(host) if command == "start" else self.cli(host, command))
+                self.assertEqual(code, 0, err)
+        self.assertFalse([a for a in ran if "git" in os.path.basename(str(a[0] if isinstance(a, list) else a))], ran)
+        self.assertTrue(os.path.isdir(os.path.join(project, ".git")))
+
+    def test_a_token_folder_inside_the_project_is_refused(self):
+        project = self.project()
+        inside = os.path.join(project, "inside")
+        os.makedirs(inside)
+        os.symlink(inside, os.path.join(self.user, "link"))  # outside, but resolves inside
+        outside_plans = os.path.join(self.root, "plans-elsewhere")
+        os.makedirs(outside_plans)
+        cases = {"in the project": (inside, self.plans),
+                 "through a link": (os.path.join(self.user, "link"), self.plans),
+                 "in the plans folder": (os.path.join(outside_plans, "state"), outside_plans)}
+        if os.path.exists(project.upper()):  # a case-insensitive volume
+            cases["spelt in other case"] = (os.path.join(project.upper(), "INSIDE"), self.plans)
+        for label, (xdg, plans) in cases.items():
+            with self.subTest(label), mock.patch.dict(os.environ, XDG_STATE_HOME=xdg):
+                self.plans = plans
+                host, runner = self.host()
+                code, _, err = self.start(host)
+                self.assertEqual(code, 1)
+                self.assertIn("where it could be committed; set XDG_STATE_HOME to a folder "
+                              "outside the project", err)
+                self.assertIsNone(runner.argv)
+                self.assertFalse(os.path.exists(os.path.join(inside, "plan-review-hub")))
+                self.assertFalse(os.path.exists(os.path.join(outside_plans, "state")))
+
+    def test_a_home_folder_that_is_a_git_checkout_is_refused(self):
+        # the known exception: a project without .git of its own inside it is that checkout
+        home = os.environ["HOME"]
+        os.makedirs(os.path.join(home, ".git"))
+        del os.environ["XDG_STATE_HOME"]
+        self.plans = os.path.join(home, "project", "plans")
+        self.state = os.path.join(home, "project", ".planning-hub")
+        os.makedirs(self.plans)
+        code, _, err = self.start(self.host()[0])
+        self.assertEqual(code, 1)
+        self.assertIn("is inside %s, where it could be committed; set XDG_STATE_HOME" % home, err)
+        self.assertFalse(os.path.exists(os.path.join(home, ".local")))
+
+    def test_a_restart_keeps_the_folder_it_was_started_with(self):
+        host, runner = self.host()
+        self.assertEqual(self.start(host)[0], 0)
+        token, path = self.token(), self.token_path()
+        os.environ["XDG_STATE_HOME"] = os.path.join(self.user, "another")  # this shell's differs
+        code, _, err = self.cli(host, "restart")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.info()["token_file"], hubctl.read_token(self.state, path)), (path, token))
+        self.assertIn("?token=%s\n" % token, self.cli(host, "url")[1])
+        os.remove(path)  # rotation: a new token at the same place
+        code, _, err = self.cli(host, "restart")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.info()["token_file"], path)
+        self.assertNotEqual(hubctl.read_token(self.state, path), token)
+        self.assertFalse(os.path.exists(os.path.join(self.user, "another")))
+
+    def test_a_new_token_is_never_half_written(self):
+        os.makedirs(self.state)
+        with mock.patch.object(os, "link", side_effect=Crash("stopped here")):
+            with self.assertRaises(Crash):
+                tokens.ensure_token(self.state)
+        self.assertEqual(os.listdir(os.path.dirname(self.token_path())), ["token.for"])
+        self.assertEqual(len(self.token()), 0)
+        self.assertEqual(len(hubctl.read_token(self.state, tokens.ensure_token(self.state))), 24)
+
+    def test_two_new_tokens_at_once_keep_the_first(self):
+        os.makedirs(self.state)
+        real_link = os.link
+
+        def other_start_first(src, dst):
+            with open(dst, "w", encoding="utf-8") as f:
+                f.write("the-first-start-0123456789\n")
+            return real_link(src, dst)
+        with mock.patch.object(os, "link", other_start_first):
+            path = tokens.ensure_token(self.state)
+        self.assertEqual(self.token(), "the-first-start-0123456789")
+        self.assertEqual(sorted(os.listdir(os.path.dirname(path))), ["token", "token.for"])
+
+    def test_a_plans_or_project_folder_that_does_not_exist_yet_is_still_guarded(self):
+        os.makedirs(self.state)
+        missing_plans = os.path.join(self.user, "plans-to-come")  # outside the project
+        cases = {"in the plans folder": (os.path.join(missing_plans, "deeper", "state"), missing_plans),
+                 "in the project, not made yet": (os.path.join(self.root, "later", "state"), None)}
+        if os.path.exists(self.user.upper()):  # a case-insensitive volume
+            cases["in the plans folder, other case"] = (
+                os.path.join(self.user, "PLANS-TO-COME", "state"), missing_plans)
+        for label, (xdg, plans) in cases.items():
+            with self.subTest(label), mock.patch.dict(os.environ, XDG_STATE_HOME=xdg):
+                with self.assertRaisesRegex(hubctl.HubError, "where it could be committed"):
+                    tokens.ensure_token(self.state, plans=plans)
+                self.assertFalse(os.path.exists(missing_plans) or os.path.exists(os.path.join(self.root, "later")))
+
+    def test_a_folder_that_cannot_be_checked_refuses_the_start(self):
+        os.makedirs(self.state)
+        afile = os.path.join(self.root, "a-file")
+        open(afile, "w").close()
+        with self.assertRaisesRegex(hubctl.HubError, "cannot check where"):
+            tokens.ensure_token(self.state, plans=os.path.join(afile, "plans"))  # not a folder
+        if os.geteuid() != 0:  # root ignores the folder's mode
+            locked = os.path.join(self.user, "locked")
+            os.makedirs(os.path.join(locked, "inner"))
+            os.chmod(locked, 0)
+            self.addCleanup(os.chmod, locked, 0o755)
+            with self.assertRaisesRegex(hubctl.HubError, "cannot check where"):
+                tokens.ensure_token(self.state, plans=os.path.join(locked, "inner", "plans"))
+        self.assertFalse(os.path.exists(self.xdg))
+
+    def test_a_restart_refuses_a_token_file_that_is_not_this_hubs(self):
+        host, runner = self.host()
+        self.assertEqual(self.start(host)[0], 0)
+        good, token = self.token_path(), self.token()
+        hid = os.path.basename(os.path.dirname(good))
+        elsewhere = os.path.join(self.user, "elsewhere")
+        os.makedirs(os.path.join(elsewhere, "plan-review-hub", hid))
+        os.chmod(elsewhere, 0o755)
+        other_state = os.path.join(self.root, "other-state")
+        os.makedirs(os.path.join(self.user, "x", "plan-review-hub", hid))
+        with open(os.path.join(self.user, "x", "plan-review-hub", hid, "token.for"), "w") as f:
+            f.write(other_state + "\n")  # the right shape, made for another state folder
+        for bad in (os.path.join(elsewhere, "token"),  # wrong shape
+                    os.path.join(elsewhere, "plan-review-hub", hid, "token"),  # no record
+                    os.path.join(self.user, "x", "plan-review-hub", hid, "token"),
+                    os.path.join(self.xdg, "plan-review-hub", "0123456789abcdef", "token"),
+                    os.path.join(self.xdg, "plan-review-hub", hid, "..", hid, "token"),
+                    "relative/plan-review-hub/%s/token" % hid):
+            with self.subTest(token_file=bad):
+                info = self.info()
+                info["token_file"] = bad
+                hubctl.save_info(self.state, info)
+                before = len(runner.commands)
+                for command in ("restart", "url"):
+                    code, out, err = self.cli(host, command)
+                    self.assertEqual(code, 1)
+                    self.assertIn("which is not one this hub made; run `hubctl stop`, then "
+                                  "`hubctl start`", err)
+                self.assertIn("health:     FAILED, server.json names", self.cli(host, "status")[1])
+                # it only looked: nothing stopped, removed or launched
+                self.assertEqual([c for c in runner.commands[before:]
+                                  if c[:2] != ["launchctl", "list"] and c[0] != "ps"], [])
+                self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o755)
+                self.assertEqual(os.listdir(os.path.join(elsewhere, "plan-review-hub", hid)), [])
+        info = self.info()
+        info["token_file"] = good
+        hubctl.save_info(self.state, info)
+        self.assertEqual(self.cli(host, "restart")[0], 0)
+        self.assertEqual(self.token(), token)
+
+    def test_two_first_starts_settle_on_one_hub_id(self):
+        self.two_first_starts()
+
+    def test_a_record_with_no_hub_id_does_not_stop_finding_an_old_token(self):
+        os.makedirs(self.state)
+        old = os.path.join(self.state, "token")
+        with open(old, "w", encoding="utf-8") as f:
+            f.write("an-old-token-0123456789\n")
+        tokens.mark_made_for(self.state, "hub-id")  # hub-id.for, but no hub-id
+        self.assertEqual(tokens.find_token(self.state), old)
+        self.assertEqual(self.token(), "an-old-token-0123456789")
+
+    def test_a_folder_without_hard_links_says_so_and_leaves_no_record(self):
+        os.makedirs(self.state)
+        with mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "Operation not permitted")):
+            with self.assertRaisesRegex(hubctl.HubError, "must be on a file system with hard links; "
+                                        "set XDG_STATE_HOME"):
+                tokens.ensure_token(self.state)
+        self.assertEqual(os.listdir(os.path.dirname(self.token_path())), [])
+        self.assertEqual(len(hubctl.read_token(self.state, tokens.ensure_token(self.state))), 24)
+
+    def test_an_old_token_is_used_where_it_is_made_private_with_a_warning(self):
+        os.makedirs(self.state)
+        old = os.path.join(self.state, "token")
+        with open(old, "w", encoding="utf-8") as f:
+            f.write("an-old-token-0123456789\n")
+        os.chmod(old, 0o644)  # as an older version may have left it
+        real_chmod = os.chmod
+
+        def refused(path, mode):
+            if path == old:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_chmod(path, mode)
+        with mock.patch.object(os, "chmod", refused):
+            code, _, err = self.start(self.host()[0])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot make %s private" % old, err)
+        code, out, err = self.start(self.host()[0])
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: the hub token is still in %s, inside the project" % old, out)
+        self.assertEqual(stat.S_IMODE(os.stat(old).st_mode), 0o600)
+        self.assertEqual((self.info()["token_file"], self.token()), (old, "an-old-token-0123456789"))
+
+
+class Crash(BaseException):
+    """A start that stops dead at one step (power cut, kill -9)."""
+
+
 class IsolationTests(Case):
     def test_the_suite_ignores_this_machines_settings(self):
         """prh.config reads PLAN_HUB_* settings: this machine's may not reach the
@@ -382,6 +815,33 @@ class IsolationTests(Case):
             cwd=os.path.dirname(os.path.abspath(__file__)), env=env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_the_runner_guards_this_users_token_folder(self):
+        import run_tests
+        with mock.patch.dict(os.environ, HOME=self.home):
+            del os.environ["XDG_STATE_HOME"]
+            self.assertIn(os.path.join(self.home, ".local", "state", "plan-review-hub"),
+                          run_tests.user_folders())
+        self.assertIn(os.path.join(self.xdg, "plan-review-hub"), run_tests.user_folders())
+        folder = os.path.join(self.root, "watched")
+        self.assertIsNone(run_tests.snapshot(folder))
+        os.makedirs(os.path.join(folder, "0123456789abcdef"))
+        before = run_tests.snapshot(folder)
+        self.assertEqual(run_tests.snapshot(folder), before)
+        with open(os.path.join(folder, "0123456789abcdef", "token"), "w") as f:
+            f.write("x")
+        self.assertNotEqual(run_tests.snapshot(folder), before)
+
+    def test_every_test_process_gets_temporary_user_folders(self):
+        import pwd
+        import run_tests
+        real = pwd.getpwuid(os.getuid()).pw_dir
+        env = run_tests.isolated(self.user)
+        self.assertEqual(sorted(env), ["HOME", "LOCALAPPDATA", "XDG_STATE_HOME"])
+        for value in env.values():
+            self.assertTrue(value.startswith(self.user + os.sep), value)
+        self.assertTrue(os.environ["HOME"].startswith(self.user + os.sep))  # setUp's
+        self.assertNotEqual(os.path.realpath(os.environ["HOME"]), os.path.realpath(real))
 
 
 class ListenTests(Case):
@@ -496,7 +956,7 @@ class LifecycleTests(Case):
     def test_status_fails_when_the_token_file_is_missing_or_blank(self):
         host, runner = self.host()
         self.start(host)
-        path = os.path.join(self.state, "token")
+        path = self.token_path()
         for blank in (True, False):
             with self.subTest(blank=blank):
                 if blank:
@@ -587,8 +1047,7 @@ class LifecycleTests(Case):
         self.assertIsNotNone(runner.argv)
         # the copy's token would also open the original hub, so it is replaced
         self.assertIn("new token for this copied state directory", out)
-        with open(os.path.join(original, "token"), encoding="utf-8") as f:
-            self.assertNotEqual(self.token(), f.read().strip())
+        self.assertNotEqual(self.token(), tokens.read_token(original))
 
     def test_a_stopped_state_dir_copied_elsewhere_gets_its_own_token(self):
         host, runner = self.host()
@@ -601,8 +1060,7 @@ class LifecycleTests(Case):
         code, out, err = self.start(host)
         self.assertEqual(code, 0, err)
         self.assertIn("new token for this copied state directory", out)
-        with open(os.path.join(original, "token"), encoding="utf-8") as f:
-            self.assertNotEqual(self.token(), f.read().strip())
+        self.assertNotEqual(self.token(), tokens.read_token(original))
         # restarting the original keeps its token (and the reviewer's cookie)
         before = self.token()
         self.state = original
@@ -696,7 +1154,7 @@ class LifecycleTests(Case):
         host, runner = self.host()
         self.start(host, "--title", "Mine")
         first, token = list(runner.argv), self.token()
-        os.remove(os.path.join(self.state, "token"))  # token rotation
+        os.remove(self.token_path())  # token rotation
         code, _, err = self.cli(host, "restart")
         self.assertEqual(code, 0, err)
         self.assertEqual(runner.argv, first)
@@ -750,12 +1208,12 @@ class ServeLogTests(Case):
 class RealHubTests(Case):
     def test_exec_launch_and_status_against_the_real_server(self):
         os.makedirs(self.state)
-        hubctl.ensure_token(self.state)
+        path = hubctl.ensure_token(self.state)
         token = self.token()
         with open(os.path.join(self.root, "server.log"), "wb") as out:
             proc = subprocess.Popen(
                 hubctl.serve_command({"plans": self.plans, "state": self.state, "port": self.port,
-                                      "host": "127.0.0.1", "token": True}),
+                                      "host": "127.0.0.1", "token": True}, path),
                 stdout=out, stderr=out)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)

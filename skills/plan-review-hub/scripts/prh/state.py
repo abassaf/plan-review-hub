@@ -152,15 +152,8 @@ def hub_id():
     it with each save, so another hub later at the same address refuses them. Like
     the token, the id is bound to the state directory's canonical path (hub-id.for):
     a copy elsewhere, or an id with no record, gets a fresh one."""
-    sd = state_dir()
-    path = os.path.join(sd, "hub-id")
     with _hub_id_lock:
-        if not os.path.isfile(path) or tokens.made_for(sd, "hub-id") != os.path.realpath(sd):
-            os.makedirs(sd, exist_ok=True)
-            _replace_file(path, uuid.uuid4().hex[:16])
-            tokens.mark_made_for(sd, "hub-id")
-        with open(path, encoding="utf-8") as fh:
-            return fh.read().strip()
+        return tokens.hub_id(state_dir())
 
 
 def get_progress():
