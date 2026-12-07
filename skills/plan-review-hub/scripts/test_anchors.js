@@ -108,3 +108,56 @@ test('short labels end with an ellipsis', () => {
   assert.equal(A.short('abcdef', 10), 'abcdef');
   assert.equal(A.short('abc defghij', 5), 'abc…');
 });
+
+// a stand-in for the DOM nodes a notes editor holds
+const T = value => ({nodeType: 3, nodeName: '#text', nodeValue: value});
+const E = (name, ...childNodes) => ({nodeType: 1, nodeName: name, childNodes, dataset: {}});
+const CHIP = id => ({nodeType: 1, nodeName: 'SPAN', childNodes: [T('label')], dataset: {cite: id}});
+const tok = id => '<' + id + '>';
+
+test('an editor reads as text with a token per chip, however the browser broke its lines', () => {
+  assert.equal(A.text(E('DIV', T('See '), CHIP('c1'), T(' now')), tok), 'See <c1> now');
+  // Chrome and Safari: a <div> per line, an empty line holding a <br>
+  assert.equal(A.text(E('DIV', T('a'), E('DIV', T('b')), E('DIV', E('BR')), E('DIV', T('c'))), tok), 'a\nb\n\nc');
+  assert.equal(A.text(E('DIV', T('abc'), E('DIV', E('BR'))), tok), 'abc\n');
+  // Firefox: <br> between lines, and one more to hold the last line open
+  assert.equal(A.text(E('DIV', T('abc'), E('BR')), tok), 'abc');
+  assert.equal(A.text(E('DIV', T('abc'), E('BR'), E('BR')), tok), 'abc\n');
+  // saved text put back as text nodes keeps its own newlines
+  assert.equal(A.text(E('DIV', T('one\ntwo '), CHIP('c2')), tok), 'one\ntwo <c2>');
+  // text after a block starts a line; no-break spaces are spaces
+  assert.equal(A.text(E('DIV', E('DIV', T('x')), T('y z')), tok), 'x\ny z');
+  assert.equal(A.text(E('DIV'), tok), '');
+});
+
+test('a citation token carries its label and up to 280 characters of quote', () => {
+  const c = {label: 'Proposal › Why', anchor: {exact: 'q'.repeat(300)}};
+  const t = A.cited('c4', c);
+  assert.match(t, /^\[Proposal › Why: “q{279}…”\]\(#cite=c4\)$/);
+  assert.deepEqual(A.split(t)[0].id, 'c4');
+});
+
+test('deep links: #cite=cN and #q=<anchor>', () => {
+  const a = {v: 1, doc: 'p.md', exact: 'x', prefix: '', suffix: '', start: 0, end: 1};
+  assert.deepEqual(A.hash('#cite=c12'), {cite: 'c12'});
+  assert.deepEqual(A.hash('#q=' + encodeURIComponent(JSON.stringify(a))), {anchor: a});
+  assert.deepEqual(A.hash('#q=%7Bbroken'), {});
+  assert.equal(A.hash('#doc-0'), null);
+  assert.equal(A.hash(''), null);
+});
+
+test('old annotations: saved offsets while they hold the quote, then the first place of it', () => {
+  // a synthetic record in the 3–4 Dec format: offsets across all of a plan's documents
+  const rec = {kind: 'selection', srckey: 'p1', selection: 'second doc text', gstart: 30, gend: 45};
+  const page = 'Proposal first doc body here. second doc text and more.';
+  assert.equal(page.slice(...A.legacy(page, rec.selection, rec.gstart, rec.gend)), 'second doc text');
+  // a doc added above moves the text: found by the quote
+  const moved = 'Intro new doc. ' + page;
+  const at = A.legacy(moved, rec.selection, rec.gstart, rec.gend);
+  assert.equal(moved.slice(...at), 'second doc text');
+  assert.equal(at[0], moved.indexOf('second doc text'));
+  // missing offsets, an empty or vanished quote
+  assert.deepEqual(A.legacy(page, 'first', null, null), [page.indexOf('first'), page.indexOf('first') + 5]);
+  assert.equal(A.legacy(page, '', 0, 0), null);
+  assert.equal(A.legacy(page, 'gone', 1, 5), null);
+});

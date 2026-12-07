@@ -42,6 +42,12 @@
     const same = all.filter(fits);
     return same.length === 1 ? hit(same[0]) : all.length === 1 ? hit(all[0]) : null;
   };
+  // an older note, saved with no anchor: its offsets while they still hold its quote,
+  // else the quote's first place in the text
+  A.legacy = (text, quote, s, e) => {
+    if (s == null || e == null || text.substring(s, e) !== quote) s = quote ? text.indexOf(quote) : -1, e = s + quote.length;
+    return s >= 0 && e > s ? [s, e] : null;
+  };
   // the heading path at raw offset pos; heads are [{level, slug, text, pos}] in document order
   A.section = (heads, pos) => {
     const path = [];
@@ -55,6 +61,8 @@
   // a chip in a notes field is stored as this markdown link
   const esc = s => s.replace(/\s+/g, ' ').replace(/[\\[\]]/g, '\\$&');
   A.token = (id, label) => '[' + esc(label) + '](#cite=' + id + ')';
+  // a citation's token: its label and quote, so the text reads on its own
+  A.cited = (id, c) => A.token(id, c.label + ': “' + A.short(c.anchor.exact, 280) + '”');
   // notes text as strings and {id, label} citation tokens
   A.split = text => {
     const out = [], re = /\[((?:\\.|[^\\[\]\n])*)\]\(#cite=(c\d+)\)/g;
@@ -67,4 +75,23 @@
     return out.filter(x => x !== '');
   };
   A.short = (s, n) => s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s;
+  // a notes editor's text, tok(id) for each chip: a <br> or a block starts a line, and a
+  // last <br> only holds its line open (browsers differ in which they insert)
+  A.text = (node, tok) => {
+    let s = '', block = false;
+    const kids = [...node.childNodes];
+    kids.forEach((n, i) => {
+      const b = /^(DIV|P)$/.test(n.nodeName);
+      if (i && (b || block)) s += '\n';
+      block = b;
+      s += n.nodeType === 3 ? n.nodeValue : n.dataset?.cite ? tok(n.dataset.cite)
+        : n.nodeName === 'BR' ? (i < kids.length - 1 ? '\n' : '') : A.text(n, tok);
+    });
+    return s.replace(/\u00a0/g, ' ');
+  };
+  // {cite: id} for #cite=cN, {anchor} for #q=<anchor JSON>, else null
+  A.hash = h => {
+    const m = /^#(cite|q)=(.+)/.exec(h);
+    try { return m && (m[1] === 'cite' ? {cite: m[2]} : {anchor: JSON.parse(decodeURIComponent(m[2]))}); } catch { return {}; }
+  };
 })(typeof module === 'object' ? module.exports : (window.Anchors = {}));
