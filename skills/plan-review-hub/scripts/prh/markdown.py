@@ -643,12 +643,11 @@ def md_to_html(text, document=True):
         # one above it is that one's sub-item. Blank lines end the list unless an indented
         # item follows them.
         if is_bullet(line) or is_olist(line):
+            # Notes are anchored to the page's text, so a list's stays what it was when every
+            # list was flat: a newline after each item, and three where a blank line or the
+            # other kind of item had ended one list and begun the next. Only tags nest.
             lists = []  # (indent, tag) of each open list, outermost first; each has an open <li>
-
-            def close():
-                out[-1] += "</li>"
-                out.append(f"</{lists.pop()[1]}>")
-
+            markup, last, blank = [], None, False
             while i < n:
                 cur = lines[i]
                 if not cur.strip():
@@ -658,37 +657,48 @@ def md_to_html(text, document=True):
                     mm = _LIST_ITEM.match(lines[j]) if j < n else None
                     if not mm or len(mm.group(1).expandtabs(4)) < lists[0][0] + 2:
                         break
-                    i = j
+                    i, blank = j, True
                     continue
                 mm = _LIST_ITEM.match(cur)
                 if not mm:
                     break
                 space, number, body = mm.groups()
                 indent, tag = len(space.expandtabs(4)) if space else 0, "ol" if number else "ul"
+                ends, opens = "", ""  # tags to close, and to open, before this item
                 while len(lists) > 1 and indent < lists[-2][0] + 2:
-                    close()
+                    ends += f"</li></{lists.pop()[1]}>"
                 nested = bool(lists) and indent >= lists[-1][0] + 2
                 if lists and not nested and lists[-1][1] == tag:
-                    out[-1] += "</li>"  # the next item of this list
+                    ends += "</li>"  # the next item of this list
                     lists[-1] = (indent, tag)  # which its sub-items are measured from
                 else:
                     if lists and not nested:
-                        close()  # the other kind of list takes this one's place
-                    # a browser counts from 2147483647 at most; int() refuses thousands of digits
-                    digits = number.lstrip("0") if number else ""
+                        ends += f"</li></{lists.pop()[1]}>"  # the other kind takes its place
+                    # a browser counts from 2147483647 at most; int() refuses thousands of
+                    # digits, so leading zeroes (of any script) go first
+                    digits = number.lstrip("".join(c for c in set(number) if not int(c))) if number else ""
                     first = int(digits or 0) if number and len(digits) <= 10 else 1
                     start = f" start='{first}'" if first != 1 and first < 2 ** 31 else ""
-                    out.append(f"<{tag} class='md-{tag}'{start}>")
+                    opens = f"<{tag} class='md-{tag}'{start}>"
                     lists.append((indent, tag))
+                gap = "\n" if last in (None, tag) and not blank else "\n\n\n"
+                if last is None:
+                    markup.append(opens + gap)
+                elif ends and opens and gap != "\n":
+                    # a change of kind at one level: byte for byte as between two flat lists
+                    markup.append(f"{ends[:-5]}\n{ends[-5:]}\n{opens}\n")
+                else:
+                    markup.append(ends + gap + opens)
+                last, blank = tag, False
                 parts = [body.strip()]
                 i += 1
                 while i < n and lines[i].strip() and not block_starts(lines[i]):
                     parts.append(lines[i].strip())
                     i += 1
                 text = inline(" ".join(parts))
-                out.append(f"<li>{text if number else checkbox(text)}")
-            while lists:
-                close()
+                markup.append(f"<li>{text if number else checkbox(text)}")
+            ends = "".join(f"</li></{tag}>" for _, tag in reversed(lists))
+            out.append("".join(markup) + ends[:5] + "\n" + ends[5:])
             continue
 
         # horizontal rule: ---, ***, ___

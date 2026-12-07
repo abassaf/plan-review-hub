@@ -13,6 +13,7 @@ import glob
 import gzip
 import hashlib
 import html
+import html.parser
 import http.client
 import importlib.util
 import io
@@ -420,55 +421,112 @@ class MarkdownGoldens(ProjectCase):
                    "<p>soft wrapped <strong>bold</strong> <em>italic</em> <code>code</code></p>\n"
                    "<hr class='md-hr'>\n<p>next</p>")
 
+    def lists(self, source, expected):  # the list classes left out, to read the nesting
+        self.assertEqual(re.sub(r" class='md-(?:ul|ol)'", "", serve.md_to_html(source)), expected)
+
     def test_nested_and_wrapped_lists(self):
-        self.check("- first item\n  wraps here\n  - nested\n    wraps too\n- last\n\n1. one\n   wraps\n2. two", "\n".join([
-            "<ul class='md-ul'>", "<li>first item wraps here",
-            "<ul class='md-ul'>", "<li>nested wraps too</li>", "</ul></li>", "<li>last</li>", "</ul>",
-            "<ol class='md-ol'>", "<li>one wraps</li>", "<li>two</li>", "</ol>"]))
+        self.lists("- first item\n  wraps here\n  - nested\n    wraps too\n- last\n\n1. one\n   wraps\n2. two",
+                   "<ul>\n<li>first item wraps here\n<ul><li>nested wraps too</li></ul></li>\n<li>last</li>\n</ul>\n"
+                   "<ol>\n<li>one wraps</li>\n<li>two</li>\n</ol>")
 
     def test_mixed_nesting_keeps_each_lists_start_number(self):
-        self.check("3. three\n   - [x] done\n   - open\n       7. seven\n       8. eight\n   - back\n4. four\nafter", "\n".join([
-            "<ol class='md-ol' start='3'>", "<li>three",
-            "<ul class='md-ul'>", "<li><span class='chk chk-done'>&#9745;</span> done</li>", "<li>open",
-            "<ol class='md-ol' start='7'>", "<li>seven</li>", "<li>eight</li>", "</ol></li>",
-            "<li>back</li>", "</ul></li>", "<li>four after</li>", "</ol>"]))
+        self.lists("3. three\n   - [x] done\n   - open\n       7. seven\n       8. eight\n   - back\n4. four\nafter",
+                   "<ol start='3'>\n<li>three\n\n\n<ul><li><span class='chk chk-done'>&#9745;</span> done</li>\n<li>open"
+                   "\n\n\n<ol start='7'><li>seven</li>\n<li>eight</li></ol></li>\n\n\n<li>back</li></ul></li>"
+                   "\n\n\n<li>four after</li>\n</ol>")
         self.check("0. zero", "<ol class='md-ol' start='0'>\n<li>zero</li>\n</ol>")
 
     def test_a_start_number_is_its_value_up_to_what_a_browser_counts_from(self):
         for number, start in (("1", None), ("01", None), ("0000000000", 0), ("0000000007", 7), ("0" * 5000 + "2", 2),
                               ("1000000000", 1000000000), ("2147483647", 2147483647), ("2147483648", None),
-                              ("9" * 5000, None)):
+                              ("9" * 5000, None),
+                              # any script's digits and zeroes, as "\\d" takes them
+                              ("\u0660" * 10 + "\u0667", 7), ("\uff10\uff10\uff17", 7), ("\u0661", None),
+                              ("\u0661\u0660", 10), ("\u0660", 0), ("\uff12" * 11, None)):
             with self.subTest(number=number[:12]):
                 attr = "" if start is None else f" start='{start}'"
                 self.check(f"{number}. x", f"<ol class='md-ol'{attr}>\n<li>x</li>\n</ol>")
 
     def test_a_sub_item_is_measured_from_the_item_above_it(self):
-        ul, end = "<ul class='md-ul'>", "</ul>"
-        self.check("- A\n   - B\n  - C\n    - D", "\n".join(
-            [ul, "<li>A", ul, "<li>B</li>", "<li>C", ul, "<li>D</li>", "</ul></li>", "</ul></li>", end]))
-        self.check("- a\n - b\n  - c", "\n".join([ul, "<li>a</li>", "<li>b</li>", "<li>c</li>", end]))
+        self.lists("- A\n   - B\n  - C\n    - D",
+                   "<ul>\n<li>A\n<ul><li>B</li>\n<li>C\n<ul><li>D</li>\n</ul></li></ul></li></ul>")
+        self.lists("- a\n - b\n  - c", "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ul>")
 
     def test_list_indents_that_are_uneven_or_change_kind(self):
-        ul, ol, end = "<ul class='md-ul'>", "<ol class='md-ol'>", "</ul>"
+        flat = "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ul>"
         for source, expected in (
                 # under two spaces past the item above is the same level
-                ("- a\n - b\n- c", [ul, "<li>a</li>", "<li>b</li>", "<li>c</li>", end]),
-                (" - a\n- b\n - c", [ul, "<li>a</li>", "<li>b</li>", "<li>c</li>", end]),
+                ("- a\n - b\n- c", flat),
+                (" - a\n- b\n - c", flat),
                 # a dedent that still is under the parent stays in the sub-list
-                ("- a\n   - b\n  - c", [ul, "<li>a", ul, "<li>b</li>", "<li>c</li>", "</ul></li>", end]),
-                ("- a\n\t- b\n- c", [ul, "<li>a", ul, "<li>b</li>", "</ul></li>", "<li>c</li>", end]),
+                ("- a\n   - b\n  - c", "<ul>\n<li>a\n<ul><li>b</li>\n<li>c</li>\n</ul></li></ul>"),
+                ("- a\n\t- b\n- c", "<ul>\n<li>a\n<ul><li>b</li></ul></li>\n<li>c</li>\n</ul>"),
                 # the other kind of list at one level ends the first, at the top or inside
-                ("- a\n1. b\n- c", [ul, "<li>a</li>", end, ol, "<li>b</li>", "</ol>", ul, "<li>c</li>", end]),
-                ("- a\n  - b\n  1. c", [ul, "<li>a", ul, "<li>b</li>", end, ol, "<li>c</li>", "</ol></li>", end])):
+                ("- a\n1. b\n- c", "<ul>\n<li>a</li>\n</ul>\n<ol>\n<li>b</li>\n</ol>\n<ul>\n<li>c</li>\n</ul>"),
+                ("- a\n  - b\n  1. c", "<ul>\n<li>a\n<ul><li>b</li>\n</ul>\n<ol>\n<li>c</li>\n</ol></li></ul>")):
             with self.subTest(source=source):
-                self.check(source, "\n".join(expected))
+                self.lists(source, expected)
 
     def test_a_blank_line_ends_a_list_unless_a_sub_item_follows(self):
-        self.check("- a\n\n  - b\n\n  - c\n\n- d", "\n".join([
-            "<ul class='md-ul'>", "<li>a", "<ul class='md-ul'>", "<li>b</li>", "<li>c</li>", "</ul></li>", "</ul>",
-            "<ul class='md-ul'>", "<li>d</li>", "</ul>"]))
-        self.check("1. a\n\n2. b", "<ol class='md-ol'>\n<li>a</li>\n</ol>\n<ol class='md-ol' start='2'>\n<li>b</li>\n</ol>")
-        self.check("- a\n\n  text", "<ul class='md-ul'>\n<li>a</li>\n</ul>\n<p>text</p>")
+        self.lists("- a\n\n  - b\n\n  - c\n\n- d",
+                   "<ul>\n<li>a\n\n\n<ul><li>b</li>\n\n\n<li>c</li>\n</ul></li></ul>\n<ul>\n<li>d</li>\n</ul>")
+        self.lists("1. a\n\n2. b", "<ol>\n<li>a</li>\n</ol>\n<ol start='2'>\n<li>b</li>\n</ol>")
+        self.lists("- a\n\n  text", "<ul>\n<li>a</li>\n</ul>\n<p>text</p>")
+
+    def test_a_lists_text_is_what_it_was_when_every_list_was_flat(self):
+        def anchored(rendered):  # what hub.js anchors notes to: every text node, in order
+            parts = []
+            parser = html.parser.HTMLParser()
+            parser.handle_data = parts.append
+            parser.feed(rendered)
+            parser.close()
+            return "".join(parts)
+
+        # (source, that text as d105498 rendered it)
+        for source, before in (
+            ('- first item\n  wraps here\n  - nested\n    wraps too\n- last\n\n1. one\n   wraps\n2. two',
+             '\nfirst item wraps here\nnested wraps too\nlast\n\n\none wraps\ntwo\n'),
+            ('3. three\n   - [x] done\n   - open\n       7. seven\n       8. eight\n   - back\n4. four\nafter',
+             '\nthree\n\n\n☑ done\nopen\n\n\nseven\neight\n\n\nback\n\n\nfour after\n'),
+            ('- a\n - b\n- c',
+             '\na\nb\nc\n'),
+            (' - a\n- b\n - c',
+             '\na\nb\nc\n'),
+            ('- a\n   - b\n  - c',
+             '\na\nb\nc\n'),
+            ('- a\n\t- b\n- c',
+             '\na\nb\nc\n'),
+            ('- a\n1. b\n- c',
+             '\na\n\n\nb\n\n\nc\n'),
+            ('- a\n  - b\n  1. c',
+             '\na\nb\n\n\nc\n'),
+            ('- a\n\n  - b\n\n  - c\n\n- d',
+             '\na\n\n\nb\n\n\nc\n\n\nd\n'),
+            ('1. a\n\n2. b',
+             '\na\n\n\nb\n'),
+            ('- a\n\n  text',
+             '\na\n\ntext'),
+            ('- A\n   - B\n  - C\n    - D',
+             '\nA\nB\nC\nD\n'),
+            ('- a\n - b\n  - c',
+             '\na\nb\nc\n'),
+            ('- a\n  1. b\n1. c',
+             '\na\n\n\nb\nc\n'),
+            ('1. a\n   - b\n\n\n   - c\n2. d',
+             '\na\n\n\nb\n\n\nc\n\n\nd\n'),
+            ('- a\nlazy line\n  - b\nmore lazy\n- c',
+             '\na lazy line\nb more lazy\nc\n'),
+            ('1000000000. x\n   1. y',
+             '\nx\ny\n'),
+            ('> - q\n>   - r\n> 1. s',
+             '\nq\nr\n\n\ns\n'),
+            ('- parent\n  - child\n\n  ```diff\n  -repeat\n  -repeat\n  ```',
+             '\nparent\nchild\n\n  -repeat\n  -repeat'),
+            ('- parent\n  - child\n  ```diff\n  -repeat\n  -repeat\n  ```',
+             '\nparent\nchild\n\n  -repeat\n  -repeat'),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(anchored(serve.md_to_html(source)), before)
 
     def test_fuzzed_lists_are_always_well_nested(self):
         rng = random.Random(20261208)
