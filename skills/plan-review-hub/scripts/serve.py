@@ -32,7 +32,6 @@ This file is the entry point; the server itself is the package in scripts/prh/.
 """
 import argparse
 import os
-import socket
 import sys
 import urllib.parse
 
@@ -42,31 +41,18 @@ _SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import hubctl  # its token file functions: one format, one generator
+import hubctl  # its token file functions (one format, one generator) and lan_ip
 # CFG is the package's own dict. The other names that main() does not use are
 # re-exported for code that imports this file, such as test_hub.py.
-from prh.config import CFG, HERE, REPO, _abs, load_config
+from prh.config import CFG, REPO, _abs, load_config
 from prh.handler import HubHandler, HubServer
-from prh.loader import hub_url, load_audits, load_plans, plan_url, resolve_hub
+from prh.loader import hub_url, load_audits, load_plans, plan_url
 from prh.markdown import inline_md, md_to_html, sanitise_html, sanitise_svg
-from prh.pages import render_audit, render_doc, render_index, render_plan
+from prh.pages import render_audit, render_index, render_plan
 from prh.state import (_append_removed_event, annotation_path, apply_verdict_to_progress,
                        edit_annotation, feedback_dir, feedback_file_path, get_feedback,
                        get_progress, load_annotations, load_removed, preserve_shared_feedback,
-                       remove_annotation, removed_path, review_rev, state_dir, write_progress)
-
-
-def local_ips():
-    ips = []
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            ips.append(s.getsockname()[0])
-    except Exception:
-        pass
-    if not ips:
-        ips.append("127.0.0.1")
-    return ips
+                       remove_annotation, removed_path, review_rev, state_dir)
 
 
 def default_host(host, token, lan):
@@ -104,14 +90,10 @@ def parse_args():
 
 def main():
     args = parse_args()
-    # CLI flags override everything
-    for attr, key in [("port","port"),("host","host"),("plansDir","plansDir"),
-                      ("source","source"),("themePath","themePath"),
-                      ("stateDir","stateDir"),("auditsDir","auditsDir"),("token","token"),
-                      ("title","title")]:
-        v = getattr(args, attr)
-        if v is not None:
-            CFG[key] = v
+    # CLI flags override everything; each flag's dest is its CFG key
+    for key in ("port", "host", "plansDir", "source", "themePath", "stateDir", "auditsDir", "token", "title"):
+        if getattr(args, key) is not None:
+            CFG[key] = getattr(args, key)
 
     token_kept = None
     try:
@@ -129,16 +111,14 @@ def main():
     host = default_host(CFG["host"], CFG.get("token"), args.lan)
     port = CFG["port"]
 
-    # ensure state dir
-    os.makedirs(state_dir(), exist_ok=True)
-    os.makedirs(feedback_dir(), exist_ok=True)
+    os.makedirs(feedback_dir(), exist_ok=True)  # and the state folder it is in
 
     with HubServer((host, port), HubHandler) as httpd:
         port = httpd.server_address[1]  # the real port when started with --port 0
         plans = load_plans()
         audits = load_audits()
         bound = httpd.server_address[0]
-        ips = local_ips() if bound == "0.0.0.0" else [bound]
+        ips = [hubctl.lan_ip() or "127.0.0.1"] if bound == "0.0.0.0" else [bound]
         print(f"\nplan-review-hub running on {host}:{port}")
         print(f"  source: {CFG['source']}  plans: {_abs(CFG['plansDir'])}  state: {state_dir()}")
         if CFG.get("token"):

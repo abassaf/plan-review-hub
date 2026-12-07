@@ -93,12 +93,7 @@ def hub_crumbs(segments, leaf_label=None):
 
 # ─── HTML components ───────────────────────────────────────────────────────────
 
-PROGRESS_STATE_CHIP = {
-    "done":         ("chip-done",        "Done"),
-    "done_merged":  ("chip-done",        "Done - Merged"),
-    "in_progress":  ("chip-in-progress", "In progress"),
-    "not_started":  ("chip-none",        "Not started"),
-    # Reviewer verdicts — written into progress.json on /submit so hub badges update
+VERDICT_CHIP = {
     "approve":              ("chip-approve",   "Approve"),
     "approve_with_changes": ("chip-awc",       "Approve with changes"),
     "hold":                 ("chip-hold",      "Hold"),
@@ -106,11 +101,13 @@ PROGRESS_STATE_CHIP = {
 }
 
 
-VERDICT_CHIP = {
-    "approve":              ("chip-approve",   "Approve"),
-    "approve_with_changes": ("chip-awc",       "Approve with changes"),
-    "hold":                 ("chip-hold",      "Hold"),
-    "reject":               ("chip-reject",    "Reject"),
+PROGRESS_STATE_CHIP = {
+    "done":         ("chip-done",        "Done"),
+    "done_merged":  ("chip-done",        "Done - Merged"),
+    "in_progress":  ("chip-in-progress", "In progress"),
+    "not_started":  ("chip-none",        "Not started"),
+    # Reviewer verdicts — written into progress.json on /submit so hub badges update
+    **VERDICT_CHIP,
 }
 
 

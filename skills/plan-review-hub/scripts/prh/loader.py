@@ -1,5 +1,6 @@
 """What the hub shows: plans (generic and OpenSpec), nested hubs, findings audits
 and research docs, read from disk on every call."""
+import functools
 import hashlib
 import json
 import os
@@ -50,11 +51,6 @@ def _infer_title_tagline(text):
 _SEG_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
-def is_sub_hub_dir(pdir):
-    """True when this plan directory is itself a hub (contains a plans/ subtree)."""
-    return os.path.isdir(os.path.join(pdir, "plans"))
-
-
 def hub_plans_dir(segments):
     """Directory holding the plans for a hub level."""
     d = _abs(CFG["plansDir"])
@@ -63,22 +59,44 @@ def hub_plans_dir(segments):
     return d
 
 
+def _within(root, real):
+    return os.path.commonpath([root, real]) == root
+
+
 def _within_plans_dir(path):
     """True when path, with symlinks resolved, is still under plansDir."""
+    return _within(os.path.realpath(_abs(CFG["plansDir"])), os.path.realpath(path))
+
+
+def _entries(plans_dir):
+    """(name, folder, is_hub) for each plan or sub-hub folder a level lists, in name
+    order, warning about each one it skips."""
+    if not os.path.isdir(plans_dir):
+        return
     root = os.path.realpath(_abs(CFG["plansDir"]))
-    return os.path.commonpath([root, os.path.realpath(path)]) == root
-
-
-def _is_listable(pdir, is_hub):
-    """Discovery filter for one plan or sub-hub directory; warns when skipping."""
-    if is_hub and os.path.basename(pdir) == "plan":
-        reason = "'plan' is a reserved sub-hub name"
-    elif not _within_plans_dir(pdir) or (is_hub and not _within_plans_dir(os.path.join(pdir, "plans"))):
-        reason = "resolves outside the plans directory"
-    else:
-        return True
-    print(f"  [warning] skipping {pdir}: {reason}", file=sys.stderr)
-    return False
+    with os.scandir(plans_dir) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for entry in entries:
+        try:
+            if not entry.is_dir():  # a symlink followed, as os.path.isdir does
+                continue
+        except OSError:  # os.path.isdir's "no"
+            continue
+        name, pdir = entry.name, entry.path
+        sub = os.path.join(pdir, "plans")
+        is_hub = os.path.isdir(sub)
+        if not is_hub and not os.path.isfile(os.path.join(pdir, "plan.json")):
+            continue
+        # Every folder is resolved, whatever it is: a Windows junction is no
+        # symlink to is_symlink, but realpath follows it.
+        if is_hub and name == "plan":
+            reason = "'plan' is a reserved sub-hub name"
+        elif not _within(root, os.path.realpath(pdir)) or (is_hub and not _within(root, os.path.realpath(sub))):
+            reason = "resolves outside the plans directory"
+        else:
+            yield name, pdir, is_hub
+            continue
+        print(f"  [warning] skipping {pdir}: {reason}", file=sys.stderr)
 
 
 def resolve_hub(raw):
@@ -134,11 +152,6 @@ def leaf_plans(plans):
     return {p["id"]: p for p in plans if not p.get("_is_hub")}
 
 
-def is_sub_hub_name(plans, name):
-    """True when this level has a sub-hub in the directory called name."""
-    return any(p.get("_is_hub") and p["id"] == name for p in plans)
-
-
 def load_plans(segments=()):
     """Return ordered list of plan dicts for a hub level.
 
@@ -170,22 +183,11 @@ def _load_generic(plans_dir):
     A subdirectory that contains its own plans/ subtree is loaded as a SUB-HUB
     (marked _is_hub) even when it has no plan.json; plan.json remains optional
     metadata for it. Leaf loading is unchanged."""
-    if not os.path.isdir(plans_dir):
-        return []
     plans = []
-    for name in sorted(os.listdir(plans_dir)):
-        pdir = os.path.join(plans_dir, name)
-        if not os.path.isdir(pdir):
-            continue
+    for name, pdir, is_hub in _entries(plans_dir):
         pjson = os.path.join(pdir, "plan.json")
-        is_hub = is_sub_hub_dir(pdir)
-        has_json = os.path.isfile(pjson)
-        if not has_json and not is_hub:
-            continue
-        if not _is_listable(pdir, is_hub):
-            continue
         p = {}
-        if has_json:
+        if os.path.isfile(pjson):
             try:
                 p = json.loads(read_text(pjson))
             except Exception:
@@ -196,16 +198,10 @@ def _load_generic(plans_dir):
                 p = {}
         if is_hub:
             p["id"] = name
-        p.setdefault("id", name)
-        p.setdefault("num", f"{len(plans)+1:02d}")
-        p.setdefault("title", name.replace("-", " ").title())
-        p.setdefault("tagline", "")
-        p.setdefault("branch", "")
-        p.setdefault("effort", "")
-        p.setdefault("risk", "")
-        p.setdefault("headline", "")
-        p.setdefault("docs", [])
-        p.setdefault("decisions", [])
+        for k, v in (("id", name), ("num", f"{len(plans)+1:02d}"), ("title", name.replace("-", " ").title()),
+                     ("tagline", ""), ("branch", ""), ("effort", ""), ("risk", ""), ("headline", ""),
+                     ("docs", []), ("decisions", [])):
+            p.setdefault(k, v)
         p["_dir"] = pdir
         p["_is_hub"] = is_hub
         if is_hub:
@@ -216,16 +212,7 @@ def _load_generic(plans_dir):
 
 def _count_children(pdir):
     """How many plan entries a sub-hub directly contains (for the index subtitle)."""
-    sub = os.path.join(pdir, "plans")
-    if not os.path.isdir(sub):
-        return 0
-    n = 0
-    for name in sorted(os.listdir(sub)):
-        d = os.path.join(sub, name)
-        is_hub = is_sub_hub_dir(d)
-        if os.path.isdir(d) and (os.path.isfile(os.path.join(d, "plan.json")) or is_hub) and _is_listable(d, is_hub):
-            n += 1
-    return n
+    return sum(1 for _ in _entries(os.path.join(pdir, "plans")))
 
 
 def _load_openspec(changes_dir):
@@ -254,13 +241,9 @@ def _load_openspec(changes_dir):
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
             p.setdefault("tagline", inf_tagline)
-        p.setdefault("id", name)
-        p.setdefault("num", f"{len(plans)+1:02d}")
-        p.setdefault("branch", "")
-        p.setdefault("effort", "")
-        p.setdefault("risk", "")
-        p.setdefault("headline", "")
-        p.setdefault("decisions", [])
+        for k, v in (("id", name), ("num", f"{len(plans)+1:02d}"), ("branch", ""), ("effort", ""),
+                     ("risk", ""), ("headline", ""), ("decisions", [])):
+            p.setdefault(k, v)
         # docs: use all md files that exist in the change dir
         if "docs" not in p:
             candidate_docs = ["proposal.md", "design.md", "tasks.md"]
@@ -270,13 +253,40 @@ def _load_openspec(changes_dir):
     return plans
 
 
-def find_plan(key, root_plans):
+def find_plan(key):
     """The leaf plan a key ('leaf' or 'sub/leaf') names, or None."""
     hub_raw, sep, leaf = key.rpartition("/")
     segs = resolve_hub(hub_raw) if sep else ()
     if segs is None:
         return None
-    return leaf_plans(load_plans(segs) if segs else root_plans).get(leaf)
+    return leaf_plans(load_plans(segs)).get(leaf)
+
+
+_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB at most; read-only results
+
+
+def plan_dir(key):
+    """find_plan(key)'s folder, for the version poll that every open plan sends every
+    few seconds. It reads the level's plan.json files as find_plan does, but parses
+    only text it has not seen before and builds no plans."""
+    hub_raw, sep, leaf = key.rpartition("/")
+    segs = resolve_hub(hub_raw) if sep else ()
+    if segs is None:
+        return None
+    if segs or CFG["source"] != "openspec":
+        dirs, listed = {}, False
+        for name, pdir, is_hub in _entries(hub_plans_dir(segs)):
+            if not is_hub:
+                try:
+                    text = read_text(os.path.join(pdir, "plan.json"))
+                    p = _parsed(text) if len(text) <= 16384 else json.loads(text)
+                except Exception:  # skipped, as _load_generic skips it
+                    continue
+                dirs[p.get("id", name)] = pdir  # the last of an id wins, as in leaf_plans
+            listed = True
+        if listed or segs or CFG["source"] == "generic":
+            return dirs.get(leaf)
+    return (find_plan(key) or {}).get("_dir")  # the root's OpenSpec plans
 
 
 def file_version(st):
@@ -332,12 +342,9 @@ def audits_dir():
 
 def _normalise_audit(a, fallback_id):
     a.setdefault("id", fallback_id)
-    a.setdefault("title", a["id"].replace("-", " ").title())
-    a.setdefault("planId", None)
-    a.setdefault("pattern", {})
-    a.setdefault("why", "")
-    a.setdefault("summary", "")
-    a.setdefault("findings", [])
+    for k, v in (("title", a["id"].replace("-", " ").title()), ("planId", None), ("pattern", {}),
+                 ("why", ""), ("summary", ""), ("findings", [])):
+        a.setdefault(k, v)
     return a
 
 
@@ -361,25 +368,11 @@ def load_audits():
     return audits
 
 
-def get_audit(audit_id):
-    for a in load_audits():
-        if a["id"] == audit_id:
-            return a
-    return None
-
-
 def audit_counts(audit):
     """Return (fixed, bug, fine, total) counts derived from findings."""
-    fixed = bug = fine = 0
-    for f in audit.get("findings", []):
-        st = f.get("status", "bug")
-        if st == "fixed":
-            fixed += 1
-        elif st == "fine":
-            fine += 1
-        else:
-            bug += 1
-    return fixed, bug, fine, len(audit.get("findings", []))
+    statuses = [f.get("status", "bug") for f in audit.get("findings", [])]
+    fixed, fine = statuses.count("fixed"), statuses.count("fine")
+    return fixed, len(statuses) - fixed - fine, fine, len(statuses)
 
 
 # ─── research docs ─────────────────────────────────────────────────────────────
@@ -403,17 +396,10 @@ def load_research_docs():
             continue
         fpath = os.path.join(d, fname)
         try:
-            text = open(fpath, encoding="utf-8").read()
+            text = read_text(fpath, "utf-8")
         except Exception:
             continue
         doc_id = fname[:-3]
         title, tagline = _infer_title_tagline(text)
         docs.append({"id": doc_id, "title": title, "tagline": tagline, "path": fpath})
     return docs
-
-
-def get_research_doc(doc_id):
-    for d in load_research_docs():
-        if d["id"] == doc_id:
-            return d
-    return None
