@@ -93,10 +93,13 @@ This hub has a separate lifecycle. It writes no `server.json` and no launchd, sy
 pidfile job, so `hubctl.py stop`, `status` and `url` cannot operate it:
 
 - **Status:** `curl -s http://127.0.0.1:8770/healthz` shows that something is answering. To
-  check that it is this hub, send the token as the `auth` function in SKILL.md §2 does: only
+  check that it is this hub, send the token as the `auth` function in SKILL.md §2 does, in
+  its form for a hub run with `serve.py` itself (`TOKEN_FILE` is the path after `kept in`): only
   the right token adds the version, uptime and plan count.
 - **Link:** take an address from the start-up output and add `?token=` followed by the
-  contents of `/abs/project/.planning-hub/token`. Send it privately.
+  contents of the file it names after `kept in` (outside the project, or the state folder's
+  `token` when it warned that it kept an older version's file there; `hubctl.py url` has no
+  record of this hub). Send it privately.
 - **Stop:** find the process with `ps -ax -ww -o pid=,args=` (look for `serve.py` with this
   `--state`), then run `kill <PID>`.
 

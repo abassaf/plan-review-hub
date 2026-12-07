@@ -68,10 +68,9 @@ Prefer leaving `--plans` at the default and letting `auto`/`openspec` load
 Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS) or
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
 hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
-Python 3.9 or newer and nothing else. In a git repository, the state folder must be
-ignored before `start`, because it holds the token: if
-`git check-ignore -q <state>/token` fails, add the folder to the project's `.gitignore`.
-Use absolute paths:
+Python 3.9 or newer and nothing else. In a git repository, add the state folder to the
+project's `.gitignore`: it holds the reviews and the hub's logs (the token is kept outside
+the project). Use absolute paths:
 
 ```bash
 HUBCTL=/abs/path/to/skills/plan-review-hub/scripts/hubctl.py
@@ -82,9 +81,16 @@ python3 "$HUBCTL" status --state "$STATE"   # must report "health:     ok"
 python3 "$HUBCTL" url --state "$STATE"      # give the reviewer this link
 ```
 
-- `start` creates a token (`<state>/token`, mode 0600; it never appears in process
-  arguments) and listens on all interfaces, so LAN and phone review work. With
-  `--no-token` it listens on `127.0.0.1` by default.
+- `start` creates a token and listens on all interfaces, so LAN and phone review work.
+  With `--no-token` it listens on `127.0.0.1` by default. The token is kept outside the
+  project, in `${XDG_STATE_HOME:-~/.local/state}/plan-review-hub/<hub-id>/token` (mode
+  0600; `status` shows the path), and never appears in process arguments. Get it from
+  `url`, never from a file. If that folder resolves into the project or the plans folder
+  (an `XDG_STATE_HOME` inside it, or a home folder that is itself a git checkout), `start`
+  refuses: set `XDG_STATE_HOME` to a folder outside the project. That folder must be on a
+  file system with hard links, as any local disk is. A token an older version kept in the
+  state folder is still used there, made private (0600), with a warning: if it was ever
+  committed, delete it and start again, and the new one is kept outside the project.
 - The address comes from `--host` and `--port`, then `PLAN_HUB_HOST` and `PLAN_HUB_PORT`,
   then the config file, then those defaults (port 8770): the order `serve.py` uses. So
   with `--no-token`, a `host` set in `PLAN_HUB_HOST` or the config file still applies:
@@ -107,7 +113,12 @@ The hub reloads plan data on every request, so you can edit plans without restar
 on stdin, which keeps it out of process arguments:
 
 ```bash
-auth() { printf 'header = "Cookie: prh_token=%s"\n' "$(cat "$STATE/token")"; }
+auth() { printf 'header = "Cookie: prh_token=%s"\n' \
+  "$(python3 "$HUBCTL" url --state "$STATE" | sed -n '1s/.*?token=//p')"; }
+# a hub run with serve.py itself has no record for `url`: read the file its start-up
+# output names after "kept in" instead
+# TOKEN_FILE=/path/from/the/kept/in/line
+# auth() { printf 'header = "Cookie: prh_token=%s"\n' "$(cat "$TOKEN_FILE")"; }
 
 # add (expect {"ok": true, "id": ...})
 auth | curl -s -K - -X POST http://127.0.0.1:8770/anno-feedback-add \
@@ -143,8 +154,9 @@ python3 /abs/path/to/skills/plan-review-hub/scripts/serve.py \
   --plans /abs/path/to/project/plans --state /abs/path/to/project/.planning-hub --token auto
 ```
 
-- `--token auto` keeps a generated token in `<state>/token`; `--token-file PATH` reads one
-  from a file. Both keep it out of process arguments, unlike `--token <secret>`.
+- `--token auto` keeps a generated token outside the project, in the folder `hubctl` uses;
+  the start-up output names the file after `kept in`. `--token-file PATH` reads one from
+  a file. Both keep it out of process arguments, unlike `--token <secret>`.
 - Without a token the server listens on `127.0.0.1` only. `--lan` opens it to the network
   without one (it prints a warning); `--host` or `PLAN_HUB_HOST` overrides both.
 - `GET /healthz` answers `{"status":"ok"}` to anyone; with the token it adds the version,
@@ -408,7 +420,7 @@ the `dark-mode` plan (toggle placement, two live mockups + a "Proposed UI" card)
 | `themePath` | `PLAN_HUB_THEME` | `assets/themes/default.css` | CSS theme file path |
 | `stateDir` | `PLAN_HUB_STATE_DIR` | `.planning-hub` | Feedback + progress state directory |
 | `auditsDir` | `PLAN_HUB_AUDITS_DIR` | `<stateDir>/audits` | Findings-audit JSON directory |
-| `token` | `PLAN_HUB_TOKEN` | _(none)_ | Shared secret; `auto` keeps a generated one in `<stateDir>/token` |
+| `token` | `PLAN_HUB_TOKEN` | _(none)_ | Shared secret; `auto` keeps a generated one outside the project (§2) |
 
 ---
 

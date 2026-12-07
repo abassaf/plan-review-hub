@@ -146,13 +146,17 @@ run `cloudflared tunnel delete <tunnel>`, then delete the Access application.
 Do this if a link has gone somewhere it should not have.
 
 ```bash
-rm /abs/.planning-hub/token
+python3 scripts/hubctl.py status --state /abs/.planning-hub   # "token file:" names it
+rm /path/from/the/token/file/line
 python3 scripts/hubctl.py restart --state /abs/.planning-hub
 python3 scripts/hubctl.py url --state /abs/.planning-hub
 ```
 
-Old links and cookies stop working; send the new link. (A hub run directly with
-`serve.py --token auto` rotates the same way: delete the file and run it again.)
+`status` names the token file: outside the project, or `.planning-hub/token` while a start
+keeps an older version's file there (it warns when it does). The new token is kept outside
+the project. Old links and cookies stop working; send the new link. (A hub run directly with `serve.py --token auto`
+rotates the same way: delete the file its start-up output names after `kept in`, and run
+it again.)
 `server.log` records requested paths without their query strings, so tokens stay
 out of it. A log
 written by an older hub may still hold token links, so keep it private

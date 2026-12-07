@@ -56,8 +56,8 @@ metadata.
    > "Read SKILL.md and create plans for [your work]"
 
 2. **Start the hub** from your project folder. If the project uses git, first add
-   `.planning-hub/` to its `.gitignore`: that folder holds the access token and your
-   reviews. The loop finds the folder the skill was installed into:
+   `.planning-hub/` to its `.gitignore`: that folder holds your reviews and the hub's
+   logs. The loop finds the folder the skill was installed into:
    ```bash
    for SKILL in .claude/skills/plan-review-hub .agents/skills/plan-review-hub \
        "$HOME/.claude/skills/plan-review-hub" "$HOME/.agents/skills/plan-review-hub" \
@@ -192,7 +192,7 @@ applies with `--no-token` too, and then anyone who can reach it can use the hub.
 | `PLAN_HUB_THEME` | Path to CSS theme file |
 | `PLAN_HUB_STATE_DIR` | Feedback + progress state dir (default: `.planning-hub`) |
 | `PLAN_HUB_AUDITS_DIR` | Findings-audit JSON dir (default: `<state>/audits`) |
-| `PLAN_HUB_TOKEN` | Shared-secret access token (`auto` keeps a generated one in `<state>/token`) |
+| `PLAN_HUB_TOKEN` | Shared-secret access token (`auto` keeps a generated one outside the project; see [State](#state)) |
 
 **CLI flags:**
 
@@ -205,7 +205,7 @@ applies with `--no-token` too, and then anyone who can reach it can use the hub.
 --theme   CSS theme file path
 --state   State directory path
 --audits  Findings-audit JSON directory
---token   Shared-secret token, or auto to generate one into <state>/token
+--token   Shared-secret token, or auto to keep a generated one outside the project
 --token-file  Read the token from a file, keeping it out of process arguments
 ```
 
@@ -227,12 +227,11 @@ See `skills/plan-review-hub/assets/themes/README.md` for a description of every 
 
 ## State
 
-Feedback, progress and the access token are written to `.planning-hub/`. Add
+Feedback, progress and the hub's logs are written to `.planning-hub/`. Add
 `.planning-hub/` to your project's `.gitignore`, so git leaves them out of your commits:
 
 ```
 .planning-hub/
-├── token               # the access token (0600), when the hub uses one
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
@@ -241,6 +240,21 @@ Feedback, progress and the access token are written to `.planning-hub/`. Add
 ```
 
 Update `progress.json` manually or have the implementing agent update it as plans land.
+
+The access token is not in the project. `hubctl start` and `serve.py --token auto` keep it
+in a folder of yours, keyed by `hub-id`: `${XDG_STATE_HOME:-~/.local/state}/plan-review-hub/<hub-id>/token`
+on macOS and Linux, `%LOCALAPPDATA%\plan-review-hub\<hub-id>\token` on Windows (folder
+0700, file 0600). `hubctl url` prints the links with it, and `hubctl status` shows where it
+is. A copy of `.planning-hub/` elsewhere gets a new hub id, so a token of its own. If the
+folder resolves into the project or the plans folder, for example because `XDG_STATE_HOME`
+points there or your home folder is itself a git checkout, the hub refuses to start: set
+`XDG_STATE_HOME` (`LOCALAPPDATA` on Windows) to a folder outside the project. The folder
+must be on a file system with hard links, as any local disk is.
+
+A token an older version kept in `.planning-hub/token` is still used where it is, made
+private (0600), with a warning at each start; if that file was ever committed, rotate the
+token (`skills/plan-review-hub/references/remote-review.md`): the new one is kept outside
+the project.
 
 ## Pages
 
