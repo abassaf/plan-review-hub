@@ -69,8 +69,10 @@ Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS)
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
 hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
 Python 3.9 or newer and nothing else. In a git repository, the state folder must be
-ignored before `start`, because it holds the token: if
-`git check-ignore -q <state>/token` fails, add the folder to the project's `.gitignore`.
+ignored before `start`, because it holds the token: `start` (and `serve.py --token auto`)
+asks git, and refuses to write the token where git would track it. Add the folder to the
+project's `.gitignore` or `.git/info/exclude`, then retry; hubctl never edits either file.
+A token git already tracks is in its history: rotate it as the message says.
 Use absolute paths:
 
 ```bash
@@ -85,6 +87,8 @@ python3 "$HUBCTL" url --state "$STATE"      # give the reviewer this link
 - `start` creates a token (`<state>/token`, mode 0600; it never appears in process
   arguments) and listens on all interfaces, so LAN and phone review work. With
   `--no-token` the hub listens on `127.0.0.1` only.
+- The address comes from `--host` and `--port`, then `PLAN_HUB_HOST` and `PLAN_HUB_PORT`,
+  then the config file, then those defaults (port 8770): the order `serve.py` uses.
 - The links from `url` carry the token, so treat them as passwords and send them
   privately. The first visit stores a cookie and redirects to the address without the
   token. A reviewer who taps the link inside another web page may see "401"; the

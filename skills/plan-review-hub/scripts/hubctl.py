@@ -7,8 +7,11 @@
   hubctl.py logs    [--state DIR] [-n 40] [-f]
   hubctl.py stop    [--state DIR] [--persist]
 
+Without --host or --port, start reads PLAN_HUB_HOST and PLAN_HUB_PORT, then the
+skill's plan-review-hub.config.json, as serve.py does.
 The hub runs until stopped, logout or reboot; --persist also starts it again
-after a reboot. The token lives in <state>/token and never appears in argv.
+after a reboot. The token lives in <state>/token and never appears in argv; in a
+git work tree, start refuses to keep it where git would track it.
 """
 from __future__ import annotations
 
@@ -166,12 +169,63 @@ def mark_made_for(state, name):
         f.write(os.path.realpath(state) + "\n")
 
 
+def git(state, *args):
+    """git run in state, its messages in English, or None when git is not installed."""
+    try:
+        return subprocess.run(["git", "-C", state] + list(args), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, errors="replace", timeout=10,
+                              env=dict(os.environ, LC_ALL="C"))
+    except FileNotFoundError:
+        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(args, 128, "", str(exc))
+
+
+def refuse_tracked_token(state):
+    """Raise HubError when git would track <state>/token. git itself answers, so
+    .gitignore files, info/exclude, core.excludesFile, negations, nested repositories,
+    submodules and worktrees all count as git counts them. Without git, or outside a
+    work tree, there is nothing to check; when git fails, warn and carry on."""
+    path = state_file(state, "token")
+    result = git(state, "rev-parse", "--is-inside-work-tree")
+    if result is None or re.search(r"not a git repository \(or any (of the parent|parent up)",
+                                   result.stderr):
+        return
+    if result.returncode == 0:
+        if result.stdout.strip() != "true":
+            return  # inside a .git folder or a bare repository
+        if os.path.exists(path):
+            result = git(state, "ls-files", "--error-unmatch", "--", "token")
+            if result.returncode == 0:
+                raise HubError("%s is tracked by git, so the token is in its history and must "
+                               "be rotated: run `git rm --cached` on it, delete the file, add "
+                               "the state folder to .gitignore, then start again" % path)
+        if result.returncode in (0, 1):  # in a work tree, and the token is not tracked
+            result = git(state, "check-ignore", "-q", "--", "token")
+            if result.returncode == 0:
+                return
+            if result.returncode == 1:
+                where = git(state, "rev-parse", "--show-prefix", "--git-path", "info/exclude")
+                prefix, exclude = (where.stdout.splitlines() + ["", ""])[:2]
+                raise HubError(
+                    "refusing to keep the token in %s: git would track it. Add `/%s` to the "
+                    "repository's .gitignore or to %s, then retry" % (
+                        path, prefix or "token",
+                        os.path.normpath(os.path.join(state, exclude or ".git/info/exclude"))))
+    detail = result.stderr.strip().splitlines()
+    print("warning: cannot ask git whether it would track %s (%s); carrying on"
+          % (path, detail[-1] if detail else "exit %d" % result.returncode))
+
+
 def ensure_token(state, fresh=False):
     """Create <state>/token (0600) if missing. A token copied from another state
     directory would also open that hub, so it is replaced: when fresh (a foreign
     server.json was found) or when <state>/token.for names another directory.
+    Refuses when git would track the token (see refuse_tracked_token).
     Returns True if an existing token was replaced."""
     path = state_file(state, "token")
+    refuse_tracked_token(state)
     # a token from before token.for existed has no record: adopt it
     fresh = fresh or made_for(state, "token") not in (None, os.path.realpath(state))
     replaced = fresh and os.path.exists(path)
@@ -473,6 +527,10 @@ def start(host, opts, force=False):
             raise HubError("a hub is still running on this state directory but is unhealthy: "
                            "%s (pid %d, %s). Use `restart`, or pass --force."
                            % (previous["url"], pid, problem))
+    # Before anything is stopped: this refuses when git would track the token.
+    if opts["token"]:
+        if ensure_token(state, fresh=copied):
+            print("note: new token for this copied state directory (the old one opens the original hub)")
     supervisor = detect_supervisor(host)
     if opts["persist"] and supervisor == "pidfile":
         raise HubError("--persist needs launchd or a working `systemd-run --user`")
@@ -483,9 +541,6 @@ def start(host, opts, force=False):
         require_free_port(opts)
     teardown(host, old, remove_unit=True)
     require_free_port(opts, host.timeout / 2)
-    if opts["token"]:
-        if ensure_token(state, fresh=copied):
-            print("note: new token for this copied state directory (the old one opens the original hub)")
     log = state_file(state, "server.log")
     os.close(os.open(log, os.O_WRONLY | os.O_CREAT, 0o600))
     os.chmod(log, 0o600)  # logs written by an older serve.py can hold ?token= links
@@ -595,6 +650,26 @@ def logs(state, lines, follow):
                 time.sleep(0.5)
 
 
+def listen_on(host, port, token):
+    """(host, port) in serve.py's order: a flag, then PLAN_HUB_HOST and PLAN_HUB_PORT,
+    then the skill's config file, then 0.0.0.0 with a token (127.0.0.1 without) and 8770."""
+    try:
+        from prh.config import load_config  # reads the environment and the config file
+        config = load_config()
+    except ValueError as exc:
+        raise HubError("PLAN_HUB_PORT is not a whole number (%s)" % exc)
+    host = host if host is not None else config["host"]
+    port = port if port is not None else config["port"]
+    if port is None:
+        port = 8770
+    if not isinstance(host, (str, type(None))):
+        raise HubError("the config file's host must be a string or null, not %r" % (host,))
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise HubError("the port must be a whole number from 1 to 65535, not %r "
+                       "(set by --port, PLAN_HUB_PORT or the config file)" % (port,))
+    return host or ("0.0.0.0" if token else "127.0.0.1"), port
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="hubctl.py", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -603,7 +678,7 @@ def parse_args(argv):
         sub.add_argument("--state", default=".planning-hub")
         if name == "start":
             sub.add_argument("--plans", default="plans")
-            sub.add_argument("--port", type=int, default=8770)
+            sub.add_argument("--port", type=int, help="default 8770")
             sub.add_argument("--host", help="default 0.0.0.0, or 127.0.0.1 with --no-token")
             sub.add_argument("--title")
             sub.add_argument("--no-token", action="store_true")
@@ -630,13 +705,11 @@ def main(argv=None, host=None):
         # serve.py resolves relative paths against the skill folder, so make them absolute.
         state = os.path.realpath(args.state)
         if args.command == "start":
-            if not 0 < args.port < 65536:
-                raise HubError("--port must be between 1 and 65535")
             token = not args.no_token
+            bind, port = listen_on(args.host, args.port, token)
             start(host, {"plans": os.path.abspath(args.plans), "state": state,
-                         "port": args.port, "title": args.title, "token": token,
-                         "host": args.host or ("0.0.0.0" if token else "127.0.0.1"),
-                         "persist": args.persist}, force=args.force)
+                         "port": port, "title": args.title, "token": token,
+                         "host": bind, "persist": args.persist}, force=args.force)
         elif args.command == "status":
             return status(host, state)
         elif args.command == "url":

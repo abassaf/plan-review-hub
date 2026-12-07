@@ -24,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hubctl  # noqa: E402
+import prh.config  # noqa: E402
 
 DEAD_PID = 999999999
 
@@ -126,6 +127,18 @@ class Case(unittest.TestCase):
         self.state = os.path.join(self.root, "state")
         os.makedirs(self.plans)
         self.port = free_port()
+        # No setting from this machine reaches a test: not its PLAN_HUB_* variables,
+        # the skill's config file, its git config, or a repository above the temp folder.
+        env = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull,
+                                           "GIT_CONFIG_NOSYSTEM": "1",
+                                           "GIT_CEILING_DIRECTORIES": os.path.dirname(self.root)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("PLAN_HUB_HOST", "PLAN_HUB_PORT"):
+            os.environ.pop(name, None)
+        config = mock.patch.object(prh.config, "REPO", self.root)
+        config.start()
+        self.addCleanup(config.stop)
 
     def host(self, platform="darwin", timeout=2.0, **fake):
         runner = FakeSupervisor(**fake)
@@ -358,6 +371,240 @@ class TokenTests(Case):
         code, _, err = self.cli(host, "start", "--plans", self.plans, "--port", str(self.port))
         self.assertEqual(code, 0, err)
         self.assertIn("--host=0.0.0.0", runner.argv)
+
+
+class GitTokenTests(Case):
+    """Real temporary repositories: git decides whether it would track the token."""
+
+    def git(self, cwd, *args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"]
+                       + list(args), cwd=cwd, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+    def repo(self, name, gitignore=None):
+        path = os.path.join(self.root, name)
+        os.makedirs(path, exist_ok=True)
+        self.git(path, "init", "-q")
+        if gitignore is not None:
+            self.write(os.path.join(path, ".gitignore"), gitignore)
+        return path
+
+    def write(self, path, text, mode="w"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, mode, encoding="utf-8") as f:
+            f.write(text)
+
+    def ensure(self, state):
+        """(error or None, output) from ensure_token on state."""
+        os.makedirs(state, exist_ok=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                hubctl.ensure_token(state)
+            except hubctl.HubError as exc:
+                return str(exc), out.getvalue()
+        return None, out.getvalue()
+
+    def assert_kept(self, state):
+        error, out = self.ensure(state)
+        self.assertEqual((error, out), (None, ""))
+        self.assertEqual(len(hubctl.read_token(state)), 24)
+
+    def assert_refused(self, state, *expected):
+        error, _ = self.ensure(state)
+        self.assertIsNotNone(error, "the token was kept where git would track it")
+        for text in expected:
+            self.assertIn(text, error)
+        self.assertEqual(os.listdir(state), [])  # nothing written: no token, no token.for
+        return error
+
+    def test_a_token_git_would_track_is_refused(self):
+        repo = self.repo("proj")
+        error = self.assert_refused(os.path.join(repo, ".planning-hub"), "git would track it",
+                                    "`/.planning-hub/`", os.path.join(repo, ".git", "info", "exclude"))
+        # a state folder deeper in the repository is named by its own path
+        self.assertIn("`/a b/.planning-hub/`",
+                      self.assert_refused(os.path.join(repo, "a b", ".planning-hub")))
+        self.assertEqual(sorted(os.listdir(repo)), [".git", ".planning-hub", "a b"])  # no .gitignore written
+        self.assertIn("then retry", error)
+
+    def test_each_way_git_ignores_it_is_honoured(self):
+        excludes = os.path.join(self.root, "excludes")
+        self.write(excludes, ".planning-hub/\n")
+        for name, setup in (
+                (".gitignore", lambda r: self.write(os.path.join(r, ".gitignore"), ".planning-hub/\n")),
+                ("its own .gitignore", lambda r: self.write(
+                    os.path.join(r, ".planning-hub", ".gitignore"), "*\n")),
+                ("info/exclude", lambda r: self.write(
+                    os.path.join(r, ".git", "info", "exclude"), ".planning-hub\n", "a")),
+                ("core.excludesFile", lambda r: self.git(r, "config", "core.excludesFile", excludes)),
+                ("a pattern for the file", lambda r: self.write(os.path.join(r, ".gitignore"), "token\n"))):
+            with self.subTest(name):
+                repo = self.repo(name)
+                setup(repo)
+                self.assert_kept(os.path.join(repo, ".planning-hub"))
+        # git cannot re-include a file inside an excluded folder
+        repo = self.repo("negated folder", ".planning-hub/\n!.planning-hub/token\n")
+        self.assert_kept(os.path.join(repo, ".planning-hub"))
+        repo = self.repo("negated file", ".planning-hub/*\n!.planning-hub/token\n")
+        self.assert_refused(os.path.join(repo, ".planning-hub"), "git would track it")
+
+    def test_a_state_folder_outside_any_work_tree_is_left_alone(self):
+        repo = self.repo("proj")
+        self.assert_kept(os.path.join(self.root, "elsewhere", ".planning-hub"))
+        self.assert_kept(os.path.join(repo, ".git", "planning-hub"))  # git never tracks .git
+
+    def test_the_innermost_repository_decides(self):
+        outer = self.repo("outer", "inner/.planning-hub/\n")
+        inner = self.repo(os.path.join("outer", "inner"))
+        self.assert_refused(os.path.join(inner, ".planning-hub"), "git would track it")
+        outer = self.repo("outer2")
+        inner = self.repo(os.path.join("outer2", "inner"), ".planning-hub/\n")
+        self.assert_kept(os.path.join(inner, ".planning-hub"))
+
+    def test_a_submodule_uses_its_own_ignore_rules(self):
+        source = self.repo("source", "")
+        self.git(source, "add", ".gitignore")
+        self.git(source, "commit", "-qm", "init")
+        outer = self.repo("outer", ".planning-hub/\nsub/.planning-hub/\n")
+        self.git(outer, "submodule", "add", "-q", source, "sub")
+        state = os.path.join(outer, "sub", ".planning-hub")
+        exclude = os.path.join(outer, ".git", "modules", "sub", "info", "exclude")
+        self.assert_refused(state, "`/.planning-hub/`", exclude)
+        self.write(exclude, "/.planning-hub/\n", "a")
+        self.assert_kept(state)
+
+    def test_a_worktree_shares_the_main_info_exclude(self):
+        main = self.repo("main", "")
+        self.git(main, "add", ".gitignore")
+        self.git(main, "commit", "-qm", "init")
+        worktree = os.path.join(self.root, "wt")
+        self.git(main, "worktree", "add", "-q", worktree)
+        exclude = os.path.join(main, ".git", "info", "exclude")
+        state = os.path.join(worktree, ".planning-hub")
+        self.assert_refused(state, exclude)
+        self.write(exclude, ".planning-hub/\n", "a")
+        self.assert_kept(state)
+
+    def test_a_tracked_token_must_be_rotated(self):
+        for commit in (True, False):  # committed, or only staged
+            with self.subTest(commit=commit):
+                repo = self.repo("commit" if commit else "staged", ".planning-hub/\n")
+                state = os.path.join(repo, ".planning-hub")
+                self.write(os.path.join(state, "token"), "leaked-token-value\n")
+                self.git(repo, "add", "-f", os.path.join(".planning-hub", "token"))
+                if commit:
+                    self.git(repo, "commit", "-qm", "oops")
+                error, _ = self.ensure(state)
+                self.assertIn("in its history and must be rotated", error)
+                self.assertEqual(os.listdir(state), ["token"])
+                self.assertEqual(hubctl.read_token(state), "leaked-token-value")
+
+    def test_without_git_it_carries_on(self):
+        repo = self.repo("proj")
+        empty = os.path.join(self.root, "no-git")
+        os.makedirs(empty)
+        with mock.patch.dict(os.environ, {"PATH": empty}):
+            self.assert_kept(os.path.join(repo, ".planning-hub"))
+
+    def test_when_git_fails_it_warns_once_and_carries_on(self):
+        broken = os.path.join(self.root, "broken")
+        self.write(os.path.join(broken, ".git"), "gitdir: %s\n" % os.path.join(self.root, "gone"))
+        # a git that cannot run, such as the macOS stub without the developer tools: exit 1
+        bin_dir = os.path.join(self.root, "bin")
+        self.write(os.path.join(bin_dir, "git"), "#!/bin/sh\necho 'xcrun: error: no developer tools' >&2\nexit 1\n")
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        repo = self.repo("proj")
+        for name, state, env in (("broken .git file", os.path.join(broken, ".planning-hub"), {}),
+                                 ("git stub", os.path.join(repo, ".planning-hub"), {"PATH": bin_dir})):
+            with self.subTest(name), mock.patch.dict(os.environ, env):
+                error, out = self.ensure(state)
+                self.assertIsNone(error)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                self.assertTrue(out.startswith("warning: cannot ask git"), out)
+                self.assertEqual(len(hubctl.read_token(state)), 24)
+
+    def test_start_refuses_before_stopping_anything(self):
+        repo = self.repo("proj", ".planning-hub/\n")
+        self.state = os.path.join(repo, ".planning-hub")
+        host, runner = self.host()
+        self.assertEqual(self.start(host)[0], 0)
+        token, before = self.token(), len(runner.commands)
+        self.write(os.path.join(repo, ".gitignore"), "")
+        code, _, err = self.cli(host, "restart")
+        self.assertEqual(code, 1)
+        self.assertIn("git would track it", err)
+        self.assertEqual(runner.commands[before:], [])  # the running hub was not touched
+        self.assertIsNotNone(runner.argv)
+        self.assertEqual(self.token(), token)
+        # a first start writes no token either
+        self.state = os.path.join(repo, "other")
+        code, _, err = self.start(self.host()[0])
+        self.assertEqual(code, 1)
+        self.assertIn("git would track it", err)
+        self.assertEqual(os.listdir(self.state), [])
+
+    def test_serve_token_auto_refuses_too(self):
+        repo = self.repo("proj")
+        state = os.path.join(repo, ".planning-hub")
+        result = subprocess.run(
+            [sys.executable, hubctl.SERVE, "--plans=" + self.plans, "--state=" + state,
+             "--port=0", "--host=127.0.0.1", "--token=auto"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("git would track it", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(state, "token")))
+
+
+class ListenTests(Case):
+    """hubctl start reads host and port in serve.py's order: flag, environment,
+    config file, then its own defaults."""
+
+    def config(self, **values):
+        with open(os.path.join(self.root, "plan-review-hub.config.json"), "w") as f:
+            json.dump(values, f)
+
+    def test_defaults(self):
+        self.assertEqual(hubctl.listen_on(None, None, True), ("0.0.0.0", 8770))
+        self.assertEqual(hubctl.listen_on(None, None, False), ("127.0.0.1", 8770))
+        self.config(host=None, port=None)
+        self.assertEqual(hubctl.listen_on(None, None, True), ("0.0.0.0", 8770))
+
+    def test_flag_then_environment_then_config(self):
+        self.config(host="10.0.0.3", port=18803)
+        self.assertEqual(hubctl.listen_on(None, None, True), ("10.0.0.3", 18803))
+        self.assertEqual(hubctl.listen_on(None, None, False), ("10.0.0.3", 18803))
+        with mock.patch.dict(os.environ, {"PLAN_HUB_HOST": "10.0.0.2", "PLAN_HUB_PORT": "18802"}):
+            self.assertEqual(hubctl.listen_on(None, None, True), ("10.0.0.2", 18802))
+            self.assertEqual(hubctl.listen_on("10.0.0.1", 18801, True), ("10.0.0.1", 18801))
+            self.assertEqual(hubctl.listen_on("10.0.0.1", None, True), ("10.0.0.1", 18802))
+
+    def test_bad_values_are_refused(self):
+        for env, config, expected in (({"PLAN_HUB_PORT": "http"}, {}, "PLAN_HUB_PORT"),
+                                      ({"PLAN_HUB_PORT": "0"}, {}, "from 1 to 65535"),
+                                      ({}, {"port": "8770"}, "from 1 to 65535"),
+                                      ({}, {"port": True}, "from 1 to 65535"),
+                                      ({}, {"port": 70000}, "from 1 to 65535"),
+                                      ({}, {"host": 5}, "must be a string")):
+            with self.subTest(env=env, config=config), mock.patch.dict(os.environ, env):
+                self.config(**config)
+                with self.assertRaises(hubctl.HubError) as caught:
+                    hubctl.listen_on(None, None, True)
+                self.assertIn(expected, str(caught.exception))
+
+    def test_start_launches_with_the_configured_address(self):
+        self.config(host="127.0.0.1", port=1)
+        host, runner = self.host()
+        with mock.patch.dict(os.environ, {"PLAN_HUB_PORT": str(self.port)}):
+            code, _, err = self.cli(host, "start", "--plans", self.plans)
+        self.assertEqual(code, 0, err)
+        self.assertIn("--host=127.0.0.1", runner.argv)
+        self.assertIn("--port=%d" % self.port, runner.argv)
+        self.assertEqual((self.info()["host"], self.info()["port"]), ("127.0.0.1", self.port))
+        code, _, err = self.cli(host, "start", "--plans", self.plans, "--port", "0")
+        self.assertEqual(code, 1)
+        self.assertIn("from 1 to 65535", err)
 
 
 class LifecycleTests(Case):
