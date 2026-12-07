@@ -421,7 +421,7 @@ def inline_svg_asset(name):
 
 # ─── diff fences ───────────────────────────────────────────────────────────────
 
-_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))?")
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")  # closed, or it has no counts
 
 
 def _diff_names(rows):

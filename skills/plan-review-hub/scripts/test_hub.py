@@ -630,6 +630,16 @@ class MarkdownGoldens(ProjectCase):
         self.assertEqual(names("--- a", "+++ b", "-old", "+new"), "0 1")
         self.assertEqual(names(f"@@ -1,{'9' * 5000} +1 @@", "--- a"), "")
 
+    def test_a_hunk_header_gives_counts_only_when_it_is_closed(self):
+        def names(header):
+            out = serve.md_to_html(f"```diff\n{header}\n--- a\n+++ b\n--- c\n```")
+            return (re.findall(r"data-names='([^']*)'", out) or [""])[0]
+        self.assertEqual(names("@@ -1 +1 @@"), "3")  # one line each way, then "--- c" names a file
+        self.assertEqual(names("@@ -1,1 +1,1 @@ def f():"), "3")
+        for header in ("@@ -1 +1", "@@ -1 +1 @", "@@ -1,1 +1,1"):
+            with self.subTest(header=header):
+                self.assertEqual(names(header), "")  # no ranges, so the hunk is open-ended
+
     def test_a_note_saved_before_still_finds_its_text_in_a_diff_fence(self):
         write(self.plans, "x/plan.json", {"docs": ["a.md"]})
         write(self.plans, "x/a.md", "- item\n\n  ```diff\n  -prior\n  +after\n  ```\n")
