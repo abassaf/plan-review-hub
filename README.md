@@ -55,9 +55,10 @@ metadata.
    Claude Code users can also say:
    > "Read SKILL.md and create plans for [your work]"
 
-2. **Start the hub** from your project folder. If the project uses git, first add
-   `.planning-hub/` to its `.gitignore`: that folder holds the access token and your
-   reviews. The loop finds the folder the skill was installed into:
+2. **Start the hub** from your project folder. The hub keeps its access token out of
+   git by itself (see [State](#state)). If the project uses git, still add
+   `.planning-hub/` to its `.gitignore`: that folder also holds your reviews and the
+   server log. The loop finds the folder the skill was installed into:
    ```bash
    for SKILL in .claude/skills/plan-review-hub .agents/skills/plan-review-hub \
        "$HOME/.claude/skills/plan-review-hub" "$HOME/.agents/skills/plan-review-hub" \
@@ -227,11 +228,44 @@ See `skills/plan-review-hub/assets/themes/README.md` for a description of every 
 
 ## State
 
-Feedback, progress and the access token are written to `.planning-hub/`. Add
-`.planning-hub/` to your project's `.gitignore`, so git leaves them out of your commits:
+Feedback, progress and the access token are written to `.planning-hub/`.
+
+The hub keeps its token out of git without running git. Whenever it writes or reuses
+a token (`hubctl.py start`, or `serve.py --token auto`) and `.planning-hub/.gitignore`
+doesn't exist, it creates that file with a comment and the token's files:
+
+```
+# written by plan-review-hub: keep the hub's token out of git
+/token
+/token.for
+/token.tmp-*
+```
+
+Only those names are ignored, so a `--state` that is the project folder itself hides
+nothing else. Git's last matching rule wins, so as the file's last lines they win over a
+negation such as `!/token` in a parent `.gitignore`, in `.git/info/exclude` or in your
+global excludes.
+
+The hub never edits a `.gitignore` that is already there. If that file doesn't end with
+those four lines, or if it is a link, a folder or a file the hub can't read, the hub
+warns on every start and prints the lines to add at the end. This happens, for example,
+when `--state` points at your project folder, which has its own `.gitignore`.
+
+A `token.tmp-*` file is where a new token is written before it is put in place. One left
+by a start that was killed is private and ignored, and you can delete it.
+
+Still add `.planning-hub/` to your project's `.gitignore`, so git also leaves your
+reviews, progress and the server log out of your commits.
+
+A `.gitignore` doesn't untrack a file that git already tracks. If a token was committed
+before, untrack it with
+`git rm --cached --ignore-unmatch -- .planning-hub/token .planning-hub/token.for`, check
+that `git ls-files -- .planning-hub/token .planning-hub/token.for` prints nothing, then
+rotate the token with a fresh start (see "Rotating the token" in `skills/plan-review-hub/references/remote-review.md`).
 
 ```
 .planning-hub/
+├── .gitignore          # created by the hub when missing: ignores the token's files
 ├── token               # the access token (0600), when the hub uses one
 ├── feedback/
 │   ├── api-versioning.json
