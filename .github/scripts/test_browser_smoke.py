@@ -25,14 +25,15 @@ def step(name, kind=Error):
         raise kind("fake " + name)
 
 class Page:
+    def __init__(self, browser):
+        self.browser, self.handlers = browser, {}
     def on(self, event, handler):
-        if event == "console":
-            self.console = handler
+        self.handlers[event] = handler
     def goto(self, url, **_):
         step("goto")
         step("goto-timeout", TimeoutError)
         if wrong("console"):
-            self.console(type("Message", (), {"type": "error", "text": "fake"})())
+            self.handlers["console"](type("Message", (), {"type": "error", "text": "fake"})())
     def get_by_role(self, *args, **kw):
         return self
     def wait_for(self, **_):
@@ -40,12 +41,18 @@ class Page:
         step("renderer-crash")
     def wait_for_function(self, *args, **_):
         step("script-timeout", TimeoutError)
-    def close(self):
-        pass
+    def close(self):  # news can arrive while it closes, and it raises nothing
+        if wrong("crash-on-close"):
+            self.handlers.get("crash", lambda page: None)(self)
+        if wrong("lost-on-close"):
+            self.browser.connected = False
 
 class Browser:
+    connected = True
     def new_page(self):
-        return Page()
+        return Page(self)
+    def is_connected(self):
+        return self.connected
     def close(self):
         pass
 
@@ -93,6 +100,9 @@ class ExitCodes(unittest.TestCase):
         # also when pages had already failed their checks, as with only WebKit missing
         self.assert_exit(1, "goto", "goto-timeout", "renderer-crash", "launch",
                          "heading-timeout launch-webkit")
+
+    def test_a_crash_or_lost_browser_after_a_wait_ran_out_is_not_a_failed_check(self):
+        self.assert_exit(1, "heading-timeout crash-on-close", "heading-timeout lost-on-close")
 
     def test_an_error_on_the_page_is_not_the_expected_failure(self):
         self.assert_exit(1, "console", "console heading-timeout")

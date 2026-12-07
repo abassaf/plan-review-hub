@@ -91,6 +91,7 @@ def main():
                 say = lambda what, to=errors, w=where: to.append("%s: %s" % (w, what))
                 page.on("console", lambda m: m.type == "error" and say("console error: " + m.text))
                 page.on("pageerror", lambda e: say("page error: %s" % e))
+                page.on("crash", lambda _: say("the page crashed"))  # page.close() won't raise
                 page.on("requestfailed", lambda r: say("request failed: %s %s" % (r.url, r.failure)))
                 page.on("response", lambda r: r.status >= 400 and say("HTTP %d for %s" % (r.status, r.url)))
                 try:
@@ -105,6 +106,9 @@ def main():
                     say(str(exc).splitlines()[0])
                 print("ok" if not any(x.startswith(where + ":") for x in missed + errors) else "FAIL", where)
                 page.close()
+            # nor will it for a lost browser. Our own close disconnects too, so look before it
+            if not browser.is_connected():
+                errors.append("%s: the browser was lost" % kind.name)
             browser.close()
     for proc, _ in hubs:
         proc.kill()
