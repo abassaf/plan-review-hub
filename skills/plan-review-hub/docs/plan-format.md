@@ -125,32 +125,6 @@ older hubs read on Windows, still loads.) Links may be `http:`, `https:`, `mailt
 relative or `#fragment`; a link to any other scheme, such as `javascript:` or `file:`,
 shows as plain text.
 
-#### Frontmatter
-
-A `---` block at the very start of a document becomes a metadata card:
-
-```markdown
----
-title: Dark mode support
-date: 2026-01-31
-tags: [ui, theming]
-owner: Sam
----
-```
-
-`title` and `date` are shown first, `tags` as badges and any other key as a row. Values are
-shown as written: no Markdown, links or HTML.
-
-The hub reads only `key: value` lines and simple lists (`[a, b]`, or `- a` lines under the
-key), not the rest of YAML. A block holding anything else, such as nested keys or `|`
-text, is shown as written in a code block. The line after the opening `---` must not be
-blank, and the block needs a closing `---`. Otherwise the opening line is a horizontal
-rule.
-
-A value or list entry must be plain text or one quoted string. Quote it if it starts with
-a character YAML gives a meaning (such as `-`, `?`, `*`, `&` or `@`), holds `: ` or ` #`,
-or ends with `:`. A code fence before the closing `---` also means there is no frontmatter.
-
 #### Diffs
 
 A fence that opens with ` ```diff ` shows `+`, `-` and `@@` lines in colour, with the signs

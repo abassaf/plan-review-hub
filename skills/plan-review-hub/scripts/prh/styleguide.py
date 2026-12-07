@@ -35,8 +35,6 @@ def _components(theme):
   <span class='badge badge-info'>Info</span></p>"""),
         _part("Card", """<div class='card'><h2>Card title</h2>
   <p class='muted'>A card groups related content on the card surface.</p></div>"""),
-        _part("Metadata card", """<div class='fm'><p class='fm-title'>Dark mode support</p><p class='fm-date'>2026-01-31</p>
-<p class='fm-tags'><span class='badge'>ui</span> <span class='badge'>theming</span></p><dl><dt>owner</dt><dd>Sam</dd></dl></div>"""),
         _part("Alert", f"""<div class='alert'>A note on the muted surface.</div>
 <div class='alert alert-info'>{icon('info')} Information.</div>
 <div class='alert alert-success'>{icon('check')} Saved.</div>
