@@ -81,6 +81,8 @@ def ignore_own_files(state):
             why = _why_not_block(path)
         else:
             try:
+                if os.name == "posix":  # the owner can read it whatever the umask, as git must
+                    os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | 0o600)
                 _write_all(fd, ("\n".join(BLOCK) + "\n").encode())
             finally:
                 os.close(fd)

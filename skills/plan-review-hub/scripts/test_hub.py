@@ -3941,6 +3941,41 @@ class BindDefault(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.state, "token")))
         self.assertEqual([p for p in status if os.path.basename(p).startswith("token")], [])
 
+    @unittest.skipUnless(shutil.which("git") and os.name == "posix", "needs git and modes")
+    def test_token_auto_gitignore_is_readable_by_git_whatever_the_umask(self):
+        def git(*args):  # the test's own git, with none of this machine's settings
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CEILING_DIRECTORIES=os.path.dirname(self.root))
+            return subprocess.run(["git", "-c", "maintenance.auto=false", *args], cwd=self.root,
+                                  env=env, capture_output=True, text=True, check=True).stdout
+
+        git("init", "-q")
+        os.makedirs(self.state)  # made first, so git can list it under any umask
+        for umask, mode in ((0o400, 0o644), (0o077, 0o600)):
+            with self.subTest(umask=oct(umask)):
+                for name in os.listdir(self.state):  # the last start's files
+                    path = os.path.join(self.state, name)
+                    if os.path.isdir(path):
+                        os.chmod(path, 0o700)
+                        shutil.rmtree(path)
+                    else:
+                        os.remove(path)
+                write(self.root, "server.log", "")  # the test's log, readable by the test
+                old = os.umask(umask)
+                try:
+                    proc, _, _ = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
+                finally:
+                    os.umask(old)
+                stop_server(proc)
+                self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.state, ".gitignore")).st_mode),
+                                 mode)
+                status = {line[3:] for line in git("status", "--porcelain", "-uall").splitlines()}
+                added = {line[5:-1] for line in git("add", "-A", "--dry-run").splitlines()}
+                self.assertEqual(status, added)
+                self.assertIn("state/.gitignore", status)
+                self.assertEqual([p for p in status if os.path.basename(p).startswith("token")], [])
+
     def test_explicit_tokens_write_no_gitignore(self):
         secret = write(self.root, "secret", "from-a-file-0123456789\n")
         for flags, env in ((["--token", TOKEN], {}), (["--token-file", secret], {}),

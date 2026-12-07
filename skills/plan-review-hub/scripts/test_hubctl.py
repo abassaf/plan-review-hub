@@ -709,6 +709,31 @@ class GitIgnoreTests(Case):
         self.assertEqual([p for p in offered if os.path.basename(p).startswith("token")], [])
         self.assertEqual(self.read(os.path.join(self.state, ".gitignore")), BLOCK)
 
+    def test_the_hubs_gitignore_is_readable_by_git_whatever_the_umask(self):
+        # Under umask 0400 a new .gitignore was 0244: git could not read it and offered
+        # the token files. The hub adds only the owner's read and write bits.
+        git(self.root, "init", "-q")
+        os.makedirs(self.state)  # made first, so git can list it under any umask
+        path = os.path.join(self.state, ".gitignore")
+        for umask, mode in ((0o400, 0o644), (0o077, 0o600)):
+            with self.subTest(umask=oct(umask)):
+                for name in os.listdir(self.state):
+                    os.remove(os.path.join(self.state, name))
+                self.port = free_port()
+                host = self.host()[0]
+                old = os.umask(umask)
+                try:
+                    if umask == 0o077:
+                        self.start_untouched_by_git(host)
+                    else:  # a whole start fails on server.json under 0400 (not the token's)
+                        hubctl.ensure_token(self.state)  # what start runs
+                finally:
+                    os.umask(old)
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode)
+                offered = offered_to_git(self.root)  # git exits 0
+                self.assertIn("state/.gitignore", offered)
+                self.assertEqual([p for p in offered if os.path.basename(p).startswith("token")], [])
+
     def test_a_state_folder_at_the_project_root_hides_only_the_token_files(self):
         git(self.root, "init", "-q")
         self.state = self.root
