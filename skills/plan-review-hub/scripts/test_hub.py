@@ -3710,6 +3710,15 @@ class Runner(unittest.TestCase):
         with mock.patch.object(validate, "run_checked") as run:
             validate.run_test_suite()
         run.assert_called_once_with([sys.executable, "scripts/run_tests.py"])
+        # CI has run the suite already, and wants only the server smoke
+        for flags, runs in ((["--smoke"], 1), (["--smoke", "--no-tests"], 0)):
+            with self.subTest(flags=flags), mock.patch.object(sys, "argv", ["validate_skill.py", *flags]), \
+                    mock.patch.object(validate, "run_checked"), \
+                    mock.patch.object(validate, "smoke_server") as smoke, \
+                    mock.patch.object(validate, "run_test_suite") as suite, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(validate.main(), 0)
+                self.assertEqual((smoke.call_count, suite.call_count), (1, runs))
 
 
 def headers_with(cookie=None):

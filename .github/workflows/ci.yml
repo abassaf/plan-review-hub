@@ -42,7 +42,7 @@ jobs:
       - name: Unit tests
         run: python -X dev -W always::ResourceWarning run_tests.py
       - name: Skill checks and server smoke
-        run: python validate_skill.py --smoke
+        run: python validate_skill.py --smoke --no-tests  # the suite ran above, once
 
   browsers:
     name: browser smoke (Chromium, WebKit)
