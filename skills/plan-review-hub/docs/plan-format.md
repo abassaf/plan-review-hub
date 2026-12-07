@@ -159,12 +159,6 @@ where a hunk ends: inside one, a line starting `---` or `+++` is a change, and o
 names a file. The colour is added by the page's
 script, so without JavaScript the fence is a plain code block.
 
-#### Lists
-
-An item indented two or more spaces past the item above it is its sub-item, and bullets
-and numbers can be mixed. A numbered list starts from its first item's number. A blank
-line ends a list, unless an indented item follows it.
-
 #### Heading links
 
 Every heading has an id, so you can link to a section, as in
