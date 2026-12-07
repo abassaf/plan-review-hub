@@ -8,7 +8,7 @@ import re
 import sys
 
 from .config import CFG, REPO, _abs, read_text
-from .markdown import md_file_to_html
+from .markdown import _within, md_file_to_html
 from .state import state_dir
 
 
@@ -57,13 +57,6 @@ def hub_plans_dir(segments):
     for seg in segments:
         d = os.path.join(d, seg, "plans")
     return d
-
-
-def _within(root, real):
-    try:
-        return os.path.commonpath([root, real]) == root
-    except ValueError:  # on Windows, another drive: outside
-        return False
 
 
 def _within_plans_dir(path):

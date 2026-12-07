@@ -768,6 +768,12 @@ class VersionLookup(ProjectCase):
                 with mock.patch.dict(serve.CFG, source="openspec"), mock.patch.object(loader, "REPO", self.root):
                     self.assertEqual([p["title"] for p in serve.load_plans()], ["Demo"])
 
+    def test_a_filesystem_without_file_ids_matches_by_text_only(self):
+        loader = sys.modules["prh.loader"]
+        nameless = mock.Mock(st_ino=0, st_dev=1)  # as some network and FAT volumes answer
+        with mock.patch.object(os, "stat", return_value=nameless):
+            self.assertFalse(loader._within(os.path.join(self.root, "a"), os.path.join(self.root, "b")))
+
     def test_another_windows_drive_is_outside(self):
         loader = sys.modules["prh.loader"]
         with mock.patch.object(os.path, "commonpath", ntpath.commonpath):
@@ -852,6 +858,75 @@ class LinkedFiles(ProjectCase):
         write(self.root, "shared/real.json", {"title": "Real"})
         serve.CFG["auditsDir"] = self.link(os.path.join(self.root, "shared"), "audits")
         self.assertEqual([a["id"] for a in serve.load_audits()], ["real"])
+
+
+class OtherSpellings(ProjectCase):
+    """Where the volume ignores case or accent form, as macOS does by default, a link
+    may spell a folder another way. Containment goes by the folder, not its spelling."""
+
+    NAME = "Caf\u00e9"  # the project's folder, composed
+    VARIANTS = {"case": "CAF\u00c9", "decomposed": "Cafe\u0301"}
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.root, self.NAME)
+        self.plans = os.path.join(self.home, "plans")
+        os.makedirs(self.plans)
+        serve.CFG.update(plansDir=self.plans, stateDir=os.path.join(self.home, "state"))
+        self.variants = {kind: name for kind, name in self.VARIANTS.items()
+                         if os.path.isdir(os.path.join(self.root, name))}
+        if not self.variants:
+            self.skipTest("this volume tells the spellings apart")
+
+    def link(self, variant, target, rel):
+        """A link at rel to target, both under the project, spelling its folder as variant."""
+        path = os.path.join(self.home, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(os.path.join(self.root, variant, target), path)
+
+    def test_links_that_stay_inside_still_work(self):
+        loader, mockups, markdown = (sys.modules["prh." + name] for name in ("loader", "mockups", "markdown"))
+        write(self.home, "plans/alpha/plan.json", {})
+        write(self.home, "plans/alpha/doc.md", "Own words.\n")
+        write(self.home, "plans/alpha/mock.html", "<p>mock</p>")
+        write(self.home, "plans/store/plans/leaf/plan.json", {})
+        write(self.home, "research/real.md", "# Real\n")
+        write(self.home, "state/audits/real.json", {})
+        write(self.home, "assets/real.svg", SVG)
+        for kind, variant in self.variants.items():
+            self.link(variant, "plans/alpha/doc.md", f"plans/alpha/{kind}.md")
+            self.link(variant, "plans/alpha/mock.html", f"plans/alpha/{kind}.html")
+            self.link(variant, "plans/store", f"plans/hub-{kind}")
+            self.link(variant, "research/real.md", f"research/{kind}.md")
+            self.link(variant, "state/audits/real.json", f"state/audits/{kind}.json")
+            self.link(variant, "assets/real.svg", f"assets/{kind}.svg")
+        plan = loader.find_plan("alpha")
+        for kind in self.variants:
+            with self.subTest(kind=kind):
+                self.assertEqual(loader.plan_doc_html(plan, f"{kind}.md"), "<p>Own words.</p>")
+                self.assertIsNotNone(mockups.resolve_mock_path(plan["_dir"], f"{kind}.html"))
+                self.assertEqual(loader.resolve_hub(f"hub-{kind}"), (f"hub-{kind}",))
+                self.assertIn(f"hub-{kind}", [p["id"] for p in serve.load_plans()])
+                self.assertIn(kind, [d["id"] for d in loader.load_research_docs()])
+                self.assertIn(kind, [a["id"] for a in serve.load_audits()])
+                self.assertIsNotNone(markdown.hub_asset_file(f"{kind}.svg"))
+
+    def test_links_that_leave_are_still_refused(self):
+        loader, mockups = sys.modules["prh.loader"], sys.modules["prh.mockups"]
+        write(self.home, "plans/alpha/plan.json", {})
+        write(self.home, "outside/doc.md", "External words.\n")
+        write(self.home, "outside/mock.html", "<p>external</p>")
+        write(self.home, "outside/plans/leaf/plan.json", {})
+        for kind, variant in self.variants.items():
+            self.link(variant, "outside/doc.md", f"plans/alpha/{kind}.md")
+            self.link(variant, "outside/mock.html", f"plans/alpha/{kind}.html")
+            self.link(variant, "outside", f"plans/hub-{kind}")
+        plan = loader.find_plan("alpha")
+        for kind in self.variants:
+            with self.subTest(kind=kind):
+                self.assertIsNone(loader.plan_doc_html(plan, f"{kind}.md"))
+                self.assertIsNone(mockups.resolve_mock_path(plan["_dir"], f"{kind}.html"))
+                self.assertIsNone(loader.resolve_hub(f"hub-{kind}"))
 
 
 # ─── inline HTML: a plan's headline and an audit's why ───────────────────────
