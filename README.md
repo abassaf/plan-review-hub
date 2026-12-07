@@ -56,8 +56,9 @@ metadata.
    > "Read SKILL.md and create plans for [your work]"
 
 2. **Start the hub** from your project folder. When `.planning-hub/.gitignore` doesn't
-   exist, the hub creates it so git ignores the token files; if the hub warns instead,
-   add the lines it names (see [State](#state)). If the project uses git, still add
+   exist, the hub creates it with lines that make git ignore the token files. If the hub
+   warns instead, it couldn't confirm those lines are there: add the lines it names (see
+   [State](#state)). If the project uses git, still add
    `.planning-hub/` to its `.gitignore`: that folder also holds your reviews and the
    server log. The loop finds the folder the skill was installed into:
    ```bash
@@ -232,8 +233,9 @@ See `skills/plan-review-hub/assets/themes/README.md` for a description of every 
 Feedback, progress and the access token are written to `.planning-hub/`.
 
 Whenever the hub writes or reuses a token (`hubctl.py start`, or `serve.py --token auto`)
-and `.planning-hub/.gitignore` doesn't exist, it creates that file with a comment and the
-token's files, and git then ignores them. The hub never runs git.
+and `.planning-hub/.gitignore` doesn't exist, it creates that file, readable by you, with
+a comment and the token's files. While these lines end that file, git ignores the token
+files. The hub never runs git.
 
 ```
 # written by plan-review-hub: keep the hub's token out of git
@@ -247,18 +249,21 @@ nothing else. Git's last matching rule wins, so as the file's last lines they wi
 negation such as `!/token` in a parent `.gitignore`, in `.git/info/exclude` or in your
 global excludes.
 
-The hub never edits a `.gitignore` that is already there. If that file doesn't end with
-those four lines, is over 1 MiB, or is a link, a folder or a file the hub can't read, the
-hub warns on every start and prints the lines to add at the end. **Until you add them,
-git doesn't ignore the token files.** This happens, for example, when `--state` points at
-your project folder, which has its own `.gitignore`.
+The hub never changes a `.gitignore` that is already there. On every start it checks
+that the file ends with those four lines. If it doesn't, or the file is over 1 MiB, or it
+is a link, a folder or a file the hub can't read, the hub warns and prints the lines to
+add at the end. **A warning means the hub couldn't confirm the lines are there: until you
+add them, the token files may be offered to git.** This happens, for example, when
+`--state` points at your project folder, which has its own `.gitignore`.
 
-A new token is written to a private `token.tmp-*` file first, then linked into place, so
-an interrupted start never leaves an empty `token`. A `token.tmp-*` left by a start that
-was killed is ignored only when the lines above are in place (not while the hub warns),
-and you can delete it. On a filesystem without hard links, such as FAT or exFAT, the hub
-writes the token in place instead and says so; an interrupted start there can leave an
-empty `token`, which the next start refuses: delete it and start again.
+On a filesystem with hard links, a new token is written to a private `token.tmp-*` file
+first, then linked into place, so `token` appears whole or not at all. A `token.tmp-*`
+left by a start that was killed can be deleted; like the token files, git ignores it only
+while the hub's lines end the `.gitignore`. Without hard links, such as on FAT or exFAT,
+the hub writes `token` in place, as before, and says so: a start killed while writing it
+can leave an empty `token`, which the next start refuses (delete it and start again), and
+a start at the same moment can read it before it is complete. Any other error while
+putting the token in place stops the start.
 
 Still add `.planning-hub/` to your project's `.gitignore`, so git also leaves your
 reviews, progress and the server log out of your commits.

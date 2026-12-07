@@ -69,10 +69,10 @@ Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS)
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
 hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
 Python 3.9 or newer and nothing else. Without running git, `start` creates
-`<state>/.gitignore` with `/token`, `/token.for` and `/token.tmp-*` when there isn't one,
-and git then ignores the token files. It never edits one that is already there: it warns
-on every start, and until that file ends with the lines the warning names, git doesn't
-ignore the token files. In a
+`<state>/.gitignore`, readable by you, with `/token`, `/token.for` and `/token.tmp-*`
+when there isn't one; while those lines end it, git ignores the token files. It never
+changes one that is already there. If it warns, it couldn't confirm the lines are there:
+until you add the lines the warning names, the token files may be offered to git. In a
 git repository, still add the state folder to the project's `.gitignore`, for its
 feedback and logs. A token that was committed before stays tracked: untrack it with
 `git rm --cached --ignore-unmatch -- <state>/token <state>/token.for`, check that

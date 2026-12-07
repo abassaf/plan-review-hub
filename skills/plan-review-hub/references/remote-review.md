@@ -154,7 +154,7 @@ python3 scripts/hubctl.py url --state /abs/.planning-hub
 Old links and cookies stop working; send the new link. (A hub run directly with
 `serve.py --token auto` rotates the same way: delete the file and run it again.)
 
-Rotate it too if the token was ever committed. The state folder's `.gitignore`, once it
+Rotate it too if the token was ever committed. The state folder's `.gitignore`, while it
 ends with the hub's lines, keeps a new token out of git, but doesn't untrack one git
 already tracks. First run
 `git rm --cached --ignore-unmatch -- /abs/.planning-hub/token /abs/.planning-hub/token.for`
