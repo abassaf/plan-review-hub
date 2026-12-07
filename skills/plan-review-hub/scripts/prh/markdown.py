@@ -559,6 +559,39 @@ def md_to_html(text):
     return "\n".join(out)
 
 
+# ─── heading ids ───────────────────────────────────────────────────────────────
+
+_MD_HEADING = re.compile(r"<h([3-6]) class='md-h'>(.*?)</h\1>", re.S)
+
+
+def slugify(text):
+    """An id part from a heading or file name: lower-case words joined by single
+    hyphens, so a slug never holds "--" (heading_ids joins its parts with that)."""
+    text = html.unescape(re.sub(r"<[^>]+>", "", text)).lower()
+    return re.sub(r"[\s_-]+", "-", re.sub(r"[^\w\s-]", "", text)).strip("-") or "section"
+
+
+def heading_ids(rendered, prefix):
+    """Rendered markdown with an id on every heading, prefix--slug, and the headings
+    as [(level, id, text as HTML)]. A repeated slug gets -1, -2 … Only attributes
+    are added, so the text that notes and citations are anchored to is unchanged;
+    and an id depends on the heading's words alone, so it stays put as the document,
+    or the plan's other documents, change around it."""
+    heads, used = [], set()
+
+    def mark(m):
+        base = f"{prefix}--{slugify(m.group(2))}"
+        hid, n = base, 0
+        while hid in used:
+            n += 1
+            hid = f"{base}-{n}"
+        used.add(hid)
+        heads.append((int(m.group(1)), hid, re.sub(r"<[^>]+>", "", m.group(2))))
+        return f"<h{m.group(1)} class='md-h' id='{hid}'>{m.group(2)}</h{m.group(1)}>"
+
+    return _MD_HEADING.sub(mark, rendered), heads
+
+
 # ─── render cache ──────────────────────────────────────────────────────────────
 
 @functools.lru_cache(maxsize=256)
