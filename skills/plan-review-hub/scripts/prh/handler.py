@@ -317,7 +317,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._page(render_styleguide(load_theme_css()))
 
         if path == "/version":
-            folder = plan_dir(params.get("plan", [""])[0])
+            try:
+                folder = plan_dir(params.get("plan", [""])[0])
+            except OSError:  # an unreadable plans folder, say
+                return self._json(500, {"ok": False, "error": "could not read the plans"})
             if not folder:
                 return self._json(404, {"ok": False, "error": "unknown plan"})
             return self._json(200, {"version": plan_version(folder)})

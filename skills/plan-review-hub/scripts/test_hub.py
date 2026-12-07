@@ -718,14 +718,15 @@ class VersionLookup(ProjectCase):
         with mock.patch.object(loader, "REPO", self.root):
             self.assertEqual(loader.plan_dir("demo"), os.path.join(self.root, "openspec", "changes", "demo"))
 
-    def test_a_doc_in_a_linked_folder_changes_the_version(self):
+    def test_large_metadata_is_not_kept(self):
         loader = sys.modules["prh.loader"]
-        ref = write(self.root, "shared/ref.md", "# First")
-        write(self.plans, "a/plan.json", {"docs": ["linked/ref.md"]})
-        os.symlink(os.path.dirname(ref), os.path.join(self.plans, "a", "linked"))
-        before = loader.plan_version(os.path.join(self.plans, "a"))
-        write(self.root, "shared/ref.md", "# Second, longer")
-        self.assertNotEqual(loader.plan_version(os.path.join(self.plans, "a")), before)
+        write(self.plans, "a/plan.json", {"tagline": "x" * 20000})
+        size = loader._parsed.cache_info().currsize
+        self.assertEqual(loader.plan_dir("a"), os.path.join(self.plans, "a"))
+        self.assertEqual(loader._parsed.cache_info().currsize, size)
+        write(self.plans, "a/plan.json", {"tagline": "x"})
+        loader.plan_dir("a")
+        self.assertEqual(loader._parsed.cache_info().currsize, min(size + 1, 256))
 
 
 # ─── inline HTML: a plan's headline and an audit's why ───────────────────────
@@ -1763,6 +1764,53 @@ class InProcess(ProjectCase):
             release.set()
             page.join()
         self.assertEqual(statuses, [200])
+
+    def get_status(self, address, path):
+        conn = http.client.HTTPConnection(*address, timeout=2)
+        with contextlib.closing(conn):
+            conn.request("GET", path)
+            return conn.getresponse().status
+
+    def quiet_server(self):
+        return self.serve_in_process(type("Quiet", (serve.HubHandler,), {
+            "timeout": 5, "log_message": lambda *args: None}))
+
+    def test_a_doc_name_no_file_can_have_is_left_out(self):
+        address = self.quiet_server()
+        write(self.plans, "a/doc.md", "# Doc")
+        for name in ("bad\0.md", "bad\ud800.md"):
+            write(self.plans, "a/plan.json", json.dumps({"docs": ["doc.md", name]}))
+            self.assertEqual((self.get_status(address, "/plan/a"), self.get_status(address, "/version?plan=a")),
+                             (200, 200), ascii(name))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_metadata_that_is_no_file_is_never_opened(self):
+        # opening a FIFO waits for a writer: optional OpenSpec metadata like that is passed over
+        write(self.root, "openspec/changes/demo/proposal.md", "# Demo")
+        fifo = os.path.join(self.root, "openspec", "changes", "demo", "plan.json")
+        os.mkfifo(fifo)
+
+        def unblock():  # frees a server thread stuck opening it, should this fail
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                return
+            os.write(fd, b"{}")
+            os.close(fd)
+
+        self.addCleanup(unblock)
+        serve.CFG["source"] = "openspec"
+        loader = sys.modules["prh.loader"]
+        with mock.patch.object(loader, "REPO", self.root):
+            address = self.quiet_server()
+            self.assertEqual(self.get_status(address, "/version?plan=demo"), 200)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs folder permissions")
+    def test_an_unreadable_plans_folder_gets_an_answer(self):
+        address = self.quiet_server()
+        os.chmod(self.plans, 0)
+        self.addCleanup(os.chmod, self.plans, 0o700)
+        self.assertEqual(self.get_status(address, "/version?plan=a"), 500)
 
     def post(self, address, path, **fields):
         conn = http.client.HTTPConnection(*address, timeout=3)

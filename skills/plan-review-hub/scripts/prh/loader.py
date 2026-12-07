@@ -68,13 +68,6 @@ def _within_plans_dir(path):
     return _within(os.path.realpath(_abs(CFG["plansDir"])), os.path.realpath(path))
 
 
-def _stat(path):
-    try:
-        return os.stat(path)
-    except (OSError, ValueError):  # what os.path.isfile takes for "no"
-        return None
-
-
 def _entries(plans_dir):
     """(name, folder, is_hub) for each plan or sub-hub folder a level lists, in name
     order, warning about each one it skips."""
@@ -269,7 +262,7 @@ def find_plan(key):
     return leaf_plans(load_plans(segs)).get(leaf)
 
 
-_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text; read-only results
+_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB at most; read-only results
 
 
 def plan_dir(key):
@@ -285,7 +278,8 @@ def plan_dir(key):
         for name, pdir, is_hub in _entries(hub_plans_dir(segs)):
             if not is_hub:
                 try:
-                    p = _parsed(read_text(os.path.join(pdir, "plan.json")))
+                    text = read_text(os.path.join(pdir, "plan.json"))
+                    p = _parsed(text) if len(text) <= 16384 else json.loads(text)
                 except Exception:  # skipped, as _load_generic skips it
                     continue
                 dirs[p.get("id", name)] = pdir  # the last of an id wins, as in leaf_plans
@@ -318,17 +312,6 @@ def plan_version(plan_dir):
             except OSError:
                 continue
             seen.append(f"{os.path.relpath(path, plan_dir)} {file_version(st)}")
-    # os.walk does not go into a linked folder, so a doc listed through one is added
-    try:
-        docs = _parsed(read_text(os.path.join(plan_dir, "plan.json"))).get("docs") or []
-    except Exception:
-        docs = []
-    real = os.path.realpath(plan_dir)
-    for doc in docs if isinstance(docs, list) else []:
-        path = os.path.realpath(os.path.join(plan_dir, doc)) if isinstance(doc, str) else real
-        st = None if path.startswith(real + os.sep) or path == real else _stat(path)
-        if st:
-            seen.append(f"{doc} {file_version(st)}")
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
