@@ -67,15 +67,23 @@ RENAMED = "".join("Line %d of a long document that keeps its content when rename
 REFUSED = "already exists. Refresh isn't supported yet: use a new --id, or move the old folder away."
 
 
+SAVED_PATH = []
+
+
 def setUpModule():
     # On macOS /usr/bin/git only looks up the developer tools' git and runs it,
-    # which doubles the cost of each of the many git calls made here.
+    # which doubles the cost of each of the many git calls made here. Skipping it
+    # means this file cannot catch a regression specific to the /usr/bin/git shim.
     if sys.platform == "darwin" and shutil.which("git") == "/usr/bin/git":
         real = subprocess.run(["xcrun", "--find", "git"], capture_output=True, text=True,
                               check=True).stdout.strip()
-        patch = mock.patch.dict(os.environ, PATH=os.path.dirname(real) + os.pathsep + os.environ["PATH"])
-        patch.start()
-        unittest.addModuleCleanup(patch.stop)
+        SAVED_PATH.append(os.environ["PATH"])
+        os.environ["PATH"] = os.path.dirname(real) + os.pathsep + SAVED_PATH[-1]
+
+
+def tearDownModule():  # not a module cleanup: 3.9 skips those without this function
+    if SAVED_PATH:
+        os.environ["PATH"] = SAVED_PATH.pop()
 
 
 class GeneratorTests(unittest.TestCase):
@@ -385,7 +393,7 @@ class GeneratorTests(unittest.TestCase):
         def runs(batch=min(8, os.cpu_count() or 1)):  # in step order, a batch running at a time
             with concurrent.futures.ThreadPoolExecutor(batch) as pool:
                 for first in range(1, 100, batch):
-                    yield from pool.map(run_until, range(first, first + batch))
+                    yield from pool.map(run_until, range(first, min(first + batch, 100)))
 
         for kill_at, plans, proc in runs():
             where = "killed after step %d" % kill_at

@@ -1936,17 +1936,12 @@ def spawn(root, *flags, env_extra=None, log_name="server.log"):
 def launch(case, root, *flags, env_extra=None):
     """A running server, stopped when the test ends; (process, port, log path)."""
     proc, log = spawn(root, *flags, env_extra=env_extra)
-    case.addCleanup(stop_hub, proc)
-    return proc, listening_port(case, proc, log), log
 
+    def stop():
+        proc.kill()
+        proc.wait(timeout=3)
 
-def stop_hub(proc):
-    proc.kill()
-    proc.wait(timeout=3)
-
-
-def listening_port(case, proc, log):
-    """The port of a spawned server, once it is listening."""
+    case.addCleanup(stop)
     deadline = time.time() + 5
     while True:
         # the server picks its port and prints it once it is listening, and the
@@ -1954,7 +1949,7 @@ def listening_port(case, proc, log):
         output = read(log)
         listening = re.search(r"running on [\d.]+:(\d+)\n[\s\S]*  HUB [\s\S]*\n\n", output)
         if listening:
-            return int(listening.group(1))
+            return proc, int(listening.group(1)), log
         if proc.poll() is not None or time.time() > deadline:
             case.fail("server did not start:\n" + output)
         time.sleep(0.005)
@@ -1969,33 +1964,12 @@ def fetch(port, path, method="GET", headers=None, body=None):
 
 
 class HttpSmoke(unittest.TestCase):
-    """Each test has its own project and server. Booting the server is most of a
-    test's time, so those for the next tests boot while this one runs."""
-
-    SPARES = min(4, os.cpu_count() or 1)
-
-    @classmethod
-    def setUpClass(cls):
-        cls.spares = []  # (root, process, log), each used by one test only
-        cls.addClassCleanup(cls.drop_spares)
-
-    @classmethod
-    def drop_spares(cls):
-        while cls.spares:
-            root, proc, _ = cls.spares.pop()
-            stop_hub(proc)
-            shutil.rmtree(root, True)
-
     def setUp(self):
-        while len(self.spares) <= self.SPARES:
-            root = tempfile.mkdtemp(prefix="prh-http-")
-            build_project(root)
-            self.spares.append((root, *spawn(root, "--host", "127.0.0.1", "--token", TOKEN)))
-        self.root, proc, self.log = self.spares.pop(0)
+        self.root = tempfile.mkdtemp(prefix="prh-http-")
         self.addCleanup(shutil.rmtree, self.root, True)
-        self.addCleanup(stop_hub, proc)
+        build_project(self.root)
         self.state = os.path.join(self.root, "state")
-        self.port = listening_port(self, proc, self.log)
+        _, self.port, self.log = launch(self, self.root, "--host", "127.0.0.1", "--token", TOKEN)
 
     def request(self, method, path, body=None, headers=None, auth=True):
         headers = dict(headers or {})
@@ -2157,7 +2131,7 @@ class HttpSmoke(unittest.TestCase):
                 self.assertRegex(reply, rf"^HTTP/1\.[01] {code} ")
                 self.assertIn("Connection: close\r\n", reply)
                 self.assertIn("Referrer-Policy: no-referrer\r\n", reply)
-        # the server closes a connection after logging all it has to say about it
+        time.sleep(0.2)  # for anything logged after the last connection closed
         self.assertNotIn(TOKEN, read(self.log))
 
     def test_headerless_http09_get_still_gets_a_reply(self):
@@ -2217,10 +2191,12 @@ class HttpSmoke(unittest.TestCase):
 
     def test_the_log_never_holds_the_token(self):
         for path in (f"/plan/alpha?token={TOKEN}", f"/healthz?token={TOKEN}"):
-            # to the end of the connection, which the server closes after it has logged
             sock = self.connect(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
-            with sock.makefile("rb") as reply:
-                reply.read()
+            with contextlib.closing(http.client.HTTPResponse(sock, method="GET")) as reply:
+                reply.begin()
+                reply.read()  # raises if the reply is cut short
+            self.assertEqual(sock.recv(1), b"")  # the server has closed
+        time.sleep(0.2)  # for anything logged after that
         log = read(self.log)
         self.assertIn('"GET /plan/alpha HTTP/1.1" 302', log)
         self.assertNotIn(TOKEN, log)
