@@ -68,10 +68,11 @@ Prefer leaving `--plans` at the default and letting `auto`/`openspec` load
 Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS) or
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
 hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
-Python 3.9 or newer and nothing else. The hub keeps its token out of git without
-running git: when `<state>/.gitignore` doesn't exist, `start` creates it with
-`/token`, `/token.for` and `/token.tmp-*`. It never edits one that is already there; it
-warns on every start until that file ends with the lines the warning names. In a
+Python 3.9 or newer and nothing else. Without running git, `start` creates
+`<state>/.gitignore` with `/token`, `/token.for` and `/token.tmp-*` when there isn't one,
+and git then ignores the token files. It never edits one that is already there: it warns
+on every start, and until that file ends with the lines the warning names, git doesn't
+ignore the token files. In a
 git repository, still add the state folder to the project's `.gitignore`, for its
 feedback and logs. A token that was committed before stays tracked: untrack it with
 `git rm --cached --ignore-unmatch -- <state>/token <state>/token.for`, check that
