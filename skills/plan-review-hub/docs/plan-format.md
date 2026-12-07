@@ -299,6 +299,7 @@ an audit as fixes land, edit the relevant finding's `status` (`bug` → `fixed`)
 │       └── tasks.md
 │
 ├── .planning-hub/                  # gitignored state dir (--state)
+│   ├── .gitignore                  # written with a token: ignores the token's files
 │   ├── feedback/
 │   │   ├── api-versioning.json
 │   │   └── dark-mode.json

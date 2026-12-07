@@ -68,10 +68,14 @@ Prefer leaving `--plans` at the default and letting `auto`/`openspec` load
 Start the hub with `scripts/hubctl.py`. It runs the server under launchd (macOS) or
 `systemd-run --user` (Linux), or as its own detached process where neither works, so the
 hub outlives the agent session. On Windows, run `serve.py` directly (below). It needs
-Python 3.9 or newer and nothing else. In a git repository, the state folder must be
-ignored before `start`, because it holds the token: if
-`git check-ignore -q <state>/token` fails, add the folder to the project's `.gitignore`.
-Use absolute paths:
+Python 3.9 or newer and nothing else. The state folder ignores its own token: `start`
+makes `<state>/.gitignore` end with `/token`, `/token.for` and `/token.tmp-*`, without
+running git. If `start` warns that it cannot, add the lines the warning names. In a
+git repository, still add the state folder to the project's `.gitignore`, for its
+feedback and logs. A token that was committed before stays tracked: untrack it with
+`git rm --cached --ignore-unmatch -- <state>/token <state>/token.for`, check that
+`git ls-files -- <state>/token <state>/token.for` prints nothing, then rotate it
+(`references/remote-review.md`). Use absolute paths:
 
 ```bash
 HUBCTL=/abs/path/to/skills/plan-review-hub/scripts/hubctl.py
