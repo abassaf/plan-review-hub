@@ -201,15 +201,22 @@ def render_index(plans, theme_css, segments=()):
     return page_shell(shell_title, trail, body, theme_css)
 
 
-def _doc_prefix(doc_file, docs):
-    """The start of a document's heading ids: its name's slug. When another of the plan's
-    docs makes the same slug, a name that is not that slug itself adds a short hash of
-    the name, so adding or reordering docs never moves a heading's id."""
+def _doc_prefixes(docs):
+    """{doc name: the start of its heading ids}, from its name alone: a name that is
+    its own slug keeps it, any other adds six hex of the name's sha1. Should two still
+    meet, the later in (hashed, name) order takes -2, -3 …, so the ids stay unique."""
     stem = lambda name: re.sub(r"\.md$", "", name)
-    slug = slugify(stem(doc_file))
-    if slug == stem(doc_file) or sum(slugify(stem(d)) == slug for d in docs if isinstance(d, str)) < 2:
-        return slug
-    return f"{slug}-{hashlib.sha1(doc_file.encode()).hexdigest()[:6]}"
+    out, used = {}, set()
+    for name in sorted({d for d in docs if isinstance(d, str)}, key=lambda d: (slugify(stem(d)) != stem(d), d)):
+        slug, digest = slugify(stem(name)), hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()
+        base = prefix = slug if slug == stem(name) else f"{slug}-{digest[:6]}"
+        n = 1
+        while prefix in used:
+            n += 1
+            prefix = f"{base}-{n}"
+        used.add(prefix)
+        out[name] = prefix
+    return out
 
 
 @functools.lru_cache(maxsize=256)  # rendered is usually the markdown cache's own string
@@ -327,12 +334,13 @@ def render_plan(plan, plans, theme_css, segments=()):
     # rendered docs, and the outline's entry for each
     doc_sections = []
     doc_links = []
+    prefixes = _doc_prefixes(plan.get("docs", []))
     for doc_file in plan.get("docs", []):
         rendered = plan_doc_html(plan, doc_file)
         if rendered is None:
             continue
         n = len(doc_sections)
-        rendered, heads = _outlined(rendered, _doc_prefix(doc_file, plan.get("docs", [])))
+        rendered, heads = _outlined(rendered, prefixes[doc_file])
         section_name = html.escape(doc_file.replace(".md", "").replace("-", " ").title())
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""

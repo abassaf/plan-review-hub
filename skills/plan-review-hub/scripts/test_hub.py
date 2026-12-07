@@ -2626,15 +2626,16 @@ class HttpSmoke(unittest.TestCase):
         write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["a b.md", "a-b.md", "a_b.md"]})
         for name in ("a b.md", "a-b.md", "a_b.md"):
             write(self.root, "plans/alpha/" + name, "# Head\n")
-        # by their file names, so adding or reordering docs moves none
-        # (a short hash of the file name tells the others apart)
+        # from each file's own name, so adding, removing or reordering docs moves none
+        # (a name that is not its own slug adds a short hash of itself)
         ids_of = {"a b.md": "a-b-bb7ef9--head", "a-b.md": "a-b--head", "a_b.md": "a-b-3dbf70--head"}
-        self.assertEqual(ids(self.page("/plan/alpha")), [ids_of[n] for n in ("a b.md", "a-b.md", "a_b.md")])
-        write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["a_b.md", "a b.md", "a-b.md"]})
-        self.assertEqual(ids(self.page("/plan/alpha")), [ids_of[n] for n in ("a_b.md", "a b.md", "a-b.md")])
-        # one name alone keeps its plain slug, whatever it is spelt like
-        write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["a b.md"]})
-        self.assertEqual(ids(self.page("/plan/alpha")), ["a-b--head"])
+        for docs in (["a b.md", "a-b.md", "a_b.md"], ["a_b.md", "a b.md", "a-b.md"], ["a b.md"], ["a_b.md", "a-b.md"]):
+            write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": docs})
+            self.assertEqual(ids(self.page("/plan/alpha")), [ids_of[n] for n in docs], docs)
+        # a name that is the hashed form of another still gets an id of its own
+        write(self.root, "plans/alpha/a-b-bb7ef9.md", "# Head\n")
+        write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["a b.md", "a-b-bb7ef9.md"]})
+        self.assertEqual(ids(self.page("/plan/alpha")), ["a-b-bb7ef9-2--head", "a-b-bb7ef9--head"])
         # a research doc is a root too
         self.assertIn("data-doc='notes' data-label='Research notes'><h3 class='md-h' id='notes--research-notes'>",
                       self.page("/docs/notes"))
