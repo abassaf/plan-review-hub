@@ -1,14 +1,16 @@
 """The views: hub index, plan page, findings audit and research doc."""
 import datetime
 import functools
+import hashlib
 import html
+import json
 import os
 import re
 
 from .config import CFG, _abs
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
-from .markdown import _allowed_link, inline_md, md_file_to_html, sanitise_html
+from .markdown import _allowed_link, heading_ids, inline_md, md_file_to_html, sanitise_html, slugify
 from .mockups import render_mock_frame, render_mockups_card
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
@@ -199,23 +201,31 @@ def render_index(plans, theme_css, segments=()):
     return page_shell(shell_title, trail, body, theme_css)
 
 
-_HEADING = re.compile(r"<h([34]) class='md-h'>(.*?)</h\1>", re.S)
+def _doc_prefixes(docs):
+    """{doc name: the start of its heading ids}, from its name alone: a name that is
+    its own slug keeps it, any other adds six hex of the name's sha1. Should two still
+    meet, the later in (hashed, name) order takes -2, -3 …, so the ids stay unique."""
+    stem = lambda name: re.sub(r"\.md$", "", name)
+    out, used = {}, set()
+    for name in sorted({d for d in docs if isinstance(d, str)}, key=lambda d: (slugify(stem(d)) != stem(d), d)):
+        slug, digest = slugify(stem(name)), hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()
+        base = prefix = slug if slug == stem(name) else f"{slug}-{digest[:6]}"
+        n = 1
+        while prefix in used:
+            n += 1
+            prefix = f"{base}-{n}"
+        used.add(prefix)
+        out[name] = prefix
+    return out
 
 
 @functools.lru_cache(maxsize=256)  # rendered is usually the markdown cache's own string
-def _outlined(rendered, n):
-    """A rendered document with ids on its top two heading levels, and the outline
-    links to them. Only attributes are added: the text that notes are anchored to
-    is unchanged."""
-    links = []
-
-    def mark(m):
-        hid = f"h-{n}-{len(links)}"
-        links.append(f"<li><a href='#{hid}'>{re.sub(r'<[^>]+>', '', m.group(2))}</a></li>")
-        return f"<h{m.group(1)} class='md-h' id='{hid}'>{m.group(2)}</h{m.group(1)}>"
-
-    rendered = _HEADING.sub(mark, rendered)
-    return rendered, f"<ul class='heads'>{''.join(links)}</ul>" if links else ""
+def _outlined(rendered, prefix):
+    """A rendered document with an id on every heading (see heading_ids), and the
+    outline's links to its top two levels."""
+    rendered, heads = heading_ids(rendered, prefix)
+    links = "".join(f"<li><a href='#{hid}'>{text}</a></li>" for level, hid, text in heads if level < 5)
+    return rendered, f"<ul class='heads'>{links}</ul>" if links else ""
 
 
 def render_plan(plan, plans, theme_css, segments=()):
@@ -324,24 +334,26 @@ def render_plan(plan, plans, theme_css, segments=()):
     # rendered docs, and the outline's entry for each
     doc_sections = []
     doc_links = []
+    prefixes = _doc_prefixes(plan.get("docs", []))
     for doc_file in plan.get("docs", []):
         rendered = plan_doc_html(plan, doc_file)
         if rendered is None:
             continue
         n = len(doc_sections)
-        rendered, heads = _outlined(rendered, n)
+        rendered, heads = _outlined(rendered, prefixes[doc_file])
         section_name = html.escape(doc_file.replace(".md", "").replace("-", " ").title())
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""
         doc_sections.append(
             f"<details class='spec-section card' id='doc-{n}'{open_attr}>"
             f"<summary>{section_name}</summary>"
-            f"<div>{rendered}</div>"
+            # each document is its own anchor root: citations count offsets within one
+            f"<div data-doc='{html.escape(doc_file)}' data-label='{section_name}'>{rendered}</div>"
             f"</details>"
         )
         doc_links.append(
             f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(doc_file)}' "
-            f"data-doc='doc-{n}' aria-label='{section_name} read'></label>"
+            f"data-sec='doc-{n}' aria-label='{section_name} read'></label>"
             f"<a href='#doc-{n}'>{section_name}</a></div>{heads}</li>")
     ndocs = len(doc_sections)
     read_count = f"0 of {ndocs} docs read"
@@ -391,6 +403,8 @@ def render_plan(plan, plans, theme_css, segments=()):
         )
 
     saved_notes = html.escape(fb.get("notes", ""))
+    # the notes' citations, for hub.js to show each [..](#cite=cN) token as a chip
+    cites = fb.get("citations") if isinstance(fb.get("citations"), dict) else {}
     saved_priority = html.escape(str(fb.get("priority", "")))
     saved_assignee = html.escape(fb.get("assignee", ""))
 
@@ -418,7 +432,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     <footer class='footer'>plan-review-hub · <a href='/'>hub</a> · <a href='/feedback'>feedback JSON</a></footer>
   </main>
   <aside class='panel sheet' id='review' aria-label='Review' tabindex='-1'>
-    <form id='fbform' method='post'>
+    <form id='fbform' method='post' data-cites='{html.escape(json.dumps(cites))}'>
       <div class='ph'><h2>Review</h2>{dec_count}</div>
       <div class='pb'>
         <input type='hidden' name='planId' value='{html.escape(key)}'>
@@ -428,7 +442,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         <fieldset class='fs'><legend class='q'>Verdict</legend>
           <div class='verdict-grid'>{verdict_html}</div></fieldset>
         {''.join(dec_blocks)}
-        <label class='q' for='notes'>Notes</label>
+        <label class='q' for='notes' id='notes-q'>Notes</label>
         <textarea id='notes' name='notes' placeholder='Guidance, caveats, decision rationale…'>{saved_notes}</textarea>
         <div class='field-row'>
           <label class='q'>Priority
@@ -596,7 +610,7 @@ def render_audit(audit, theme_css):
 
 
 def render_doc(doc, theme_css):
-    rendered, heads = _outlined(md_file_to_html(doc['path'], "utf-8"), 0)
+    rendered, heads = _outlined(md_file_to_html(doc['path'], "utf-8"), slugify(doc['id']))
     nav = "".join(
         f"<a class='{'active' if d['id']==doc['id'] else ''}' href='/docs/{html.escape(d['id'])}'>"
         f"<span>{html.escape(d['title'])}</span></a>"
@@ -616,7 +630,7 @@ def render_doc(doc, theme_css):
       <h1 class='page-title'>{html.escape(doc['title'])}</h1>
       {'<p class="lead">'+inline_md(doc['tagline'])+'</p>' if doc['tagline'] else ''}
     </div>
-    <div class='prose anno-content' data-srckey='{html.escape(doc['id'])}' data-srclabel='{html.escape(doc['title'])}'>{rendered}</div>
+    <div class='prose anno-content' data-srckey='{html.escape(doc['id'])}' data-srclabel='{html.escape(doc['title'])}' data-doc='{html.escape(doc['id'])}' data-label='{html.escape(doc['title'])}'>{rendered}</div>
     <footer class='footer'>{html.escape(CFG.get('title') or 'Plan Review Hub')} · <a href='/'>hub</a></footer>
   </main>
 </div>"""

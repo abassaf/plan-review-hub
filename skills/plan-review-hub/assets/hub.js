@@ -3,6 +3,7 @@
 const doc = document, ROOT = doc.documentElement, BODY = doc.body, {hub: HUB, page: PAGE} = BODY.dataset;
 const all = q => doc.querySelectorAll(q), one = q => doc.querySelector(q), byId = id => doc.getElementById(id);
 const on = (type, fn, opts) => doc.addEventListener(type, fn, opts);
+const AN = window.Anchors;
 // the hub applies an id once, so a resend is harmless
 const newId = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => (b + 256).toString(16).slice(1)).join('');
 const el = (tag, cls, text) => Object.assign(doc.createElement(tag), {className: cls || ''}, text && {textContent: text});
@@ -45,7 +46,7 @@ function sheet(id) {
 }
 on('keydown', e => {
   // an open popup, editor or dialog takes Escape first
-  if (e.key !== 'Escape' || e.defaultPrevented || one('#keep-pop:not([hidden]), dialog[open]')) return;
+  if (e.key !== 'Escape' || e.defaultPrevented || one('#keep-pop:not([hidden]), .cite-pop:not([hidden]), dialog[open]')) return;
   sheet('');
   opener?.focus();
   opener = null;
@@ -70,10 +71,12 @@ on('click', e => {
     opener = s && b;
     s?.focus();
   } else if (a) {
-    // a browser does not scroll to what is hidden
-    const to = byId(a.hash.slice(1)), d = to.closest('details');
+    // a browser does not scroll to what is hidden; an id may be percent-encoded, or gone
+    let to;
+    try { to = byId(decodeURIComponent(a.hash.slice(1))); } catch {}
+    const d = to?.closest('details');
     if (d) d.open = true;
-    opener = sheet(''); to.focus(); to.scrollIntoView();
+    opener = sheet(''); to?.focus(); to?.scrollIntoView();
   } else if (f && search) {
     status = f.dataset.f;
     all('.filter').forEach(x => x.ariaPressed = x === f);
@@ -102,7 +105,7 @@ if (ticks.length) {
   });
   addEventListener('scroll', () => {
     const seen = [...ticks].filter(t => {
-      const d = byId(t.dataset.doc), end = !t.checked && d.open && d.getBoundingClientRect().bottom;
+      const d = byId(t.dataset.sec), end = !t.checked && d.open && d.getBoundingClientRect().bottom;
       return end > 0 && end < innerHeight;
     });
     if (seen.length) read.push(...seen.map(t => t.value)), paint();
@@ -110,7 +113,43 @@ if (ticks.length) {
   paint();
 }
 
+// with ms, it closes itself once not in use
+let stack;
+function toast(ms, ...parts) {
+  if (!stack) BODY.append(stack = el('div', 'toasts'));
+  const card = el('div', 'popover toast'), shut = () => card.contains(doc.activeElement) ? setTimeout(shut, ms) : card.remove();
+  card.role = 'status';
+  card.append(...parts, btn('Close', 'btn btn-sm btn-outline', () => card.remove()));
+  stack.append(card);
+  if (ms) setTimeout(shut, ms);
+}
+
 const form = byId('fbform');
+// Notes fields: chips in the editor, a token per chip in its textarea
+const cites = new Map(Object.entries(JSON.parse(form?.dataset.cites || '{}'))), eds = [];
+let lastEd;
+const plain = node => AN.text(node, id => AN.cited(id, cites.get(id)));
+const keep = ed => { ed.previousElementSibling.value = plain(ed); };
+function frag(text) {
+  const f = new DocumentFragment();
+  f.append(...AN.split(text).map(x => !x.id ? x : cites.has(x.id) ? chip(x.id) : AN.token(x.id, x.label)));
+  return f;
+}
+if (form && AN) {
+  for (const ta of form.querySelectorAll('#notes, .dec-note')) {
+    const ed = el('div', 'ed ' + ta.className);
+    Object.assign(ed, {contentEditable: true, role: 'textbox', ariaMultiLine: true, ariaLabel: ta.ariaLabel});
+    ed.dataset.placeholder = ta.placeholder;
+    ed.dataset.target = ta.id ? 'notes' : 'decisionNotes.' + ta.name.slice(9);
+    if (ta.id) ed.setAttribute('aria-labelledby', 'notes-q');
+    ed.append(frag(ta.value));
+    ta.hidden = true; ta.after(ed); eds.push(ed);
+  }
+  form.addEventListener('input', e => { const ed = within(e.target, '.ed'); if (ed) keep(ed); });
+  form.addEventListener('focusin', e => { lastEd = within(e.target, '.ed') || lastEd; });
+  // pasted as plain text
+  form.addEventListener('paste', e => within(e.target, '.ed') && (e.preventDefault(), doc.execCommand('insertText', false, e.clipboardData.getData('text/plain'))));
+}
 if (form) {
   const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
   const say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
@@ -119,6 +158,10 @@ if (form) {
                decisionNotes: {}, notes: form.notes.value, priority: form.priority.value, assignee: form.assignee.value};
     form.querySelectorAll('input[name^="dec__"]:checked').forEach(r => { v.decisions[r.name.slice(5)] = r.value; });
     form.querySelectorAll('textarea[name^="decnote__"]').forEach(t => { if (t.value.trim()) v.decisionNotes[t.name.slice(9)] = t.value; });
+    if (eds.length) v.citations = {};
+    eds.forEach(ed => AN.split(ed.previousElementSibling.value).forEach(x => {
+      if (cites.has(x.id)) v.citations[x.id] = {...cites.get(x.id), target: ed.dataset.target};
+    }));
     return v;
   };
   const decs = form.querySelectorAll('.dec'), warn = byId('dec-warn');
@@ -133,7 +176,7 @@ if (form) {
   if (decs.length) form.onchange = tally, tally();
   let saved = JSON.stringify(values()), busy = false;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
-  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; };
+  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; eds.forEach(ed => { ed.contentEditable = !on; }); };
   form.onsubmit = e => {
     e.preventDefault();
     if (busy) return;
@@ -210,11 +253,12 @@ addEventListener('load', () => {
 });
 const version = byId('plan-version');
 if (version) {
-  const toasts = el('div', 'toasts'), card = el('div', 'popover toast'), acts = el('span', 'spacer');
+  const card = el('div', 'popover toast'), acts = el('span', 'spacer');
   card.hidden = true; card.role = 'status';
   acts.append(btn('Reload', 'btn btn-sm', reload), ' ', btn('Later', 'btn btn-sm btn-outline', () => { card.hidden = true; }));
   card.append(el('span', '', 'This plan was updated by the agent'), acts, el('small', '', 'Reload keeps your scroll position.'));
-  toasts.append(card); BODY.append(toasts);
+  if (!stack) BODY.append(stack = el('div', 'toasts'));
+  stack.append(card);
   const url = '/version?plan=' + encodeURIComponent(form.planId.value);
   let seen = version.value, timer = 0;
   const check = () => timed(url, {cache: 'no-store'}, 4000).then(r => r.ok ? r.json() : null)
@@ -228,45 +272,143 @@ if (version) {
 // Notes: a selection in a [data-srckey] container becomes a highlight and a note
 const POP = byId('keep-pop'), TIP = byId('anno-tip');
 const pop = q => POP?.querySelector(q), FB = pop('.kp-feedback'), RM = pop('.kp-remove'), COMMENT = pop('.kp-comment');
-let notes = [], snap, tipFor, selTimer;  // a cut is a note with _cut
+const NOTE = pop('.kp-note'), OPEN = pop('.kp-open'), CITE = pop('.kp-cite'), LINK = pop('.kp-link');
+let notes = [], snap, tipFor, selTimer, cpop, keyAt = 0;  // a cut is a note with _cut
 
-// highlights never change text, so it is read once per container
-const texts = new Map();
-const textOf = c => texts.get(c) ?? texts.set(c, c.textContent).get(c);
-const container = node => (node?.nodeType === 3 ? node.parentNode : node)?.closest?.('[data-srckey]');
-function offsetOf(c, node, off) {
-  const r = doc.createRange();
-  r.selectNodeContents(c);
-  try { r.setEnd(node, off); } catch { return 0; }
-  return r.toString().length;
+const within = (node, sel) => (node?.nodeType === 3 ? node.parentNode : node)?.closest?.(sel);
+const container = node => within(node, '[data-srckey]');
+// idx: an Anchors.index of a root, read afresh (span marks split its text nodes)
+function rangeOf(idx, [s, e]) {
+  const g = AN.segs(idx, s, e), r = doc.createRange(), [last] = g.slice(-1);
+  r.setStart(g[0][0], g[0][1]); r.setEnd(last[0], last[2]);
+  return r;
 }
-const spans = id => all('span.anno[data-anno-id="' + CSS.escape(id) + '"]');
-// saved offsets are used while they match the quoted text
+
+// Marks: CSS Custom Highlights, or spans in an older browser
+const HL = window.Highlight && CSS.highlights && {}, marks = new Map();
+if (HL) ['fb', 'cut', 'sync', 'pulse', 'fade'].forEach((k, i) => CSS.highlights.set('prh-' + k, HL[k] = Object.assign(new Highlight(), {priority: i})));
+function mark(id, idx, at, kind) {
+  const m = {kind: ''};
+  if (HL) m.range = rangeOf(idx, at);
+  else m.spans = AN.segs(idx, ...at).reverse().map(([node, from, to]) => {
+    const r = doc.createRange(), sp = el('span');
+    r.setStart(node, from); r.setEnd(node, to); r.surroundContents(sp);
+    sp.dataset.mark = id;
+    return sp;
+  });
+  marks.set(id, m); recolour(id, kind);
+}
+function recolour(id, kind) {
+  const m = marks.get(id);
+  if (HL) HL[m.kind]?.delete(m.range), HL[kind]?.add(m.range);
+  else m.spans.forEach(sp => { sp.className = (id[0] === '_' ? '' : 'anno ') + 'anno-' + kind; });
+  m.kind = kind;
+}
+function unmark(id) {
+  const m = marks.get(id);
+  if (!m) return;
+  marks.delete(id);
+  if (HL) [m.kind, 'sync'].forEach(k => HL[k]?.delete(m.range));
+  else m.spans.forEach(sp => { const p = sp.parentNode; sp.replaceWith(...sp.childNodes); p.normalize(); });
+}
+
+// [index, at, root] of an anchor, or nothing
+function locate(a) {
+  const root = AN?.valid(a) && one('[data-doc="' + CSS.escape(a.doc) + '"]'), idx = root && AN.index(root, 1);
+  const at = idx && AN.resolve(idx.raw, a);
+  return at && [idx, at, root];
+}
+function anchorOf(root, range) {
+  const idx = AN.index(root, 1), off = (node, o) => AN.pos(idx, node, o), s = off(range.startContainer, range.startOffset);
+  const a = AN.capture(idx.raw, s, off(range.endContainer, range.endOffset));
+  if (!a) return;
+  const heads = [...root.querySelectorAll('.md-h')].map(h => ({level: +h.tagName[1], slug: h.id.split('--')[1], text: h.textContent, pos: off(h, 0)}));
+  const {section, names} = AN.section(heads, s);
+  return {anchor: {v: 1, doc: root.dataset.doc, section, ...a}, label: [root.dataset.label, ...names.slice(-1)].join(' › ')};
+}
+// anchored: in its doc or nowhere; older: by offsets, then text
 function highlight(item) {
   const c = item.srckey && one('[data-srckey="' + CSS.escape(item.srckey) + '"]'), cut = item._cut;
-  if (!c || spans(item.id).length) return;
-  const txt = textOf(c), sel = (cut ? item.text : item.selection) || '';
-  let gs = item.gstart, ge = item.gend;
-  if (gs == null || ge == null || txt.substring(gs, ge) !== sel) {
-    gs = sel ? txt.indexOf(sel) : -1;
-    if (gs < 0) return;
-    ge = gs + sel.length;
-  }
-  if (ge <= gs) return;
-  const walker = doc.createTreeWalker(c, NodeFilter.SHOW_TEXT), segs = [];
-  for (let pos = 0, node; pos < ge && (node = walker.nextNode());) {
-    const start = pos, s = Math.max(gs, start), e = Math.min(ge, pos += node.nodeValue.length);
-    if (e > s) segs.push([node, s - start, e - start]);
-  }
-  segs.reverse().forEach(([node, from, to]) => {
-    try {
-      const range = doc.createRange(), sp = el('span', 'anno ' + (cut ? 'anno-cut' : 'anno-fb'));
-      range.setStart(node, from); range.setEnd(node, to);
-      Object.assign(sp.dataset, {annoId: item.id, annoKind: cut ? 'Removed/Cut' : 'Feedback',
-                                 annoNote: (cut ? item.reason : item.text) || ''});
-      range.surroundContents(sp);
-    } catch {}
-  });
+  if (!c || marks.has(item.id)) return;
+  let hit = item.anchor && locate(item.anchor), idx, at;
+  if (item.anchor) item._lost = !hit;
+  else if ((at = AN.legacy((idx = AN.index(c)).raw, (cut ? item.text : item.selection) || '', item.gstart, item.gend))) hit = [idx, at];
+  if (hit) mark(item.id, hit[0], hit[1], cut ? 'cut' : 'fb');
+}
+
+// Jump back: scroll the passage 120 px from the top and pulse it
+let stopPulse = () => {};
+function pulse(idx, at) {
+  stopPulse();
+  mark('_p', idx, at, 'pulse');
+  const steps = [[2700, 'fade'], [3300]];
+  if (!matchMedia('(prefers-reduced-motion:reduce)').matches) steps.push([400, ''], [800, 'pulse']);
+  const timers = steps.map(([ms, k]) => setTimeout(() => k == null ? stopPulse() : recolour('_p', k), ms));
+  const off = e => e.key && e.key !== 'Escape' || stopPulse(), types = ['scroll', 'keydown', 'pointerdown'];
+  timers.push(setTimeout(() => types.forEach(t => addEventListener(t, off, true)), 400));
+  stopPulse = () => { timers.forEach(clearTimeout); types.forEach(t => removeEventListener(t, off, true)); unmark('_p'); stopPulse = () => {}; };
+}
+function jump(a, id, label) {
+  stopPulse();  // its spans split the text the index reads
+  const hit = locate(a);
+  if (!hit) return notice(a, id, label);
+  const [idx, at, root] = hit, d = root.closest('details'), r = rangeOf(idx, at);
+  if (d) d.open = true;
+  // again once content-visibility sizes docs
+  const go = () => scrollTo({top: scrollY + r.getBoundingClientRect().top - 120, behavior: 'instant'});
+  go(); requestAnimationFrame(() => requestAnimationFrame(go));
+  pulse(idx, at);
+}
+function fromHash() {
+  const h = AN?.hash(location.hash), c = cites.get(h?.cite);
+  if (h) jump(c?.anchor || h.anchor, c && h.cite, c?.label);
+}
+addEventListener('load', fromHash);
+addEventListener('hashchange', fromHash);
+
+function chip(id) {
+  const c = cites.get(id), w = el('span', 'cite' + (locate(c.anchor) ? '' : ' changed'));
+  const b = btn(c.label + ' · “' + AN.short(c.anchor.exact, 28) + '”', '', () => chipPop(b, id));
+  b.ariaHasPopup = 'dialog';
+  w.contentEditable = false; w.dataset.cite = id; w.append(b);
+  return w;
+}
+function chipPop(b, id) {
+  const c = cites.get(id), ed = b.closest('.ed'), row = el('div', 'kp-row');
+  if (!cpop) BODY.append(cpop = Object.assign(el('div', 'popover cite-pop'), {role: 'dialog', ariaLabel: 'Cited passage'}));
+  row.append(el('span', 'xs muted', c.label + ' · [' + id + ']'), ...locate(c.anchor) ? [] : [el('span', 'badge badge-warning', '⚠ text changed')],
+    btn('Go to source', 'btn btn-outline btn-sm', () => { cpop.hidden = true; sheet(''); jump(c.anchor, id, c.label); }),
+    btn('Remove', 'btn btn-ghost btn-sm', () => { cpop.hidden = true; b.parentNode.remove(); keep(ed); ed.focus(); }));
+  cpop.replaceChildren(el('blockquote', '', '“' + c.anchor.exact + '”'), row);
+  cpop.hidden = false; cpop.from = b;
+  under(cpop, b.getBoundingClientRect(), 6);
+  cpop.querySelector('button').focus();
+}
+const fieldName = ed => ed.dataset.target === 'notes' ? 'Notes' : 'the note on “' + AN.short(ed.closest('.dec').firstChild.textContent, 40) + '”';
+function place(ed, node) {
+  const r = ed.at && ed.contains(ed.at.endContainer) ? ed.at : doc.createRange();
+  if (r !== ed.at) r.selectNodeContents(ed);
+  r.collapse(false);
+  const f = new DocumentFragment(), before = r.cloneRange();
+  before.setStart(ed, 0);
+  f.append(...(/\S$/.test(before.toString()) ? [' '] : []), node, ' ');
+  r.insertNode(f); r.collapse(false);
+  ed.at = r; keep(ed);
+}
+function cite() {
+  const toks = eds.flatMap(ed => AN.split(ed.previousElementSibling.value).filter(x => x.id)), id = AN.free(new Set([...cites.keys(), ...toks.map(x => x.id)]));
+  // as many as /submit takes
+  if (!id || toks.filter(x => cites.has(x.id)).length >= 200) return toast(0, el('span', '', 'A review holds at most 200 citations. Remove one to cite this passage.'));
+  const {anchor, label} = snap, ch = (cites.set(id, {anchor, label}), chip(id));
+  let ed = eds.includes(lastEd) ? lastEd : eds.find(x => x.dataset.target === 'notes');
+  const keys = POP.contains(doc.activeElement);
+  hidePop(); getSelection()?.removeAllRanges();
+  place(ed, ch);
+  const pick = Object.assign(el('select', 'input'), {ariaLabel: 'Move citation ' + id + ' to'});
+  pick.append(...eds.map(x => Object.assign(el('option', '', fieldName(x)), {selected: x === ed})));
+  pick.onchange = () => { const from = ed; place(ed = eds[pick.selectedIndex], ch); keep(from); };
+  toast(6000, el('span', '', 'Cited into'), pick, el('b', '', '[' + id + ']'));
+  if (keys) pick.focus();
 }
 
 function under(node, rect, gap) {
@@ -274,29 +416,32 @@ function under(node, rect, gap) {
   node.style.left = Math.max(scrollX + 8, Math.min(rect.left + scrollX, max)) + 'px';
   node.style.top = rect.bottom + scrollY + gap + 'px';
 }
+const docked = () => matchMedia('(max-width:640px)').matches;
 const hidePop = () => { POP.hidden = true; snap = null; };
 function evaluateSelection(target) {
-  if (target && (POP.contains(target) || target.closest?.('.toasts'))) return;
+  if (target && (POP.contains(target) || target.closest?.('.toasts, .cite-pop'))) return;
   if (doc.activeElement?.closest?.('#keep-pop, #cut-tray')) return;
   const sel = getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) return hidePop();
   const range = sel.getRangeAt(0), c = container(range.commonAncestorContainer);
   if (!c) return hidePop();
-  let a = offsetOf(c, range.startContainer, range.startOffset), b = offsetOf(c, range.endContainer, range.endOffset);
+  const ci = AN.index(c);
+  let a = AN.pos(ci, range.startContainer, range.startOffset), b = AN.pos(ci, range.endContainer, range.endOffset);
   if (b < a) [a, b] = [b, a];
-  const text = textOf(c).substring(a, b);
+  const text = ci.raw.substring(a, b), root = within(range.commonAncestorContainer, '[data-doc]');
   if (!text.trim()) return hidePop();
-  snap = {srckey: c.dataset.srckey, srclabel: c.dataset.srclabel || c.dataset.srckey, gstart: a, gend: b, text};
-  POP.hidden = false; COMMENT.value = ''; COMMENT.placeholder = 'Feedback...';
+  snap = {srckey: c.dataset.srckey, srclabel: c.dataset.srclabel || c.dataset.srckey, gstart: a, gend: b, text, ...root && anchorOf(root, range)};
+  POP.hidden = false; NOTE.hidden = true; OPEN.ariaExpanded = false; COMMENT.value = '';
+  CITE.hidden = !(snap.anchor && eds.length); LINK.hidden = !snap.anchor;
   // a phone docks it in CSS
-  if (matchMedia('(max-width:640px)').matches) POP.style.top = POP.style.left = '';
+  if (docked()) POP.style.top = POP.style.left = '';
   else under(POP, range.getBoundingClientRect(), 8);
 }
 function add(cut) {
   if (!snap) return;
-  const {text, ...at} = snap, note = COMMENT.value;
+  const {text, anchor, label, ...at} = snap, note = COMMENT.value;
   hidePop();
-  const item = {id: (cut ? 'r_' : 'fb_') + newId(), ...at,
+  const item = {id: (cut ? 'r_' : 'fb_') + newId(), ...at, ...anchor && {anchor},
     ...cut ? {_cut: true, text, reason: note} : {kind: 'selection', selection: text, text: note}};
   notes.push(item); highlight(item);
   sheet('cut-tray'); showTab(cut ? 'removed' : 'feedback');
@@ -307,10 +452,10 @@ const post = (url, body) => send(url, 'application/x-www-form-urlencoded',
   new URLSearchParams(Object.entries({page: PAGE, hub: HUB, cid: newId(), ...body}).map(([k, v]) => [k, v ?? ''])));
 // an add's client id is its record id unprefixed: Retry is harmless
 function sendAdd(item) {
-  const {_cut: cut, id, srckey, srclabel, gstart, gend, text} = item;
+  const {_cut: cut, id, srckey, srclabel, gstart, gend, text, anchor} = item;
   item._sync = 'saving'; delete item._why; render();
   post(cut ? '/anno-removed-add' : '/anno-feedback-add', {cid: id.slice(cut ? 2 : 3), srckey, srclabel, gstart, gend,
-    ...cut ? {id, text, reason: item.reason} : {text: item.selection, comment: text}}
+    anchor: anchor && JSON.stringify(anchor), ...cut ? {id, text, reason: item.reason} : {text: item.selection, comment: text}}
   ).then(([status, reply]) => {
     const why = problem(status, reply);
     // saved by an earlier try, then deleted in another tab
@@ -332,8 +477,7 @@ function change(item, url, body, done) {
 }
 function forget(id) {
   notes = notes.filter(x => x.id !== id);
-  spans(id).forEach(sp => { const p = sp.parentNode; sp.replaceWith(...sp.childNodes); p.normalize(); });
-  render();
+  unmark(id); render();
 }
 const stopEditing = item => { delete item._editing; delete item._draft; delete item._why; };
 // a failed save keeps the editor open
@@ -344,7 +488,6 @@ function editor(item, current) {
     const val = ta.value;
     change(item, cut ? '/anno-removed-edit' : '/anno-feedback-edit', cut ? {reason: val} : {text: val}, () => {
       item[cut ? 'reason' : 'text'] = val; stopEditing(item);
-      spans(item.id).forEach(sp => { sp.dataset.annoNote = val; });
     });
   };
   ta.value = item._draft ?? (current || '');
@@ -372,7 +515,8 @@ function buildItem(item) {
                 btn(cut ? 'Undo' : 'Remove', 'btn btn-ghost btn-sm ' + (cut ? 'ci-undo' : 'fi-remove'),
                     () => change(item, cut ? '/anno-removed-undo' : '/anno-feedback-remove', {}, () => forget(item.id))));
   }
-  top.append(el('span', p + '-src', item.srclabel || item.srckey || (cut ? 'source' : 'general')), acts);
+  top.append(el('span', p + '-src', item.srclabel || item.srckey || (cut ? 'source' : 'general')),
+             ...item._lost ? [el('span', 'badge badge-warning', '⚠ text changed')] : [], acts);
   it.append(top);
   if (cut || quote) it.append(el('div', cut ? 'ci-text' : 'fi-sel', quote));
   if (item._editing) it.append(editor(item, note));
@@ -390,10 +534,11 @@ function render() {
   }
   all('.anno-total').forEach(e => { e.textContent = notes.length; });
   const sync = new Map(notes.map(x => [x.id, x._sync]));
-  all('span.anno').forEach(e => {
-    const s = sync.get(e.dataset.annoId);
-    if (s) e.dataset.sync = s;
-    else delete e.dataset.sync;
+  HL?.sync.clear();
+  marks.forEach((m, id) => {
+    const s = sync.get(id);
+    if (HL) s && HL.sync.add(m.range);
+    else m.spans.forEach(sp => { if (s) sp.dataset.sync = s; else delete sp.dataset.sync; });
   });
 }
 function showTab(name) {
@@ -401,52 +546,82 @@ function showTab(name) {
   all('.anno-pane').forEach(p => { p.hidden = p.dataset.pane !== name; });
 }
 function tip(e) {
-  const t = e.target, annos = new Map();
-  // a note's spans carry the same data
-  for (let n = t.closest?.('.anno'); n; n = n.parentElement.closest('.anno')) annos.set(n.dataset.annoId, n.dataset);
-  if (!annos.size) {
+  const {clientX: x, clientY: y, target: t} = e, found = [];
+  let rect;
+  if (t.closest?.('[data-srckey]')) marks.forEach((m, id) => {
+    const r = HL ? [...m.range.getClientRects()].find(r => r.left <= x && x <= r.right && r.top <= y && y <= r.bottom)
+      : m.spans.some(sp => sp.contains(t)) && t.getBoundingClientRect();
+    const item = r && notes.find(n => n.id === id);
+    if (item) found.push(item), rect = r;
+  });
+  const key = found.map(n => n.id).join();
+  if (!found.length) {
     TIP.hidden = true; tipFor = null;
-  } else if (tipFor !== t) {
-    tipFor = t;
-    TIP.replaceChildren(...[...annos.values()].map(d => {
+  } else if (tipFor !== key) {
+    tipFor = key;
+    TIP.replaceChildren(...found.map(n => {
       const row = el('div', 'anno-tip-row');
-      row.append(el('span', 'anno-tip-kind', d.annoKind), el('span', 'anno-tip-note', d.annoNote || '(no note)'));
+      row.append(el('span', 'anno-tip-kind', n._cut ? 'Removed/Cut' : 'Feedback'), el('span', 'anno-tip-note', (n._cut ? n.reason : n.text) || '(no note)'));
       return row;
     }));
-    TIP.hidden = false; under(TIP, t.getBoundingClientRect(), 6);
+    TIP.hidden = false; under(TIP, rect, 6);
   }
 }
 const load = (url, cut) => fetch(url + '?page=' + encodeURIComponent(PAGE)).then(r => r.json())
   .then(data => (data?.items || []).map(x => Object.assign(x, cut && {_cut: true}))).catch(() => []);
 
 if (POP) {
+  // a double click may still grow
+  on('mouseup', e => setTimeout(() => evaluateSelection(e.target), e.detail > 1 ? 500 : 0));
   // a touch selection may not end with a mouseup
-  on('mouseup', e => evaluateSelection(e.target));
   on('touchend', e => setTimeout(() => evaluateSelection(e.target), 60));
+  on('pointerdown', () => { keyAt = 0; });
   on('selectionchange', () => {
+    const sel = getSelection(), ed = sel?.rangeCount && within(sel.anchorNode, '.ed');
+    if (ed) ed.at = sel.getRangeAt(0).cloneRange();  // where Cite puts a chip
+    // a selection the keyboard collapsed takes its toolbar with it
+    if (sel?.isCollapsed && keyAt > Date.now() - 300 && !docked() && !POP.contains(doc.activeElement)) hidePop();
     clearTimeout(selTimer);
     selTimer = setTimeout(() => {
       const sel = getSelection();
       if (sel && !sel.isCollapsed && sel.rangeCount && container(sel.getRangeAt(0).commonAncestorContainer)) evaluateSelection(null);
     }, 350);
   });
+  const away = () => POP.hidden || docked() || POP.contains(doc.activeElement) || hidePop();
+  addEventListener('scroll', away, {passive: true});
+  addEventListener('blur', away);
   on('keydown', e => {
-    if (e.key === 'Escape') return void (POP.hidden || hidePop());
-    const t = e.target, mod = e.metaKey || e.ctrlKey;
-    if (POP.hidden || !snap || t !== COMMENT && (/^(TEXTAREA|INPUT)$/.test(t.tagName) || t.isContentEditable)) return;
+    const t = e.target, mod = e.metaKey || e.ctrlKey, field = /^(TEXTAREA|INPUT|SELECT)$/.test(t.tagName) || t.isContentEditable;
+    if (/^(Arrow|Home|End|Page)/.test(e.key)) keyAt = Date.now();
+    if (e.key === 'Escape') {
+      if (cpop && !cpop.hidden) return void (cpop.hidden = true, cpop.from.focus());
+      return void (POP.hidden || hidePop());
+    }
+    if (POP.hidden || !snap || t !== COMMENT && field) return;
+    const k = e.key, bar = [...pop('.kp-bar').children].filter(b => !b.hidden), i = bar.indexOf(t);
+    const back = k === 'ArrowLeft' || k === 'Tab' && e.shiftKey;
+    // Tab from the selection goes to its toolbar; arrows, and Tab (Safari skips buttons), move along it
+    if (k === 'Tab' && !e.shiftKey && !POP.contains(t)) e.preventDefault(), bar[0].focus();
+    else if (i >= 0 && (/^(Arrow(Left|Right)|Home|End)$/.test(k) || k === 'Tab' && bar[i + (back ? -1 : 1)])) {
+      e.preventDefault();
+      bar[((k === 'Home' ? 0 : k === 'End' ? -1 : i + (back ? -1 : 1)) + bar.length) % bar.length].focus();
+    }
     // Cmd+Option+Delete cuts (Cmd+Delete clears a line), unless Cut is hidden
-    if (mod && e.key === 'Enter') e.preventDefault(), FB.click();
+    else if (mod && e.key === 'Enter') e.preventDefault(), FB.click();
     else if (mod && e.altKey && (e.key === 'Delete' || e.key === 'Backspace')) e.preventDefault(), RM.hidden || RM.click();
   });
   FB.onclick = () => add(false);
   RM.onclick = () => add(true);
-  RM.onmouseenter = () => { COMMENT.placeholder = 'Reason (optional)'; };
-  RM.onmouseleave = () => { COMMENT.placeholder = 'Feedback...'; };
+  OPEN.onclick = () => { OPEN.ariaExpanded = NOTE.hidden = !NOTE.hidden; NOTE.hidden || COMMENT.focus(); };
+  CITE.onclick = cite;
+  LINK.onclick = copyLink;
   unsent.push(() => snap && !POP.hidden && COMMENT.value || notes.some(x => x._sync || x._draft != null));
-  on('mouseover', tip);
+  let moved;
+  on('mousemove', e => moved || (moved = requestAnimationFrame(() => { moved = 0; tip(e); })));
   on('click', e => {
     const tab = e.target.closest('.anno-tab');
     if (tab) showTab(tab.dataset.tab);
+    if (cpop && !cpop.contains(e.target) && !e.target.closest('.cite')) cpop.hidden = true;
     tip(e);
   });
   // the hub's notes, then any made here while they loaded

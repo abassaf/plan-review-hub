@@ -266,6 +266,37 @@ def contrast(a, b):
     return (hi + 0.05) / (lo + 0.05)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is a dev-time tool, and not installed here")
+class AnchorFunctions(unittest.TestCase):
+    """assets/anchors.js: normalising, capturing and resolving citation anchors, and the
+    notes tokens. Unit tests in scripts/test_anchors.js, run with node --test."""
+
+    def test_the_anchor_unit_tests_pass(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        done = subprocess.run(["node", "--test", os.path.join(here, "test_anchors.js")],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        out = done.stdout.decode("utf-8", "replace")
+        self.assertEqual(done.returncode, 0, out)
+        self.assertRegex(out, r"\bpass [1-9]")
+        self.assertRegex(out, r"\bfail 0\b")
+
+    def test_the_server_agrees_with_anchors_js_on_the_shared_edge_cases(self):
+        # test_anchors.js runs the same table against A.valid and A.split
+        from prh.cite import TOKEN, clean_anchor
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "anchor_cases.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        for case in cases["anchors"]:
+            anchor = dict(cases["base"], **case.get("set", {}))
+            for key in case.get("drop", []):
+                del anchor[key]
+            anchor.update((k, s * n) for k, (s, n) in case.get("repeat", {}).items())
+            with self.subTest(case["name"]):
+                self.assertEqual(clean_anchor(anchor) is not None, case["valid"])
+        for case in cases["tokens"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(TOKEN.findall(case["text"]), case["ids"])
+
+
 class DesignSystem(unittest.TestCase):
     def setUp(self):
         self.theme = dict(css_blocks("themes/default.css"))
@@ -355,8 +386,22 @@ class DesignSystem(unittest.TestCase):
     def test_css_and_js_stay_within_their_budget(self):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
-        self.assertLess(sum(sizes.values()), 50400, sizes)
-        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
+        # raised from 50,400 for plan 03 (citations, the selection toolbar, highlights)
+        self.assertLess(sum(sizes.values()), 60000, sizes)
+        # loaded only by the pages that take notes, so it has a budget of its own: raised from
+        # 5,000 for plan 03's review fixes (anchor checks, the block-aware text index, and the
+        # notice and Copy link moved here from hub.js)
+        self.assertLess(os.path.getsize(os.path.join(ASSETS, "anchors.js")), 8000)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["anchors.js", "hub.css", "hub.js", "themes"])
+
+    def test_a_browser_without_highlight_pseudo_elements_keeps_the_span_rules(self):
+        # a browser that cannot parse ::highlight() drops every rule whose selector list has one
+        css = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.css")), flags=re.S)
+        for selectors in re.findall(r"([^{}]+)\{", css):
+            if "::highlight(" in selectors:
+                self.assertTrue(all("::highlight(" in s for s in selectors.split(",")), selectors)
+        for name in ("anno-pulse", "anno-fade", "anno-fb", "anno-cut"):
+            self.assertRegex(css, r"(^|\})\s*\." + name + r"\{", name)
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -378,10 +423,18 @@ class DesignSystem(unittest.TestCase):
         lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
         self.assertGreater(len(lines), 400)
         # dynamic text is set as text; the hub is plain http, so no secure-context APIs
-        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
-                       "navigator.clipboard", "navigator.locks", "crypto.subtle"):
-            with self.subTest(banned=banned):
-                self.assertNotIn(banned, "\n".join(lines))
+        for source in ("\n".join(lines), read(os.path.join(ASSETS, "anchors.js"))):
+            for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
+                           "navigator.locks", "crypto.subtle"):
+                with self.subTest(banned=banned):
+                    self.assertNotIn(banned, source)
+        # Copy link (in anchors.js) uses the clipboard only over https, and offers a field to copy
+        # from otherwise
+        both = script + read(os.path.join(ASSETS, "anchors.js"))
+        uses = [line for line in both.splitlines() if "navigator.clipboard" in line]
+        self.assertEqual(len(uses), 1)
+        self.assertIn("if (isSecureContext && navigator.clipboard) navigator.clipboard.writeText(url).then(", uses[0])
+        self.assertIn("else field();", both)
         # storage can be blocked, so every use of it is inside a try block
         uses = [i for i, line in enumerate(lines) if "localStorage." in line or "sessionStorage." in line]
         self.assertGreaterEqual(len(uses), 5)
@@ -2404,7 +2457,7 @@ class HttpSmoke(unittest.TestCase):
         linked = re.findall(r'(?:href|src)="(/assets/hub\.[a-z]+\?v=[0-9a-f]{8})"', plan)
         self.assertEqual(len(linked), 2)
         # until hub.js attaches its handler, a native submit must not put feedback in a URL
-        self.assertIn("<form id='fbform' method='post'>", plan)
+        self.assertIn("<form id='fbform' method='post' data-cites='{}'>", plan)
         self.assertIn("<button class='btn' type='submit' disabled>", plan)
         self.assert_404("/assets/....//SKILL.md", "/assets/themes/....//....//SKILL.md",
                         "/assets/..././scripts/serve.py", "/assets/themes\\default.css",
@@ -2425,7 +2478,7 @@ class HttpSmoke(unittest.TestCase):
             self.assertEqual(page.count(f"data-theme='{theme}'"), 1)
         for component in ("btn btn-secondary", "btn btn-outline", "btn btn-ghost", "btn btn-destructive",
                           "btn-icon", "badge badge-success", "class='card'", "class='input'", "<textarea",
-                          "class='opt'", "class='seg'", "class='tabs'", "sheet-head", "class='popover'",
+                          "class='opt'", "class='seg'", "class='tabs'", "sheet-head", "class='popover kp-bar'", "class='cite'", "class='cite changed'",
                           "popover toast", "<kbd>", "class='tooltip'", "alert alert-warning",
                           "class='breadcrumb'", "class='skeleton'", "class='sep'", "<progress"):
             with self.subTest(component=component):
@@ -2450,10 +2503,10 @@ class HttpSmoke(unittest.TestCase):
             self.assertRegex(page, r"<button[^>]* data-sheet=['\"]%s['\"]" % sheet)
             self.assertRegex(page, r"<(nav|aside) [^>]*\bid=['\"]%s['\"]" % sheet)
         # the outline: a document with its read tick, and a link to each heading
-        self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
+        self.assertIn("<input type='checkbox' value='proposal.md' data-sec='doc-0' aria-label='Proposal read'>", page)
         self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
-        self.assertIn("<li><a href='#h-0-0'>Proposal</a></li>", page)
-        self.assertIn("<h3 class='md-h' id='h-0-0'>Proposal</h3>", page)
+        self.assertIn("<li><a href='#proposal--proposal'>Proposal</a></li>", page)
+        self.assertIn("<div data-doc='proposal.md' data-label='Proposal'><h3 class='md-h' id='proposal--proposal'>Proposal</h3>", page)
         self.assertEqual(page.count("0 of 1 docs read"), 2)
         # the verdict and each decision stay real radio inputs, inside the form
         form = page[page.index("<form id='fbform'"):page.index("</form>")]
@@ -2470,7 +2523,10 @@ class HttpSmoke(unittest.TestCase):
         # hub.js closes the sheet a link is in, then focuses and scrolls to its target
         script = read(os.path.join(ASSETS, "hub.js"))
         self.assertIn("closest('.sheet a[href^=\"#\"]')", script)
-        self.assertRegex(script, r"opener = sheet\(''\);\s+to\.focus\(\);\s+to\.scrollIntoView\(\);")
+        self.assertRegex(script, r"opener = sheet\(''\);\s+to\?\.focus\(\);\s+to\?\.scrollIntoView\(\);")
+        # an id with letters beyond ASCII comes back percent-encoded; a missing one throws nothing
+        self.assertIn("try { to = byId(decodeURIComponent(a.hash.slice(1))); } catch {}", script)
+        self.assertIn("const d = to?.closest('details');", script)
         self.assertIn(".md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}", read(os.path.join(ASSETS, "hub.css")))
 
     def test_the_notes_button_is_named_by_its_label_and_count(self):
@@ -2543,9 +2599,137 @@ class HttpSmoke(unittest.TestCase):
     def test_heading_ids_leave_the_annotated_text_alone(self):
         write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")
         page = self.page("/plan/alpha")
-        self.assertIn("<h3 class='md-h' id='h-0-0'>One <em>two</em></h3>", page)
-        self.assertIn("<li><a href='#h-0-0'>One two</a></li><li><a href='#h-0-1'>Three</a></li></ul>", page)
-        self.assertNotIn("h-0-2", page)  # the outline stops at the second level
+        self.assertIn("<h3 class='md-h' id='proposal--one-two'>One <em>two</em></h3>", page)
+        self.assertIn("<li><a href='#proposal--one-two'>One two</a></li><li><a href='#proposal--three'>Three</a></li></ul>", page)
+        self.assertIn("<h5 class='md-h' id='proposal--four'>Four</h5>", page)
+        self.assertNotIn("href='#proposal--four'", page)  # the outline stops at the second level
+
+    def test_each_doc_is_an_anchor_root_whose_heading_ids_survive_edits(self):
+        """Plan 03: a citation counts offsets within one document, and a heading's id
+        is its document's name and its own words, so adding a doc above changes neither."""
+        docs = lambda page: re.findall(r"<div data-doc='([^']+)' data-label='([^']+)'>", page)
+        ids = lambda page: re.findall(r"<h\d class='md-h' id='([^']+)'>", page)
+        write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["proposal.md", "tasks.md"]})
+        write(self.root, "plans/alpha/tasks.md", "# Tasks\n\n## Why\n\nx\n\n## Why\n\n## Why 1\n\n## R&D <b>\n")
+        before = self.page("/plan/alpha")
+        self.assertEqual(docs(before), [("proposal.md", "Proposal"), ("tasks.md", "Tasks")])
+        self.assertEqual(ids(before), ["proposal--proposal", "tasks--tasks", "tasks--why", "tasks--why-1",
+                                       "tasks--why-1-1", "tasks--rd-b"])
+        write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["intro.md", "proposal.md", "tasks.md"]})
+        write(self.root, "plans/alpha/intro.md", "# Why\n\nnew doc above\n")
+        after = self.page("/plan/alpha")
+        self.assertEqual(ids(after), ["intro--why"] + ids(before))
+        self.assertEqual(docs(after)[1:], docs(before))
+        # the read ticks name their sections, so [data-doc] selects document roots alone
+        self.assertNotIn("data-doc='doc-", after)
+        # two documents whose names make the same slug still get ids of their own
+        write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["a b.md", "a-b.md", "a_b.md"]})
+        for name in ("a b.md", "a-b.md", "a_b.md"):
+            write(self.root, "plans/alpha/" + name, "# Head\n")
+        # from each file's own name, so adding, removing or reordering docs moves none
+        # (a name that is not its own slug adds a short hash of itself)
+        ids_of = {"a b.md": "a-b-bb7ef9--head", "a-b.md": "a-b--head", "a_b.md": "a-b-3dbf70--head"}
+        for docs in (["a b.md", "a-b.md", "a_b.md"], ["a_b.md", "a b.md", "a-b.md"], ["a b.md"], ["a_b.md", "a-b.md"]):
+            write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": docs})
+            self.assertEqual(ids(self.page("/plan/alpha")), [ids_of[n] for n in docs], docs)
+        # a name that is the hashed form of another still gets an id of its own
+        write(self.root, "plans/alpha/a-b-bb7ef9.md", "# Head\n")
+        write(self.root, "plans/alpha/plan.json", {"title": "Alpha plan", "docs": ["a b.md", "a-b-bb7ef9.md"]})
+        self.assertEqual(ids(self.page("/plan/alpha")), ["a-b-bb7ef9-2--head", "a-b-bb7ef9--head"])
+        # a research doc is a root too
+        self.assertIn("data-doc='notes' data-label='Research notes'><h3 class='md-h' id='notes--research-notes'>",
+                      self.page("/docs/notes"))
+
+    def test_the_selection_toolbar_has_comment_cite_cut_and_copy_link(self):
+        page = self.page("/plan/alpha")
+        bar = page[page.index("<div id=\"keep-pop\""):page.index("<div id=\"anno-tip\"")]
+        self.assertIn('<div class="popover kp-bar" role="toolbar" aria-label="Selection actions">', bar)
+        self.assertEqual(re.findall(r'class="btn btn-ghost btn-sm (kp-\w+)"[^>]*?( hidden)?>', bar),
+                         [("kp-open", ""), ("kp-cite", " hidden"), ("kp-remove", ""), ("kp-link", " hidden")])
+        self.assertIn('<div class="popover kp-note" hidden>', bar)
+        # anchors.js comes first, and only on the pages that take notes
+        self.assertLess(page.index("/assets/anchors.js?v="), page.index("/assets/hub.js?v="))
+        self.assertNotIn("anchors.js", self.page("/"))
+        # a research doc takes comments only
+        self.assertRegex(self.page("/docs/notes"), r'class="btn btn-ghost btn-sm kp-remove"[^>]* hidden>')
+        self.assertIn("<label class='q' for='notes' id='notes-q'>Notes</label>", page)
+        # arrows, and Tab (Safari's Tab skips buttons), move along the toolbar; a selection the
+        # keyboard collapses takes the toolbar, and what it would cite, with it
+        script = read(os.path.join(ASSETS, "hub.js"))
+        self.assertIn("/^(Arrow(Left|Right)|Home|End)$/.test(k) || k === 'Tab' && bar[i + (back ? -1 : 1)]", script)
+        self.assertIn("if (sel?.isCollapsed && keyAt > Date.now() - 300 && !docked() && !POP.contains(doc.activeElement))"
+                      " hidePop();", script)
+        self.assertIn("const hidePop = () => { POP.hidden = true; snap = null; };", script)
+        # only keys that move a selection count, and a pointer resets them: a Shift press and then
+        # a click is not a keyboard collapse
+        self.assertIn("if (/^(Arrow|Home|End|Page)/.test(e.key)) keyAt = Date.now();", script)
+        self.assertIn("on('pointerdown', () => { keyAt = 0; });", script)
+        # a jump clears the last pulse before it reads the text, which its spans split
+        self.assertRegex(script, r"function jump\(a, id, label\) \{\s+stopPulse\(\);[^\n]*\n\s+const hit = locate\(a\);")
+        # Cite takes the lowest free id and stops at the 200 /submit takes, saying so
+        self.assertIn("id = AN.free(new Set([...cites.keys(), ...toks.map(x => x.id)]));", script)
+        self.assertIn("if (!id || toks.filter(x => cites.has(x.id)).length >= 200) return toast(0, el('span', '', "
+                      "'A review holds at most 200 citations. Remove one to cite this passage.'));", script)
+        from prh.cite import MOST_CITATIONS
+        self.assertEqual(MOST_CITATIONS, 200)
+        self.assertNotIn("nextCite", script)
+
+    def test_a_review_keeps_the_citations_whose_chips_are_still_in_their_fields(self):
+        anchor = {"v": 1, "doc": "proposal.md", "section": "proposal", "exact": "Alpha body.",
+                  "prefix": "Proposal ", "suffix": "", "start": 9, "end": 20, "junk": "dropped"}
+        cite = lambda target: {"anchor": anchor, "target": target, "label": "Proposal › Proposal"}
+        token = lambda cid: f"[Proposal › Proposal: “Alpha body.”](#cite={cid})"
+        review = {"planId": "alpha", "verdict": "approve", "notes": "See " + token("c1") + " and c2, x](#cite=c5).",
+                  "decisionNotes": {"d1": "Because " + token("c3")},
+                  "citations": {"c1": cite("notes"), "c2": cite("notes"), "c3": cite("decisionNotes.d1"),
+                                "c4": cite("decisionNotes.d1"), "c5": cite("notes")}}
+        self.assertEqual(self.submit(review)[0], 200)
+        saved = self.get_json("/feedback")["alpha"]
+        clean = {k: v for k, v in anchor.items() if k != "junk"}
+        # c2 and c4: their chips were deleted; c5: only the end of a link, which no chip makes
+        self.assertEqual(saved["citations"], {"c1": dict(cite("notes"), anchor=clean),
+                                              "c3": dict(cite("decisionNotes.d1"), anchor=clean)})
+        self.assertEqual(saved["notes"], review["notes"])  # notes keep their shape
+        # the plan page hands them back to hub.js, escaped for the attribute
+        self.assertIn("data-cites='{&quot;c1&quot;: {&quot;anchor&quot;: ", self.page("/plan/alpha"))
+        # one the plan page could not have sent is refused, and nothing is saved
+        for bad in ({"c1": dict(cite("notes"), anchor=dict(anchor, exact=""))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, v=2))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, start=True))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, prefix="x" * 33))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, v=True))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, end=9))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, end=10**9))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, unique="yes"))},
+                    {"c1": dict(cite("notes"), target=None)}, {"c1": dict(cite("notes"), target=["notes"])},
+                    {"c3": cite("decisionNotes.nope")}, {"c3": cite("decisionNotes.")}, {"c3": cite("priority")},
+                    {"c\u0661": cite("notes")}, {"c1234567": cite("notes")},
+                    {f"c{n}": cite("notes") for n in range(201)},
+                    {"x1": cite("notes")}, {"c1": "text"}, ["c1"]):
+            with self.subTest(bad=bad):
+                status, body = self.submit(dict(review, citations=bad))
+                self.assertEqual(status, 400, body)
+                self.assertIn("citation", json.loads(body)["error"])
+        self.assertEqual(self.get_json("/feedback")["alpha"], saved)
+        # a review with no citations is saved as before
+        self.assertEqual(self.submit({"planId": "alpha", "notes": "plain"})[0], 200)
+        self.assertNotIn("citations", self.get_json("/feedback")["alpha"])
+
+    def test_comments_and_cuts_save_their_anchor(self):
+        anchor = {"v": 1, "doc": "proposal.md", "section": "proposal", "exact": "Alpha",
+                  "prefix": "Proposal ", "suffix": " body.", "start": 9, "end": 14}
+        common = dict(page="alpha", srckey="alpha", gstart="9", gend="14")
+        self.form("/anno-feedback-add", text="Alpha", comment="a", anchor=json.dumps(anchor), **common)
+        self.form("/anno-removed-add", id="r_1", text="Alpha", anchor=json.dumps(anchor), **common)
+        # an older page sends none, and a broken one is not kept: both are found by their text
+        self.form("/anno-feedback-add", text="Alpha", comment="b", **common)
+        self.form("/anno-feedback-add", text="Alpha", comment="c", anchor="{not json", **common)
+        self.form("/anno-removed-add", id="r_2", text="Alpha", anchor=json.dumps(dict(anchor, doc="")), **common)
+        notes = self.get_json("/anno-feedback?page=alpha")["items"]
+        self.assertEqual([n.get("anchor") for n in notes], [anchor, None, None])
+        self.assertEqual([n["gstart"] for n in notes], [9, 9, 9])  # the old fields are still saved
+        cuts = self.get_json("/anno-removed?page=alpha")["items"]
+        self.assertEqual([c.get("anchor") for c in cuts], [anchor, None])
 
     def test_index_filters_progress_and_note_counts(self):
         page = self.page("/")
@@ -2706,7 +2890,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_assets_are_immutable_only_under_their_own_hash(self):
         urls = re.findall(r'(?:href|src)="(/assets/[a-z]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
-        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js"])
+        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/anchors.js", "/assets/hub.js"])
         for url in urls:
             self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
         for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):

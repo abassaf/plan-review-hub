@@ -51,6 +51,9 @@ ICONS = {
     "alert":    "<path d='M12 4l9 16H3zM12 10v4M12 17v.5'/>",
     "info":     "<circle cx='12' cy='12' r='9'/><path d='M12 11v5M12 7.5v.5'/>",
     "book":     "<path d='M5 4h13v16H5zM9 4v16'/>",
+    "quote":    "<path d='M10 7c-3 .7-4.5 3-4.5 6v4h4.5v-4.5H7.5M18.5 7c-3 .7-4.5 3-4.5 6v4h4.5v-4.5H16'/>",
+    "strike":   "<path d='M3 12h18M16.5 8.3C16.5 6 14.7 4.5 12 4.5S7.5 6 7.5 8.3M16.5 15.7c0 2.3-1.8 3.8-4.5 3.8s-4.5-1.5-4.5-3.8'/>",
+    "link":     "<path d='M10.5 13.5a4.5 4.5 0 0 0 6.3 0l3-3a4.5 4.5 0 0 0-6.3-6.3l-1.5 1.5M13.5 10.5a4.5 4.5 0 0 0-6.3 0l-3 3a4.5 4.5 0 0 0 6.3 6.3l1.5-1.5'/>",
 }
 SPRITE = "<svg hidden width='0' height='0'></svg>"
 
@@ -145,15 +148,22 @@ def render_progress_card(plan_id, progress):
 
 
 def annotation_ui_html(anno_mode="full"):
-    """Selection popup (comment / cut), hover tooltip, and the notes sheet. A research doc
-    (anno_mode "feedback-only") takes comments only, so its cut controls are hidden."""
+    """Selection toolbar (Comment, Cite, Cut, Copy link), hover tooltip, and the notes
+    sheet. A research doc (anno_mode "feedback-only") takes comments only, so its cut
+    controls are hidden. hub.js shows Cite and Copy link for a selection in one document."""
     cut = " hidden" if anno_mode == "feedback-only" else ""
     return f"""
-<div id="keep-pop" class="keep-pop popover" hidden>
-  <textarea class="kp-comment" placeholder="Feedback..." aria-label="Comment on the selected text"></textarea>
-  <div class="kp-row">
-    <button type="button" class="btn btn-sm kp-feedback" title="Save as feedback (Cmd/Ctrl+Enter)">{icon('check')}Comment</button>
-    <button type="button" class="btn btn-sm btn-destructive kp-remove" title="Mark as removed/cut (Cmd+Option+Delete)"{cut}>{icon('x')}Cut</button>
+<div id="keep-pop" class="keep-pop" hidden>
+  <div class="popover kp-bar" role="toolbar" aria-label="Selection actions">
+    <button type="button" class="btn btn-ghost btn-sm kp-open" aria-expanded="false" title="Comment (Cmd/Ctrl+Enter saves)">{icon('message')}Comment</button>
+    <button type="button" class="btn btn-ghost btn-sm kp-cite" title="Cite into your notes" hidden>{icon('quote')}Cite</button>
+    <button type="button" class="btn btn-ghost btn-sm kp-remove" title="Cut (Cmd+Option+Delete)"{cut}>{icon('strike')}Cut</button>
+    <button type="button" class="btn btn-ghost btn-sm kp-link" title="Copy a link to this passage" hidden>{icon('link')}Copy link</button>
+  </div>
+  <div class="popover kp-note" hidden>
+    <textarea class="kp-comment" placeholder="Comment on this passage…" aria-label="Comment on the selected text"></textarea>
+    <div class="kp-row"><span class="xs muted"><kbd>⌘/Ctrl</kbd> <kbd>Enter</kbd></span>
+    <button type="button" class="btn btn-sm kp-feedback">{icon('check')}Save comment</button></div>
   </div>
 </div>
 <div id="anno-tip" class="anno-tip tooltip" hidden></div>
@@ -248,6 +258,7 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 {annotation_ui_html(anno_mode) if page_key else ""}
 {TAB_BAR if bar else ""}
 {SHORTCUTS}
+{f'<script src="{asset_url("anchors.js")}" defer></script>' if page_key else ""}
 <script src="{asset_url("hub.js")}" defer></script>
 </body>
 </html>""")

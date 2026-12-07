@@ -15,6 +15,7 @@ import time
 import urllib.parse
 
 from . import VERSION, cookie_value
+from .cite import clean_anchor, clean_citations
 from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
                      load_research_docs, plan_dir, plan_version, resolve_hub, scoped_key)
@@ -116,6 +117,13 @@ def _json_text(data, **kw):
         return json.dumps(data, allow_nan=False, **kw)
     except ValueError:
         return json.dumps(json.loads(json.dumps(data), parse_constant=lambda _: None), **kw)
+
+
+def _anchored(text):
+    """{"anchor": …} for a comment or cut that sent a valid one, else {}: an older
+    page sends none, and the note is then found by its text as before."""
+    anchor = clean_anchor(text)
+    return {"anchor": anchor} if anchor else {}
 
 
 def _to_int(s):
@@ -345,6 +353,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "gstart": n.get("gstart"), "gend": n.get("gend"),
                 "selection": n.get("selection", ""), "text": n.get("text", ""),
                 "ts": n.get("ts", ""),
+                **({"anchor": n["anchor"]} if isinstance(n.get("anchor"), dict) else {}),
             } for n in load_annotations(key)]
             return self._json(200, {"items": anns})
 
@@ -501,6 +510,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "text": comment,
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
+                    **_anchored(f("anchor")),
                 }
                 saved = _stored(append_annotation, page, rec, cid)
                 if saved is None:  # its page would not show it: nothing was written
@@ -529,6 +539,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
                     "reason": f("reason"),
+                    **_anchored(f("anchor")),
                 }
                 ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
                 if ev is None:  # its page would not show it: nothing was written
@@ -565,12 +576,15 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if segs is None:
                 status = 404
                 raise ValueError(f"unknown hub for planId '{pid}'")
-            if leaf not in leaf_plans(load_plans(segs)):
+            plan = leaf_plans(load_plans(segs)).get(leaf)
+            if plan is None:
                 raise ValueError(f"unknown planId '{pid}'")
             notes = data.get("decisionNotes")
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
+            if "citations" in data:  # a chip deleted from its notes drops its citation
+                data["citations"] = clean_citations(data, [d.get("id") for d in plan.get("decisions", [])])
             if not _shallow(data):  # get_feedback could not read it back
                 raise ValueError("the review is nested too deep")
             # sent by the plan page, and not part of the saved review

@@ -540,6 +540,7 @@ def load_removed(key):
                     "gend": ev.get("gend"),
                     "reason": ev.get("reason", ""),
                     "ts": ev.get("ts", ""),
+                    **({"anchor": ev["anchor"]} if isinstance(ev.get("anchor"), dict) else {}),
                 }
             elif op == "remove":
                 items.pop(i, None)
