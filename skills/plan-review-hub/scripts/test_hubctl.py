@@ -22,8 +22,15 @@ import threading
 import unittest
 from unittest import mock
 
+# Before anything reads them (prh.config does, on import): no PLAN_HUB_* setting and no
+# repository-selecting git variable from this machine reaches the tests, their git
+# fixtures or the processes they start.
+for _name in [n for n in os.environ if n.startswith("PLAN_HUB_")]:
+    del os.environ[_name]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hubctl  # noqa: E402
+for _name in hubctl.GIT_LOCAL_ENV:
+    os.environ.pop(_name, None)
 import prh.config  # noqa: E402
 
 DEAD_PID = 999999999
@@ -134,8 +141,6 @@ class Case(unittest.TestCase):
                                            "GIT_CEILING_DIRECTORIES": os.path.dirname(self.root)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("PLAN_HUB_HOST", "PLAN_HUB_PORT"):
-            os.environ.pop(name, None)
         config = mock.patch.object(prh.config, "REPO", self.root)
         config.start()
         self.addCleanup(config.stop)
@@ -508,22 +513,80 @@ class GitTokenTests(Case):
         with mock.patch.dict(os.environ, {"PATH": empty}):
             self.assert_kept(os.path.join(repo, ".planning-hub"))
 
-    def test_when_git_fails_it_warns_once_and_carries_on(self):
-        broken = os.path.join(self.root, "broken")
-        self.write(os.path.join(broken, ".git"), "gitdir: %s\n" % os.path.join(self.root, "gone"))
-        # a git that cannot run, such as the macOS stub without the developer tools: exit 1
+    def test_the_macos_git_stub_without_developer_tools_is_like_no_git(self):
         bin_dir = os.path.join(self.root, "bin")
-        self.write(os.path.join(bin_dir, "git"), "#!/bin/sh\necho 'xcrun: error: no developer tools' >&2\nexit 1\n")
+        self.write(os.path.join(bin_dir, "git"), "#!/bin/sh\necho 'xcrun: error: invalid active "
+                   "developer path (/Library/Developer/CommandLineTools), missing xcrun' >&2\nexit 1\n")
         os.chmod(os.path.join(bin_dir, "git"), 0o755)
         repo = self.repo("proj")
-        for name, state, env in (("broken .git file", os.path.join(broken, ".planning-hub"), {}),
-                                 ("git stub", os.path.join(repo, ".planning-hub"), {"PATH": bin_dir})):
-            with self.subTest(name), mock.patch.dict(os.environ, env):
-                error, out = self.ensure(state)
-                self.assertIsNone(error)
-                self.assertEqual(len(out.splitlines()), 1, out)
-                self.assertTrue(out.startswith("warning: cannot ask git"), out)
-                self.assertEqual(len(hubctl.read_token(state)), 24)
+        with mock.patch.dict(os.environ, {"PATH": bin_dir}):
+            self.assert_kept(os.path.join(repo, ".planning-hub"))
+
+    def test_any_other_git_failure_is_refused(self):
+        broken = os.path.join(self.root, "broken")
+        self.write(os.path.join(broken, ".git"), "gitdir: %s\n" % os.path.join(self.root, "gone"))
+        self.assert_refused(os.path.join(broken, ".planning-hub"), "git failed", "not a git repository")
+        repo = self.repo("dubious", ".planning-hub/\n")
+        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
+            self.assert_refused(os.path.join(repo, ".planning-hub"), "dubious ownership",
+                                "git config --global --add safe.directory")
+        # git confirms the work tree, then cannot read its index
+        for token in (False, True):
+            with self.subTest(token=token):
+                repo = self.repo("index%d" % token, ".planning-hub/\n")
+                self.write(os.path.join(repo, ".git", "index"), "garbage")
+                state = os.path.join(repo, ".planning-hub")
+                if token:
+                    self.write(os.path.join(state, "token"), "kept-token-value\n")
+                error, _ = self.ensure(state)
+                self.assertIn("git failed", error or "")
+                self.assertIn("index", error)
+                self.assertEqual(os.listdir(state), ["token"] if token else [])
+
+    def test_a_hook_environment_does_not_steer_the_check(self):
+        """A hook runs with GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE set; the check
+        asks about the state folder's own repository all the same."""
+        repo = self.repo("proj")
+        state = os.path.join(repo, ".planning-hub")
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(elsewhere)
+        previous = os.getcwd()
+        os.chdir(repo)  # a relative GIT_DIR, as in a hook
+        self.addCleanup(os.chdir, previous)
+        for env in ({"GIT_DIR": ".git"}, {"GIT_WORK_TREE": elsewhere},
+                    {"GIT_DIR": os.path.join(repo, ".git"), "GIT_WORK_TREE": elsewhere}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assert_refused(state, "git would track it")
+        # another index would hide a token that is tracked, and also ignored
+        tracked = self.repo("tracked", ".planning-hub/\n")
+        self.write(os.path.join(tracked, ".planning-hub", "token"), "leaked-token-value\n")
+        self.git(tracked, "add", "-f", os.path.join(".planning-hub", "token"))
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": os.path.join(self.root, "other-index")}):
+            error, _ = self.ensure(os.path.join(tracked, ".planning-hub"))
+        self.assertIn("must be rotated", error or "")
+
+    def test_the_cleared_variables_are_the_ones_git_lists(self):
+        listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], stdout=subprocess.PIPE,
+                                universal_newlines=True, check=True).stdout.split()
+        self.assertEqual(set(listed) - set(hubctl.GIT_LOCAL_ENV), set())
+
+    def test_the_fix_in_the_message_works(self):
+        """Following the message, as written, makes the next start succeed: the entry is
+        escaped for git's patterns, and the exclude file is the repository's own."""
+        for folder in (".planning-hub", "literal[xy]", "a*b?c\\d", "via link"):
+            with self.subTest(folder=folder):
+                repo = self.repo("repo " + str(len(os.listdir(self.root))))
+                state = os.path.join(repo, folder)
+                if folder == "via link":  # a state path through a symlink from outside
+                    os.makedirs(state)
+                    os.symlink(state, os.path.join(self.root, "link"))
+                    state = os.path.join(self.root, "link")
+                error = self.assert_refused(state, "git would track it")
+                entry, exclude = re.search(r"Add `(.+)` to the repository's \.gitignore or to "
+                                           r"(.+), then retry", error).groups()
+                self.assertEqual(exclude, os.path.join(repo, ".git", "info", "exclude"))
+                self.write(exclude, entry + "\n", "a")
+                self.assert_kept(state)
 
     def test_start_refuses_before_stopping_anything(self):
         repo = self.repo("proj", ".planning-hub/\n")
@@ -539,11 +602,23 @@ class GitTokenTests(Case):
         self.assertIsNotNone(runner.argv)
         self.assertEqual(self.token(), token)
         # a first start writes no token either
-        self.state = os.path.join(repo, "other")
+        self.state, self.port = os.path.join(repo, "other"), free_port()
         code, _, err = self.start(self.host()[0])
         self.assertEqual(code, 1)
         self.assertIn("git would track it", err)
         self.assertEqual(os.listdir(self.state), [])
+
+    def test_a_failed_preflight_writes_no_token(self):
+        busy = Healthz()
+        self.addCleanup(busy.close)
+        for platform, extra, port, expected in (("darwin", (), busy.port, "already in use"),
+                                                ("freebsd", ("--persist",), self.port, "--persist needs")):
+            with self.subTest(expected):
+                self.port = port
+                code, _, err = self.start(self.host(platform)[0], *extra)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, err)
+                self.assertEqual(os.listdir(self.state), [])
 
     def test_serve_token_auto_refuses_too(self):
         repo = self.repo("proj")
@@ -555,6 +630,21 @@ class GitTokenTests(Case):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("git would track it", result.stderr)
         self.assertFalse(os.path.exists(os.path.join(state, "token")))
+
+
+class IsolationTests(Case):
+    def test_the_suite_ignores_this_machines_settings(self):
+        """PLAN_HUB_PORT is read when prh.config is imported, and git fixtures would
+        follow GIT_DIR and friends: neither may reach the tests."""
+        env = dict(os.environ, PLAN_HUB_PORT="not-a-port", PLAN_HUB_HOST="192.0.2.1",
+                   GIT_DIR=os.path.join(self.root, "nowhere"), GIT_WORK_TREE=self.root,
+                   GIT_INDEX_FILE=os.path.join(self.root, "index"))
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "test_hubctl.ListenTests.test_defaults",
+             "test_hubctl.GitTokenTests.test_a_token_git_would_track_is_refused"],
+            cwd=os.path.dirname(os.path.abspath(__file__)), env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout)
 
 
 class ListenTests(Case):

@@ -181,7 +181,8 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 
 **Environment variables** override the config file, and command-line flags override both.
 `hubctl.py start` reads `host` and `port` in the same order; without any of them it listens
-on `0.0.0.0:8770` with a token, or `127.0.0.1:8770` with `--no-token`.
+on `0.0.0.0:8770` with a token, or `127.0.0.1:8770` with `--no-token`. A configured `host`
+applies with `--no-token` too, and then anyone who can reach it can use the hub.
 
 | Env var | Description |
 |---------|-------------|

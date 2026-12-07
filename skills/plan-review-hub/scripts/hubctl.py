@@ -169,13 +169,24 @@ def mark_made_for(state, name):
         f.write(os.path.realpath(state) + "\n")
 
 
+# What git clears when it enters a submodule (`git rev-parse --local-env-vars`). Set, as
+# in a hook, they would point the check at another repository, work tree or index.
+GIT_LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+                 "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+                 "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
+                 "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+                 "GIT_SHALLOW_FILE", "GIT_COMMON_DIR")
+
+
 def git(state, *args):
-    """git run in state, its messages in English, or None when git is not installed."""
+    """git run in state, about state's own repository, its messages in English; None
+    when git is not installed. The user's global and system config still apply."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
+    env["LC_ALL"] = "C"
     try:
         return subprocess.run(["git", "-C", state] + list(args), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, errors="replace", timeout=10,
-                              env=dict(os.environ, LC_ALL="C"))
+                              universal_newlines=True, errors="replace", timeout=10, env=env)
     except FileNotFoundError:
         return None
     except (OSError, subprocess.SubprocessError) as exc:
@@ -183,14 +194,15 @@ def git(state, *args):
 
 
 def refuse_tracked_token(state):
-    """Raise HubError when git would track <state>/token. git itself answers, so
-    .gitignore files, info/exclude, core.excludesFile, negations, nested repositories,
-    submodules and worktrees all count as git counts them. Without git, or outside a
-    work tree, there is nothing to check; when git fails, warn and carry on."""
+    """Raise HubError unless git says it would leave <state>/token alone. git itself
+    answers, so .gitignore files, info/exclude, core.excludesFile, negations, nested
+    repositories, submodules and worktrees all count as git counts them. With no git
+    (or the macOS stub without the developer tools), or outside any repository, there is
+    nothing to check. Any other failure is refused: the token might be committed."""
     path = state_file(state, "token")
     result = git(state, "rev-parse", "--is-inside-work-tree")
-    if result is None or re.search(r"not a git repository \(or any (of the parent|parent up)",
-                                   result.stderr):
+    if result is None or re.search(r"not a git repository \(or any (of the parent|parent up)"
+                                   r"|^xcrun: error|^xcode-select: ", result.stderr, re.M):
         return
     if result.returncode == 0:
         if result.stdout.strip() != "true":
@@ -208,14 +220,17 @@ def refuse_tracked_token(state):
             if result.returncode == 1:
                 where = git(state, "rev-parse", "--show-prefix", "--git-path", "info/exclude")
                 prefix, exclude = (where.stdout.splitlines() + ["", ""])[:2]
+                # anchored with "/", so only these are special to git; relative paths
+                # from git are relative to the folder itself, not to a symlink to it
+                entry = "/" + re.sub(r"([*?[\\])", r"\\\1", prefix) if prefix else "/token"
                 raise HubError(
-                    "refusing to keep the token in %s: git would track it. Add `/%s` to the "
+                    "refusing to keep the token in %s: git would track it. Add `%s` to the "
                     "repository's .gitignore or to %s, then retry" % (
-                        path, prefix or "token",
-                        os.path.normpath(os.path.join(state, exclude or ".git/info/exclude"))))
-    detail = result.stderr.strip().splitlines()
-    print("warning: cannot ask git whether it would track %s (%s); carrying on"
-          % (path, detail[-1] if detail else "exit %d" % result.returncode))
+                        path, entry, os.path.normpath(os.path.join(
+                            os.path.realpath(state), exclude or ".git/info/exclude"))))
+    raise HubError("refusing to keep the token in %s: git failed, so hubctl cannot tell "
+                   "whether git would track it. Fix what git reports, then retry:\n%s"
+                   % (path, result.stderr.strip() or "exit %d" % result.returncode))
 
 
 def ensure_token(state, fresh=False):
@@ -527,10 +542,6 @@ def start(host, opts, force=False):
             raise HubError("a hub is still running on this state directory but is unhealthy: "
                            "%s (pid %d, %s). Use `restart`, or pass --force."
                            % (previous["url"], pid, problem))
-    # Before anything is stopped: this refuses when git would track the token.
-    if opts["token"]:
-        if ensure_token(state, fresh=copied):
-            print("note: new token for this copied state directory (the old one opens the original hub)")
     supervisor = detect_supervisor(host)
     if opts["persist"] and supervisor == "pidfile":
         raise HubError("--persist needs launchd or a working `systemd-run --user`")
@@ -539,6 +550,10 @@ def start(host, opts, force=False):
     # Check a new port before stopping anything; the old hub's own port after.
     if not previous or previous["port"] != opts["port"]:
         require_free_port(opts)
+    # After the checks, before anything is stopped: refuses when git would track the token.
+    if opts["token"]:
+        if ensure_token(state, fresh=copied):
+            print("note: new token for this copied state directory (the old one opens the original hub)")
     teardown(host, old, remove_unit=True)
     require_free_port(opts, host.timeout / 2)
     log = state_file(state, "server.log")

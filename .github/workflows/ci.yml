@@ -67,3 +67,9 @@ jobs:
           python -m playwright install --with-deps chromium webkit
       - name: Load the hub's pages in both browsers
         run: python .github/scripts/browser_smoke.py
+      - name: The same check fails on a server that answers every page with an empty 200
+        run: |
+          if python .github/scripts/browser_smoke.py --stub; then
+            echo "::error::the browser smoke passed a server that renders nothing"
+            exit 1
+          fi
