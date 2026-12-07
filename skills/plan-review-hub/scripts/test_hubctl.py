@@ -432,7 +432,7 @@ class GitTokenTests(Case):
         self.assertIn("`/a b/.planning-hub/`",
                       self.assert_refused(os.path.join(repo, "a b", ".planning-hub")))
         self.assertEqual(sorted(os.listdir(repo)), [".git", ".planning-hub", "a b"])  # no .gitignore written
-        self.assertIn("then retry", error)
+        self.assertIn("Then retry", error)
 
     def test_each_way_git_ignores_it_is_honoured(self):
         excludes = os.path.join(self.root, "excludes")
@@ -519,8 +519,71 @@ class GitTokenTests(Case):
                    "developer path (/Library/Developer/CommandLineTools), missing xcrun' >&2\nexit 1\n")
         os.chmod(os.path.join(bin_dir, "git"), 0o755)
         repo = self.repo("proj")
-        with mock.patch.dict(os.environ, {"PATH": bin_dir}):
-            self.assert_kept(os.path.join(repo, ".planning-hub"))
+        for platform in ("darwin", "linux"):  # the stub is macOS's: elsewhere it is a failure
+            with self.subTest(platform), mock.patch.dict(os.environ, {"PATH": bin_dir}), \
+                    mock.patch.object(hubctl.sys, "platform", platform):
+                state = os.path.join(repo, platform)
+                if platform == "darwin":
+                    self.assert_kept(state)
+                else:
+                    self.assert_refused(state, "git failed", "xcrun: error")
+
+    def test_only_the_first_line_of_a_git_error_can_mean_no_repository(self):
+        """A file name in git's message can hold a line break and any text after it."""
+        for tail in ("xcrun: error: x", "xcode-select: note: x",
+                     "fatal: not a git repository (or any of the parent directories): .git"):
+            with self.subTest(tail), mock.patch.object(hubctl.sys, "platform", "darwin"):
+                repo = self.repo("repo %d" % len(os.listdir(self.root)), ".planning-hub/\n")
+                bad = os.path.join(self.root, "bad %d\n%s" % (len(os.listdir(self.root)), tail))
+                self.write(bad, "[[[\n")  # a malformed config file, included by name
+                self.git(repo, "config", "include.path", bad)
+                self.assert_refused(os.path.join(repo, ".planning-hub"), "git failed", "bad config")
+
+    def test_a_discovery_ceiling_does_not_hide_the_repository(self):
+        repo = self.repo("proj")
+        with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": repo}):
+            self.assert_refused(os.path.join(repo, ".planning-hub"), "git would track it")
+        # a state folder on another file system inside a work tree is still found
+        calls = []
+        real = subprocess.run
+        with mock.patch.object(hubctl.subprocess, "run",
+                               side_effect=lambda *a, **k: calls.append(k["env"]) or real(*a, **k)):
+            self.ensure(os.path.join(self.root, "outside"))
+        self.assertTrue(calls)
+        for env in calls:
+            self.assertEqual(env.get("GIT_DISCOVERY_ACROSS_FILESYSTEM"), "1")
+            self.assertNotIn("GIT_CEILING_DIRECTORIES", env)
+
+    def test_a_repository_folder_hands_the_question_to_the_work_tree_around_it(self):
+        """A bare repository, a .git folder or a submodule's gitdir has no work tree of its
+        own: the work tree around it decides, exactly as `git add` would."""
+        def staged(outer, state):
+            if not os.path.exists(os.path.join(state, "token")):
+                self.write(os.path.join(state, "token"), "probe\n")
+            out = subprocess.run(["git", "-C", outer, "add", "-A", "--dry-run"], check=True,
+                                 stdout=subprocess.PIPE, universal_newlines=True).stdout
+            return os.path.relpath(os.path.join(state, "token"), outer) in out
+
+        source = self.repo("source", "")
+        self.git(source, "add", ".gitignore")
+        self.git(source, "commit", "-qm", "init")
+        cases = []
+        outer = self.repo("bare inside")
+        self.git(outer, "init", "-q", "--bare", "nested")
+        cases.append((outer, os.path.join(outer, "nested", "state"), True))
+        outer = self.repo("bare inside, ignored", "nested/\n")
+        self.git(outer, "init", "-q", "--bare", "nested")
+        cases.append((outer, os.path.join(outer, "nested", "state"), False))
+        outer = self.repo("inside .git")
+        cases.append((outer, os.path.join(outer, ".git", "hub"), False))
+        outer = self.repo("submodule gitdir")
+        self.git(outer, "submodule", "add", "-q", source, "sub")
+        cases.append((outer, os.path.join(outer, ".git", "modules", "sub", "hub"), False))
+        for outer, state, refused in cases:
+            with self.subTest(os.path.relpath(state, self.root)):
+                error, _ = self.ensure(state)
+                self.assertEqual(error is not None, refused, error)
+                self.assertEqual(staged(outer, state), refused)  # git agrees
 
     def test_any_other_git_failure_is_refused(self):
         broken = os.path.join(self.root, "broken")
@@ -565,28 +628,67 @@ class GitTokenTests(Case):
             error, _ = self.ensure(os.path.join(tracked, ".planning-hub"))
         self.assertIn("must be rotated", error or "")
 
+    def test_a_tracked_token_deleted_from_disk_must_be_rotated_too(self):
+        repo = self.repo("proj", ".planning-hub/\n")
+        state = os.path.join(repo, ".planning-hub")
+        self.write(os.path.join(state, "token"), "leaked-token-value\n")
+        self.git(repo, "add", "-f", os.path.join(".planning-hub", "token"))
+        self.git(repo, "commit", "-qm", "oops")
+        os.remove(os.path.join(state, "token"))  # a new token here would be committed again
+        error, _ = self.ensure(state)
+        self.assertIn("must be rotated", error or "")
+        self.assertEqual(os.listdir(state), [])
+
+    def test_git_reads_the_token_path_literally(self):
+        """Above a bare repository the token's path has several parts, and git would read
+        `b[x]` as a pattern matching another tracked file, `bx/state/token`."""
+        outer = self.repo("outer", "state/\n")
+        self.write(os.path.join(outer, "bx", "state", "token"), "other\n")
+        self.git(outer, "add", "-f", os.path.join("bx", "state", "token"))
+        self.git(outer, "init", "-q", "--bare", "b[x]")
+        state = os.path.join(outer, "b[x]", "state")
+        self.write(os.path.join(state, "token"), "kept-token-value\n")
+        for env in ({}, {"GIT_GLOB_PATHSPECS": "1"}, {"GIT_ICASE_PATHSPECS": "1"}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assertEqual(self.ensure(state), (None, ""))
+
     def test_the_cleared_variables_are_the_ones_git_lists(self):
         listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], stdout=subprocess.PIPE,
                                 universal_newlines=True, check=True).stdout.split()
         self.assertEqual(set(listed) - set(hubctl.GIT_LOCAL_ENV), set())
+        self.assertIn("GIT_INTERNAL_SUPER_PREFIX", hubctl.GIT_LOCAL_ENV)  # git 2.39 lists it
 
     def test_the_fix_in_the_message_works(self):
-        """Following the message, as written, makes the next start succeed: the entry is
-        escaped for git's patterns, and the exclude file is the repository's own."""
-        for folder in (".planning-hub", "literal[xy]", "a*b?c\\d", "via link"):
-            with self.subTest(folder=folder):
-                repo = self.repo("repo " + str(len(os.listdir(self.root))))
-                state = os.path.join(repo, folder)
-                if folder == "via link":  # a state path through a symlink from outside
-                    os.makedirs(state)
-                    os.symlink(state, os.path.join(self.root, "link"))
-                    state = os.path.join(self.root, "link")
-                error = self.assert_refused(state, "git would track it")
-                entry, exclude = re.search(r"Add `(.+)` to the repository's \.gitignore or to "
-                                           r"(.+), then retry", error).groups()
-                self.assertEqual(exclude, os.path.join(repo, ".git", "info", "exclude"))
-                self.write(exclude, entry + "\n", "a")
-                self.assert_kept(state)
+        """Following either fix in the message, as written, makes the next start succeed:
+        the state folder's own .gitignore always, and the repository-wide entry (escaped
+        for git's patterns, in the repository's own exclude file) unless a nearer rule
+        re-includes the folder."""
+        hint = re.compile(r"Add the line `/token` to (.+), which wins over every other ignore "
+                          r"file; or, unless a nearer rule re-includes it, add `(.+)` to the "
+                          r"repository's \.gitignore or to (.+)\. Then retry")
+        for folder in (".planning-hub", "literal[xy]", "a*b?c\\d", "via link", "negated/state"):
+            for way in ("state folder", "repository"):
+                if folder == "negated/state" and way == "repository":
+                    continue  # the nearer `!/state/` wins over it, as the message warns
+                with self.subTest(folder=folder, way=way):
+                    repo = self.repo("repo %d" % len(os.listdir(self.root)))
+                    state = os.path.join(repo, folder)
+                    if folder == "via link":  # a state path through a symlink from outside
+                        os.makedirs(state)
+                        state = os.path.join(self.root, "link %d" % len(os.listdir(self.root)))
+                        os.symlink(os.path.join(repo, folder), state)
+                    if folder == "negated/state":  # a nearer rule re-includes the folder
+                        self.write(os.path.join(repo, ".gitignore"), "state/\n")
+                        self.write(os.path.join(repo, "negated", ".gitignore"), "!/state/\n")
+                    error = self.assert_refused(state, "git would track it")
+                    local, entry, exclude = hint.search(error).groups()
+                    self.assertEqual(local, os.path.join(state, ".gitignore"))
+                    self.assertEqual(exclude, os.path.join(repo, ".git", "info", "exclude"))
+                    if way == "state folder":
+                        self.write(local, "/token\n")
+                    else:
+                        self.write(exclude, entry + "\n", "a")
+                    self.assert_kept(state)
 
     def test_start_refuses_before_stopping_anything(self):
         repo = self.repo("proj", ".planning-hub/\n")
