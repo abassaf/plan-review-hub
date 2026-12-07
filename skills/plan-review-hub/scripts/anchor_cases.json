@@ -1,0 +1,47 @@
+{
+  "about": "Edge cases that anchors.js (A.valid, A.split) and prh/cite.py (clean_anchor, TOKEN) must agree on; test_anchors.js and test_hub.py both run them. An anchor case is base with set applied (null in drop removes a key) and each repeat field set to text repeated n times.",
+  "base": {"v": 1, "doc": "d.md", "section": "", "exact": "quote", "prefix": "a ", "suffix": " b", "start": 2, "end": 7},
+  "anchors": [
+    {"name": "the base anchor", "valid": true},
+    {"name": "both flags", "set": {"unique": true, "uniqueContext": false}, "valid": true},
+    {"name": "unique null", "set": {"unique": null}, "valid": false},
+    {"name": "uniqueContext null", "set": {"uniqueContext": null}, "valid": false},
+    {"name": "unique as text", "set": {"unique": "yes"}, "valid": false},
+    {"name": "uniqueContext as a number", "set": {"uniqueContext": 1}, "valid": false},
+    {"name": "v written 1.0", "set": {"v": 1.0}, "valid": true},
+    {"name": "v true", "set": {"v": true}, "valid": false},
+    {"name": "v as text", "set": {"v": "1"}, "valid": false},
+    {"name": "v 2", "set": {"v": 2}, "valid": false},
+    {"name": "start written 2.0", "set": {"start": 2.0}, "valid": true},
+    {"name": "start 1.5", "set": {"start": 1.5}, "valid": false},
+    {"name": "start below 0", "set": {"start": -1}, "valid": false},
+    {"name": "an empty interval", "set": {"end": 2}, "valid": false},
+    {"name": "end 1e8", "set": {"start": 0, "end": 100000000}, "valid": true},
+    {"name": "end past 1e8", "set": {"end": 100000001}, "valid": false},
+    {"name": "start as text", "set": {"start": "2"}, "valid": false},
+    {"name": "exact of 8,000 UTF-16 units", "repeat": {"exact": ["😀", 4000]}, "valid": true},
+    {"name": "exact of 8,002 UTF-16 units in 4,001 code points", "repeat": {"exact": ["😀", 4001]}, "valid": false},
+    {"name": "prefix of 32 units", "repeat": {"prefix": ["😀", 16]}, "valid": true},
+    {"name": "prefix of 34 units in 17 code points", "repeat": {"prefix": ["😀", 17]}, "valid": false},
+    {"name": "empty exact", "set": {"exact": ""}, "valid": false},
+    {"name": "empty doc", "set": {"doc": ""}, "valid": false},
+    {"name": "no doc", "drop": ["doc"], "valid": false},
+    {"name": "no section", "drop": ["section"], "valid": false},
+    {"name": "no suffix", "drop": ["suffix"], "valid": false},
+    {"name": "section null", "set": {"section": null}, "valid": false},
+    {"name": "prefix a number", "set": {"prefix": 5}, "valid": false}
+  ],
+  "tokens": [
+    {"name": "a chip", "text": "See [a](#cite=c1).", "ids": ["c1"]},
+    {"name": "escaped brackets", "text": "[a\\]b\\[c\\\\](#cite=c2)", "ids": ["c2"]},
+    {"name": "two chips", "text": "[a](#cite=c1) and [b](#cite=c999999)", "ids": ["c1", "c999999"]},
+    {"name": "a backslash before U+2028", "text": "[a\\ b](#cite=c3)", "ids": []},
+    {"name": "a backslash before U+2029", "text": "[a\\ b](#cite=c3)", "ids": []},
+    {"name": "a backslash before a carriage return", "text": "[a\\\rb](#cite=c3)", "ids": []},
+    {"name": "a backslash before a newline", "text": "[a\\\nb](#cite=c3)", "ids": []},
+    {"name": "a newline in the label", "text": "[a\nb](#cite=c3)", "ids": []},
+    {"name": "only the end of a link", "text": "x](#cite=c5)", "ids": []},
+    {"name": "seven digits", "text": "[a](#cite=c1234567)", "ids": []},
+    {"name": "a digit beyond ASCII", "text": "[a](#cite=c١)", "ids": []}
+  ]
+}

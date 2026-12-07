@@ -4,35 +4,47 @@ import json
 import re
 
 # a notes field cites cN with a markdown link to #cite=cN: anchors.js A.token and A.split
-TOKEN = re.compile(r"\[(?:\\.|[^\\\[\]\n])*\]\(#cite=(c[0-9]{1,6})\)")
+TOKEN = re.compile(r"\[(?:\\[^\n\r\u2028\u2029]|[^\\\[\]\n])*\]\(#cite=(c[0-9]{1,6})\)")
 CITATION_ID = re.compile(r"c[0-9]{1,6}")
 MOST_CITATIONS = 200
 _TEXT = {"doc": 1000, "section": 2000, "exact": 8000, "prefix": 32, "suffix": 32}
 
 
+def _units(text):
+    """Its length as JavaScript counts it, in UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _whole(n):
+    """n as an int when JSON's number n is one (JavaScript reads 1.0 as 1), else None."""
+    if type(n) is int or type(n) is float and n.is_integer():
+        return int(n)
+    return None
+
+
 def clean_anchor(value):
     """The anchor in value (a dict, or JSON text of one) with only its known fields,
-    or None when it is not a version 1 anchor (anchors.js A.valid)."""
+    or None when it is not a version 1 anchor: the same rules as anchors.js A.valid,
+    which scripts/anchor_cases.json holds both to."""
     if isinstance(value, str):
         try:
             value = json.loads(value) if value else None
         except ValueError:
             return None
-    if not isinstance(value, dict) or type(value.get("v")) is not int or value["v"] != 1:
+    if not isinstance(value, dict) or _whole(value.get("v")) != 1:
         return None
     anchor = {"v": 1}
     for key, most in _TEXT.items():
-        text = value.get(key, "")
-        if not isinstance(text, str) or len(text) > most:
+        text = value.get(key)
+        if not isinstance(text, str) or _units(text) > most:
             return None
         anchor[key] = text
-    start, end, unique = value.get("start"), value.get("end"), value.get("unique")
-    if not (anchor["doc"] and anchor["exact"] and type(start) is int and type(end) is int
-            and 0 <= start < end <= 10**8 and (unique is None or type(unique) is bool)):
+    start, end = _whole(value.get("start")), _whole(value.get("end"))
+    flags = {k: value[k] for k in ("unique", "uniqueContext") if k in value}
+    if not (anchor["doc"] and anchor["exact"] and start is not None and end is not None
+            and 0 <= start < end <= 10**8 and all(type(f) is bool for f in flags.values())):
         return None
-    anchor.update(start=start, end=end)
-    if unique is not None:
-        anchor["unique"] = unique
+    anchor.update(start=start, end=end, **flags)
     return anchor
 
 

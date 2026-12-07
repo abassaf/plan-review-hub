@@ -172,7 +172,44 @@ test('never guesses: a rewritten quote does not fall back on its twin', () => {
   // an anchor that does not say it was unique gets no such fallback either
   const b = cite('Old context. The unique phrase. Old tail.', 'The unique phrase');
   assert.equal(b.unique, true);
-  assert.equal(A.resolve('New! The unique phrase. New!', {...b, unique: undefined}), null);
+  const {unique, ...older} = b;
+  assert.equal(A.resolve('New! The unique phrase. New!', older), null);
+});
+
+test('never guesses: a lone context match counts only if the context was unique when cited', () => {
+  const block = 'x'.repeat(40) + ' ship it on Friday ' + 'y'.repeat(40) + '\n';
+  const raw = 'Top.\n' + block + 'Middle.\n' + block;
+  const a = cite(raw, 'ship it on Friday', 0);
+  assert.deepEqual([a.unique, a.uniqueContext], [false, false]);
+  // unchanged: the saved offsets (step 1)
+  assert.equal(A.resolve(raw, a)[0], raw.indexOf('ship it on Friday'));
+  // the cited copy rewritten: the twin is now the only place with that context, but was not then
+  const edited = raw.replace('ship it on Friday', 'ship it on Monday');
+  assert.equal(A.resolve(edited, a), null);
+  assert.equal(A.resolve('New line.\n' + edited, a), null);
+  // distinct contexts, the cited copy rewritten: unresolved too
+  const two = 'Alpha says: ship it on Friday. Beta says: ship it on Friday.', b = cite(two, 'ship it on Friday', 0);
+  assert.deepEqual([b.unique, b.uniqueContext], [false, true]);
+  assert.equal(A.resolve(two.replace('Alpha says: ship it on Friday', 'Alpha says: ship it on Monday'), b), null);
+  // a lone passage that only moved still resolves, by its context
+  const one = 'Intro. The cited passage, as written. Tail.', c = cite(one, 'The cited passage');
+  assert.deepEqual([c.unique, c.uniqueContext], [true, true]);
+  const moved = 'A new paragraph.\n\n' + one;
+  assert.equal(quote(moved, A.resolve(moved, c)), 'The cited passage');
+  // and the step-2 evidence is needed: without it, the same lone context match is refused
+  const twin = cite(two, 'ship it on Friday', 1), shifted = 'Preface. ' + two;
+  assert.equal(A.resolve(shifted, twin)[0], shifted.lastIndexOf('ship it on Friday'));
+  assert.equal(A.resolve(shifted, {...twin, uniqueContext: false}), null);
+});
+
+test('a new citation takes the lowest id the server accepts, and none past c999999', () => {
+  assert.equal(A.free(new Set()), 'c1');
+  assert.equal(A.free(new Set(['c1', 'c2', 'c4'])), 'c3');
+  // saved notes that already cite c999999 do not push new ids out of the grammar
+  assert.equal(A.free(new Set(['c1', 'c999999'])), 'c2');
+  const all = new Set();
+  for (let i = 1; i < 1e6; i++) all.add('c' + i);
+  assert.equal(A.free(all), undefined);
 });
 
 test('the saved offsets count only while the context there still matches', () => {
@@ -235,4 +272,15 @@ test('a table cell, list item or code line reads apart from the next', () => {
   assert.equal(li.raw.slice(0, A.pos(li, ul, 2)).trim(), 'one\n\ntwo');
   // without breaks: the plain text that older notes' offsets count in
   assert.equal(A.index(list).raw, 'onetwoa = 1\nb = 2next');
+});
+
+test('the validator and token grammar agree with prh/cite.py on the shared edge cases', () => {
+  const cases = require('./anchor_cases.json');
+  for (const c of cases.anchors) {
+    const a = {...cases.base, ...c.set};
+    for (const k of c.drop || []) delete a[k];
+    for (const [k, [s, n]] of Object.entries(c.repeat || {})) a[k] = s.repeat(n);
+    assert.equal(A.valid(a), c.valid, c.name);
+  }
+  for (const c of cases.tokens) assert.deepEqual(A.split(c.text).filter(x => x.id).map(x => x.id), c.ids, c.name);
 });

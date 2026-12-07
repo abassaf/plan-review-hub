@@ -1,6 +1,5 @@
-/* Citation anchors: pure functions shared by hub.js and scripts/test_anchors.js. An anchor is a
-   text-quote selector {v: 1, doc, section, exact, prefix, suffix, start, end, unique} on one
-   document's whitespace-normalised text; offsets count UTF-16 code units, as the DOM does. */
+/* Citation anchors (docs/plan-format.md), shared by hub.js and scripts/test_anchors.js.
+   Offsets count UTF-16 code units of a doc's whitespace-normalised text. */
 (A => {
   const CTX = 32, MAX = 8000;
   // whitespace runs become one space; map[i]: where character i is in raw
@@ -20,7 +19,7 @@
   const at = (map, r) => { let i = 0; while (map[i] < r) i++; return i; };
   // i, moved off the middle of a surrogate pair
   const whole = (t, i, up) => /[\ud800-\udbff]/.test(t[i - 1]) && /[\udc00-\udfff]/.test(t[i]) ? i + (up ? 1 : -1) : i;
-  // the anchor for raw[s..e], trimmed of whitespace, or null; unique: the quote occurs once
+  // the anchor for raw[s..e], trimmed, or null; unique(Context): the quote (with its context) occurs once
   A.capture = (raw, s, e) => {
     const {text, map} = A.norm(raw);
     let a = at(map, s), b = at(map, e);
@@ -28,15 +27,15 @@
     while (b > a && text[b - 1] === ' ') b--;
     if (a === b) return null;
     b = whole(text, Math.min(b, a + MAX));
-    const exact = text.slice(a, b);
-    return {exact, prefix: text.slice(whole(text, Math.max(0, a - CTX), 1), a), suffix: text.slice(b, whole(text, b + CTX)),
-            start: a, end: b, unique: text.indexOf(exact) === text.lastIndexOf(exact)};
+    const exact = text.slice(a, b), prefix = text.slice(whole(text, Math.max(0, a - CTX), 1), a), suffix = text.slice(b, whole(text, b + CTX));
+    const once = t => text.indexOf(t) === text.lastIndexOf(t);
+    return {exact, prefix, suffix, start: a, end: b, unique: once(exact), uniqueContext: once(prefix + exact + suffix)};
   };
   const LIM = {doc: 1000, section: 2000, exact: 8000, prefix: 32, suffix: 32};
   // a well-formed anchor, as the hub stores it
   A.valid = a => !!a && a.v === 1 && Object.keys(LIM).every(k => typeof a[k] == 'string' && a[k].length <= LIM[k])
     && !!a.doc && !!a.exact && Number.isInteger(a.start) && Number.isInteger(a.end) && a.start >= 0 && a.start < a.end
-    && a.end <= 1e8 && (a.unique == null || typeof a.unique == 'boolean');
+    && a.end <= 1e8 && ['unique', 'uniqueContext'].every(k => !(k in a) || typeof a[k] == 'boolean');
   // raw [start, end] of the anchored text, or null: never a guess between two places
   A.resolve = (raw, anchor) => {
     if (!A.valid(anchor)) return null;
@@ -47,9 +46,9 @@
     if (text.startsWith(exact, start) && fits(start)) return hit(start);
     const all = [];
     for (let i = text.indexOf(exact); i >= 0; i = text.indexOf(exact, i + 1)) all.push(i);
-    // 2. the one place with the same context, 3. the one place at all, if it was unique when cited
+    // 2. the one place with its context, 3. the one place at all: only if unique when cited
     const same = all.filter(fits);
-    return same.length === 1 ? hit(same[0]) : all.length === 1 && anchor.unique === true ? hit(all[0]) : null;
+    return same.length === 1 && anchor.uniqueContext === true ? hit(same[0]) : all.length === 1 && anchor.unique === true ? hit(all[0]) : null;
   };
   // an older note, saved with no anchor: its offsets while they hold its quote, else its first place
   A.legacy = (text, quote, s, e) => {
@@ -73,7 +72,7 @@
   A.cited = (id, c) => A.token(id, c.label + ': “' + A.short(c.anchor.exact, 280) + '”');
   // notes text as strings and {id, label} citation tokens
   A.split = text => {
-    const out = [], re = /\[((?:\\.|[^\\[\]\n])*)\]\(#cite=(c[0-9]{1,6})\)/g;
+    const out = [], re = /\[((?:\\[^\n\r\u2028\u2029]|[^\\[\]\n])*)\]\(#cite=(c[0-9]{1,6})\)/g;
     let last = 0;
     for (let m; (m = re.exec(text));) {
       out.push(text.slice(last, m.index), {id: m[2], label: m[1].replace(/\\(.)/g, '$1')});
@@ -82,9 +81,10 @@
     out.push(text.slice(last));
     return out.filter(x => x !== '');
   };
+  // the lowest citation id not in used
+  A.free = used => { for (let i = 1; i < 1e6; i++) if (!used.has('c' + i)) return 'c' + i; };
   A.short = (s, n) => s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s;
-  // a notes editor's text, tok(id) for each chip: a <br> or a block starts a line, and a
-  // last <br> only holds its line open (browsers differ in which they insert)
+  // a notes editor's text, tok(id) per chip: a <br> or block starts a line; a last <br> holds it open
   A.text = (node, tok) => {
     let s = '', block = false;
     const kids = [...node.childNodes];
@@ -107,8 +107,7 @@
       return A.valid(a) ? {anchor: a} : {};
     } catch { return {}; }
   };
-  // a root's text, sep: with a break around each block, so a table cell or list item reads
-  // apart from the next, as a browser copies it; list: [start, text node]
+  // a root's text, sep: a break around each block, so table cells and list items read apart
   const BLOCK = /^(BLOCKQUOTE|BR|D[DLT]|DIV|FIG\w+|H[1-6R]|LI|[OU]L|P|PRE|SUMMARY|T(ABLE|BODY|[DHR]|FOOT|HEAD))$/;
   A.index = (root, sep) => {
     let raw = '';
@@ -138,7 +137,7 @@
   });
 })(typeof module === 'object' ? module.exports : (window.Anchors = {}));
 
-// For hub.js on note-taking pages, which alone load this file: they use its names; never run in Node
+// hub.js's, on the pages that load this; never run in Node
 function notice(a, id, label) {
   toast(0, el('strong', '', a ? '⚠ Text changed since it was cited' : 'This link names no passage here'),
     ...a ? [el('small', '', (id ? '[' + id + '] · ' : '') + (label || a.doc)), el('blockquote', '', '“' + a.exact + '”'),

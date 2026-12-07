@@ -280,6 +280,22 @@ class AnchorFunctions(unittest.TestCase):
         self.assertRegex(out, r"\bpass [1-9]")
         self.assertRegex(out, r"\bfail 0\b")
 
+    def test_the_server_agrees_with_anchors_js_on_the_shared_edge_cases(self):
+        # test_anchors.js runs the same table against A.valid and A.split
+        from prh.cite import TOKEN, clean_anchor
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "anchor_cases.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        for case in cases["anchors"]:
+            anchor = dict(cases["base"], **case.get("set", {}))
+            for key in case.get("drop", []):
+                del anchor[key]
+            anchor.update((k, s * n) for k, (s, n) in case.get("repeat", {}).items())
+            with self.subTest(case["name"]):
+                self.assertEqual(clean_anchor(anchor) is not None, case["valid"])
+        for case in cases["tokens"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(TOKEN.findall(case["text"]), case["ids"])
+
 
 class DesignSystem(unittest.TestCase):
     def setUp(self):
