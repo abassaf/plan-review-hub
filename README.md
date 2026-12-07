@@ -251,10 +251,14 @@ points there or your home folder is itself a git checkout, the hub refuses to st
 `XDG_STATE_HOME` (`LOCALAPPDATA` on Windows) to a folder outside the project. The folder
 must be on a file system with hard links, as any local disk is.
 
-A token an older version kept in `.planning-hub/token` is still used where it is, made
-private (0600), with a warning at each start; if that file was ever committed, rotate the
-token (`skills/plan-review-hub/references/remote-review.md`): the new one is kept outside
-the project.
+A token an older version kept in `.planning-hub/token` is moved there on the next start,
+which prints a line saying so; if that file was ever committed, rotate the token
+(`skills/plan-review-hub/references/remote-review.md`). When one rename cannot move it
+(the folder is on another file system, or the file has other hard links), it stays where it
+is, made private (0600), with a warning that says how to move or rotate it. A service an
+older version installed still names `.planning-hub/token` and finds the moved token, as long
+as it sees the same `XDG_STATE_HOME`; if `serve.py` moved the token under another one, run
+`hubctl start` once to rewrite the service.
 
 ## Pages
 

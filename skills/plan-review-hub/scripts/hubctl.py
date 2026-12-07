@@ -129,7 +129,10 @@ def save_info(state, info):
 
 def exec_with_token(token_path, command):
     """Internal launcher: read the token into the environment, then become
-    serve.py."""
+    serve.py. A unit an older version installed names <state>/token: once a start
+    has moved that file, the token is found where it went."""
+    if os.path.basename(token_path) == "token" and not os.path.lexists(token_path):
+        token_path = tokens.find_token(os.path.dirname(token_path)) or token_path
     try:
         os.environ["PLAN_HUB_TOKEN"] = token_from_file(token_path)
     except HubError as exc:

@@ -7,10 +7,11 @@ keyed by the hub id in <state>/hub-id:
   Windows       %LOCALAPPDATA%\\plan-review-hub\\<hub-id>\\token
 
 A start refuses a folder that resolves into the project or the plans folder. Nothing
-here asks git anything. A token an older version kept in <state>/token is used where it
-is, with a warning to rotate it.
+here asks git anything. A token an older version kept in <state>/token is moved there
+on the next start, when one rename can do it.
 """
 import contextlib
+import errno
 import ntpath
 import os
 import re
@@ -264,6 +265,34 @@ def _open_no_follow(path):
     return open(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), encoding="utf-8")
 
 
+def _migrate(old, new, links, say):
+    """Move the token from <state>/token (old) to new with one rename, so it is in
+    exactly one place throughout. True when it is at new; False when it stays at old,
+    with a warning: it has other names (links), or new is on another file system."""
+    rotate = "rotate it: delete %s and start the hub again" % old
+    if links > 1:
+        say("warning: the hub token in %s has other names (hard links), so it stays there, "
+            "inside the project. Remove the other names, then %s." % (old, rotate))
+        return False
+    try:
+        os.replace(old, new)
+    except FileNotFoundError:  # another start moved it first
+        if os.path.isfile(new) and made_for(os.path.dirname(new), "token") == os.path.realpath(os.path.dirname(old)):
+            return True
+        raise HubError("%s went away during the start; start again" % old)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise HubError("cannot move %s to %s (%s); it was left where it was"
+                           % (old, new, exc.strerror or exc))
+        say("warning: the hub token is still in %s, inside the project: %s is on another file "
+            "system, so it was not moved. Move it there yourself, or %s." % (old, new, rotate))
+        return False
+    say("note: moved the hub token from %s to %s, outside the project. If it was ever "
+        "committed, rotate it: delete %s and start the hub again." % (old, new, new))
+    os.chmod(new, 0o600)
+    return True
+
+
 def _keep(old):
     """old, the regular file <state>/token, made 0600 as it is used where it is."""
     try:
@@ -307,9 +336,9 @@ def ensure_token(state, fresh=False, plans=None, root=None, say=print):
     """Make the token for state if it has none, say what changed, and return its path.
     root is the per-user folder (user_folder() unless a hub was started with another).
 
-    A token an older version kept in <state>/token is used where it is, so existing
-    links keep working, with a warning to rotate it. One copied from another state
-    directory (fresh: a foreign server.json was found, or
+    A token an older version kept in <state>/token is moved there, so existing links
+    keep working, or else used where it is, with a warning (see _migrate). One copied
+    from another state directory (fresh: a foreign server.json was found, or
     <state>/token.for names another directory) is deleted instead: it would also open
     the other hub."""
     old = os.path.join(state, "token")
@@ -338,10 +367,7 @@ def ensure_token(state, fresh=False, plans=None, root=None, say=print):
         with contextlib.suppress(FileNotFoundError):
             os.remove(old)
         copied = True
-    elif info is not None:
-        say("warning: the hub token is still in %s, inside the project. If it was ever "
-            "committed, rotate it: delete %s and start the hub again (the new one is kept "
-            "outside the project)." % (old, old))
+    elif info is not None and not _migrate(old, path, info.st_nlink, say):
         return _keep(old)
     with contextlib.suppress(OSError):  # quietly: a record only means something beside a token
         os.remove(old + ".for")

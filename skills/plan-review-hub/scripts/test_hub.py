@@ -3967,6 +3967,23 @@ class BindDefault(unittest.TestCase):
         self.assertNotIn("running on", read(log))
         self.assertFalse(os.path.exists(os.path.join(self.root, "state-home")))
 
+    def test_token_auto_moves_an_old_token_out_of_the_project(self):
+        old = write(self.state, "token", "an-old-token-0123456789\n")
+        write(self.state, "token.for", os.path.realpath(self.state) + "\n")
+        _, port, log = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
+        path = os.path.join(USER, "state", "plan-review-hub", read(os.path.join(self.state, "hub-id")), "token")
+        self.assertIn("note: moved the hub token from %s to %s, outside the project. If it was ever "
+                      "committed, rotate it: delete %s and start the hub again.\n" % (old, path, path),
+                      read(log))
+        self.assertFalse(os.path.lexists(old) or os.path.lexists(old + ".for"))
+        self.assertEqual(read(path).strip(), "an-old-token-0123456789")
+        self.assertIn("kept in %s\n" % path, read(log))
+        cookie = {"Cookie": "prh_token=an-old-token-0123456789"}
+        self.assertEqual(fetch(port, "/", headers=cookie)[0], 200)
+        _, port, again = launch(self, self.root, "--token", "auto", "--host", "127.0.0.1")
+        self.assertNotIn("note:", read(again))
+        self.assertEqual(fetch(port, "/", headers=cookie)[0], 200)  # existing links still work
+
     def test_token_file_keeps_the_token_out_of_argv_and_opens_the_lan(self):
         token = "from-a-file-0123456789"
         path = write(self.root, "secret", token + "\n")

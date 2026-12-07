@@ -429,10 +429,13 @@ class ProjectCase(Case):
                 with open(os.path.join(folder, name), "rb") as f:
                     self.assertNotIn(token.encode("ascii"), f.read(), name)
 
-    def two_first_starts(self):
+    def two_first_starts(self, legacy):
         """A real second process chooses the hub id while this one waits to; both must
         end with the same id, folder and token."""
         os.makedirs(self.state)
+        if legacy:
+            with open(os.path.join(self.state, "token"), "w", encoding="utf-8") as f:
+                f.write("an-old-token-0123456789\n")
         paused, go = os.path.join(self.root, "paused"), os.path.join(self.root, "go")
         child = subprocess.Popen(
             [sys.executable, "-c", """if 1:
@@ -464,7 +467,9 @@ class ProjectCase(Case):
         self.assertEqual(child.returncode, 0, out)
         self.assertEqual(mine, [out.splitlines()[-1]])  # one id, one folder
         self.assertEqual(mine[0], self.token_path())
-        self.assertEqual(len(self.token()), 24)
+        self.assertEqual(len(self.token()), 23 if legacy else 24)
+        if legacy:
+            self.assertEqual(self.token(), "an-old-token-0123456789")
 
 
 class OutsideTests(ProjectCase):
@@ -758,7 +763,7 @@ class OutsideTests(ProjectCase):
         self.assertEqual(self.token(), token)
 
     def test_two_first_starts_settle_on_one_hub_id(self):
-        self.two_first_starts()
+        self.two_first_starts(legacy=False)
 
     def test_a_record_with_no_hub_id_does_not_stop_finding_an_old_token(self):
         os.makedirs(self.state)
@@ -778,31 +783,260 @@ class OutsideTests(ProjectCase):
         self.assertEqual(os.listdir(os.path.dirname(self.token_path())), [])
         self.assertEqual(len(hubctl.read_token(self.state, tokens.ensure_token(self.state))), 24)
 
-    def test_an_old_token_is_used_where_it_is_made_private_with_a_warning(self):
-        os.makedirs(self.state)
-        old = os.path.join(self.state, "token")
-        with open(old, "w", encoding="utf-8") as f:
-            f.write("an-old-token-0123456789\n")
-        os.chmod(old, 0o644)  # as an older version may have left it
-        real_chmod = os.chmod
-
-        def refused(path, mode):
-            if path == old:
-                raise PermissionError(errno.EPERM, "Operation not permitted")
-            return real_chmod(path, mode)
-        with mock.patch.object(os, "chmod", refused):
-            code, _, err = self.start(self.host()[0])
-        self.assertEqual(code, 1)
-        self.assertIn("cannot make %s private" % old, err)
-        code, out, err = self.start(self.host()[0])
-        self.assertEqual(code, 0, err)
-        self.assertIn("warning: the hub token is still in %s, inside the project" % old, out)
-        self.assertEqual(stat.S_IMODE(os.stat(old).st_mode), 0o600)
-        self.assertEqual((self.info()["token_file"], self.token()), (old, "an-old-token-0123456789"))
-
 
 class Crash(BaseException):
     """A start that stops dead at one step (power cut, kill -9)."""
+
+
+class MigrationTests(ProjectCase):
+    """A token an older version kept in <state>/token moves to the new folder when one
+    rename can do it, and otherwise stays where it is, with a warning."""
+
+    OLD = "an-old-token-0123456789"
+
+    def make_old(self, record=True):
+        os.makedirs(self.state, exist_ok=True)
+        old = os.path.join(self.state, "token")
+        with open(old, "w", encoding="utf-8") as f:
+            f.write(self.OLD + "\n")
+        os.chmod(old, 0o600)
+        if record:
+            tokens.mark_made_for(self.state, "token")
+        return old
+
+    def assert_moved(self, old, path):
+        self.assertFalse(os.path.lexists(old))
+        self.assertFalse(os.path.lexists(old + ".for"))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), self.OLD)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(path))), ["token", "token.for"])
+
+    def assert_stayed(self, old):
+        with open(old, encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), self.OLD)
+        self.assertEqual(os.listdir(os.path.dirname(self.token_path())), ["token.for"])
+
+    def note(self, old, path):
+        return ("note: moved the hub token from %s to %s, outside the project. If it was ever "
+                "committed, rotate it: delete %s and start the hub again.\n" % (old, path, path))
+
+    def ensure(self):
+        """ensure_token, and the lines it said."""
+        said = []
+        return tokens.ensure_token(self.state, say=said.append), said
+
+    def test_the_next_start_moves_it_and_keeps_it(self):
+        for record in (True, False):  # a token from before token.for has no record
+            with self.subTest(record=record):
+                self.state = os.path.join(self.root, "state-%s" % record)
+                old = self.make_old(record)
+                inode = os.stat(old).st_ino
+                host, runner = self.host()
+                code, out, err = self.start(host)
+                self.assertEqual(code, 0, err)
+                path = self.token_path()
+                self.assertEqual(out.count("note: moved"), 1)
+                self.assertIn(self.note(old, path), out)
+                self.assert_moved(old, path)
+                self.assertEqual(os.stat(path).st_ino, inode)  # moved, never copied
+                self.assertEqual(self.token(), self.OLD)
+                # a restart keeps it, so existing links and cookies keep working
+                code, out, err = self.cli(host, "restart")
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("note:", out)
+                self.assertEqual(self.token(), self.OLD)
+                self.assertIn("?token=%s\n" % self.OLD, self.cli(host, "url")[1])
+                self.assertEqual(self.cli(host, "stop")[0], 0)
+
+    def test_a_tracked_old_token_shows_as_a_deletion(self):
+        project = self.project()
+        old = self.make_old()
+        git(project, "add", "-f", ".planning-hub/token", ".planning-hub/token.for")
+        git(project, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "oops")
+        code, out, err = self.start(self.host()[0])
+        self.assertEqual(code, 0, err)
+        self.assertIn(self.note(old, self.token_path()), out)
+        self.assertIn("rotate it", out)
+        listed = git(project, "status", "--porcelain")
+        self.assertIn(" D .planning-hub/token\n", listed)
+        self.assertIn(" D .planning-hub/token.for\n", listed)
+        self.assertEqual(self.token(), self.OLD)
+        self.assert_no_token_in(project, self.OLD)
+
+    def test_a_token_copied_from_another_state_folder_is_deleted_not_moved(self):
+        old = self.make_old()
+        with open(old + ".for", "w", encoding="utf-8") as f:
+            f.write(os.path.join(self.root, "original") + "\n")
+        path, said = self.ensure()
+        self.assertEqual(said, [tokens.COPIED])
+        self.assertFalse(os.path.lexists(old) or os.path.lexists(old + ".for"))
+        self.assertNotEqual(self.token(), self.OLD)
+
+    def test_the_launcher_of_an_older_unit_finds_the_moved_token(self):
+        old = self.make_old()
+        self.ensure()
+        with mock.patch.dict(os.environ), mock.patch.object(os, "execv") as execv:
+            hubctl.main(["_exec", old, hubctl.SERVE, "--port=1"])
+            self.assertEqual(os.environ["PLAN_HUB_TOKEN"], self.OLD)
+        execv.assert_called_once()
+
+    def test_across_file_systems_it_stays_where_it_is_with_a_warning(self):
+        old = self.make_old()
+        real_replace = os.replace
+
+        def cross_device(src, dst):
+            if src == old:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_replace(src, dst)
+        with mock.patch.object(os, "replace", cross_device):
+            path, said = self.ensure()
+            self.assertEqual(path, old)
+            self.assertEqual(said, [
+                "warning: the hub token is still in %s, inside the project: %s is on another file "
+                "system, so it was not moved. Move it there yourself, or rotate it: delete %s and "
+                "start the hub again." % (old, self.token_path(), old)])
+            self.assert_stayed(old)
+            self.assertTrue(os.path.exists(old + ".for"))
+            code, out, err = self.start(self.host()[0])
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: the hub token is still in", out)
+        self.assertEqual((self.info()["token_file"], self.token()), (old, self.OLD))
+        self.assert_stayed(old)
+
+    def test_a_hard_linked_old_token_stays_where_it_is_with_a_warning(self):
+        old = self.make_old()
+        other = os.path.join(self.root, "another-name")
+        os.link(old, other)
+        code, out, err = self.start(self.host()[0])
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: the hub token in %s has other names (hard links), so it stays "
+                      "there, inside the project. Remove the other names, then rotate it: delete "
+                      "%s and start the hub again.\n" % (old, old), out)
+        self.assertEqual((self.info()["token_file"], self.token()), (old, self.OLD))
+        self.assert_stayed(old)
+        self.assertTrue(os.path.samefile(old, other))
+        os.remove(other)  # once it has one name, the next start moves it
+        path, said = self.ensure()
+        self.assert_moved(old, path)
+
+    def test_two_starts_at_once_move_it_once(self):
+        old = self.make_old()
+        real_replace = os.replace
+        other = []
+
+        def another_start_moves_it_first(src, dst):
+            if src == old and not other:
+                other.append(subprocess.run(
+                    [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                     "from prh import tokens; print(tokens.ensure_token(sys.argv[2]))",
+                     os.path.dirname(os.path.abspath(__file__)), self.state],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                    timeout=60))
+            return real_replace(src, dst)
+        with mock.patch.object(os, "replace", another_start_moves_it_first):
+            path, said = self.ensure()
+        self.assertEqual(other[0].returncode, 0, other[0].stdout)
+        self.assertIn("note: moved", other[0].stdout)  # the other start said so
+        self.assertEqual(other[0].stdout.splitlines()[-1], path)
+        self.assertEqual(said, [])
+        self.assert_moved(old, path)
+
+    def test_the_notice_comes_before_anything_else_can_fail(self):
+        old = self.make_old()
+        real_chmod = os.chmod
+        said = []
+
+        def refused(path, mode):
+            if path == self.token_path():
+                raise PermissionError(errno.EPERM, "not permitted")
+            return real_chmod(path, mode)
+        with mock.patch.object(os, "chmod", refused):
+            with self.assertRaises(PermissionError):
+                tokens.ensure_token(self.state, say=said.append)
+        self.assertEqual(said, [self.note(old, self.token_path()).rstrip("\n")])
+        self.assertTrue(os.path.exists(old + ".for"))  # a leftover record, with no token
+        path, said = self.ensure()  # removed quietly
+        self.assertEqual(said, [])
+        self.assert_moved(old, path)
+
+    def test_a_start_stopped_at_any_step_loses_nothing(self):
+        steps = {
+            "making the folder": (tokens, "_private_folder", lambda *a: True, Crash),
+            "writing the record": (tokens, "_write", lambda path, *a: path.endswith("token.for"), Crash),
+            "the rename is refused": (os, "replace", lambda src, dst: src.endswith(os.sep + "token"),
+                                      PermissionError),
+            "after the rename": (os, "chmod", lambda path, mode: path.endswith(os.sep + "token")
+                                 and not path.startswith(self.root), Crash),
+            "removing the old record": (os, "remove", lambda path: path.endswith("token.for"), Crash),
+        }
+        for label, (target, name, when, error) in steps.items():
+            with self.subTest(step=label):
+                self.state = os.path.join(self.root, label.replace(" ", "-"))
+                old = self.make_old()
+                real = getattr(target, name)
+
+                def step(*args, **kw):
+                    if when(*args):
+                        raise error("stopped here")
+                    return real(*args, **kw)
+                with mock.patch.object(target, name, step):
+                    with self.assertRaises((Crash, hubctl.HubError)):
+                        self.ensure()
+                live = [p for p in (old, self.token_path()) if os.path.exists(p)]
+                self.assertEqual(len(live), 1, live)  # never lost, never two
+                self.assertEqual(self.token(), self.OLD)
+                path, said = self.ensure()  # the next start carries on
+                self.assert_moved(old, path)
+                self.assertEqual(self.token(), self.OLD)
+
+    def test_an_old_token_that_cannot_be_moved_is_left_alone(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores the folder's mode")
+        old = self.make_old()
+        tokens.hub_id(self.state)  # as a hub that served a page has
+        os.chmod(self.state, 0o555)
+        try:
+            code, out, err = self.start(self.host()[0])
+        finally:
+            os.chmod(self.state, 0o755)
+        self.assertEqual(code, 1)
+        self.assertIn("it was left where it was", err)
+        self.assert_stayed(old)
+
+    def test_two_first_starts_with_an_old_token_move_it_once(self):
+        self.two_first_starts(legacy=True)
+
+    def test_an_old_token_that_stays_is_made_private(self):
+        real_replace, real_chmod = os.replace, os.chmod
+
+        def cross_device(src, dst):
+            if src.endswith(os.sep + "token") and src.startswith(self.root):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_replace(src, dst)
+        for label in ("on another file system", "hard linked"):
+            with self.subTest(label):
+                self.state = os.path.join(self.root, label.replace(" ", "-"))
+                old = self.make_old()
+                os.chmod(old, 0o644)  # as an older version may have left it
+                with contextlib.ExitStack() as stack:
+                    if label == "hard linked":
+                        os.link(old, old + "-other-name")
+                    else:
+                        stack.enter_context(mock.patch.object(os, "replace", cross_device))
+                    self.assertEqual(self.ensure()[0], old)
+                self.assertEqual(stat.S_IMODE(os.stat(old).st_mode), 0o600)
+                self.assert_stayed(old)
+
+                def refused(path, mode):
+                    if path == old:
+                        raise PermissionError(errno.EPERM, "Operation not permitted")
+                    return real_chmod(path, mode)
+                with mock.patch.object(os, "chmod", refused), \
+                        mock.patch.object(os, "replace", cross_device):
+                    with self.assertRaisesRegex(hubctl.HubError, "cannot make %s private" % re.escape(old)):
+                        self.ensure()
+                self.assert_stayed(old)
 
 
 class IsolationTests(Case):

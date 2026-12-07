@@ -89,8 +89,11 @@ python3 "$HUBCTL" url --state "$STATE"      # give the reviewer this link
   (an `XDG_STATE_HOME` inside it, or a home folder that is itself a git checkout), `start`
   refuses: set `XDG_STATE_HOME` to a folder outside the project. That folder must be on a
   file system with hard links, as any local disk is. A token an older version kept in the
-  state folder is still used there, made private (0600), with a warning: if it was ever
-  committed, delete it and start again, and the new one is kept outside the project.
+  state folder is moved there on the next start, which prints a line saying so; when one
+  rename cannot move it (another file system, or other hard links), it stays, made private
+  (0600), with a warning that says how to move or rotate it. A service an older version
+  installed finds the moved token; if `serve.py` moved it under another `XDG_STATE_HOME`,
+  run `hubctl start` once.
 - The address comes from `--host` and `--port`, then `PLAN_HUB_HOST` and `PLAN_HUB_PORT`,
   then the config file, then those defaults (port 8770): the order `serve.py` uses. So
   with `--no-token`, a `host` set in `PLAN_HUB_HOST` or the config file still applies:
