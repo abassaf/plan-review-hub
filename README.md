@@ -178,7 +178,10 @@ Set `--source openspec` to force it. See `examples/openspec-note.md` for details
 }
 ```
 
-**Environment variables** override the config file:
+**Environment variables** override the config file, and command-line flags override both.
+`hubctl.py start` reads `host` and `port` in the same order; without any of them it listens
+on `0.0.0.0:8770` with a token, or `127.0.0.1:8770` with `--no-token`. A configured `host`
+applies with `--no-token` too, and then anyone who can reach it can use the hub.
 
 | Env var | Description |
 |---------|-------------|
@@ -282,6 +285,12 @@ The validator checks skill metadata, Codex UI metadata, JSON plan files and serv
 With `--smoke` it also starts the server for a smoke test and runs the test suites
 (`scripts/test_hub.py` and `scripts/test_hubctl.py`, standard library only). `--bench` checks
 the speed budgets on a synthetic project (`scripts/bench_hub.py`).
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the tests and `--smoke` on every pull
+request: on Linux with Python 3.9 and 3.15, and on macOS. It also loads the example pages
+in Chromium and WebKit and fails on any console error or failed request
+(`.github/scripts/browser_smoke.py`). Playwright is installed in CI only; the skill itself
+stays standard library only.
 
 ## Provider notes
 

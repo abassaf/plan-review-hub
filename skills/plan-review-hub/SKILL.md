@@ -84,7 +84,11 @@ python3 "$HUBCTL" url --state "$STATE"      # give the reviewer this link
 
 - `start` creates a token (`<state>/token`, mode 0600; it never appears in process
   arguments) and listens on all interfaces, so LAN and phone review work. With
-  `--no-token` the hub listens on `127.0.0.1` only.
+  `--no-token` it listens on `127.0.0.1` by default.
+- The address comes from `--host` and `--port`, then `PLAN_HUB_HOST` and `PLAN_HUB_PORT`,
+  then the config file, then those defaults (port 8770): the order `serve.py` uses. So
+  with `--no-token`, a `host` set in `PLAN_HUB_HOST` or the config file still applies:
+  anyone who can reach that address can then use the hub with no token.
 - The links from `url` carry the token, so treat them as passwords and send them
   privately. The first visit stores a cookie and redirects to the address without the
   token. A reviewer who taps the link inside another web page may see "401"; the

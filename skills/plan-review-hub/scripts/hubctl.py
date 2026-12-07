@@ -7,6 +7,8 @@
   hubctl.py logs    [--state DIR] [-n 40] [-f]
   hubctl.py stop    [--state DIR] [--persist]
 
+Without --host or --port, start reads PLAN_HUB_HOST and PLAN_HUB_PORT, then the
+skill's plan-review-hub.config.json, as serve.py does.
 The hub runs until stopped, logout or reboot; --persist also starts it again
 after a reboot. The token lives in <state>/token and never appears in argv.
 """
@@ -595,6 +597,26 @@ def logs(state, lines, follow):
                 time.sleep(0.5)
 
 
+def listen_on(host, port, token):
+    """(host, port) in serve.py's order: a flag, then PLAN_HUB_HOST and PLAN_HUB_PORT,
+    then the skill's config file, then 0.0.0.0 with a token (127.0.0.1 without) and 8770."""
+    try:
+        from prh.config import load_config  # reads the environment and the config file
+        config = load_config()
+    except ValueError as exc:
+        raise HubError("PLAN_HUB_PORT is not a whole number (%s)" % exc)
+    host = host if host is not None else config["host"]
+    port = port if port is not None else config["port"]
+    if port is None:
+        port = 8770
+    if not isinstance(host, (str, type(None))):
+        raise HubError("the config file's host must be a string or null, not %r" % (host,))
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise HubError("the port must be a whole number from 1 to 65535, not %r "
+                       "(set by --port, PLAN_HUB_PORT or the config file)" % (port,))
+    return host or ("0.0.0.0" if token else "127.0.0.1"), port
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="hubctl.py", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -603,7 +625,7 @@ def parse_args(argv):
         sub.add_argument("--state", default=".planning-hub")
         if name == "start":
             sub.add_argument("--plans", default="plans")
-            sub.add_argument("--port", type=int, default=8770)
+            sub.add_argument("--port", type=int, help="default 8770")
             sub.add_argument("--host", help="default 0.0.0.0, or 127.0.0.1 with --no-token")
             sub.add_argument("--title")
             sub.add_argument("--no-token", action="store_true")
@@ -630,13 +652,11 @@ def main(argv=None, host=None):
         # serve.py resolves relative paths against the skill folder, so make them absolute.
         state = os.path.realpath(args.state)
         if args.command == "start":
-            if not 0 < args.port < 65536:
-                raise HubError("--port must be between 1 and 65535")
             token = not args.no_token
+            bind, port = listen_on(args.host, args.port, token)
             start(host, {"plans": os.path.abspath(args.plans), "state": state,
-                         "port": args.port, "title": args.title, "token": token,
-                         "host": args.host or ("0.0.0.0" if token else "127.0.0.1"),
-                         "persist": args.persist}, force=args.force)
+                         "port": port, "title": args.title, "token": token,
+                         "host": bind, "persist": args.persist}, force=args.force)
         elif args.command == "status":
             return status(host, state)
         elif args.command == "url":

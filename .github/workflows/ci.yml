@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-latest is 26.04, which setup-python has no Python 3.9 build for.
+          - os: ubuntu-24.04
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.15"
+          # macOS covers hubctl's launchd paths; the tests fake launchctl, never run it.
+          - os: macos-latest
+            python: "3.13"
+    defaults:
+      run:
+        working-directory: skills/plan-review-hub/scripts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # GitHub's macOS runners stall about 35 s on every name lookup, and http.server's
+      # bind calls socket.getfqdn(): see .github/scripts/macos/sitecustomize.py.
+      - name: Skip the hostname lookup on bind (macOS runners)
+        if: runner.os == 'macOS'
+        run: echo "PYTHONPATH=$GITHUB_WORKSPACE/.github/scripts/macos" >> "$GITHUB_ENV"
+      - name: Unit tests
+        run: python -X dev -W always::ResourceWarning -m unittest test_hub test_hubctl test_review
+      - name: Skill checks and server smoke
+        run: python validate_skill.py --smoke
+
+  browsers:
+    name: browser smoke (Chromium, WebKit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      # Test-only: Playwright never ships with the skill, which stays stdlib only.
+      - name: Install Playwright
+        run: |
+          python -m pip install playwright==1.65.3
+          python -m playwright install --with-deps chromium webkit
+      - name: Load the hub's pages in both browsers
+        run: python .github/scripts/browser_smoke.py
+      - name: The same check fails on a server that answers every page with an empty 200
+        run: |
+          if python .github/scripts/browser_smoke.py --stub; then
+            echo "::error::the browser smoke passed a server that renders nothing"
+            exit 1
+          fi

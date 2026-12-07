@@ -22,8 +22,13 @@ import threading
 import unittest
 from unittest import mock
 
+# Before anything reads them (prh.config does, on import): no PLAN_HUB_* setting from
+# this machine reaches the tests or the processes they start.
+for _name in [n for n in os.environ if n.startswith("PLAN_HUB_")]:
+    del os.environ[_name]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hubctl  # noqa: E402
+import prh.config  # noqa: E402
 
 DEAD_PID = 999999999
 
@@ -126,6 +131,11 @@ class Case(unittest.TestCase):
         self.state = os.path.join(self.root, "state")
         os.makedirs(self.plans)
         self.port = free_port()
+        # No setting from this machine reaches a test: not its PLAN_HUB_* variables
+        # (cleared above) or the skill's config file.
+        config = mock.patch.object(prh.config, "REPO", self.root)
+        config.start()
+        self.addCleanup(config.stop)
 
     def host(self, platform="darwin", timeout=2.0, **fake):
         runner = FakeSupervisor(**fake)
@@ -358,6 +368,68 @@ class TokenTests(Case):
         code, _, err = self.cli(host, "start", "--plans", self.plans, "--port", str(self.port))
         self.assertEqual(code, 0, err)
         self.assertIn("--host=0.0.0.0", runner.argv)
+
+
+class IsolationTests(Case):
+    def test_the_suite_ignores_this_machines_settings(self):
+        """PLAN_HUB_PORT is read when prh.config is imported: this machine's setting
+        may not reach the tests."""
+        env = dict(os.environ, PLAN_HUB_PORT="not-a-port", PLAN_HUB_HOST="192.0.2.1")
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "test_hubctl.ListenTests.test_defaults"],
+            cwd=os.path.dirname(os.path.abspath(__file__)), env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+
+class ListenTests(Case):
+    """hubctl start reads host and port in serve.py's order: flag, environment,
+    config file, then its own defaults."""
+
+    def config(self, **values):
+        with open(os.path.join(self.root, "plan-review-hub.config.json"), "w") as f:
+            json.dump(values, f)
+
+    def test_defaults(self):
+        self.assertEqual(hubctl.listen_on(None, None, True), ("0.0.0.0", 8770))
+        self.assertEqual(hubctl.listen_on(None, None, False), ("127.0.0.1", 8770))
+        self.config(host=None, port=None)
+        self.assertEqual(hubctl.listen_on(None, None, True), ("0.0.0.0", 8770))
+
+    def test_flag_then_environment_then_config(self):
+        self.config(host="10.0.0.3", port=18803)
+        self.assertEqual(hubctl.listen_on(None, None, True), ("10.0.0.3", 18803))
+        self.assertEqual(hubctl.listen_on(None, None, False), ("10.0.0.3", 18803))
+        with mock.patch.dict(os.environ, {"PLAN_HUB_HOST": "10.0.0.2", "PLAN_HUB_PORT": "18802"}):
+            self.assertEqual(hubctl.listen_on(None, None, True), ("10.0.0.2", 18802))
+            self.assertEqual(hubctl.listen_on("10.0.0.1", 18801, True), ("10.0.0.1", 18801))
+            self.assertEqual(hubctl.listen_on("10.0.0.1", None, True), ("10.0.0.1", 18802))
+
+    def test_bad_values_are_refused(self):
+        for env, config, expected in (({"PLAN_HUB_PORT": "http"}, {}, "PLAN_HUB_PORT"),
+                                      ({"PLAN_HUB_PORT": "0"}, {}, "from 1 to 65535"),
+                                      ({}, {"port": "8770"}, "from 1 to 65535"),
+                                      ({}, {"port": True}, "from 1 to 65535"),
+                                      ({}, {"port": 70000}, "from 1 to 65535"),
+                                      ({}, {"host": 5}, "must be a string")):
+            with self.subTest(env=env, config=config), mock.patch.dict(os.environ, env):
+                self.config(**config)
+                with self.assertRaises(hubctl.HubError) as caught:
+                    hubctl.listen_on(None, None, True)
+                self.assertIn(expected, str(caught.exception))
+
+    def test_start_launches_with_the_configured_address(self):
+        self.config(host="127.0.0.1", port=1)
+        host, runner = self.host()
+        with mock.patch.dict(os.environ, {"PLAN_HUB_PORT": str(self.port)}):
+            code, _, err = self.cli(host, "start", "--plans", self.plans)
+        self.assertEqual(code, 0, err)
+        self.assertIn("--host=127.0.0.1", runner.argv)
+        self.assertIn("--port=%d" % self.port, runner.argv)
+        self.assertEqual((self.info()["host"], self.info()["port"]), ("127.0.0.1", self.port))
+        code, _, err = self.cli(host, "start", "--plans", self.plans, "--port", "0")
+        self.assertEqual(code, 1)
+        self.assertIn("from 1 to 65535", err)
 
 
 class LifecycleTests(Case):
