@@ -7,6 +7,7 @@ import html.entities
 import html.parser
 import os
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 
 from .config import CFG, _abs, read_text
@@ -705,6 +706,57 @@ def md_to_html(text, document=True):
         out.append(f"<p>{inline(' '.join(parts))}</p>")
 
     return "\n".join(out)
+
+
+# ─── heading ids ───────────────────────────────────────────────────────────────
+
+SLUG_MAX = 64  # characters in a slug, before any -1, -2 … that sets a repeat apart
+_MD_HEADING = re.compile(r"<h([3-6]) class='md-h'>(.*?)</h\1>", re.S)
+_TAG = re.compile(r"<[^>]+>")
+_SLUG_DROP = re.compile(r"[^\w\s-]")
+_SLUG_GAP = re.compile(r"[\s_-]+")
+
+
+def _keep_mark(m):
+    """Nothing, unless m is an accent or vowel sign on the letter before it, which
+    "\\w" does not count as part of a word."""
+    mark = lambda c: unicodedata.category(c)[0] == "M"
+    before = m.string[:m.start()][-1:]
+    return m.group() if mark(m.group()) and before and (before.isalnum() or mark(before)) else ""
+
+
+def slugify(text):
+    """An id part from a heading or file name: lower-case words joined by single
+    hyphens, so a slug never holds "--" (heading_ids joins its parts with that)."""
+    text = html.unescape(_TAG.sub("", text)).lower()
+    text = _SLUG_GAP.sub("-", _SLUG_DROP.sub(_keep_mark, text)).strip("-")
+    return text[:SLUG_MAX].rstrip("-") or "section"
+
+
+def heading_ids(rendered, prefix):
+    """Rendered markdown with an id on every heading, prefix--slug, and the headings
+    as [(level, id, text as HTML)]. A repeated slug gets -1, -2 … Only attributes
+    are added, so the text that notes are anchored to is unchanged; and an id
+    depends on the heading's words (and, for a repeat, those above it in the same
+    document), so it stays put as other documents change."""
+    heads, used, tried = [], set(), {}
+
+    def mark(m):
+        level = int(m.group(1))
+        base = f"{prefix}--{slugify(m.group(2))}"
+        n = tried.get(base, 0)  # where the last repeat got to, so repeats stay linear
+        hid = f"{base}-{n}" if n else base
+        while hid in used:
+            n += 1
+            hid = f"{base}-{n}"
+        tried[base] = n
+        used.add(hid)
+        heads.append((level, hid, _TAG.sub("", m.group(2))))
+        # tabindex lets an outline link hand the heading the keyboard focus
+        focus = " tabindex='-1'" if level < 5 else ""
+        return f"<h{level} class='md-h' id='{hid}'{focus}>{m.group(2)}</h{level}>"
+
+    return _MD_HEADING.sub(mark, rendered), heads
 
 
 # ─── render cache ──────────────────────────────────────────────────────────────

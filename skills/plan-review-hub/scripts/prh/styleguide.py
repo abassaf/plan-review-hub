@@ -60,6 +60,8 @@ def _components(theme):
   <label><input type='radio' name='sg-seg-{theme}'><span>Month</span></label></div>"""),
         _part("Tabs", """<div class='tabs'><button class='tab on' type='button'>Feedback <span class='badge'>2</span></button>
   <button class='tab' type='button'>Removed <span class='badge'>0</span></button></div>"""),
+        _part("Heading link", f"<h4 class='md-h' id='sg-{theme}--rollout-plan' tabindex='-1'>Rollout plan</h4>"
+                              f"<p><a href='#sg-{theme}--rollout-plan'>Link to this section</a></p>"),
         _part("Progress", "<div class='prog'><progress max='6' value='4' aria-label='Example progress'></progress>"
                           "<span>4 of 6 reviewed</span></div>"),
         _part("Breadcrumb", f"<nav class='breadcrumb' aria-label='Example breadcrumb'>"

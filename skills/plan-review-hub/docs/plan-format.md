@@ -159,6 +159,26 @@ An item indented two or more spaces past the item above it is its sub-item, and 
 and numbers can be mixed. A numbered list starts from its first item's number. A blank
 line ends a list, unless an indented item follows it.
 
+#### Heading links
+
+Every heading has an id, so you can link to a section, as in
+`/plan/api-versioning#proposal--rollout`, or `[the rollout](#proposal--rollout)` in a
+document of the same plan. The link opens the document if it is closed.
+
+An id is `<document>--<heading>`:
+
+- `<heading>` is the heading's text in lower case, with punctuation and symbols dropped and
+  spaces and underscores turned into hyphens. Letters of any script are kept, and the text
+  is cut at 64 characters. A heading with nothing left is `section`.
+- A repeated heading in one document gets `-1`, `-2` and so on.
+- `<document>` is the file name without `.md`. A name that is not already in the form
+  above (it has capitals or spaces, say) is turned into it and gets `-` and six characters
+  of a hash of the name, so that two documents never share ids. For a research document,
+  at `/docs/<name>`, there is no hash.
+
+An id depends on the heading's words and its document's name, so it does not move when
+other documents change. Renaming a heading or a file changes it.
+
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
 ```jsonc

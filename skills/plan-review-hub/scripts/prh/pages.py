@@ -1,6 +1,7 @@
 """The views: hub index, plan page, findings audit and research doc."""
 import datetime
 import functools
+import hashlib
 import html
 import os
 import re
@@ -9,7 +10,8 @@ import sys
 from .config import CFG, _abs
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
-from .markdown import _allowed_link, inline_md, md_file_to_html, sanitise_html
+from .markdown import (_allowed_link, heading_ids, inline_md, md_file_to_html, sanitise_html,
+                       slugify)
 from .mockups import render_mock_frame, render_mockups_card
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
@@ -200,32 +202,39 @@ def render_index(plans, theme_css, segments=()):
     return page_shell(shell_title, trail, body, theme_css)
 
 
-_HEADING = re.compile(r"<h([34]) class='md-h'>(.*?)</h\1>", re.S)
+def _doc_prefixes(docs):
+    """{doc name: the start of its heading ids}, from its name alone: a name that is
+    its own slug keeps it, any other adds six hex of the name's sha1. Should two still
+    meet, the later in (hashed, name) order takes -2, -3 …, so the ids stay unique."""
+    stem = lambda name: re.sub(r"\.md$", "", name)
+    out, used = {}, set()
+    for name in sorted({d for d in docs if isinstance(d, str)}, key=lambda d: (slugify(stem(d)) != stem(d), d)):
+        slug, digest = slugify(stem(name)), hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()
+        base = prefix = slug if slug == stem(name) else f"{slug}-{digest[:6]}"
+        n = 1
+        while prefix in used:
+            n += 1
+            prefix = f"{base}-{n}"
+        used.add(prefix)
+        out[name] = prefix
+    return out
 
 
-def _outline(rendered, n):
+def _outline(rendered, prefix):
     """_outlined, remembered only when its input, the rendered document, takes up to
     128 KiB in memory. This limits what goes into the cache, not the cache's total
     size: an outlined document is larger than its input."""
     cached = sys.getsizeof(rendered) <= 1 << 17
-    return (_outlined if cached else _outlined.__wrapped__)(rendered, n)
+    return (_outlined if cached else _outlined.__wrapped__)(rendered, prefix)
 
 
 @functools.lru_cache(maxsize=256)  # rendered is usually the markdown cache's own string
-def _outlined(rendered, n):
-    """A rendered document with ids on its top two heading levels, and the outline
-    links to them. Only attributes are added: the text that notes are anchored to
-    is unchanged."""
-    links = []
-
-    def mark(m):
-        hid = f"h-{n}-{len(links)}"
-        links.append(f"<li><a href='#{hid}'>{re.sub(r'<[^>]+>', '', m.group(2))}</a></li>")
-        # tabindex lets the outline link hand the heading the keyboard focus
-        return f"<h{m.group(1)} class='md-h' id='{hid}' tabindex='-1'>{m.group(2)}</h{m.group(1)}>"
-
-    rendered = _HEADING.sub(mark, rendered)
-    return rendered, f"<ul class='heads'>{''.join(links)}</ul>" if links else ""
+def _outlined(rendered, prefix):
+    """A rendered document with an id on every heading (see heading_ids), and the
+    outline's links to its top two levels."""
+    rendered, heads = heading_ids(rendered, prefix)
+    links = "".join(f"<li><a href='#{hid}'>{text}</a></li>" for level, hid, text in heads if level < 5)
+    return rendered, f"<ul class='heads'>{links}</ul>" if links else ""
 
 
 def render_plan(plan, plans, theme_css, segments=()):
@@ -334,12 +343,13 @@ def render_plan(plan, plans, theme_css, segments=()):
     # rendered docs, and the outline's entry for each
     doc_sections = []
     doc_links = []
+    prefixes = _doc_prefixes(plan.get("docs", []))
     for doc_file in plan.get("docs", []):
         rendered = plan_doc_html(plan, doc_file)
         if rendered is None:
             continue
         n = len(doc_sections)
-        rendered, heads = _outline(rendered, n)
+        rendered, heads = _outline(rendered, prefixes[doc_file])
         section_name = html.escape(doc_file.replace(".md", "").replace("-", " ").title())
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""
@@ -606,7 +616,7 @@ def render_audit(audit, theme_css):
 
 
 def render_doc(doc, theme_css):
-    rendered, heads = _outline(md_file_to_html(doc['path'], "utf-8"), 0)
+    rendered, heads = _outline(md_file_to_html(doc['path'], "utf-8"), slugify(doc['id']))
     nav = "".join(
         f"<a class='{'active' if d['id']==doc['id'] else ''}' href='/docs/{html.escape(d['id'])}'>"
         f"<span>{html.escape(d['title'])}</span></a>"
