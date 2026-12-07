@@ -1,4 +1,5 @@
 """The hub's token file: one format, one generator, for serve.py, hubctl and prh.state."""
+import contextlib
 import errno
 import os
 import secrets
@@ -50,9 +51,22 @@ def made_for(state, name):
 
 
 def mark_made_for(state, name):
-    """Record that <state>/<name> belongs to this state directory (see made_for)."""
-    with open(os.path.join(state, name + ".for"), "w", encoding="utf-8", newline="") as f:
-        f.write(os.path.realpath(state) + "\n")
+    """Record that <state>/<name> belongs to this state directory (see made_for). The
+    record is written whole, then put in place, so a concurrent start never reads it
+    empty and takes the state for a copy. Every writer writes the same record, so
+    replacing is safe. It is always 0600 (an older, wider one only narrows), and a
+    file already at the temporary name is never touched: making it fails instead."""
+    tmp = os.path.join(state, "%s.tmp-%s" % (name, secrets.token_hex(8)))  # see BLOCK
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with _fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(os.path.realpath(state) + "\n")
+        os.chmod(tmp, 0o600)  # readable by its owner whatever the umask
+        os.replace(tmp, os.path.join(state, name + ".for"))
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        raise
 
 
 def ignore_own_files(state):
@@ -119,15 +133,61 @@ def ensure_token(state, fresh=False):
     replaced = fresh and os.path.exists(path)
     if replaced:
         os.remove(path)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        os.chmod(path, 0o600)
-        if not read_token(state).strip():
-            raise HubError("%s is empty; delete it and start again" % path)
-    else:
-        with os.fdopen(fd, "w") as f:
-            f.write(secrets.token_urlsafe(18) + "\n")
-        os.chmod(path, 0o600)
+    if not os.path.lexists(path):
+        _put_new_token(path)
+    os.chmod(path, 0o600)
+    if not read_token(state).strip():
+        raise HubError("%s is empty; delete it and start again" % path)
     mark_made_for(state, "token")
     return replaced
+
+
+def _put_new_token(path):
+    """Write a new token to a private file of its own, then link it into place, so
+    path is never seen empty or half written, even after a crash. A link never
+    replaces: a concurrent start that got there first keeps its token."""
+    tmp = "%s.tmp-%s" % (path, secrets.token_hex(8))  # ignored, see BLOCK
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with _fdopen(fd, "w") as f:
+            token = secrets.token_urlsafe(18) + "\n"
+            f.write(token)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)  # readable by its owner whatever the umask
+        try:
+            os.link(tmp, path)
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS:
+                raise
+            _write_new(path, token)
+            print("note: this filesystem has no hard links, so the new token was written "
+                  "in place, not atomically", file=sys.stderr)
+    except FileExistsError:
+        pass  # a concurrent start's token is in place: keep it
+    finally:  # only this writer's own file; one a killed start left is private and ignored
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+
+
+# what os.link raises on a filesystem without hard links (exFAT, FAT, some network ones)
+_NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV}
+
+
+def _write_new(path, token):
+    """The write without a link: create path only if new (a concurrent start that got
+    there first keeps its token), then write it."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with _fdopen(fd, "w") as f:
+        f.write(token)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _fdopen(fd, *args, **kwargs):
+    """os.fdopen that closes fd when wrapping it fails, so no descriptor stays open."""
+    try:
+        return os.fdopen(fd, *args, **kwargs)
+    except BaseException:
+        os.close(fd)
+        raise
