@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Run every test_*.py next to this file at once, each in its own process.
+"""Run every test_*.py next to this file at once, each in its own process, with
+test_hub's HttpSmoke class in one more: it takes longer than the rest of that file.
 
-Each file's output is printed as soon as it finishes. Interpreter flags are
-passed on, so `python3 -X dev run_tests.py` checks all of them that way.
+Each process's output is printed as soon as it finishes. Interpreter flags are
+passed on, so `python3 -X dev run_tests.py` checks all of them that way; a relative
+-X pycache_prefix is read from the caller's folder.
 There is no timeout here: the caller sets the overall one (t3-verify or CI).
-Exits 1 if any file fails.
+Exits 1 if any process fails.
 """
 import concurrent.futures
 import glob
@@ -13,31 +15,60 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# puts this folder on the path itself, which -I and -P would otherwise leave out
-CHILD = ("import sys, unittest; sys.path.insert(0, sys.argv[1]); "
-         "unittest.main(module=sys.argv[2], argv=['unittest'])")
+APART = {"test_hub": "HttpSmoke"}  # a test class that gets a process of its own
+# argv: this folder (put on the path here, as -I and -P leave it out), the module,
+# its class that runs apart ("" for none), and "only" for the process that runs it
+CHILD = """
+import sys, unittest
+folder, module, apart, which = sys.argv[1:]
+sys.path.insert(0, folder)
+
+class Loader(unittest.TestLoader):
+    def loadTestsFromTestCase(self, case):
+        if apart and (case.__name__ == apart) != (which == "only"):
+            return self.suiteClass()
+        return super().loadTestsFromTestCase(case)
+
+unittest.main(module=module, argv=["unittest"], testLoader=Loader())
+"""
 
 
-def run(module):
+def interpreter_flags():
+    """This interpreter's flags, for the test processes."""
     flags = subprocess._args_from_interpreter_flags()
-    if sys.pycache_prefix:  # the one -X option used here that the line above drops
-        flags += ["-X", "pycache_prefix=" + sys.pycache_prefix]
-    return subprocess.run([sys.executable, *flags, "-c", CHILD, HERE, module], cwd=HERE,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # and the two -X options used here that the line above drops
+    if sys.pycache_prefix:  # made absolute here: the tests run in another folder
+        flags += ["-X", "pycache_prefix=" + os.path.abspath(sys.pycache_prefix)]
+    if "cpu_count" in sys._xoptions:
+        flags += ["-X", "cpu_count=" + sys._xoptions["cpu_count"]]
+    return flags
+
+
+def run(module, apart, which):
+    return subprocess.run([sys.executable, *interpreter_flags(), "-c", CHILD, HERE, module, apart, which],
+                          cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
 def main():
     modules = sorted(os.path.basename(p)[:-3] for p in glob.glob(os.path.join(HERE, "test_*.py")))
+    jobs = {}  # label: run's arguments
+    for module in modules:
+        apart = APART.get(module)
+        if apart:
+            jobs[f"{module} ({apart})"] = (module, apart, "only")
+            jobs[f"{module} (the rest)"] = (module, apart, "rest")
+        else:
+            jobs[module] = (module, "", "")
     failed = []
-    with concurrent.futures.ThreadPoolExecutor(len(modules)) as pool:
-        running = {pool.submit(run, module): module for module in modules}
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+        running = {pool.submit(run, *args): label for label, args in jobs.items()}
         for future in concurrent.futures.as_completed(running):
-            module, done = running[future], future.result()
-            print(f"===== {module}", flush=True)
+            label, done = running[future], future.result()
+            print(f"===== {label}", flush=True)
             sys.stdout.buffer.write(done.stdout)
             sys.stdout.buffer.flush()
             if done.returncode:
-                failed.append(module)
+                failed.append(label)
     print("FAILED: " + ", ".join(sorted(failed)) if failed else f"OK: {len(modules)} test files")
     return 1 if failed else 0
 

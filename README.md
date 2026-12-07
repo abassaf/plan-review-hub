@@ -282,9 +282,9 @@ python3 skills/plan-review-hub/scripts/validate_skill.py --bench
 ```
 
 The validator checks skill metadata, Codex UI metadata, JSON plan files and server syntax.
-With `--smoke` it also starts the server for a smoke test and runs the test suites
-(`scripts/test_hub.py` and `scripts/test_hubctl.py`, standard library only). `--bench` checks
-the speed budgets on a synthetic project (`scripts/bench_hub.py`).
+With `--smoke` it also starts the server for a smoke test and runs the tests
+(`scripts/run_tests.py`, which runs every `scripts/test_*.py` side by side, standard library
+only). `--bench` checks the speed budgets on a synthetic project (`scripts/bench_hub.py`).
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the tests and `--smoke` on every pull
 request: on Linux with Python 3.9 and 3.15, and on macOS. It also loads the example pages

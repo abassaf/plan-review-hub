@@ -186,8 +186,7 @@ def check_server_syntax() -> None:
 
 
 def run_test_suite() -> None:
-    for suite in ("scripts/test_hub.py", "scripts/test_hubctl.py"):
-        run_checked([sys.executable, suite])
+    run_checked([sys.executable, "scripts/run_tests.py"])  # every test_*.py
 
 
 def run_bench() -> None:

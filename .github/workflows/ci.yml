@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Unit tests
-        run: python -X dev -W always::ResourceWarning -m unittest test_hub test_hubctl test_review
+        run: python -X dev -W always::ResourceWarning run_tests.py
       - name: Skill checks and server smoke
         run: python validate_skill.py --smoke
 

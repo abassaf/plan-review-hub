@@ -2075,15 +2075,24 @@ def spawn(root, *flags, env_extra=None, log_name="server.log"):
     return proc, log
 
 
+def stop_server(proc):
+    """Kill and reap a server. If kill raises or the wait times out, terminate it and
+    wait once more, so it does not outlive the test, then raise that first error."""
+    try:
+        proc.kill()
+        proc.wait(timeout=3)
+    except Exception:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=3)
+        raise
+
+
 def launch(case, root, *flags, env_extra=None):
     """A running server, stopped when the test ends; (process, port, log path)."""
     proc, log = spawn(root, *flags, env_extra=env_extra)
-
-    def stop():
-        proc.kill()
-        proc.wait(timeout=3)
-
-    case.addCleanup(stop)
+    case.addCleanup(stop_server, proc)
     deadline = time.time() + 5
     while True:
         # the server picks its port and prints it once it is listening, and the
@@ -2336,7 +2345,7 @@ class HttpSmoke(unittest.TestCase):
             sock = self.connect(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
             with contextlib.closing(http.client.HTTPResponse(sock, method="GET")) as reply:
                 reply.begin()
-                reply.read()  # raises if the reply is cut short
+                reply.read().decode("utf-8")  # raises if the reply is cut short, or not UTF-8
             self.assertEqual(sock.recv(1), b"")  # the server has closed
         time.sleep(0.2)  # for anything logged after that
         log = read(self.log)
@@ -3503,6 +3512,89 @@ class HttpSmoke(unittest.TestCase):
         with mock.patch.dict(serve.CFG, stateDir=self.state):  # names only: nothing is made elsewhere
             names = sorted(os.path.basename(serve.feedback_file_path(k)) for k in keys)
         self.assertEqual(sorted(os.listdir(os.path.join(self.state, "feedback"))), names)
+
+
+class ServerCleanup(unittest.TestCase):
+    """The server launch() starts is reaped even when stopping it goes wrong."""
+
+    def stop_of(self, proc):
+        """The cleanup launch() registers for a server that is this process."""
+        root = tempfile.mkdtemp(prefix="prh-stop-")
+        self.addCleanup(shutil.rmtree, root, True)
+        log = write(root, "server.log", "running on 127.0.0.1:1\n  HUB x\n\n")
+        case = mock.Mock()
+        with mock.patch(__name__ + ".spawn", return_value=(proc, log)):
+            launch(case, root)
+        (stop, *args), _ = case.addCleanup.call_args
+        return lambda: stop(*args)
+
+    def test_a_failed_kill_still_ends_the_child(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(type(proc).kill, proc)
+        error = PermissionError("cannot kill")
+        with mock.patch.object(proc, "kill", side_effect=error):
+            with self.assertRaises(PermissionError) as caught:
+                self.stop_of(proc)()
+        self.assertIs(caught.exception, error)
+        self.assertIsNotNone(proc.returncode)  # reaped, not only signalled
+
+    def test_a_wait_that_times_out_is_retried_once(self):
+        first, second = (subprocess.TimeoutExpired("serve.py", 3) for _ in range(2))
+        for waits in ([first, 0], [first, second]):
+            with self.subTest(waits=waits):
+                proc = mock.Mock(**{"wait.side_effect": list(waits), "poll.return_value": None})
+                with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    self.stop_of(proc)()
+                self.assertIs(caught.exception, first)
+                proc.terminate.assert_called_once_with()
+                self.assertEqual(proc.wait.call_count, 2)
+
+
+# a stand-in test class that notes how its process was started
+RUNNER_NOTE = """
+class {name}(unittest.TestCase):
+    def test_note(self):
+        with open(os.path.join(os.environ["NOTES"], "{name}"), "a") as fh:
+            fh.write(json.dumps([os.getpid(), sys.pycache_prefix, sys._xoptions.get("cpu_count")]) + "\\n")
+"""
+
+
+class Runner(unittest.TestCase):
+    """run_tests.py, on a folder of stand-in test files, and who calls it."""
+
+    def test_one_process_a_file_and_one_for_the_slow_class(self):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="prh-runner-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        for module, names in (("test_hub", ("HttpSmoke", "Other")), ("test_more", ("More",))):
+            write(root, f"scripts/{module}.py", "import json, os, sys, unittest\n"
+                  + "".join(RUNNER_NOTE.format(name=name) for name in names))
+        shutil.copy(os.path.join(HERE, "run_tests.py"), os.path.join(root, "scripts"))
+        for folder in ("notes", "caller"):
+            os.makedirs(os.path.join(root, folder))
+        caller = os.path.join(root, "caller")
+        done = subprocess.run(
+            [sys.executable, "-X", "pycache_prefix=cache", "-X", "cpu_count=3",
+             os.path.join(root, "scripts", "run_tests.py")],
+            cwd=caller, env=dict(os.environ, NOTES=os.path.join(root, "notes")),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("OK: 2 test files", done.stdout)
+        notes = {name: [json.loads(line) for line in read(os.path.join(root, "notes", name)).splitlines()]
+                 for name in ("HttpSmoke", "Other", "More")}
+        self.assertEqual({name: len(runs) for name, runs in notes.items()}, dict.fromkeys(notes, 1))
+        self.assertEqual(len({runs[0][0] for runs in notes.values()}), 3)  # three processes
+        for name, [(_, prefix, cpus)] in notes.items():
+            with self.subTest(name=name):
+                self.assertEqual((prefix, cpus), (os.path.join(caller, "cache"), "3"))
+
+    def test_the_skill_smoke_runs_every_test_file(self):
+        spec = importlib.util.spec_from_file_location("validate_skill", os.path.join(HERE, "validate_skill.py"))
+        validate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validate)
+        with mock.patch.object(validate, "run_checked") as run:
+            validate.run_test_suite()
+        run.assert_called_once_with([sys.executable, "scripts/run_tests.py"])
 
 
 def headers_with(cookie=None):
