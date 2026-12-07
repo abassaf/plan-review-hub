@@ -56,12 +56,11 @@ def mark_made_for(state, name):
     empty and takes the state for a copy. Every writer writes the same record, so
     replacing is safe. It is always 0600 (an older, wider one only narrows), and a
     file already at the temporary name is never touched: making it fails instead."""
+    record = (os.path.realpath(state) + "\n").encode("utf-8")
     tmp = os.path.join(state, "%s.tmp-%s" % (name, secrets.token_hex(8)))  # see BLOCK
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
-        with _fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            f.write(os.path.realpath(state) + "\n")
-        os.chmod(tmp, 0o600)  # readable by its owner whatever the umask
+        _write_private(fd, record)
         os.replace(tmp, os.path.join(state, name + ".for"))
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -152,23 +151,19 @@ def _put_new_token(path):
     """Write a new token to a private file of its own, then link it into place, so
     path is never seen empty or half written, even after a crash. A link never
     replaces: a concurrent start that got there first keeps its token."""
+    token = (secrets.token_urlsafe(18) + "\n").encode()
     tmp = "%s.tmp-%s" % (path, secrets.token_hex(8))  # ignored, see BLOCK
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
-        with _fdopen(fd, "w") as f:
-            token = secrets.token_urlsafe(18) + "\n"
-            f.write(token)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)  # readable by its owner whatever the umask
+        _write_private(fd, token)
         try:
             os.link(tmp, path)
-        except OSError as exc:
-            if exc.errno not in _NO_HARD_LINKS:
-                raise
+        except FileExistsError:
+            raise
+        except OSError as exc:  # no hard links here (FAT, exFAT, some network filesystems)
             _write_new(path, token)
-            print("note: this filesystem has no hard links, so the new token was written "
-                  "in place, not atomically", file=sys.stderr)
+            print("note: the new token could not be linked into place (%s), so it was "
+                  "written in place, not atomically" % (exc.strerror or exc), file=sys.stderr)
     except FileExistsError:
         pass  # a concurrent start's token is in place: keep it
     finally:  # only this writer's own file; one a killed start left is private and ignored
@@ -176,24 +171,21 @@ def _put_new_token(path):
             os.remove(tmp)
 
 
-# what os.link raises on a filesystem without hard links (exFAT, FAT, some network ones)
-_NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV}
-
-
 def _write_new(path, token):
     """The write without a link: create path only if new (a concurrent start that got
     there first keeps its token), then write it."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with _fdopen(fd, "w") as f:
-        f.write(token)
-        f.flush()
-        os.fsync(f.fileno())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    _write_private(fd, token)
 
 
-def _fdopen(fd, *args, **kwargs):
-    """os.fdopen that closes fd when wrapping it fails, so no descriptor stays open."""
+def _write_private(fd, data):
+    """Write data whole to fd, a file this start just made, sync it to disk and close
+    fd. The file is 0600 whatever the umask: the mode is set on the descriptor, never
+    by a name that could meanwhile be a link."""
     try:
-        return os.fdopen(fd, *args, **kwargs)
-    except BaseException:
+        if hasattr(os, "fchmod"):  # not on Windows before 3.13, where 0600 means nothing
+            os.fchmod(fd, 0o600)
+        _write_all(fd, data)
+        os.fsync(fd)
+    finally:
         os.close(fd)
-        raise
