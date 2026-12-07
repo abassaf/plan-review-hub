@@ -436,16 +436,24 @@ _INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)
 
 _FM_KEY = re.compile(r"^(\w[\w .\t-]*):(?:[ \t]+(.*))?$")  # one class up to ":", so no backtracking
 _FM_ITEM = re.compile(r"^[ \t]*-(?:[ \t]+(.*))?$")
+_FM_QUOTED = re.compile(r""""[^"\\]*(?:\\.[^"\\]*)*"|'[^']*(?:''[^']*)*'""")  # one string, nothing after it
 
 
 def _fm_scalar(value):
     """A one-line value as text, or None if it is more than that."""
     quote = value[:1]
     if quote in ('"', "'"):
-        if len(value) < 2 or value[-1] != quote:
+        if not _FM_QUOTED.fullmatch(value):
             return None
         return value[1:-1].replace("''", "'") if quote == "'" else re.sub(r'\\(["\\])', r"\1", value[1:-1])
     return None if quote in ("{", "[", "|", ">") else value
+
+
+def _fm_entry(value):
+    """A list entry as text, or None if it is more than that, such as a mapping."""
+    if value[:1] not in ('"', "'") and re.search(r":(\s|$)", value):
+        return None
+    return _fm_scalar(value)
 
 
 def _fm_pairs(lines):
@@ -457,10 +465,7 @@ def _fm_pairs(lines):
             continue
         item = _FM_ITEM.match(line)
         if item and items is not None:
-            value = (item.group(1) or "").strip()
-            if value[:1] not in ('"', "'") and (": " in value or value.endswith(":")):
-                return None  # a list of mappings
-            items.append(_fm_scalar(value))
+            items.append(_fm_entry((item.group(1) or "").strip()))
             if items[-1] is None:
                 return None
             continue
@@ -473,7 +478,7 @@ def _fm_pairs(lines):
         if not raw:
             value = items = []
         elif raw[0] == "[" and raw[-1] == "]":
-            value = [_fm_scalar(v.strip()) for v in raw[1:-1].split(",") if v.strip()]
+            value = [_fm_entry(v.strip()) for v in raw[1:-1].split(",") if v.strip()]
         else:
             value = _fm_scalar(raw)
         if value is None or (isinstance(value, list) and None in value):

@@ -503,6 +503,16 @@ class MarkdownGoldens(ProjectCase):
                            f"<pre class='code-block'><code>{html.escape(block)}</code></pre>\n<p>after</p>")
         self.check("---\n---\nafter", "<p>after</p>")
 
+    def test_frontmatter_lists_of_mappings_stay_a_code_block(self):
+        for block in ("tags: [name: Ada, role: editor]", "a: [b:]", "a: [x, y:\tz]", "a:\n- b:\tc",
+                      'a: ["b": "c"]', 'a:\n- "b": "c"', "a: 'b': 'c'"):
+            with self.subTest(block=block):
+                self.check(f"---\n{block}\n---", f"<pre class='code-block'><code>{html.escape(block)}</code></pre>")
+        # a colon in quotes, or with no space after it, is only text
+        self.check("---\ntags: ['a: b', \"say \\\"hi\\\"\", 'it''s', c:d]\n---", "<div class='fm'><p class='fm-tags'>"
+                   "<span class='badge'>a: b</span> <span class='badge'>say &quot;hi&quot;</span> "
+                   "<span class='badge'>it&#x27;s</span> <span class='badge'>c:d</span></p></div>")
+
     def test_frontmatter_only_opens_a_document(self):
         # a rule with a blank line after it, or with no closing line, is still a rule,
         # and a block further down or inside a quote is not a document's start
@@ -518,7 +528,8 @@ class MarkdownGoldens(ProjectCase):
     def test_a_long_frontmatter_line_never_hangs(self):
         gap = " " * 200000
         self.assertEqual(render_in_child([f"---\n{line}\n---" for line in
-                                          (f"a{gap}x", f"a{gap}: 1", f"- {gap}x", f"a: [{',' * 200000}]")]), [])
+                                          (f"a{gap}x", f"a{gap}: 1", f"- {gap}x", f"a: [{',' * 200000}]",
+                                           'a: "' + '\\"' * 100000, "a: '" + "''" * 100000)]), [])
 
     def test_hostile_frontmatter_is_only_ever_text(self):
         bad = "\"'><img src=x onerror=alert(1)></dd><script>"
