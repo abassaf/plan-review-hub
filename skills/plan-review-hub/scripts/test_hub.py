@@ -2151,17 +2151,25 @@ def spawn(root, *flags, env_extra=None, log_name="server.log"):
 
 
 def stop_server(proc):
-    """Kill and reap a server. If kill raises or the wait times out, terminate it and
-    wait once more, so it does not outlive the test, then raise that first error."""
-    try:
-        proc.kill()
-        proc.wait(timeout=3)
-    except Exception:
-        with contextlib.suppress(OSError):
-            proc.terminate()
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=3)
-        raise
+    """Kill and reap a server so it does not outlive its test, retrying what fails a
+    bounded number of times, then raise the first error there was."""
+    errors = []
+
+    def worked(step, **kw):
+        try:
+            step(**kw)
+            return True
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(exc)
+            return False
+
+    if not any(worked(proc.kill) for _ in range(3)):  # any stops at the first success
+        worked(proc.terminate)
+    if not worked(proc.wait, timeout=3):  # reaped whatever kill did; one more round
+        worked(proc.kill)
+        worked(proc.wait, timeout=3)
+    if errors:
+        raise errors[0]
 
 
 def launch(case, root, *flags, env_extra=None):
@@ -3614,6 +3622,29 @@ class ServerCleanup(unittest.TestCase):
         self.assertIs(caught.exception, error)
         self.assertIsNotNone(proc.returncode)  # reaped, not only signalled
 
+    def test_one_failed_kill_is_retried(self):
+        # terminate cannot stand in for it: this child ignores SIGTERM
+        proc = subprocess.Popen([sys.executable, "-c",
+                                 "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                                 "print(flush=True); time.sleep(30)"], stdout=subprocess.PIPE)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(type(proc).kill, proc)
+        proc.stdout.readline()  # it ignores the signal from here on
+        error, kill, calls = OSError("busy"), proc.kill, []
+
+        def fails_once():
+            calls.append(None)
+            if len(calls) == 1:
+                raise error
+            kill()
+
+        with mock.patch.object(proc, "kill", fails_once):
+            with self.assertRaises(OSError) as caught:
+                self.stop_of(proc)()
+        self.assertIs(caught.exception, error)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)  # killed, and reaped
+
     def test_a_wait_that_times_out_is_retried_once(self):
         first, second = (subprocess.TimeoutExpired("serve.py", 3) for _ in range(2))
         for waits in ([first, 0], [first, second]):
@@ -3622,8 +3653,7 @@ class ServerCleanup(unittest.TestCase):
                 with self.assertRaises(subprocess.TimeoutExpired) as caught:
                     self.stop_of(proc)()
                 self.assertIs(caught.exception, first)
-                proc.terminate.assert_called_once_with()
-                self.assertEqual(proc.wait.call_count, 2)
+                self.assertEqual((proc.kill.call_count, proc.wait.call_count), (2, 2))
 
 
 # a stand-in test class that notes how its process was started
