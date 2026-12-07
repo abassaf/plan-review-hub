@@ -2659,6 +2659,19 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("if (sel?.isCollapsed && keyAt > Date.now() - 300 && !docked() && !POP.contains(doc.activeElement))"
                       " hidePop();", script)
         self.assertIn("const hidePop = () => { POP.hidden = true; snap = null; };", script)
+        # only keys that move a selection count, and a pointer resets them: a Shift press and then
+        # a click is not a keyboard collapse
+        self.assertIn("if (/^(Arrow|Home|End|Page)/.test(e.key)) keyAt = Date.now();", script)
+        self.assertIn("on('pointerdown', () => { keyAt = 0; });", script)
+        # a jump clears the last pulse before it reads the text, which its spans split
+        self.assertRegex(script, r"function jump\(a, id, label\) \{\s+stopPulse\(\);[^\n]*\n\s+const hit = locate\(a\);")
+        # Cite takes the lowest free id and stops at the 200 /submit takes, saying so
+        self.assertIn("id = AN.free(new Set([...cites.keys(), ...toks.map(x => x.id)]));", script)
+        self.assertIn("if (!id || toks.filter(x => cites.has(x.id)).length >= 200) return toast(0, el('span', '', "
+                      "'A review holds at most 200 citations. Remove one to cite this passage.'));", script)
+        from prh.cite import MOST_CITATIONS
+        self.assertEqual(MOST_CITATIONS, 200)
+        self.assertNotIn("nextCite", script)
 
     def test_a_review_keeps_the_citations_whose_chips_are_still_in_their_fields(self):
         anchor = {"v": 1, "doc": "proposal.md", "section": "proposal", "exact": "Alpha body.",

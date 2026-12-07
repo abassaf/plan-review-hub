@@ -127,7 +127,7 @@ function toast(ms, ...parts) {
 const form = byId('fbform');
 // Notes fields: chips in the editor, a token per chip in its textarea
 const cites = new Map(Object.entries(JSON.parse(form?.dataset.cites || '{}'))), eds = [];
-let lastEd, nextCite = 1;
+let lastEd;
 const plain = node => AN.text(node, id => AN.cited(id, cites.get(id)));
 const keep = ed => { ed.previousElementSibling.value = plain(ed); };
 function frag(text) {
@@ -142,11 +142,9 @@ if (form && AN) {
     ed.dataset.placeholder = ta.placeholder;
     ed.dataset.target = ta.id ? 'notes' : 'decisionNotes.' + ta.name.slice(9);
     if (ta.id) ed.setAttribute('aria-labelledby', 'notes-q');
-    for (const m of ta.value.matchAll(/#cite=c(\d+)/g)) nextCite = Math.max(nextCite, +m[1] + 1);
     ed.append(frag(ta.value));
     ta.hidden = true; ta.after(ed); eds.push(ed);
   }
-  for (const id of cites.keys()) nextCite = Math.max(nextCite, +id.slice(1) + 1);
   form.addEventListener('input', e => { const ed = within(e.target, '.ed'); if (ed) keep(ed); });
   form.addEventListener('focusin', e => { lastEd = within(e.target, '.ed') || lastEd; });
   // pasted as plain text
@@ -351,6 +349,7 @@ function pulse(idx, at) {
   stopPulse = () => { timers.forEach(clearTimeout); types.forEach(t => removeEventListener(t, off, true)); unmark('_p'); stopPulse = () => {}; };
 }
 function jump(a, id, label) {
+  stopPulse();  // its spans split the text the index reads
   const hit = locate(a);
   if (!hit) return notice(a, id, label);
   const [idx, at, root] = hit, d = root.closest('details'), r = rangeOf(idx, at);
@@ -397,7 +396,10 @@ function place(ed, node) {
   ed.at = r; keep(ed);
 }
 function cite() {
-  const {anchor, label} = snap, id = 'c' + nextCite++, ch = (cites.set(id, {anchor, label}), chip(id));
+  const toks = eds.flatMap(ed => AN.split(ed.previousElementSibling.value).filter(x => x.id)), id = AN.free(new Set([...cites.keys(), ...toks.map(x => x.id)]));
+  // as many as /submit takes
+  if (!id || toks.filter(x => cites.has(x.id)).length >= 200) return toast(0, el('span', '', 'A review holds at most 200 citations. Remove one to cite this passage.'));
+  const {anchor, label} = snap, ch = (cites.set(id, {anchor, label}), chip(id));
   let ed = eds.includes(lastEd) ? lastEd : eds.find(x => x.dataset.target === 'notes');
   const keys = POP.contains(doc.activeElement);
   hidePop(); getSelection()?.removeAllRanges();
@@ -573,6 +575,7 @@ if (POP) {
   on('mouseup', e => setTimeout(() => evaluateSelection(e.target), e.detail > 1 ? 500 : 0));
   // a touch selection may not end with a mouseup
   on('touchend', e => setTimeout(() => evaluateSelection(e.target), 60));
+  on('pointerdown', () => { keyAt = 0; });
   on('selectionchange', () => {
     const sel = getSelection(), ed = sel?.rangeCount && within(sel.anchorNode, '.ed');
     if (ed) ed.at = sel.getRangeAt(0).cloneRange();  // where Cite puts a chip
@@ -589,7 +592,7 @@ if (POP) {
   addEventListener('blur', away);
   on('keydown', e => {
     const t = e.target, mod = e.metaKey || e.ctrlKey, field = /^(TEXTAREA|INPUT|SELECT)$/.test(t.tagName) || t.isContentEditable;
-    keyAt = Date.now();
+    if (/^(Arrow|Home|End|Page)/.test(e.key)) keyAt = Date.now();
     if (e.key === 'Escape') {
       if (cpop && !cpop.hidden) return void (cpop.hidden = true, cpop.from.focus());
       return void (POP.hidden || hidePop());
