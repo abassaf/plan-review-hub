@@ -566,6 +566,20 @@ class PageFrame(ProjectCase):
         self.assertTrue(used)
         self.assertEqual(set(re.findall(r"<symbol id='i-([a-z]+)'", body)), used)
 
+    def test_every_outline_heading_can_take_the_focus(self):
+        # hub.js focuses an outline link's target, which a bare heading refuses
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        path = write(self.plans, "x/a.md", "# One\n\n## Two\n")
+        plans = serve.load_plans()
+        doc = {"id": "r", "title": "R", "tagline": "", "path": path}
+        for view, page in (("plan", serve.render_plan(plans[0], plans, "")),
+                           ("research", sys.modules["prh.pages"].render_doc(doc, ""))):
+            targets = re.findall(r"<a href='#(h-[\d-]+)'>", page)
+            self.assertEqual(len(targets), 2, view)
+            for hid in targets:
+                with self.subTest(view=view, heading=hid):
+                    self.assertRegex(page, rf"<h[34] class='md-h' id='{hid}' tabindex='-1'>")
+
 
 # ─── render cache ────────────────────────────────────────────────────────────
 
@@ -2474,7 +2488,7 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
         self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
         self.assertIn("<li><a href='#h-0-0'>Proposal</a></li>", page)
-        self.assertIn("<h3 class='md-h' id='h-0-0'>Proposal</h3>", page)
+        self.assertIn("<h3 class='md-h' id='h-0-0' tabindex='-1'>Proposal</h3>", page)
         self.assertEqual(page.count("0 of 1 docs read"), 2)
         # the verdict and each decision stay real radio inputs, inside the form
         form = page[page.index("<form id='fbform'"):page.index("</form>")]
@@ -2564,7 +2578,7 @@ class HttpSmoke(unittest.TestCase):
     def test_heading_ids_leave_the_annotated_text_alone(self):
         write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")
         page = self.page("/plan/alpha")
-        self.assertIn("<h3 class='md-h' id='h-0-0'>One <em>two</em></h3>", page)
+        self.assertIn("<h3 class='md-h' id='h-0-0' tabindex='-1'>One <em>two</em></h3>", page)
         self.assertIn("<li><a href='#h-0-0'>One two</a></li><li><a href='#h-0-1'>Three</a></li></ul>", page)
         self.assertNotIn("h-0-2", page)  # the outline stops at the second level
 
