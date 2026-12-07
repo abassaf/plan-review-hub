@@ -260,10 +260,10 @@ On a filesystem with hard links, a new token is written to a private `token.tmp-
 first, then linked into place, so `token` appears whole or not at all. A `token.tmp-*`
 left by a start that was killed can be deleted; like the token files, git ignores it only
 while the hub's lines end the `.gitignore`. Without hard links, such as on FAT or exFAT,
-the hub writes `token` in place, as before, and says so: a start that fails, is
-interrupted or is killed while writing it can leave an empty `token`, which the next start
-refuses (delete it and start again), and a start at the same moment can read it before it
-is complete. Any other error while putting the token in place stops the start.
+the hub writes `token` in place, as before, and says so: a start killed while writing it
+can leave an empty `token`, which the next start refuses (delete it and start again), and
+a start at the same moment can read it before it is complete. Any other error while
+putting the token in place stops the start.
 
 Still add `.planning-hub/` to your project's `.gitignore`, so git also leaves your
 reviews, progress and the server log out of your commits.

@@ -1,5 +1,4 @@
 """The hub's token file: one format, one generator, for serve.py, hubctl and prh.state."""
-import contextlib
 import errno
 import os
 import secrets
@@ -51,20 +50,9 @@ def made_for(state, name):
 
 
 def mark_made_for(state, name):
-    """Record that <state>/<name> belongs to this state directory (see made_for). The
-    record is written whole, then put in place, so a concurrent start never reads it
-    empty and takes the state for a copy. Every writer writes the same record, so
-    replacing is safe. It is always 0600 (an older, wider one only narrows), and a
-    file already at the temporary name is never touched: making it fails instead."""
-    record = (os.path.realpath(state) + "\n").encode("utf-8")
-    tmp = os.path.join(state, "%s.tmp-%s" % (name, secrets.token_hex(8)))  # see BLOCK
-    _write_private(tmp, record)  # a file already at that name makes it fail, untouched
-    try:
-        os.replace(tmp, os.path.join(state, name + ".for"))
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(tmp)
-        raise
+    """Record that <state>/<name> belongs to this state directory (see made_for)."""
+    with open(os.path.join(state, name + ".for"), "w", encoding="utf-8", newline="") as f:
+        f.write(os.path.realpath(state) + "\n")
 
 
 def ignore_own_files(state):
@@ -139,65 +127,15 @@ def ensure_token(state, fresh=False):
     replaced = fresh and os.path.exists(path)
     if replaced:
         os.remove(path)
-    if not os.path.lexists(path):
-        _put_new_token(path)
-    os.chmod(path, 0o600)
-    if not read_token(state).strip():
-        raise HubError("%s is empty; delete it and start again" % path)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        os.chmod(path, 0o600)
+        if not read_token(state).strip():
+            raise HubError("%s is empty; delete it and start again" % path)
+    else:
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(18) + "\n")
+        os.chmod(path, 0o600)
     mark_made_for(state, "token")
     return replaced
-
-
-def _put_new_token(path):
-    """Write a new token to a private file of its own, then link it into place, so
-    path is never seen empty or half written, even after a crash. A link never
-    replaces: a concurrent start that got there first keeps its token."""
-    token = (secrets.token_urlsafe(18) + "\n").encode()
-    tmp = "%s.tmp-%s" % (path, secrets.token_hex(8))  # ignored, see BLOCK
-    _write_private(tmp, token)
-    try:
-        try:
-            os.link(tmp, path)
-        except OSError as exc:
-            if exc.errno not in _CANNOT_LINK:  # FileExistsError included: kept below
-                raise
-            # only if new: a concurrent start's token stays. Left as it is on failure, as
-            # on main: another start may already have replaced it, so it isn't ours to remove
-            _write_private(path, token, remove_on_failure=False)
-            print("note: the new token could not be linked into place (%s), so it was "
-                  "written in place, not atomically" % (exc.strerror or exc), file=sys.stderr)
-    except FileExistsError:
-        pass  # a concurrent start's token is in place: keep it
-    finally:  # only this writer's own file; one a killed start left is private and ignored
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(tmp)
-
-
-# what os.link raises where it can't make a hard link (FAT, exFAT, some network
-# filesystems; Windows FAT says EINVAL). Any other error fails the start.
-_CANNOT_LINK = {errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-                errno.EXDEV, errno.EINVAL}
-
-
-def _write_private(path, data, remove_on_failure=True):
-    """Make path, only if new (FileExistsError otherwise, and that file is left alone),
-    and write data whole to it, synced to disk. If anything fails after path is made
-    and remove_on_failure is set (a temporary name no one else can hold), it is
-    removed, so only a killed process leaves it short. It is 0600 whatever the
-    umask: on POSIX the mode is set on the descriptor, never by a name that could
-    meanwhile be a link. Windows can't say 0600, and its os.fchmod needs a handle that
-    can read attributes."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        try:
-            if os.name == "posix":
-                os.fchmod(fd, 0o600)
-            _write_all(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except BaseException:
-        if remove_on_failure:
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(path)
-        raise
