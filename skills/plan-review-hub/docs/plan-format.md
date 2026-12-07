@@ -188,12 +188,20 @@ whitespace counted as one space:
 | `section` | The heading part of each heading id (below), from the top heading down, joined with `/` |
 | `exact` | The cited text, up to 8,000 characters |
 | `prefix`, `suffix` | Up to 32 characters before and after it |
-| `start`, `end` | Its offsets in the document's whitespace-normalised text when cited |
+| `start`, `end` | Its offsets in the document's whitespace-normalised text when cited, in UTF-16 code units as the browser counts them (an emoji counts two) |
+| `unique` | `true` when `exact` occurred only once in the document when cited |
 
-To find the passage, look for `exact` with `prefix` before it and `suffix` after it. If
-that matches more than one place, the offsets pick it only when they still match exactly;
-otherwise use the one place `exact` occurs. If none of these settles it, treat the
-passage as changed: the hub marks such a chip "text changed" and never guesses.
+The document's text is its rendered text, with a break between blocks such as paragraphs,
+list items and table cells, and each run of whitespace as one space. Clipping never splits
+a character: `exact`, `prefix` and `suffix` end on whole characters. To find the passage:
+
+1. If `exact`, `prefix` and `suffix` are all still at `start`, that is it.
+2. Otherwise, if exactly one place has `exact` with `prefix` before it and `suffix` after
+   it, that is it.
+3. Otherwise, if `unique` is `true` and `exact` occurs exactly once, that is it.
+4. Otherwise the passage is unresolved: treat it as changed. The hub marks such a chip
+   "text changed", highlights nothing and never guesses; an agent must not guess either.
+   Use the quote as context, and ask the reviewer if the edit depends on the exact place.
 
 Comments and cuts made on a plan page save the same `anchor` beside their older fields.
 Older records without one are found by their saved text.
@@ -201,8 +209,10 @@ Older records without one are found by their saved text.
 **Heading ids.** Each document's headings get ids of the form `<doc>--<heading>`, where
 both parts are lower-case slugs and `<doc>` is the file name without `.md`
 (`proposal.md`'s "Risks & rollout" is `proposal--risks-rollout`). A repeated heading
-adds `-1`, `-2`, as does a second document whose name gives the same slug. They depend only on the
-document's name and the heading text, so they survive edits elsewhere. `#cite=c1` and
+adds `-1`, `-2`. When two documents' names give the same slug, one whose name is not
+that slug itself adds `-` and the first 6 hex digits of the SHA-1 of its file name
+(`a b.md` beside `a-b.md` is `a-b-bb7ef9`). Ids depend only on the documents' names and
+the heading text, so they survive edits elsewhere and reordering. `#cite=c1` and
 `#q=<anchor as URL-encoded JSON>` links open a plan page at the cited passage.
 
 ---

@@ -192,10 +192,14 @@ a markdown link such as `[Proposal › Scope: “keep one port”](#cite=c2)`, a
 `citations.c2` holds the passage: `target` (`notes` or `decisionNotes.<decision id>`),
 `label` (document › heading path) and `anchor`. To act on it, open the plan file named by
 `anchor.doc`, find `anchor.exact` where it follows `anchor.prefix` and precedes
-`anchor.suffix` (whitespace runs count as one space), and apply the note to that passage.
-If the text is no longer there, say so instead of guessing; the link text still quotes it.
-Comments and cuts made in the plan carry the same `anchor`. `docs/plan-format.md` has the
-details.
+`anchor.suffix` (whitespace runs count as one space, and table cells, list items and
+other blocks are apart), and apply the note to that passage. Comments and cuts made in the
+plan carry the same `anchor`; `docs/plan-format.md` has the matching rules.
+
+**Never guess where a citation points.** If the passage is not found by those rules, or
+the hub shows its chip as "text changed", do not pick a likely spot, even a near match or
+the only other copy of the words. Read the saved quote and the note as context only. If
+the change you would make depends on the exact place, ask the reviewer before you edit.
 
 Plans with `approve` or `approve_with_changes` proceed to dispatch.
 Plans with `hold` wait for further discussion.
