@@ -315,6 +315,14 @@ class DesignSystem(unittest.TestCase):
         # on a phone and had a wider column); a wide table still scrolls in its own box
         self.assertIn(".anno-content,.lead{overflow-wrap:break-word}", wide)
 
+    def test_a_long_audit_verdict_wraps_inside_its_card(self):
+        # "Fixed in <64-character commit id>" has nowhere to break at a space
+        rules = css_rules("hub.css")
+        self.assertEqual({p: rules[".verdict"].get(p) for p in ("max-width", "white-space", "overflow-wrap")},
+                         {"max-width": "100%", "white-space": "normal", "overflow-wrap": "anywhere"})
+        for other in (".badge", ".chip"):
+            self.assertEqual(rules[other]["white-space"], "nowrap")
+
     def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
         checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}
         colours = {name for name, value in self.light.items() if value.startswith("#")}
