@@ -236,7 +236,7 @@ def _load_openspec(changes_dir):
         proposal_path = os.path.join(cdir, "proposal.md")
         if "title" not in p or "tagline" not in p:
             proposal_text = ""
-            if os.path.isfile(proposal_path):
+            if os.path.isfile(proposal_path) and _doc_in_plan(cdir, proposal_path):
                 proposal_text = read_text(proposal_path)
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
@@ -315,15 +315,24 @@ def plan_version(plan_dir):
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
+def _doc_in_plan(pdir, path):
+    """True when a plan's document, links resolved, is inside its plan folder, and
+    that folder inside the directory the plan is listed from, as for mockups."""
+    changes = os.path.join(REPO, "openspec", "changes")
+    listing = changes if os.path.dirname(pdir) == changes else _abs(CFG["plansDir"])
+    folder = os.path.realpath(pdir)
+    return _within(os.path.realpath(listing), folder) and _within(folder, os.path.realpath(path))
+
+
 def plan_doc_html(plan, filename):
-    """A plan document rendered, or None if it is missing or empty, or the
-    entry is not a file name (a review plan's before/after entry, which only
-    a review-mode page can show)."""
+    """A plan document rendered, or None if it is missing or empty, or resolves
+    outside its plan folder, or the entry is not a file name (a review plan's
+    before/after entry, which only a review-mode page can show)."""
     pdir = plan.get("_dir", "")
     if not isinstance(filename, str):
         return None
     path = os.path.join(pdir, filename)
-    if not pdir or not os.path.isfile(path) or not os.path.getsize(path):
+    if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
         return None
     return md_file_to_html(path)
 
@@ -354,10 +363,13 @@ def load_audits():
     if not os.path.isdir(d):
         return []
     audits = []
+    root = os.path.realpath(d)
     for name in sorted(os.listdir(d)):
         if not name.endswith(".json"):
             continue
         path = os.path.join(d, name)
+        if not _within(root, os.path.realpath(path)):  # linked in from outside: not listed
+            continue
         try:
             a = json.loads(read_text(path))
         except Exception:
@@ -391,10 +403,13 @@ def load_research_docs():
     if not os.path.isdir(d):
         return []
     docs = []
+    root = os.path.realpath(d)
     for fname in sorted(os.listdir(d)):
         if not fname.endswith(".md"):
             continue
         fpath = os.path.join(d, fname)
+        if not _within(root, os.path.realpath(fpath)):  # linked in from outside: not listed
+            continue
         try:
             text = read_text(fpath, "utf-8")
         except Exception:

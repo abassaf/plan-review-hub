@@ -24,6 +24,7 @@ Location: `<plansDir>/<id>/plan.json`
 
   // Markdown files to render (relative paths inside the plan folder)
   // Rendered in order; each appears in a named collapsible section.
+  // One that resolves outside the folder is left out (see Linked files below).
   "docs": ["proposal.md", "tasks.md"],
 
   // UI mockups — self-contained HTML files inside the plan folder, rendered in a
@@ -67,6 +68,22 @@ object and `docs` entries that are objects with `before` and `after` snapshots.
 `scripts/review_branch.py` writes it, and
 [references/review-mode.md](../references/review-mode.md) defines the contract,
 including the hand-written `before`/`after` entry.
+
+### Linked files
+
+The hub does not show documents linked in from outside the folder it lists them from. Links
+are resolved first (symlinks, and junctions on Windows), then:
+
+- A plan's documents must be inside its plan folder, and that folder inside the plans
+  directory (`openspec/changes` for OpenSpec plans). Otherwise the page leaves the document
+  out. This covers a link to another plan's file, and a `docs` entry with `..` or an
+  absolute path that leaves the folder.
+- A findings audit must be inside the audits directory, and a research document
+  (`research/*.md` beside the plans directory, else in the state directory) inside that
+  `research` folder. Otherwise it is not listed, and its URL returns 404.
+
+A link that stays inside its folder works, and the audits or research folder may itself be
+a link. To share a document between plans, copy it into each plan folder.
 
 ### Mockup files
 
@@ -201,7 +218,8 @@ is submitted or an agent writes an entry.
 
 ## audit/<id>.json (input — one per findings audit)
 
-Location: `<auditsDir>/<id>.json` (default `<stateDir>/audits/<id>.json`)
+Location: `<auditsDir>/<id>.json` (default `<stateDir>/audits/<id>.json`). A file that is a
+link to somewhere outside that directory is not listed (see Linked files above).
 
 A **findings audit** is a sibling artefact to a plan. Where a plan answers "what should
 we build?", an audit answers "where does this problem already exist, what does the fix look

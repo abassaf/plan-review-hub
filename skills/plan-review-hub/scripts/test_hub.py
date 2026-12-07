@@ -733,6 +733,85 @@ class VersionLookup(ProjectCase):
         self.assertEqual(loader._parsed.cache_info().currsize, min(size + 1, 256))
 
 
+class LinkedFiles(ProjectCase):
+    """A document linked in from outside the folder that lists it is not shown."""
+
+    def link(self, target, rel):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(target, path)
+        return path
+
+    def test_a_plan_document_outside_its_folder_is_left_out(self):
+        loader = sys.modules["prh.loader"]
+        outside = write(self.root, "outside/notes.md", "External words.\n")
+        write(self.plans, "other/plan.json", {})
+        neighbour = write(self.plans, "other/proposal.md", "Neighbour words.\n")
+        write(self.plans, "alpha/plan.json", {})
+        write(self.plans, "alpha/specs/real.md", "Own words.\n")
+        self.link(outside, "plans/alpha/outside.md")
+        self.link(neighbour, "plans/alpha/neighbour.md")
+        self.link(os.path.dirname(outside), "plans/alpha/linked")
+        self.link(os.path.join(self.plans, "alpha", "specs", "real.md"), "plans/alpha/inside.md")
+        plan = loader.find_plan("alpha")
+        for name in ("outside.md", "neighbour.md", "linked/notes.md", "../other/proposal.md",
+                     "../../outside/notes.md", outside):
+            with self.subTest(name=name):
+                self.assertIsNone(loader.plan_doc_html(plan, name))
+        for name in ("inside.md", "specs/real.md"):
+            with self.subTest(name=name):
+                self.assertEqual(loader.plan_doc_html(plan, name), "<p>Own words.</p>")
+        write(self.plans, "alpha/plan.json", {"docs": ["outside.md", "inside.md"]})
+        page = serve.render_plan(loader.find_plan("alpha"), serve.load_plans(), "")
+        self.assertIn("Own words.", page)
+        self.assertNotIn("External words.", page)
+        self.assertNotIn("outside.md", page)
+
+    def test_a_plan_folder_linked_within_the_plans_folder_keeps_its_documents(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "store/alpha/proposal.md", "Own words.\n")
+        write(self.plans, "store/alpha/plan.json", {})
+        self.link(os.path.join(self.plans, "store", "alpha"), "plans/alpha")
+        self.assertEqual(loader.plan_doc_html(loader.find_plan("alpha"), "proposal.md"), "<p>Own words.</p>")
+
+    def test_openspec_documents_linked_from_outside_are_not_read(self):
+        loader = sys.modules["prh.loader"]
+        proposal = write(self.root, "outside/change/proposal.md", "# External title\n\nExternal words.\n")
+        write(self.root, "openspec/changes/own/tasks.md", "Own words.\n")
+        self.link(proposal, "openspec/changes/own/proposal.md")
+        self.link(os.path.dirname(proposal), "openspec/changes/linked")
+        serve.CFG["source"] = "openspec"
+        with mock.patch.object(loader, "REPO", self.root):
+            plans = {p["id"]: p for p in serve.load_plans()}
+            for pid, plan in plans.items():
+                with self.subTest(plan=pid):
+                    self.assertEqual((plan["title"], plan["tagline"]), ("Untitled plan", ""))
+                    self.assertIsNone(loader.plan_doc_html(plan, "proposal.md"))
+            self.assertEqual(loader.plan_doc_html(plans["own"], "tasks.md"), "<p>Own words.</p>")
+
+    def listed_ids(self, folder, suffix, content, load):
+        """The ids load() lists from a folder holding a file, a link to it, and a
+        link to a file outside the folder."""
+        real = write(self.root, f"{folder}/real{suffix}", content("real"))
+        self.link(write(self.root, f"outside/leak{suffix}", content("leak")), f"{folder}/leak{suffix}")
+        self.link(real, f"{folder}/same{suffix}")
+        return [d["id"] for d in load()]
+
+    def test_research_documents_outside_the_folder_are_not_listed(self):
+        loader = sys.modules["prh.loader"]
+        found = self.listed_ids("research", ".md", lambda name: f"# {name}\n", loader.load_research_docs)
+        self.assertEqual(found, ["real", "same"])
+
+    def test_audits_outside_the_folder_are_not_listed(self):
+        found = self.listed_ids("state/audits", ".json", lambda name: {"title": name}, serve.load_audits)
+        self.assertEqual(found, ["real", "same"])
+
+    def test_the_audits_folder_may_itself_be_a_link(self):
+        write(self.root, "shared/real.json", {"title": "Real"})
+        serve.CFG["auditsDir"] = self.link(os.path.join(self.root, "shared"), "audits")
+        self.assertEqual([a["id"] for a in serve.load_audits()], ["real"])
+
+
 # ─── inline HTML: a plan's headline and an audit's why ───────────────────────
 
 EXAMPLES = os.path.join(serve.REPO, "examples")
