@@ -55,6 +55,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
+      - name: The smoke's exit codes, against a stand-in Playwright
+        run: python .github/scripts/test_browser_smoke.py
       # Test-only: Playwright never ships with the skill, which stays stdlib only.
       - name: Install Playwright
         run: |
@@ -63,7 +65,7 @@ jobs:
       - name: Load the hub's pages in both browsers
         run: python .github/scripts/browser_smoke.py
       - name: The same check fails on a server that answers every page with an empty 200
-        # exit 3 is the smoke's "a page failed its checks": a crash must not count
+        # exit 3 is the smoke's "a page failed its checks": a crash or browser error is 1
         run: |
           code=0
           python .github/scripts/browser_smoke.py --stub || code=$?

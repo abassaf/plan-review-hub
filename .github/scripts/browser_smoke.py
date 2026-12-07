@@ -3,8 +3,10 @@ hub pages must run hub.js, and any console error, page error or failed request f
 --stub serves empty 200s instead, which must fail. Needs Playwright for Python, which
 never ships with the skill.
 
-Exits 0 when every page passed and PAGE_FAILED when one failed its checks. A crash
-exits 1 and a bad command line 2, so neither can pass for a failed page."""
+Exits 0 when every page passed, and PAGE_FAILED only when all that went wrong is pages
+without their heading or hub.js signal in time. Anything else exits 1: an error on a
+page, a navigation, renderer, protocol or launch error, or a crash. 2 is a bad command
+line. So the --stub run can require PAGE_FAILED and no breakage can pass for it."""
 import http.server
 import os
 import re
@@ -14,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from playwright.sync_api import Error, sync_playwright
+from playwright.sync_api import Error, TimeoutError as WaitedTooLong, sync_playwright
 
 SKILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "skills", "plan-review-hub")
 SCRIPTS = os.path.join(SKILL, "scripts")
@@ -79,32 +81,35 @@ def main():
              (base + "/_styleguide", "Style guide", ran),
              (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
              (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read)]
-    problems = []
+    missed, errors = [], []  # pages without what they should show; all else that went wrong
     with sync_playwright() as p:
         for kind in (p.chromium, p.webkit):
             browser = kind.launch()
             for url, heading, script in pages:
                 page = browser.new_page()
                 where = "%s %s" % (kind.name, url)
-                say = lambda what, w=where: problems.append("%s: %s" % (w, what))
+                say = lambda what, to=errors, w=where: to.append("%s: %s" % (w, what))
                 page.on("console", lambda m: m.type == "error" and say("console error: " + m.text))
                 page.on("pageerror", lambda e: say("page error: %s" % e))
                 page.on("requestfailed", lambda r: say("request failed: %s %s" % (r.url, r.failure)))
                 page.on("response", lambda r: r.status >= 400 and say("HTTP %d for %s" % (r.status, r.url)))
                 try:
                     page.goto(url, wait_until="load")
-                    page.get_by_role("heading", level=1, name=heading).wait_for(timeout=5000)
-                    if script:
-                        page.wait_for_function(script, timeout=5000)
-                except Error as exc:
+                    try:  # the checks: only these two waits running out is a failed page
+                        page.get_by_role("heading", level=1, name=heading).wait_for(timeout=5000)
+                        if script:
+                            page.wait_for_function(script, timeout=5000)
+                    except WaitedTooLong as exc:
+                        say(str(exc).splitlines()[0], missed)
+                except Error as exc:  # navigation (its timeout too), renderer or protocol
                     say(str(exc).splitlines()[0])
-                print("ok" if not any(x.startswith(where + ":") for x in problems) else "FAIL", where)
+                print("ok" if not any(x.startswith(where + ":") for x in missed + errors) else "FAIL", where)
                 page.close()
             browser.close()
     for proc, _ in hubs:
         proc.kill()
-    print("\n".join(problems) or "every page rendered, with no console errors or failed requests")
-    return PAGE_FAILED if problems else 0
+    print("\n".join(errors + missed) or "every page rendered, with no console errors or failed requests")
+    return 1 if errors else PAGE_FAILED if missed else 0
 
 
 if __name__ == "__main__":
