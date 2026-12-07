@@ -12,8 +12,7 @@ import stat
 import threading
 import uuid
 
-import hubctl  # made_for: the token's binding to its state directory
-
+from . import tokens
 from .config import CFG, _abs, read_text
 
 
@@ -156,10 +155,10 @@ def hub_id():
     sd = state_dir()
     path = os.path.join(sd, "hub-id")
     with _hub_id_lock:
-        if not os.path.isfile(path) or hubctl.made_for(sd, "hub-id") != os.path.realpath(sd):
+        if not os.path.isfile(path) or tokens.made_for(sd, "hub-id") != os.path.realpath(sd):
             os.makedirs(sd, exist_ok=True)
             _replace_file(path, uuid.uuid4().hex[:16])
-            hubctl.mark_made_for(sd, "hub-id")
+            tokens.mark_made_for(sd, "hub-id")
         with open(path, encoding="utf-8") as fh:
             return fh.read().strip()
 
