@@ -1,6 +1,7 @@
 """The views: hub index, plan page, findings audit and research doc."""
 import datetime
 import functools
+import hashlib
 import html
 import json
 import os
@@ -200,6 +201,17 @@ def render_index(plans, theme_css, segments=()):
     return page_shell(shell_title, trail, body, theme_css)
 
 
+def _doc_prefix(doc_file, docs):
+    """The start of a document's heading ids: its name's slug. When another of the plan's
+    docs makes the same slug, a name that is not that slug itself adds a short hash of
+    the name, so adding or reordering docs never moves a heading's id."""
+    stem = lambda name: re.sub(r"\.md$", "", name)
+    slug = slugify(stem(doc_file))
+    if slug == stem(doc_file) or sum(slugify(stem(d)) == slug for d in docs if isinstance(d, str)) < 2:
+        return slug
+    return f"{slug}-{hashlib.sha1(doc_file.encode()).hexdigest()[:6]}"
+
+
 @functools.lru_cache(maxsize=256)  # rendered is usually the markdown cache's own string
 def _outlined(rendered, prefix):
     """A rendered document with an id on every heading (see heading_ids), and the
@@ -315,20 +327,12 @@ def render_plan(plan, plans, theme_css, segments=()):
     # rendered docs, and the outline's entry for each
     doc_sections = []
     doc_links = []
-    prefixes = set()
     for doc_file in plan.get("docs", []):
         rendered = plan_doc_html(plan, doc_file)
         if rendered is None:
             continue
         n = len(doc_sections)
-        # heading ids start with the document's name, so they stay put as docs are added
-        prefix = base = slugify(re.sub(r"\.md$", "", doc_file))
-        for i in range(1, len(prefixes) + 2):
-            if prefix not in prefixes:
-                break
-            prefix = f"{base}-{i}"
-        prefixes.add(prefix)
-        rendered, heads = _outlined(rendered, prefix)
+        rendered, heads = _outlined(rendered, _doc_prefix(doc_file, plan.get("docs", [])))
         section_name = html.escape(doc_file.replace(".md", "").replace("-", " ").title())
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""
