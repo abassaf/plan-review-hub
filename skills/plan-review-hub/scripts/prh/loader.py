@@ -1,11 +1,10 @@
 """What the hub shows: plans (generic and OpenSpec), nested hubs, findings audits
-and research docs, read from disk on every call (the version poll's folder lookup,
-plan_dir, aside)."""
+and research docs, read from disk on every call."""
+import functools
 import hashlib
 import json
 import os
 import re
-import stat
 import sys
 
 from .config import CFG, REPO, _abs, read_text
@@ -69,55 +68,42 @@ def _within_plans_dir(path):
     return _within(os.path.realpath(_abs(CFG["plansDir"])), os.path.realpath(path))
 
 
-def _stat(path, follow=True):
+def _stat(path):
     try:
-        return os.stat(path) if follow else os.lstat(path)
-    except (OSError, ValueError):  # what os.path.isfile and isdir take for "no"
+        return os.stat(path)
+    except (OSError, ValueError):  # what os.path.isfile takes for "no"
         return None
 
 
-def _entries(plans_dir, warn=True):
-    """(name, folder, is_hub, plan.json's file_version or None) for each plan or
-    sub-hub folder a level lists, in name order, warning about each one it skips.
-    Only symlinks are resolved: an entry that is not one is inside plansDir when
-    its level is, so an entry costs three stats rather than an lstat per path
-    component of each of its paths."""
+def _entries(plans_dir):
+    """(name, folder, is_hub) for each plan or sub-hub folder a level lists, in name
+    order, warning about each one it skips."""
     if not os.path.isdir(plans_dir):
         return
     root = os.path.realpath(_abs(CFG["plansDir"]))
-    inside = _within(root, os.path.realpath(plans_dir))
     with os.scandir(plans_dir) as it:
         entries = sorted(it, key=lambda e: e.name)
     for entry in entries:
         try:
             if not entry.is_dir():  # a symlink followed, as os.path.isdir does
                 continue
-            link = entry.is_symlink()
         except OSError:  # os.path.isdir's "no"
             continue
         name, pdir = entry.name, entry.path
         sub = os.path.join(pdir, "plans")
-        st = _stat(sub, follow=False)
-        sub_link = bool(st) and stat.S_ISLNK(st.st_mode)
-        if sub_link:
-            st = _stat(sub)
-        is_hub = bool(st) and stat.S_ISDIR(st.st_mode)
-        st = _stat(os.path.join(pdir, "plan.json"))
-        json_version = file_version(st) if st and stat.S_ISREG(st.st_mode) else None
-        if not json_version and not is_hub:
+        is_hub = os.path.isdir(sub)
+        if not is_hub and not os.path.isfile(os.path.join(pdir, "plan.json")):
             continue
-        here = _within(root, os.path.realpath(pdir)) if link else inside
-        if here and is_hub and sub_link:
-            here = _within(root, os.path.realpath(sub))
+        # Every folder is resolved, whatever it is: a Windows junction is no
+        # symlink to is_symlink, but realpath follows it.
         if is_hub and name == "plan":
             reason = "'plan' is a reserved sub-hub name"
-        elif not here:
+        elif not _within(root, os.path.realpath(pdir)) or (is_hub and not _within(root, os.path.realpath(sub))):
             reason = "resolves outside the plans directory"
         else:
-            yield name, pdir, is_hub, json_version
+            yield name, pdir, is_hub
             continue
-        if warn:
-            print(f"  [warning] skipping {pdir}: {reason}", file=sys.stderr)
+        print(f"  [warning] skipping {pdir}: {reason}", file=sys.stderr)
 
 
 def resolve_hub(raw):
@@ -205,10 +191,10 @@ def _load_generic(plans_dir):
     (marked _is_hub) even when it has no plan.json; plan.json remains optional
     metadata for it. Leaf loading is unchanged."""
     plans = []
-    for name, pdir, is_hub, json_version in _entries(plans_dir):
+    for name, pdir, is_hub in _entries(plans_dir):
         pjson = os.path.join(pdir, "plan.json")
         p = {}
-        if json_version:
+        if os.path.isfile(pjson):
             try:
                 p = json.loads(read_text(pjson))
             except Exception:
@@ -283,29 +269,30 @@ def find_plan(key):
     return leaf_plans(load_plans(segs)).get(leaf)
 
 
-_leaf_dirs = {}  # a level's plans folder -> (its stamp, {leaf id: plan folder})
+_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text; read-only results
 
 
 def plan_dir(key):
     """find_plan(key)'s folder, for the version poll that every open plan sends every
-    few seconds. Like plan_version, it goes by file versions: a level's plan.json
-    files are read again only when the folder list or one of them changes, so a
-    poll costs stats rather than reading every plan.json."""
+    few seconds. It reads the level's plan.json files as find_plan does, but parses
+    only text it has not seen before and builds no plans."""
     hub_raw, sep, leaf = key.rpartition("/")
     segs = resolve_hub(hub_raw) if sep else ()
     if segs is None:
         return None
-    level = hub_plans_dir(segs)
-    stamp = (CFG["source"], tuple((name, hub, version) for name, _, hub, version in _entries(level, warn=False)))
-    known = _leaf_dirs.get(level)
-    if known and known[0] == stamp:
-        return known[1].get(leaf)
-    plans = _load_generic(level) if segs or CFG["source"] != "openspec" else []
-    if not plans and not segs and CFG["source"] != "generic":  # the root's OpenSpec plans
-        return (find_plan(key) or {}).get("_dir")
-    dirs = {pid: p["_dir"] for pid, p in leaf_plans(plans).items()}
-    _leaf_dirs[level] = (stamp, dirs)
-    return dirs.get(leaf)
+    if segs or CFG["source"] != "openspec":
+        dirs, listed = {}, False
+        for name, pdir, is_hub in _entries(hub_plans_dir(segs)):
+            if not is_hub:
+                try:
+                    p = _parsed(read_text(os.path.join(pdir, "plan.json")))
+                except Exception:  # skipped, as _load_generic skips it
+                    continue
+                dirs[p.get("id", name)] = pdir  # the last of an id wins, as in leaf_plans
+            listed = True
+        if listed or segs or CFG["source"] == "generic":
+            return dirs.get(leaf)
+    return (find_plan(key) or {}).get("_dir")  # the root's OpenSpec plans
 
 
 def file_version(st):
@@ -331,6 +318,17 @@ def plan_version(plan_dir):
             except OSError:
                 continue
             seen.append(f"{os.path.relpath(path, plan_dir)} {file_version(st)}")
+    # os.walk does not go into a linked folder, so a doc listed through one is added
+    try:
+        docs = _parsed(read_text(os.path.join(plan_dir, "plan.json"))).get("docs") or []
+    except Exception:
+        docs = []
+    real = os.path.realpath(plan_dir)
+    for doc in docs if isinstance(docs, list) else []:
+        path = os.path.realpath(os.path.join(plan_dir, doc)) if isinstance(doc, str) else real
+        st = None if path.startswith(real + os.sep) or path == real else _stat(path)
+        if st:
+            seen.append(f"{doc} {file_version(st)}")
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 

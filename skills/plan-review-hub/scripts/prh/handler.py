@@ -6,13 +6,11 @@ import hashlib
 import hmac
 import html
 import http.server
-import io
 import json
 import os
 import re
 import socket
 import sys
-import threading
 import time
 import urllib.parse
 
@@ -167,9 +165,6 @@ def _accepts_gzip(header):
     return False
 
 
-_one_at_a_time = threading.Lock()  # see HubHandler.do_GET
-
-
 def _gzipped(body):
     """body gzipped. A page fetched again unchanged, as each open tab does, costs a
     lookup instead of compressing it again; a big file (a mockup, say) is not kept."""
@@ -255,13 +250,11 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
-        if self.command != "HEAD" and body:
-            self._write(body)
-
-    def _write(self, data):
+        if self.command == "HEAD":
+            return
         # in pieces, so the timeout limits a stall rather than a whole slow download
-        for i in range(0, len(data), 65536):
-            self.wfile.write(data[i:i + 65536])
+        for i in range(0, len(body or b""), 65536):
+            self.wfile.write(body[i:i + 65536])
 
     def _json(self, code, data):
         self._send(code, _json_text(data), "application/json")
@@ -312,17 +305,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, json.dumps(status, separators=(",", ":")), "application/json")
         if not authed:
             return self._401()
-        # One route at a time, its reply kept in memory and sent once the next may
-        # start: requests run side by side only contend for the GIL and the file
-        # system (20 clients took four times the CPU of one), and a slow client
-        # still holds up only itself.
-        wfile, self.wfile = self.wfile, io.BytesIO()
-        try:
-            with _one_at_a_time:
-                self._route(path, params)
-        finally:
-            reply, self.wfile = self.wfile.getvalue(), wfile
-        self._write(reply)
+        self._route(path, params)
 
     def _route(self, path, params):
         # Each route reads what it shows from disk, so file changes show without a

@@ -630,9 +630,37 @@ class PlanDiscovery(ProjectCase):
             self.assertIn(f"skipping {os.path.join(self.plans, name)}: {reason}", err.getvalue())
         self.assertIn(f"skipping {os.path.join(outside, 'hubby', 'plans', 'x')}: resolves outside", err.getvalue())
 
+    def test_a_link_that_is_no_symlink_is_resolved_too(self):
+        # a Windows directory junction: is_symlink() says no, realpath follows it
+        loader = sys.modules["prh.loader"]
+        write(self.root, "outside/evil/plan.json", {})
+        write(self.plans, "real/plan.json", {})
+        os.symlink(os.path.join(self.root, "outside", "evil"), os.path.join(self.plans, "junction"))
+        scandir = os.scandir
+
+        class Junction:
+            def __init__(self, entry):
+                self.name, self.path = entry.name, entry.path
+
+            def is_dir(self):
+                return True
+
+            def is_symlink(self):
+                return False
+
+        @contextlib.contextmanager
+        def junctions(path):
+            with scandir(path) as it:
+                yield [Junction(e) if e.name == "junction" else e for e in it]
+
+        with mock.patch.object(loader.os, "scandir", junctions), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual([p["id"] for p in serve.load_plans()], ["real"])
+            self.assertIsNone(loader.plan_dir("junction"))
+        self.assertIn("junction: resolves outside", err.getvalue())
+
 
 class VersionLookup(ProjectCase):
-    """plan_dir, the version poll's lookup, goes by file versions like the poll itself."""
+    """plan_dir, the version poll's lookup, reads what find_plan reads, every poll."""
 
     def test_the_poll_follows_every_change_to_a_level(self):
         loader = sys.modules["prh.loader"]
@@ -640,9 +668,10 @@ class VersionLookup(ProjectCase):
         write(self.plans, "a/plan.json", {"id": "alpha"})
         write(self.plans, "b/plan.json", {"id": "beta"})
         self.assertEqual((loader.plan_dir("alpha"), loader.plan_dir("beta"), loader.plan_dir("a")), (a, b, None))
-        # a second poll of an unchanged level reads no plan.json
-        with mock.patch.object(loader, "read_text", side_effect=AssertionError("read")):
-            self.assertEqual(loader.plan_dir("beta"), b)
+        # text it has seen is not parsed again
+        misses = loader._parsed.cache_info().misses
+        self.assertEqual(loader.plan_dir("beta"), b)
+        self.assertEqual(loader._parsed.cache_info().misses, misses)
         # an id changed in place, at the same size and with its old mtime
         path = os.path.join(b, "plan.json")
         old = os.stat(path)
@@ -660,6 +689,43 @@ class VersionLookup(ProjectCase):
         self.assertEqual((loader.plan_dir("c"), loader.plan_dir("c/x")), (None, os.path.join(c, "plans", "x")))
         write(self.plans, "c/plans/x/plan.json", {"id": "y"})
         self.assertEqual((loader.plan_dir("c/x"), loader.plan_dir("c/y")), (None, os.path.join(c, "plans", "x")))
+
+    def test_the_poll_follows_an_edit_stat_cannot_see(self):
+        # a timestamp a second or two coarse, say: the poll goes by what the files say
+        loader = sys.modules["prh.loader"]
+        path = write(self.plans, "b/plan.json", {"id": "alpha"})
+        with mock.patch.object(loader, "file_version", lambda st: 0):
+            self.assertEqual(loader.plan_dir("alpha"), os.path.dirname(path))
+            write(self.plans, "b/plan.json", {"id": "bravo"})
+            self.assertEqual((loader.plan_dir("alpha"), loader.plan_dir("bravo")), (None, os.path.dirname(path)))
+
+    def test_a_failed_read_is_not_remembered(self):
+        loader = sys.modules["prh.loader"]
+        path = write(self.plans, "b/plan.json", {"id": "beta"})
+        read = loader.read_text
+        flaky = lambda p, *args: (_ for _ in ()).throw(OSError("busy")) if p == path else read(p, *args)
+        with mock.patch.object(loader, "read_text", flaky):
+            self.assertIsNone(loader.plan_dir("beta"))
+        self.assertEqual(loader.plan_dir("beta"), os.path.dirname(path))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs folder permissions")
+    def test_a_forced_openspec_source_leaves_the_plans_folder_alone(self):
+        loader = sys.modules["prh.loader"]
+        write(self.root, "openspec/changes/demo/proposal.md", "# Demo")
+        serve.CFG["source"] = "openspec"
+        os.chmod(self.plans, 0)
+        self.addCleanup(os.chmod, self.plans, 0o700)
+        with mock.patch.object(loader, "REPO", self.root):
+            self.assertEqual(loader.plan_dir("demo"), os.path.join(self.root, "openspec", "changes", "demo"))
+
+    def test_a_doc_in_a_linked_folder_changes_the_version(self):
+        loader = sys.modules["prh.loader"]
+        ref = write(self.root, "shared/ref.md", "# First")
+        write(self.plans, "a/plan.json", {"docs": ["linked/ref.md"]})
+        os.symlink(os.path.dirname(ref), os.path.join(self.plans, "a", "linked"))
+        before = loader.plan_version(os.path.join(self.plans, "a"))
+        write(self.root, "shared/ref.md", "# Second, longer")
+        self.assertNotEqual(loader.plan_version(os.path.join(self.plans, "a")), before)
 
 
 # ─── inline HTML: a plan's headline and an audit's why ───────────────────────
@@ -1647,7 +1713,6 @@ class InProcess(ProjectCase):
         return server.server_address
 
     def test_a_reply_nobody_reads_holds_up_no_other_request(self):
-        # requests are worked out one at a time, but each reply is sent after that
         write(self.plans, "alpha/plan.json", {"mockups": ["big.html"]})
         write(self.plans, "alpha/big.html", "<p>" + "x" * (16 << 20))
         address = self.serve_in_process(type("Quiet", (serve.HubHandler,), {
@@ -1665,6 +1730,39 @@ class InProcess(ProjectCase):
             conn.request("GET", "/plan/alpha")
             self.assertEqual(conn.getresponse().status, 200)
         self.assertLess(time.perf_counter() - started, 1)
+
+    def test_a_slow_render_holds_up_no_other_request(self):
+        write(self.plans, "alpha/plan.json", {})
+        handler = sys.modules["prh.handler"]
+        address = self.serve_in_process(type("Quiet", (serve.HubHandler,), {
+            "timeout": 5, "log_message": lambda *args: None}))
+        entered, release, render = threading.Event(), threading.Event(), handler.render_plan
+
+        def paused(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return render(*args, **kwargs)
+
+        statuses = []
+
+        def get(path, out):
+            conn = http.client.HTTPConnection(*address, timeout=4)
+            with contextlib.closing(conn):
+                conn.request("GET", path)
+                out.append(conn.getresponse().status)
+
+        with mock.patch.object(handler, "render_plan", paused):
+            page = threading.Thread(target=get, args=("/plan/alpha", statuses))
+            page.start()
+            self.addCleanup(page.join)
+            self.addCleanup(release.set)
+            self.assertTrue(entered.wait(3))
+            polled = []
+            get("/version?plan=alpha", polled)  # answered while the page is still rendering
+            self.assertEqual((polled, statuses), ([200], []))
+            release.set()
+            page.join()
+        self.assertEqual(statuses, [200])
 
     def post(self, address, path, **fields):
         conn = http.client.HTTPConnection(*address, timeout=3)
