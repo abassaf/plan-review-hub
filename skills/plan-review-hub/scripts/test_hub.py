@@ -897,6 +897,7 @@ class OtherSpellings(ProjectCase):
             self.link(variant, "plans/alpha/doc.md", f"plans/alpha/{kind}.md")
             self.link(variant, "plans/alpha/mock.html", f"plans/alpha/{kind}.html")
             self.link(variant, "plans/store", f"plans/hub-{kind}")
+            self.link(variant, "plans/alpha", f"plans/same-{kind}")  # a whole plan folder
             self.link(variant, "research/real.md", f"research/{kind}.md")
             self.link(variant, "state/audits/real.json", f"state/audits/{kind}.json")
             self.link(variant, "assets/real.svg", f"assets/{kind}.svg")
@@ -910,6 +911,9 @@ class OtherSpellings(ProjectCase):
                 self.assertIn(kind, [d["id"] for d in loader.load_research_docs()])
                 self.assertIn(kind, [a["id"] for a in serve.load_audits()])
                 self.assertIsNotNone(markdown.hub_asset_file(f"{kind}.svg"))
+                linked = loader.find_plan(f"same-{kind}")
+                self.assertEqual(loader.plan_doc_html(linked, "doc.md"), "<p>Own words.</p>")
+                self.assertIsNotNone(mockups.resolve_mock_path(linked["_dir"], "mock.html"))
 
     def test_links_that_leave_are_still_refused(self):
         loader, mockups = sys.modules["prh.loader"], sys.modules["prh.mockups"]
