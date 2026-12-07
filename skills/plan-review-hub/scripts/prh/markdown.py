@@ -673,12 +673,15 @@ def md_to_html(text, document=True):
                 nested = bool(lists) and indent >= lists[-1][0] + 2
                 if lists and not nested and lists[-1][1] == tag:
                     out[-1] += "</li>"  # the next item of this list
+                    lists[-1] = (indent, tag)  # which its sub-items are measured from
                 else:
                     if lists and not nested:
                         close()  # the other kind of list takes this one's place
-                    # a number of ten digits or more is past what a browser counts from
-                    first = int(number) if number and len(number) < 10 else 1
-                    out.append(f"<{tag} class='md-{tag}'" + ("" if first == 1 else f" start='{first}'") + ">")
+                    # a browser counts from 2147483647 at most; int() refuses thousands of digits
+                    digits = number.lstrip("0") if number else ""
+                    first = int(digits or 0) if number and len(digits) <= 10 else 1
+                    start = f" start='{first}'" if first != 1 and first < 2 ** 31 else ""
+                    out.append(f"<{tag} class='md-{tag}'{start}>")
                     lists.append((indent, tag))
                 parts = [body.strip()]
                 i += 1

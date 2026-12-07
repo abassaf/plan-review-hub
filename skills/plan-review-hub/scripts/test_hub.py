@@ -433,9 +433,20 @@ class MarkdownGoldens(ProjectCase):
             "<ol class='md-ol' start='7'>", "<li>seven</li>", "<li>eight</li>", "</ol></li>",
             "<li>back</li>", "</ul></li>", "<li>four after</li>", "</ol>"]))
         self.check("0. zero", "<ol class='md-ol' start='0'>\n<li>zero</li>\n</ol>")
-        for number in ("1", "01", "1000000000", "9" * 5000):
+
+    def test_a_start_number_is_its_value_up_to_what_a_browser_counts_from(self):
+        for number, start in (("1", None), ("01", None), ("0000000000", 0), ("0000000007", 7), ("0" * 5000 + "2", 2),
+                              ("1000000000", 1000000000), ("2147483647", 2147483647), ("2147483648", None),
+                              ("9" * 5000, None)):
             with self.subTest(number=number[:12]):
-                self.check(f"{number}. x", "<ol class='md-ol'>\n<li>x</li>\n</ol>")
+                attr = "" if start is None else f" start='{start}'"
+                self.check(f"{number}. x", f"<ol class='md-ol'{attr}>\n<li>x</li>\n</ol>")
+
+    def test_a_sub_item_is_measured_from_the_item_above_it(self):
+        ul, end = "<ul class='md-ul'>", "</ul>"
+        self.check("- A\n   - B\n  - C\n    - D", "\n".join(
+            [ul, "<li>A", ul, "<li>B</li>", "<li>C", ul, "<li>D</li>", "</ul></li>", "</ul></li>", end]))
+        self.check("- a\n - b\n  - c", "\n".join([ul, "<li>a</li>", "<li>b</li>", "<li>c</li>", end]))
 
     def test_list_indents_that_are_uneven_or_change_kind(self):
         ul, ol, end = "<ul class='md-ul'>", "<ol class='md-ol'>", "</ul>"
