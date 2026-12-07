@@ -4,6 +4,7 @@ service is ever launched; a tiny in-process http.server stands in for the hub.""
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.server
 import io
 import json
@@ -39,6 +40,37 @@ def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def git(repo, *args):
+    """git for a test (product code never runs it), with none of this machine's settings."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CEILING_DIRECTORIES=os.path.dirname(repo))
+    return subprocess.run(["git", "-c", "maintenance.auto=false"] + list(args), cwd=repo, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True, check=True).stdout
+
+
+def offered_to_git(repo):
+    """The paths `git status` lists in repo, checked against what `git add -A` would add."""
+    status = {line[3:] for line in git(repo, "status", "--porcelain", "-uall").splitlines()}
+    added = {line[5:-1] for line in git(repo, "add", "-A", "--dry-run").splitlines()}  # add '...'
+    assert status == added, (status, added)
+    return status
+
+
+def git_trap(case):
+    """A PATH whose git fails and leaves a mark, and that mark's path: product code that
+    runs git shows up. Kept outside any repository a test makes."""
+    folder = tempfile.mkdtemp(prefix="prh-no-git-")
+    case.addCleanup(shutil.rmtree, folder, True)
+    mark = os.path.join(folder, "git-ran")
+    script = os.path.join(folder, "git")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\necho \"$@\" >> '%s'\nexit 1\n" % mark)
+    os.chmod(script, 0o755)
+    return folder + os.pathsep + os.environ["PATH"], mark
 
 
 class Healthz:
@@ -370,6 +402,278 @@ class TokenTests(Case):
         code, _, err = self.cli(host, "start", "--plans", self.plans, "--port", str(self.port))
         self.assertEqual(code, 0, err)
         self.assertIn("--host=0.0.0.0", runner.argv)
+
+
+BLOCK = (b"# written by plan-review-hub: keep the hub's token out of git\n"
+         b"/token\n/token.for\n/token.tmp-*\n")
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class GitIgnoreTests(Case):
+    """The hub creates <state>/.gitignore for its token files when there is none, and
+    only ever reads one that is already there (#34). No product code runs git."""
+
+    def start_untouched_by_git(self, host):
+        path, mark = git_trap(self)
+        with mock.patch.dict(os.environ, PATH=path):
+            code, out, err = self.start(host)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(mark), "product code ran git")
+        return out, err
+
+    def warned(self, path):
+        """Whether a start warned about path, naming the lines to add; it starts anyway."""
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            hubctl.ensure_token(self.state)
+        self.assertTrue(self.token())
+        warned = "warning: %s:" % path in err.getvalue()
+        if warned:
+            self.assertIn(":\n" + BLOCK.decode(), err.getvalue())
+        return warned
+
+    def read(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def write(self, path, data):
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def test_start_offers_git_no_token_file(self):
+        git(self.root, "init", "-q")
+        self.start_untouched_by_git(self.host()[0])
+        offered = offered_to_git(self.root)
+        # the state folder is in the repository, and only its token files are hidden
+        for name in ("server.json", "server.log", ".gitignore"):
+            self.assertIn("state/" + name, offered)
+        for name in ("token", "token.for"):
+            self.assertTrue(os.path.isfile(os.path.join(self.state, name)))
+        self.assertEqual([p for p in offered if os.path.basename(p).startswith("token")], [])
+        self.assertEqual(self.read(os.path.join(self.state, ".gitignore")), BLOCK)
+
+    def test_a_state_folder_at_the_project_root_hides_only_the_token_files(self):
+        git(self.root, "init", "-q")
+        self.state = self.root
+        others = ("plans/a.md", "notes.txt", "token.txt", "tokens/x", "sub/token",
+                  "sub/token.for", "token.form")
+        for name in others:
+            os.makedirs(os.path.dirname(os.path.join(self.root, name)), exist_ok=True)
+            self.write(os.path.join(self.root, name), b"x\n")
+        self.start_untouched_by_git(self.host()[0])
+        offered = offered_to_git(self.root)
+        for name in others + ("server.json", "server.log", ".gitignore"):
+            self.assertIn(name, offered)
+        ignored = {line[3:] for line in git(self.root, "status", "--porcelain", "--ignored",
+                                            "-uall").splitlines() if line.startswith("!! ")}
+        self.assertEqual(ignored, {"token", "token.for"})
+
+    def test_a_project_root_gitignore_is_never_changed_and_gets_a_warning(self):
+        # --state at the project root, which has its own .gitignore
+        git(self.root, "init", "-q")
+        self.state = self.root
+        path = os.path.join(self.root, ".gitignore")
+        self.write(path, b"*.log\n")
+        for name in ("notes.txt", "plans/a.md"):
+            self.write(os.path.join(self.root, name), b"x\n")
+        host = self.host()[0]
+        _, err = self.start_untouched_by_git(host)
+        self.assertEqual(self.read(path), b"*.log\n")
+        self.assertIn("warning: %s:" % path, err)
+        self.assertIn(":\n" + BLOCK.decode(), err)
+        offered = offered_to_git(self.root)
+        for name in ("plans/a.md", "notes.txt", "server.json", ".gitignore", "token", "token.for"):
+            self.assertIn(name, offered)
+        # once the user ends it with the lines, the warning stops and git hides the token
+        self.write(path, b"*.log\n" + BLOCK)
+        self.assertEqual(self.cli(host, "stop")[0], 0)
+        _, err = self.start_untouched_by_git(host)
+        self.assertNotIn("warning", err)
+        self.assertEqual(self.read(path), b"*.log\n" + BLOCK)
+        offered = offered_to_git(self.root)
+        self.assertNotIn("token", offered)
+        self.assertNotIn("token.for", offered)
+        self.assertIn("notes.txt", offered)
+
+    def test_an_existing_token_is_kept_where_it_is_and_hidden(self):
+        # as a hub before this change left it: a token, its record, no .gitignore
+        os.makedirs(self.state)
+        self.write(os.path.join(self.state, "token"), b"kept-from-an-older-hub\n")
+        tokens.mark_made_for(self.state, "token")
+        git(self.root, "init", "-q")
+        self.assertIn("state/token", offered_to_git(self.root))
+        _, err = self.start_untouched_by_git(self.host()[0])
+        self.assertEqual(self.token(), "kept-from-an-older-hub")
+        self.assertNotIn("new token", err)
+        self.assertEqual(sorted(n for n in os.listdir(self.state) if n.startswith("token")),
+                         ["token", "token.for"])
+        self.assertNotIn("state/token", offered_to_git(self.root))
+
+    def test_an_existing_gitignore_is_only_read(self):
+        os.makedirs(self.state)
+        path = os.path.join(self.state, ".gitignore")
+        for before, warns in (
+                (b"node_modules/\n", True),
+                (b"/token\n", True),  # a rule the user has, but not the hub's lines
+                (b"*.log\r\n/token\r\n/token.for\r\n/token.tmp-*\r\n", True),
+                (BLOCK + b"!/token\n", True),  # a negation after the lines wins in git
+                (BLOCK.replace(b"/token\n", b"/token\r\r\n", 1), True),  # git keeps one CR
+                (BLOCK[:40], True),  # what a start interrupted while writing it leaves
+                (b"", True),
+                # the lines end it: a BOM, CRLF, no final newline, trailing blank lines
+                (b"\xef\xbb\xbf" + BLOCK.replace(b"\n", b"\r\n").rstrip(b"\r\n"), False),
+                (b"x\n" + BLOCK + b"\n\r\n\n", False)):
+            with self.subTest(before=before):
+                self.write(path, before)
+                for _ in range(2):  # on every start
+                    self.assertEqual(self.warned(path), warns)
+                    self.assertEqual(self.read(path), before)
+
+    def test_a_gitignore_that_is_not_a_plain_file_is_never_followed_or_written(self):
+        os.makedirs(self.state)
+        path, outside = os.path.join(self.state, ".gitignore"), os.path.join(self.root, "outside")
+        cases = [("link", lambda: os.symlink(outside, path)),
+                 ("dangling link", lambda: os.symlink(outside + ".missing", path)),
+                 ("folder", lambda: os.mkdir(path)),
+                 ("fifo", lambda: os.mkfifo(path))]
+        if os.geteuid() != 0:  # root reads whatever the mode
+            cases.append(("unreadable", lambda: (self.write(path, BLOCK), os.chmod(path, 0))))
+        for nofollow in (os.O_NOFOLLOW, 0):  # 0: as on Windows, which has no O_NOFOLLOW
+            for kind, make in cases:
+                with self.subTest(kind, O_NOFOLLOW=nofollow):
+                    self.write(outside, BLOCK)  # even the right lines, through a link
+                    make()
+                    with mock.patch.object(os, "O_NOFOLLOW", nofollow):
+                        self.assertTrue(self.warned(path))
+                    self.assertEqual(self.read(outside), BLOCK)
+                    self.assertFalse(os.path.lexists(outside + ".missing"))
+                    if kind == "folder":
+                        self.assertEqual(os.listdir(path), [])
+                        os.rmdir(path)
+                    else:
+                        if kind == "unreadable":
+                            os.chmod(path, 0o644)
+                            self.assertEqual(self.read(path), BLOCK)
+                        os.remove(path)
+
+    def test_a_link_swapped_in_is_only_ever_read(self):
+        # Another program replaces the path with a link to a file outside, after the
+        # hub's create found a file there, or after its lstat saw a plain file. Even
+        # without O_NOFOLLOW the hub at most reads through it, and never writes.
+        os.makedirs(self.state)
+        path, outside = os.path.join(self.state, ".gitignore"), os.path.join(self.root, "outside")
+        real_open, real_lstat = os.open, os.lstat
+        for nofollow in (os.O_NOFOLLOW, 0):
+            for moment in ("open", "lstat"):
+                with self.subTest(moment, O_NOFOLLOW=nofollow):
+                    for name in (path, outside):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.remove(name)
+                    self.write(outside, b"theirs\n")
+                    swapped = []
+
+                    def swap():
+                        if not swapped:
+                            swapped.append(None)
+                            with contextlib.suppress(FileNotFoundError):
+                                os.remove(path)
+                            os.symlink(outside, path)
+
+                    def opening(name, flags, *args, **kwargs):
+                        if name == path and moment == "open":
+                            swap()  # just before the hub's create
+                        return real_open(name, flags, *args, **kwargs)
+
+                    def lstat(name, *args, **kwargs):
+                        st = real_lstat(name, *args, **kwargs)
+                        if name == path and moment == "lstat":
+                            swap()  # just after the hub saw a plain file
+                        return st
+
+                    if moment == "lstat":
+                        self.write(path, b"theirs\n")
+                    with mock.patch.object(os, "O_NOFOLLOW", nofollow), \
+                            mock.patch.object(os, "open", opening), \
+                            mock.patch.object(os, "lstat", lstat):
+                        self.assertTrue(self.warned(path))
+                    self.assertTrue(swapped)
+                    self.assertTrue(os.path.islink(path))
+                    self.assertEqual(self.read(outside), b"theirs\n")
+
+    def test_a_fifo_put_in_place_after_the_lstat_never_blocks_a_start(self):
+        os.makedirs(self.state)
+        path = os.path.join(self.state, ".gitignore")
+        os.mkfifo(path)
+        real_lstat = os.lstat
+        plain = real_lstat(self.root)
+        plain = os.stat_result((stat.S_IFREG | 0o644,) + tuple(plain)[1:])
+
+        def a_plain_file_when_checked(name, *args, **kwargs):
+            return plain if name == path else real_lstat(name, *args, **kwargs)
+
+        start = threading.Thread(target=hubctl.ensure_token, args=(self.state,), daemon=True)
+        with mock.patch.object(os, "lstat", a_plain_file_when_checked), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            start.start()
+            start.join(5)
+        blocked = start.is_alive()
+        if blocked:  # let it go: a writer that closes at once gives the reader its end
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            start.join(5)
+        self.assertFalse(blocked, "the start blocked on a FIFO")
+        self.assertIn("it is not a plain file", err.getvalue())
+
+    def test_a_gitignore_replaced_while_the_hub_reads_it_is_left_alone(self):
+        # an editor renames the file to a backup and saves a new one, just before the
+        # hub opens it or after: the hub reads one of them and writes to neither
+        os.makedirs(self.state)
+        path = os.path.join(self.state, ".gitignore")
+        for hook in ("open", "fstat"):
+            with self.subTest(hook):
+                for name in (path, path + "~"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(name)
+                self.write(path, b"old\n/token\n")
+                real, saved = getattr(os, hook), []
+
+                def save_from_an_editor(*args, **kwargs):
+                    if not saved and (hook == "fstat" or args[0] == path):
+                        saved.append(None)
+                        os.rename(path, path + "~")
+                        self.write(path, b"new\n/token\n")
+                    return real(*args, **kwargs)
+
+                with mock.patch.object(os, hook, save_from_an_editor):
+                    self.assertTrue(self.warned(path))
+                self.assertTrue(saved)
+                self.assertEqual(self.read(path + "~"), b"old\n/token\n")
+                self.assertEqual(self.read(path), b"new\n/token\n")
+
+    def test_a_new_gitignore_is_written_whole_or_warned_about(self):
+        os.makedirs(self.state)
+        path = os.path.join(self.state, ".gitignore")
+        real_write = os.write
+
+        def disk_full(fd, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        for kind, write, after in (("one byte at a time", lambda fd, data: real_write(fd, data[:1]),
+                                    BLOCK),
+                                   ("nothing written", lambda fd, data: 0, b""),
+                                   ("disk full", disk_full, b"")):
+            with self.subTest(kind):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+                with mock.patch.object(os, "write", write):
+                    self.assertEqual(self.warned(path), after != BLOCK)
+                self.assertEqual(self.read(path), after)
+                # the next start never finishes a file it did not just make: it warns
+                self.assertEqual(self.warned(path), after != BLOCK)
+                self.assertEqual(self.read(path), after)
+
+    def test_no_token_writes_no_gitignore(self):
+        code, _, err = self.start(self.host()[0], "--no-token")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(os.path.join(self.state, ".gitignore")))
 
 
 class IsolationTests(Case):
