@@ -269,8 +269,11 @@ def contrast(a, b):
 class DesignSystem(unittest.TestCase):
     def setUp(self):
         self.theme = dict(css_blocks("themes/default.css"))
-        self.light = self.theme[":root, [data-theme=light]"]
-        self.dark = self.theme["[data-theme=dark]"]
+        # each colour is light-dark(light, dark); other tokens serve both palettes
+        root = self.theme[":root"]
+        pairs = {name: re.fullmatch(r"light-dark\((#\w+),(#\w+)\)", value) for name, value in root.items()}
+        self.light = {name: pair.group(1) if pair else root[name] for name, pair in pairs.items()}
+        self.dark = {name: pair.group(2) for name, pair in pairs.items() if pair}
 
     def test_token_contrast_in_both_themes(self):
         self.assertEqual(contrast("#000", "#fff"), 21)
@@ -317,11 +320,12 @@ class DesignSystem(unittest.TestCase):
         colours = {name for name, value in self.light.items() if value.startswith("#")}
         self.assertEqual(colours, checked)
         self.assertEqual(colours, {name for name, value in self.dark.items() if value.startswith("#")})
-        # the system's dark and the toggle's dark are the same palette
-        self.assertEqual(self.theme[":root:not([data-theme=light])"], self.dark)
+        # the system's dark and the toggle's dark are the same palette: one block defines tokens,
+        # and color-scheme picks each light-dark() side
+        self.assertEqual([sel for sel, tokens in css_blocks("themes/default.css") if tokens], [":root"])
         # native scrollbars and form controls follow each palette
         text = read(os.path.join(ASSETS, "themes/default.css"))
-        self.assertEqual(re.findall(r"(?<![\w-])color-scheme:\s*(\w+)", text), ["light", "dark", "dark"])
+        self.assertEqual(re.findall(r"(?<![\w-])color-scheme:\s*([\w ]+?)\s*[;}]", text), ["light dark", "light", "dark"])
 
     def test_the_built_in_palette_is_the_theme_s_light_palette(self):
         """assets/hub.css stands alone: with no theme, or one written for an earlier
@@ -348,10 +352,10 @@ class DesignSystem(unittest.TestCase):
             target = re.fullmatch(r"var\(--([\w-]+)\)", aliases[name]).group(1)
             self.assertTrue(target in self.light or target in aliases, name)
 
-    def test_css_and_js_stay_under_60_kb(self):
+    def test_css_and_js_stay_within_their_budget(self):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
-        self.assertLess(sum(sizes.values()), 60000, sizes)
+        self.assertLess(sum(sizes.values()), 50400, sizes)
         self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
@@ -2209,7 +2213,7 @@ class HttpSmoke(unittest.TestCase):
         self.assertNotIn("prev-", page)
         # hub.js closes the sheet a link is in, then focuses and scrolls to its target
         script = read(os.path.join(ASSETS, "hub.js"))
-        self.assertIn("all('.sheet a[href^=\"#\"]')", script)
+        self.assertIn("closest('.sheet a[href^=\"#\"]')", script)
         self.assertRegex(script, r"opener = sheet\(''\);\s+to\.focus\(\);\s+to\.scrollIntoView\(\);")
         self.assertIn(".md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}", read(os.path.join(ASSETS, "hub.css")))
 
