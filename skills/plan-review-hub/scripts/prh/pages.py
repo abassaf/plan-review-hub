@@ -204,8 +204,9 @@ _HEADING = re.compile(r"<h([34]) class='md-h'>(.*?)</h\1>", re.S)
 
 
 def _outline(rendered, n):
-    """_outlined, remembered only for a document of up to 128 KiB in memory, so the
-    cache holds 32 MiB of outlined documents at most."""
+    """_outlined, remembered only when its input, the rendered document, takes up to
+    128 KiB in memory. This limits what goes into the cache, not the cache's total
+    size: an outlined document is larger than its input."""
     cached = sys.getsizeof(rendered) <= 1 << 17
     return (_outlined if cached else _outlined.__wrapped__)(rendered, n)
 
