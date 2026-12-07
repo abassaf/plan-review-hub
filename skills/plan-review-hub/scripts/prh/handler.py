@@ -576,14 +576,15 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if segs is None:
                 status = 404
                 raise ValueError(f"unknown hub for planId '{pid}'")
-            if leaf not in leaf_plans(load_plans(segs)):
+            plan = leaf_plans(load_plans(segs)).get(leaf)
+            if plan is None:
                 raise ValueError(f"unknown planId '{pid}'")
             notes = data.get("decisionNotes")
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
                 raise ValueError("decisionNotes must map strings to strings")
             if "citations" in data:  # a chip deleted from its notes drops its citation
-                data["citations"] = clean_citations(data)
+                data["citations"] = clean_citations(data, [d.get("id") for d in plan.get("decisions", [])])
             if not _shallow(data):  # get_feedback could not read it back
                 raise ValueError("the review is nested too deep")
             # sent by the plan page, and not part of the saved review

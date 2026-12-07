@@ -2618,14 +2618,14 @@ class HttpSmoke(unittest.TestCase):
                   "prefix": "Proposal ", "suffix": "", "start": 9, "end": 20, "junk": "dropped"}
         cite = lambda target: {"anchor": anchor, "target": target, "label": "Proposal › Proposal"}
         token = lambda cid: f"[Proposal › Proposal: “Alpha body.”](#cite={cid})"
-        review = {"planId": "alpha", "verdict": "approve", "notes": "See " + token("c1") + " and c2.",
+        review = {"planId": "alpha", "verdict": "approve", "notes": "See " + token("c1") + " and c2, x](#cite=c5).",
                   "decisionNotes": {"d1": "Because " + token("c3")},
                   "citations": {"c1": cite("notes"), "c2": cite("notes"), "c3": cite("decisionNotes.d1"),
-                                "c4": cite("decisionNotes.d1"), "c5": cite("decisionNotes.nope")}}
+                                "c4": cite("decisionNotes.d1"), "c5": cite("notes")}}
         self.assertEqual(self.submit(review)[0], 200)
         saved = self.get_json("/feedback")["alpha"]
         clean = {k: v for k, v in anchor.items() if k != "junk"}
-        # c2, c4 and c5: their chips were deleted, or name no field
+        # c2 and c4: their chips were deleted; c5: only the end of a link, which no chip makes
         self.assertEqual(saved["citations"], {"c1": dict(cite("notes"), anchor=clean),
                                               "c3": dict(cite("decisionNotes.d1"), anchor=clean)})
         self.assertEqual(saved["notes"], review["notes"])  # notes keep their shape
@@ -2636,7 +2636,14 @@ class HttpSmoke(unittest.TestCase):
                     {"c1": dict(cite("notes"), anchor=dict(anchor, v=2))},
                     {"c1": dict(cite("notes"), anchor=dict(anchor, start=True))},
                     {"c1": dict(cite("notes"), anchor=dict(anchor, prefix="x" * 33))},
-                    {"c1": dict(cite("notes"), target=None)},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, v=True))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, end=9))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, end=10**9))},
+                    {"c1": dict(cite("notes"), anchor=dict(anchor, unique="yes"))},
+                    {"c1": dict(cite("notes"), target=None)}, {"c1": dict(cite("notes"), target=["notes"])},
+                    {"c3": cite("decisionNotes.nope")}, {"c3": cite("decisionNotes.")}, {"c3": cite("priority")},
+                    {"c\u0661": cite("notes")}, {"c1234567": cite("notes")},
+                    {f"c{n}": cite("notes") for n in range(201)},
                     {"x1": cite("notes")}, {"c1": "text"}, ["c1"]):
             with self.subTest(bad=bad):
                 status, body = self.submit(dict(review, citations=bad))
