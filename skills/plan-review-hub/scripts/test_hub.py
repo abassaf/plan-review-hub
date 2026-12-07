@@ -546,6 +546,19 @@ class MarkdownGoldens(ProjectCase):
                            f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
 
 
+# ─── page frame ──────────────────────────────────────────────────────────────
+
+class PageFrame(ProjectCase):
+    def test_the_sprite_goes_in_the_body_whatever_the_theme_holds(self):
+        # a --theme stylesheet that quotes the empty sprite, and an icon no page draws from it
+        theme = "/* <svg hidden width='0' height='0'></svg> <use href='#i-book'/> */"
+        head, body = serve.render_index([], theme).split("</head>")
+        self.assertIn(theme, head)
+        used = set(re.findall(r"href='#i-([a-z]+)'", body))
+        self.assertTrue(used)
+        self.assertEqual(set(re.findall(r"<symbol id='i-([a-z]+)'", body)), used)
+
+
 # ─── render cache ────────────────────────────────────────────────────────────
 
 class RenderCache(ProjectCase):
