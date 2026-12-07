@@ -63,8 +63,11 @@ jobs:
       - name: Load the hub's pages in both browsers
         run: python .github/scripts/browser_smoke.py
       - name: The same check fails on a server that answers every page with an empty 200
+        # exit 3 is the smoke's "a page failed its checks": a crash must not count
         run: |
-          if python .github/scripts/browser_smoke.py --stub; then
-            echo "::error::the browser smoke passed a server that renders nothing"
+          code=0
+          python .github/scripts/browser_smoke.py --stub || code=$?
+          if [ "$code" -ne 3 ]; then
+            echo "::error::the browser smoke exited $code, not 3 (a page failed), against a server that renders nothing"
             exit 1
           fi

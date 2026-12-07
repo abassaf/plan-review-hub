@@ -1,7 +1,10 @@
 """CI only: load the hub's pages in Chromium and WebKit. Each must show its own heading,
 hub pages must run hub.js, and any console error, page error or failed request fails.
 --stub serves empty 200s instead, which must fail. Needs Playwright for Python, which
-never ships with the skill."""
+never ships with the skill.
+
+Exits 0 when every page passed and PAGE_FAILED when one failed its checks. A crash
+exits 1 and a bad command line 2, so neither can pass for a failed page."""
 import http.server
 import os
 import re
@@ -15,6 +18,7 @@ from playwright.sync_api import Error, sync_playwright
 
 SKILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "skills", "plan-review-hub")
 SCRIPTS = os.path.join(SKILL, "scripts")
+PAGE_FAILED = 3  # ci.yml requires exactly this from the --stub run
 sys.path.insert(0, SCRIPTS)
 import bench_hub  # noqa: E402  (builds the synthetic bench project)
 
@@ -52,6 +56,9 @@ def stub():
 
 
 def main():
+    if sys.argv[1:] not in ([], ["--stub"]):
+        print("usage: browser_smoke.py [--stub]", file=sys.stderr)
+        return 2
     work = tempfile.mkdtemp(prefix="prh-browser-")
     examples = os.path.join(SKILL, "examples")
     if "--stub" in sys.argv:
@@ -97,7 +104,7 @@ def main():
     for proc, _ in hubs:
         proc.kill()
     print("\n".join(problems) or "every page rendered, with no console errors or failed requests")
-    return 1 if problems else 0
+    return PAGE_FAILED if problems else 0
 
 
 if __name__ == "__main__":
