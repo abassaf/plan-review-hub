@@ -147,6 +147,12 @@ text, is shown as written in a code block. The line after the opening `---` must
 blank, and the block needs a closing `---`. Otherwise the opening line is a horizontal
 rule.
 
+#### Diffs
+
+A fence that opens with ` ```diff ` shows `+`, `-` and `@@` lines in colour, with the signs
+in a gutter. A long line scrolls inside the block. The colour is added by the page's
+script, so without JavaScript the fence is a plain code block.
+
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
 ```jsonc

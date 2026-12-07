@@ -51,6 +51,14 @@ def stub():
     return [], "http://127.0.0.1:%d" % server.server_address[1]
 
 
+# colouring a diff fence leaves its text, which notes are anchored to, as the server sent it
+SAME_TEXT = """async () => {
+  const text = d => JSON.stringify([...d.querySelectorAll('pre.diff, .anno-content')].map(e => e.textContent));
+  const sent = new DOMParser().parseFromString(await (await fetch(location.href)).text(), 'text/html');
+  return !sent.querySelector('pre.diff') || text(sent) === text(document);
+}"""
+
+
 def main():
     work = tempfile.mkdtemp(prefix="prh-browser-")
     examples = os.path.join(SKILL, "examples")
@@ -66,12 +74,15 @@ def main():
     # url, the heading only that page has, and what hub.js does there once it has run
     ran = "!!document.querySelector('input[name=theme]').onchange"
     read = ran + " && /docs read/.test(document.querySelector('.read-count').textContent)"
+    # (the style guide's sample opens with "--- a/…", a file header that is no removed line)
+    coloured = (" && !!document.querySelector('pre.diff ins') && !!document.querySelector('pre.diff del b')"
+                " && !document.querySelector('pre.diff del').textContent.startsWith('--- ')")
     pages = [(base + "/", "Plan Review Hub", ran), (base + "/plan/api-versioning", "API versioning strategy", read),
              (base + "/plan/dark-mode", "Dark mode support", read),
              (base + "/audit/operator-precedence-sweep", "Operator-precedence guard", ran),
-             (base + "/_styleguide", "Style guide", ran),
+             (base + "/_styleguide", "Style guide", ran + coloured),
              (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
-             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read)]
+             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured)]
     problems = []
     with sync_playwright() as p:
         for kind in (p.chromium, p.webkit):
@@ -89,6 +100,8 @@ def main():
                     page.get_by_role("heading", level=1, name=heading).wait_for(timeout=5000)
                     if script:
                         page.wait_for_function(script, timeout=5000)
+                        if not page.evaluate(SAME_TEXT):
+                            say("a diff fence's text is not what the server sent")
                 except Error as exc:
                     say(str(exc).splitlines()[0])
                 print("ok" if not any(x.startswith(where + ":") for x in problems) else "FAIL", where)

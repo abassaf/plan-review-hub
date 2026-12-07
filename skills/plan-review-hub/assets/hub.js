@@ -35,6 +35,21 @@ all('input[name=theme]').forEach(r => {
   };
 });
 
+// diff fences get a gutter and line colours here, not as markup; their text is unchanged
+all('pre.diff code').forEach(code => {
+  const rows = code.textContent.split('\n'), out = new DocumentFragment();
+  // "--- a/x" and "+++ b/x" above an "@@" name a file
+  const head = i => rows[i]?.startsWith('--- ') && rows[i + 1]?.startsWith('+++ ') && rows[i + 2]?.startsWith('@@');
+  rows.forEach((row, i) => {
+    const sign = !head(i) && !head(i - 1) && /^[-+ ]/.test(row) ? row[0] : '', hunk = row.startsWith('@@');
+    const line = el(sign === '+' ? 'ins' : sign === '-' ? 'del' : 'span', hunk && 'hunk');
+    line.append(el('b', '', sign), row.slice(sign.length) + (i < rows.length - 1 ? '\n' : ''));
+    out.append(line);
+  });
+  code.replaceChildren(out);
+  code.parentNode.classList.add('lines');
+});
+
 let opener;
 function sheet(id) {
   let open = null;

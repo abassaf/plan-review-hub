@@ -504,6 +504,23 @@ class MarkdownGoldens(ProjectCase):
         self.check("```py\n<b> **x**\n  - y\n```\nafter",
                    "<pre class='code-block'><code>&lt;b&gt; **x**\n  - y</code></pre>\n<p>after</p>")
 
+    def test_diff_fences_are_marked_for_hub_js_to_colour(self):
+        self.check("```diff\n@@ -1 +1 @@\n-old\n+new\n same\n```\nafter",
+                   "<pre class='code-block diff'><code>@@ -1 +1 @@\n-old\n+new\n same</code></pre>\n<p>after</p>")
+        # indented under a list item, its own indent goes so that the signs lead their lines
+        self.check("  ``` Diff x\n  +a\n   b\n+c\n  ```", "<pre class='code-block diff'><code>+a\n b\n+c</code></pre>")
+        for info in ("", "py", "diffx", "patch"):
+            with self.subTest(info=info):
+                self.check(f"  ```{info}\n  +a\n  ```", "<pre class='code-block'><code>  +a</code></pre>")
+
+    def test_hostile_diff_lines_are_only_ever_text(self):
+        rows = ["+</code></pre><script>alert(1)</script>", "-<img src=x onerror=alert(1)>",
+                "@@ \"'> [x](javascript:alert(1)) @@"]
+        self.check("```diff\n" + "\n".join(rows) + "\n```",
+                   f"<pre class='code-block diff'><code>{html.escape(chr(10).join(rows))}</code></pre>")
+        # and hub.js builds the coloured rows from that text, never from markup
+        self.assertNotIn("innerHTML", read(os.path.join(HERE, "..", "assets", "hub.js")))
+
     def test_links(self):
         self.check("[rel](docs/a.md) [ext](https://example.com/a)",
                    '<p><a href="docs/a.md">rel</a> '

@@ -569,12 +569,20 @@ def md_to_html(text, document=True):
         if is_fence(line):
             i += 1
             code = []
+            cls, pad = "code-block", 0
+            if line.strip().lstrip("`").lower().split()[:1] == ["diff"]:
+                # hub.js colours its lines, so a sign must lead each one: the fence's
+                # own indent (under a list item) goes
+                cls, pad = "code-block diff", len(line) - len(line.lstrip())
             while i < n and not is_fence(lines[i]):
-                code.append(html.escape(lines[i]))
+                row = lines[i]
+                if pad:
+                    row = row[min(pad, len(row) - len(row.lstrip())):]
+                code.append(html.escape(row))
                 i += 1
             i += 1  # consume the closing fence if present
             out.append(
-                "<pre class='code-block'><code>" + "\n".join(code) + "</code></pre>"
+                f"<pre class='{cls}'><code>" + "\n".join(code) + "</code></pre>"
             )
             continue
 
