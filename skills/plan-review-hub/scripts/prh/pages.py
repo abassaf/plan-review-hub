@@ -4,6 +4,7 @@ import functools
 import html
 import os
 import re
+import sys
 
 from .config import CFG, _abs
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
@@ -202,6 +203,14 @@ def render_index(plans, theme_css, segments=()):
 _HEADING = re.compile(r"<h([34]) class='md-h'>(.*?)</h\1>", re.S)
 
 
+def _outline(rendered, n):
+    """_outlined, remembered only when its input, the rendered document, takes up to
+    128 KiB in memory. This limits what goes into the cache, not the cache's total
+    size: an outlined document is larger than its input."""
+    cached = sys.getsizeof(rendered) <= 1 << 17
+    return (_outlined if cached else _outlined.__wrapped__)(rendered, n)
+
+
 @functools.lru_cache(maxsize=256)  # rendered is usually the markdown cache's own string
 def _outlined(rendered, n):
     """A rendered document with ids on its top two heading levels, and the outline
@@ -330,7 +339,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         if rendered is None:
             continue
         n = len(doc_sections)
-        rendered, heads = _outlined(rendered, n)
+        rendered, heads = _outline(rendered, n)
         section_name = html.escape(doc_file.replace(".md", "").replace("-", " ").title())
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""
@@ -597,7 +606,7 @@ def render_audit(audit, theme_css):
 
 
 def render_doc(doc, theme_css):
-    rendered, heads = _outlined(md_file_to_html(doc['path'], "utf-8"), 0)
+    rendered, heads = _outline(md_file_to_html(doc['path'], "utf-8"), 0)
     nav = "".join(
         f"<a class='{'active' if d['id']==doc['id'] else ''}' href='/docs/{html.escape(d['id'])}'>"
         f"<span>{html.escape(d['title'])}</span></a>"

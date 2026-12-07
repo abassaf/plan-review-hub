@@ -44,7 +44,7 @@ if _SCRIPTS not in sys.path:
 import hubctl  # its token file functions (one format, one generator) and lan_ip
 # CFG is the package's own dict. The other names that main() does not use are
 # re-exported for code that imports this file, such as test_hub.py.
-from prh.config import CFG, REPO, _abs, load_config
+from prh.config import CFG, REPO, _abs, load_config, pick_port
 from prh.handler import HubHandler, HubServer
 from prh.loader import hub_url, load_audits, load_plans, plan_url
 from prh.markdown import inline_md, md_to_html, sanitise_html, sanitise_svg
@@ -91,9 +91,13 @@ def parse_args():
 def main():
     args = parse_args()
     # CLI flags override everything; each flag's dest is its CFG key
-    for key in ("port", "host", "plansDir", "source", "themePath", "stateDir", "auditsDir", "token", "title"):
+    for key in ("host", "plansDir", "source", "themePath", "stateDir", "auditsDir", "token", "title"):
         if getattr(args, key) is not None:
             CFG[key] = getattr(args, key)
+    try:
+        CFG["port"] = pick_port(args.port, CFG["port"])
+    except ValueError as exc:
+        sys.exit(f"plan-review-hub: {exc}")
 
     token_kept = None
     try:

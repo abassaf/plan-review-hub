@@ -237,6 +237,34 @@ def sanitise_html(source):
     return "".join(parser.out)
 
 
+def _within(root, real):
+    """True when the resolved path real is the resolved folder root, or inside it.
+    A link may spell root's folders another way where the volume does not tell the
+    spellings apart (case, or composed and decomposed accents, as macOS by default),
+    so when the text does not match, real's folders are compared with root by identity."""
+    try:
+        if os.path.commonpath([root, real]) == root:
+            return True
+    except ValueError:  # on Windows, another drive: outside
+        return False
+    try:
+        top = os.stat(root)
+    except OSError:
+        return False
+    if not top.st_ino:  # a filesystem that gives no identity to compare
+        return False
+    while True:
+        try:
+            if os.path.samestat(os.stat(real), top):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(real)
+        if parent == real:
+            return False
+        real = parent
+
+
 def contained_file(root, rel):
     """Realpath of the file rel (already URL-decoded once) under the resolved
     directory root, or None if rel is unsafe, missing, or resolves outside it."""
@@ -244,7 +272,7 @@ def contained_file(root, rel):
             or ".." in rel.split("/")):
         return None
     full = os.path.realpath(os.path.join(root, rel))
-    if not full.startswith(root + os.sep) or not os.path.isfile(full):
+    if not _within(root, full) or not os.path.isfile(full):
         return None
     return full
 

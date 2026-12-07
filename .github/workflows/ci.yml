@@ -39,15 +39,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      # GitHub's macOS runners stall about 35 s on every name lookup, and http.server's
-      # bind calls socket.getfqdn(): see .github/scripts/macos/sitecustomize.py.
-      - name: Skip the hostname lookup on bind (macOS runners)
-        if: runner.os == 'macOS'
-        run: echo "PYTHONPATH=$GITHUB_WORKSPACE/.github/scripts/macos" >> "$GITHUB_ENV"
       - name: Unit tests
-        run: python -X dev -W always::ResourceWarning -m unittest test_hub test_hubctl test_review
+        run: python -X dev -W always::ResourceWarning run_tests.py
       - name: Skill checks and server smoke
-        run: python validate_skill.py --smoke
+        run: python validate_skill.py --smoke --no-tests  # the suite ran above, once
 
   browsers:
     name: browser smoke (Chromium, WebKit)
