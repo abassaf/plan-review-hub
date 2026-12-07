@@ -221,7 +221,8 @@ def _outlined(rendered, n):
     def mark(m):
         hid = f"h-{n}-{len(links)}"
         links.append(f"<li><a href='#{hid}'>{re.sub(r'<[^>]+>', '', m.group(2))}</a></li>")
-        return f"<h{m.group(1)} class='md-h' id='{hid}'>{m.group(2)}</h{m.group(1)}>"
+        # tabindex lets the outline link hand the heading the keyboard focus
+        return f"<h{m.group(1)} class='md-h' id='{hid}' tabindex='-1'>{m.group(2)}</h{m.group(1)}>"
 
     rendered = _HEADING.sub(mark, rendered)
     return rendered, f"<ul class='heads'>{''.join(links)}</ul>" if links else ""

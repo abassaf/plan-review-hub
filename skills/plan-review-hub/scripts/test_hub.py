@@ -317,6 +317,14 @@ class DesignSystem(unittest.TestCase):
         # on a phone and had a wider column); a wide table still scrolls in its own box
         self.assertIn(".anno-content,.lead{overflow-wrap:break-word}", wide)
 
+    def test_a_long_audit_verdict_wraps_inside_its_card(self):
+        # "Fixed in <64-character commit id>" has nowhere to break at a space
+        rules = css_rules("hub.css")
+        self.assertEqual({p: rules[".verdict"].get(p) for p in ("max-width", "white-space", "overflow-wrap")},
+                         {"max-width": "100%", "white-space": "normal", "overflow-wrap": "anywhere"})
+        for other in (".badge", ".chip"):
+            self.assertEqual(rules[other]["white-space"], "nowrap")
+
     def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
         checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}
         colours = {name for name, value in self.light.items() if value.startswith("#")}
@@ -546,6 +554,33 @@ class MarkdownGoldens(ProjectCase):
                 src = f"/hub-assets/{name}?inline"
                 self.check(f"![d]({src})",
                            f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
+
+
+# ─── page frame ──────────────────────────────────────────────────────────────
+
+class PageFrame(ProjectCase):
+    def test_the_sprite_goes_in_the_body_whatever_the_theme_holds(self):
+        # a --theme stylesheet that quotes the empty sprite, and an icon no page draws from it
+        theme = "/* <svg hidden width='0' height='0'></svg> <use href='#i-book'/> */"
+        head, body = serve.render_index([], theme).split("</head>")
+        self.assertIn(theme, head)
+        used = set(re.findall(r"href='#i-([a-z]+)'", body))
+        self.assertTrue(used)
+        self.assertEqual(set(re.findall(r"<symbol id='i-([a-z]+)'", body)), used)
+
+    def test_every_outline_heading_can_take_the_focus(self):
+        # hub.js focuses an outline link's target, which a bare heading refuses
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        path = write(self.plans, "x/a.md", "# One\n\n## Two\n")
+        plans = serve.load_plans()
+        doc = {"id": "r", "title": "R", "tagline": "", "path": path}
+        for view, page in (("plan", serve.render_plan(plans[0], plans, "")),
+                           ("research", sys.modules["prh.pages"].render_doc(doc, ""))):
+            targets = re.findall(r"<a href='#(h-[\d-]+)'>", page)
+            self.assertEqual(len(targets), 2, view)
+            for hid in targets:
+                with self.subTest(view=view, heading=hid):
+                    self.assertRegex(page, rf"<h[34] class='md-h' id='{hid}' tabindex='-1'>")
 
 
 # ─── render cache ────────────────────────────────────────────────────────────
@@ -2691,7 +2726,7 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
         self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
         self.assertIn("<li><a href='#h-0-0'>Proposal</a></li>", page)
-        self.assertIn("<h3 class='md-h' id='h-0-0'>Proposal</h3>", page)
+        self.assertIn("<h3 class='md-h' id='h-0-0' tabindex='-1'>Proposal</h3>", page)
         self.assertEqual(page.count("0 of 1 docs read"), 2)
         # the verdict and each decision stay real radio inputs, inside the form
         form = page[page.index("<form id='fbform'"):page.index("</form>")]
@@ -2781,7 +2816,7 @@ class HttpSmoke(unittest.TestCase):
     def test_heading_ids_leave_the_annotated_text_alone(self):
         write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")
         page = self.page("/plan/alpha")
-        self.assertIn("<h3 class='md-h' id='h-0-0'>One <em>two</em></h3>", page)
+        self.assertIn("<h3 class='md-h' id='h-0-0' tabindex='-1'>One <em>two</em></h3>", page)
         self.assertIn("<li><a href='#h-0-0'>One two</a></li><li><a href='#h-0-1'>Three</a></li></ul>", page)
         self.assertNotIn("h-0-2", page)  # the outline stops at the second level
 

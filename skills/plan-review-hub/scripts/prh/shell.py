@@ -52,15 +52,14 @@ ICONS = {
     "info":     "<circle cx='12' cy='12' r='9'/><path d='M12 11v5M12 7.5v.5'/>",
     "book":     "<path d='M5 4h13v16H5zM9 4v16'/>",
 }
-SPRITE = "<svg hidden width='0' height='0'></svg>"
 
 
-def with_sprite(page):
-    """The page with the symbols for the icons it uses, in place of SPRITE."""
-    used = set(re.findall(r"href='#i-([a-z]+)'", page))
+def sprite(markup):
+    """A hidden <svg> holding the symbols for the icons the markup uses."""
+    used = set(re.findall(r"href='#i-([a-z]+)'", markup))
     symbols = "".join(f"<symbol id='i-{name}' viewBox='0 0 24 24'>{shape}</symbol>"
                       for name, shape in ICONS.items() if name in used)
-    return page.replace(SPRITE, SPRITE[:-6] + symbols + "</svg>", 1)
+    return f"<svg hidden width='0' height='0'>{symbols}</svg>"
 
 
 def icon(name):
@@ -223,7 +222,17 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
     notes_btn = ("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
                  f"aria-pressed='false' aria-labelledby='notes-label notes-total'>{icon('message')}"
                  "<span id='notes-label'>Notes</span> <span class='anno-total' id='notes-total'>0</span></button>") if page_key else ""
-    return with_sprite(f"""<!doctype html>
+    content = f"""<header class="topbar">
+  {menu_btn}<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">P</span><span>{hub}</span></a>
+  <nav class="breadcrumb" aria-label="Breadcrumb">{crumbs_html}</nav>
+  <span class="spacer"></span>
+  {notes_btn}{KEYS_BTN}{THEME_TOGGLE}
+</header>
+{body_html}
+{annotation_ui_html(anno_mode) if page_key else ""}
+{TAB_BAR if bar else ""}
+{SHORTCUTS}"""
+    return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -237,17 +246,8 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 </head>
 <body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}" data-hub="{html.escape(hub_id())}"{' class="has-bar"' if bar else ''}>
 <a class="skip" href="#main">Skip to content</a>
-{SPRITE}
-<header class="topbar">
-  {menu_btn}<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">P</span><span>{hub}</span></a>
-  <nav class="breadcrumb" aria-label="Breadcrumb">{crumbs_html}</nav>
-  <span class="spacer"></span>
-  {notes_btn}{KEYS_BTN}{THEME_TOGGLE}
-</header>
-{body_html}
-{annotation_ui_html(anno_mode) if page_key else ""}
-{TAB_BAR if bar else ""}
-{SHORTCUTS}
+{sprite(content)}
+{content}
 <script src="{asset_url("hub.js")}" defer></script>
 </body>
-</html>""")
+</html>"""
