@@ -452,6 +452,65 @@ class MarkdownGoldens(ProjectCase):
         self.check("```py\n<b> **x**\n  - y\n```\nafter",
                    "<pre class='code-block'><code>&lt;b&gt; **x**\n  - y</code></pre>\n<p>after</p>")
 
+    def test_diff_fences_are_marked_for_hub_js_to_colour(self):
+        self.check("```diff\n@@ -1 +1 @@\n-old\n+new\n same\n```\nafter",
+                   "<pre class='code-block diff'><code>@@ -1 +1 @@\n-old\n+new\n same</code></pre>\n<p>after</p>")
+        # indented under a list item, the text stays as written and hub.js is told how far in it is
+        self.check("  ``` Diff x\n  +a\n   b\n+c\n  ```",
+                   "<pre class='code-block diff' data-pad='2'><code>  +a\n   b\n+c</code></pre>")
+        for info in ("", "py", "diffx", "patch"):
+            with self.subTest(info=info):
+                self.check(f"  ```{info}\n  +a\n  ```", "<pre class='code-block'><code>  +a</code></pre>")
+
+    def test_a_diffs_hunk_counts_tell_changes_from_file_names(self):
+        def names(*rows, pad=""):
+            out = serve.md_to_html("\n".join(pad + row for row in ("```diff", *rows, "```")))
+            return (re.findall(r"data-names='([^']*)'", out) or [""])[0]
+        head = ("diff --git a/x b/x", "--- a/x", "+++ b/x")
+        for pad in ("", "  "):
+            with self.subTest(pad=pad):
+                # the deletion "-- sample" and addition "++ sample" end a hunk, before the next
+                self.assertEqual(names(*head, "@@ -1,2 +1,2 @@", " same", "--- sample", "+++ sample", "@@ -9 +9 @@",
+                                       "--- sql", "+++ x", *head, pad=pad), "1 2 11 12")
+        # no counts: all of it, to the next "@@" or "diff " line
+        self.assertEqual(names("@@", "--- a", "+++ b", " c", *head), "5 6")
+        # a count of 0, and a "\\" line that is none of the hunk's
+        self.assertEqual(names("@@ -0,0 +1,2 @@", "+++ one", "+++ two", "+++ b/y"), "3")
+        self.assertEqual(names("@@ -1 +1 @@", "--- a", "\\ No newline at end of file", "+++ b"), "")
+        # a blank line is a context line, and lines before any hunk can name files
+        self.assertEqual(names("@@ -2 +2 @@", "", "--- a/y"), "2")
+        self.assertEqual(names("--- a", "+++ b", "-old", "+new"), "0 1")
+        self.assertEqual(names(f"@@ -1,{'9' * 5000} +1 @@", "--- a"), "")
+
+    def test_a_hunk_header_gives_counts_only_when_it_is_closed(self):
+        def names(header):
+            out = serve.md_to_html(f"```diff\n{header}\n--- a\n+++ b\n--- c\n```")
+            return (re.findall(r"data-names='([^']*)'", out) or [""])[0]
+        self.assertEqual(names("@@ -1 +1 @@"), "3")  # one line each way, then "--- c" names a file
+        self.assertEqual(names("@@ -1,1 +1,1 @@ def f():"), "3")
+        for header in ("@@ -1 +1", "@@ -1 +1 @", "@@ -1,1 +1,1"):
+            with self.subTest(header=header):
+                self.assertEqual(names(header), "")  # no ranges, so the hunk is open-ended
+
+    def test_a_note_saved_before_still_finds_its_text_in_a_diff_fence(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "- item\n\n  ```diff\n  -prior\n  +after\n  ```\n")
+        plans = serve.load_plans()
+        page = serve.render_plan(plans[0], plans, "")
+        body = page.split("<div class='anno-content'", 1)[1].split(">", 1)[1].split("<footer", 1)[0]
+        text = html.unescape(re.sub(r"<[^>]*>", "", body))
+        # offsets as a hub from before diff fences were coloured (d105498) saved them
+        note = {"gstart": 8, "gend": 25, "selection": "  -prior\n  +after"}
+        self.assertEqual(text[note["gstart"]:note["gend"]], note["selection"])
+
+    def test_hostile_diff_lines_are_only_ever_text(self):
+        rows = ["+</code></pre><script>alert(1)</script>", "-<img src=x onerror=alert(1)>",
+                "@@ \"'> [x](javascript:alert(1)) @@"]
+        self.check("```diff\n" + "\n".join(rows) + "\n```",
+                   f"<pre class='code-block diff'><code>{html.escape(chr(10).join(rows))}</code></pre>")
+        # and hub.js builds the coloured rows from that text, never from markup
+        self.assertNotIn("innerHTML", read(os.path.join(HERE, "..", "assets", "hub.js")))
+
     def test_links(self):
         self.check("[rel](docs/a.md) [ext](https://example.com/a)",
                    '<p><a href="docs/a.md">rel</a> '
@@ -578,11 +637,119 @@ class PageFrame(ProjectCase):
         doc = {"id": "r", "title": "R", "tagline": "", "path": path}
         for view, page in (("plan", serve.render_plan(plans[0], plans, "")),
                            ("research", sys.modules["prh.pages"].render_doc(doc, ""))):
-            targets = re.findall(r"<a href='#(h-[\d-]+)'>", page)
+            targets = re.findall(r"<a href='#([\w-]+--[\w-]+)'>", page)
             self.assertEqual(len(targets), 2, view)
             for hid in targets:
                 with self.subTest(view=view, heading=hid):
                     self.assertRegex(page, rf"<h[34] class='md-h' id='{hid}' tabindex='-1'>")
+
+
+# ─── heading ids ─────────────────────────────────────────────────────────────
+
+class HeadingIds(ProjectCase):
+    def ids(self, source, prefix="d"):
+        markdown = sys.modules["prh.markdown"]
+        return [hid for _, hid, _ in markdown.heading_ids(serve.md_to_html(source), prefix)[1]]
+
+    def page(self, docs, **files):
+        write(self.plans, "x/plan.json", {"docs": docs})
+        for name in docs:
+            write(self.plans, "x/" + name, files.get("text", "# Head\n"))
+        plans = serve.load_plans()
+        return serve.render_plan(plans[0], plans, "")
+
+    def test_a_slug_is_the_headings_words_in_any_script(self):
+        for heading, slug in (
+                ("Roll-out: the `new` **API** & [docs](a.md)!", "roll-out-the-new-api-docs"),
+                ("snake_case -- and__more", "snake-case-and-more"),
+                ("Caf\u00e9 \u00fcber \u65e5\u672c\u8a9e", "caf\u00e9-\u00fcber-\u65e5\u672c\u8a9e"),
+                # accents typed apart and vowel signs stay on their letters
+                ("Cafe\u0301 \u0939\u093f\u0928\u094d\u0926\u0940", "cafe\u0301-\u0939\u093f\u0928\u094d\u0926\u0940"),
+                ("\u26a0\ufe0f Risks \U0001f680", "risks"),
+                ("!!! \u2014 ???", "section"),
+                ("![a picture](/hub-assets/a.png)", "section")):
+            with self.subTest(heading=heading):
+                self.assertEqual(self.ids("## " + heading), ["d--" + slug])
+
+    def test_repeats_are_numbered_and_never_meet(self):
+        self.assertEqual(self.ids("# Why\n## Why 1\n## Why\n### Why\n#### why\n> # Why"),
+                         ["d--why", "d--why-1", "d--why-2", "d--why-3", "d--why-4", "d--why-5"])
+        self.assertEqual(self.ids("# Why\n# Why\n# Why 1"), ["d--why", "d--why-1", "d--why-1-1"])
+        self.assertEqual(self.ids("# x\n" * 20000)[-1], "d--x-19999")
+
+    def test_a_slug_stops_at_64_characters(self):
+        self.assertEqual(self.ids("# " + "a" * 100), ["d--" + "a" * 64])
+        self.assertEqual(self.ids("# " + "a" * 63 + " tail"), ["d--" + "a" * 63])  # no trailing hyphen
+        self.assertEqual(self.ids(f"# {'b' * 70}\n# {'b' * 80}"), ["d--" + "b" * 64, "d--" + "b" * 64 + "-1"])
+
+    def test_a_docs_prefix_depends_on_its_own_name_alone(self):
+        ids = lambda page: re.findall(r"<h3 class='md-h' id='([^']+)'", page)
+        of = {"a b.md": "a-b_bb7ef9--head", "a-b.md": "a-b--head", "a_b.md": "a-b_3dbf70--head"}
+        for docs in (["a b.md", "a-b.md", "a_b.md"], ["a_b.md", "a b.md", "a-b.md"], ["a b.md"], ["a_b.md", "a-b.md"]):
+            with self.subTest(docs=docs):
+                self.assertEqual(ids(self.page(docs)), [of[name] for name in docs])
+        # and a long name is cut like a heading, then told apart by its hash
+        long = ids(self.page(["n" * 80 + ".md", "n" * 81 + ".md"]))
+        self.assertEqual(len(set(long)), 2)
+        for hid in long:
+            self.assertRegex(hid, "^" + "n" * 64 + "_[0-9a-f]{6}--head$")
+
+    def test_adding_removing_or_renaming_other_docs_never_moves_a_link(self):
+        kept = {"a b.md": "a-b_bb7ef9--head", "a-b.md": "a-b--head"}
+        # names that look like the others' ids, their slug or their file
+        others = ["a-b-bb7ef9.md", "a-b_bb7ef9.md", "a_b.md", "A-b.md", "a-b", "a b", "z.md"]
+        for docs in ([*kept], ["a b.md"], ["a-b.md"], [*others, *kept], [*kept, *others[::-1]],
+                     *([other, *kept] for other in others)):
+            with self.subTest(docs=docs):
+                found = re.findall(r"<h3 class='md-h' id='([^']+)'", self.page(docs))
+                self.assertEqual(len(set(found)), len(docs))
+                for name, hid in zip(docs, found):
+                    if name in kept:
+                        self.assertEqual(hid, kept[name])
+
+    def test_a_long_run_of_punctuation_slugs_quickly(self):
+        self.assertEqual(render_in_child(["a" + "!" * 600000, "<" * 128000, "a" + "<b" * 64000], "slugify"), [])
+
+    def test_hostile_names_and_headings_render_in_linear_time(self):
+        def seconds(docs, text="# Head"):
+            best = 60
+            for run in range(3):
+                write(self.plans, "x/plan.json", {"docs": docs})
+                write(self.plans, "x/a.md", f"{text}\n\nrun {run} {docs[0][:9]}\n")  # so no cache answers
+                plans = serve.load_plans()
+                start = time.process_time()
+                serve.render_plan(plans[0], plans, "")
+                best = min(best, time.process_time() - start)
+            return best
+
+        for case, page in (("name", lambda n: seconds(["<" * n + ".md", "a.md"])),
+                           ("heading", lambda n: seconds(["a.md"], "# " + "<" * n))):
+            with self.subTest(case=case):
+                small, middle, large = page(8000), page(32000), page(128000)
+                # 10 times d105498's time for the heading (7 ms; 0.4 ms for the name)
+                self.assertLess(large, 0.07, (small, middle, large))
+                self.assertLess(large, 8 * max(middle, 0.01), (small, middle, large))  # four times the text
+        # a name is plain text, not HTML: its tags and entities are only characters
+        self.assertLess(seconds(["&#" + "9" * 5000 + ";.md", "a.md"]), 0.07)
+        self.assertIn("id='rampd-b_", self.page(["R&amp;D <b>.md"], text="# Head\n"))
+
+    def test_hostile_headings_and_names_stay_inside_their_id(self):
+        text = "# \"'><script>alert(1)</script>\n## [x](javascript:alert(1)) id='main'\n"
+        page = self.page(["a'\"<b>.md"], text=text)
+        ids = re.findall(r"<h[34] class='md-h' id='([^']*)' tabindex='-1'>", page)
+        self.assertEqual(len(ids), 2)
+        for hid in ids:
+            self.assertRegex(hid, r"^[\w-]+--[\w-]+$")
+            self.assertEqual(page.count(f"href='#{hid}'"), 1)
+        self.assertNotIn("<script>alert", page)
+        self.assertNotIn('href="javascript', page)
+
+    def test_an_outline_link_finds_an_id_that_is_not_ascii(self):
+        # a.hash percent-encodes it, so hub.js reads the attribute, and decodes the address bar's
+        self.assertIn("<li><a href='#a--\u65e5\u672c'>\u65e5\u672c</a></li>", self.page(["a.md"], text="# \u65e5\u672c\n"))
+        script = read(os.path.join(HERE, "..", "assets", "hub.js"))
+        self.assertIn("byId(a.getAttribute('href').slice(1))", script)
+        self.assertIn("byId(decodeURIComponent(location.hash.slice(1)))", script)
 
 
 # ─── render cache ────────────────────────────────────────────────────────────
@@ -2727,8 +2894,8 @@ class HttpSmoke(unittest.TestCase):
         # the outline: a document with its read tick, and a link to each heading
         self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
         self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
-        self.assertIn("<li><a href='#h-0-0'>Proposal</a></li>", page)
-        self.assertIn("<h3 class='md-h' id='h-0-0' tabindex='-1'>Proposal</h3>", page)
+        self.assertIn("<li><a href='#proposal--proposal'>Proposal</a></li>", page)
+        self.assertIn("<h3 class='md-h' id='proposal--proposal' tabindex='-1'>Proposal</h3>", page)
         self.assertEqual(page.count("0 of 1 docs read"), 2)
         # the verdict and each decision stay real radio inputs, inside the form
         form = page[page.index("<form id='fbform'"):page.index("</form>")]
@@ -2818,9 +2985,10 @@ class HttpSmoke(unittest.TestCase):
     def test_heading_ids_leave_the_annotated_text_alone(self):
         write(self.root, "plans/alpha/proposal.md", "# One *two*\n\ntext\n\n## Three\n\n### Four\n")
         page = self.page("/plan/alpha")
-        self.assertIn("<h3 class='md-h' id='h-0-0' tabindex='-1'>One <em>two</em></h3>", page)
-        self.assertIn("<li><a href='#h-0-0'>One two</a></li><li><a href='#h-0-1'>Three</a></li></ul>", page)
-        self.assertNotIn("h-0-2", page)  # the outline stops at the second level
+        self.assertIn("<h3 class='md-h' id='proposal--one-two' tabindex='-1'>One <em>two</em></h3>", page)
+        self.assertIn("<li><a href='#proposal--one-two'>One two</a></li><li><a href='#proposal--three'>Three</a></li></ul>", page)
+        self.assertIn("<h5 class='md-h' id='proposal--four'>Four</h5>", page)  # every heading has an id
+        self.assertNotIn("href='#proposal--four'", page)  # the outline stops at the second level
 
     def test_index_filters_progress_and_note_counts(self):
         page = self.page("/")

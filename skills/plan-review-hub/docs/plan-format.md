@@ -125,6 +125,38 @@ older hubs read on Windows, still loads.) Links may be `http:`, `https:`, `mailt
 relative or `#fragment`; a link to any other scheme, such as `javascript:` or `file:`,
 shows as plain text.
 
+#### Diffs
+
+A fence that opens with ` ```diff ` shows `+`, `-` and `@@` lines in colour, with the signs
+in a gutter. A long line scrolls inside the block. The line counts in `@@ -a,b +c,d @@` say
+where a hunk ends: inside one, a line starting `---` or `+++` is a change, and outside it
+names a file. The colour is added by the page's
+script, so without JavaScript the fence is a plain code block.
+
+#### Heading links
+
+Every heading has an id, so you can link to a section, as in
+`/plan/api-versioning#proposal--rollout`, or `[the rollout](#proposal--rollout)` in a
+document of the same plan. The link opens the document if it is closed.
+
+An id is `<document>--<heading>`:
+
+- `<heading>` is the heading's text in lower case, with punctuation and symbols dropped and
+  spaces and underscores turned into hyphens. Letters of any script are kept, and the text
+  is cut at 64 characters. A heading with nothing left is `section`.
+- A repeated heading in one document gets `-1`, `-2` and so on.
+- `<document>` is the file name without `.md`. A name that is not already in the form
+  above plus `.md` (it has capitals or spaces, say) is turned into that form and gets `_`
+  and six characters of a hash of the name, so that two documents never share ids. For a
+  research document, at `/docs/<name>`, there is no hash.
+
+An id depends on the heading's words and its document's name, so it does not move when
+other documents are added, removed or renamed, with two exceptions. The same file listed
+twice repeats its ids, and a link goes to the first. Two names that share both the form
+above and the six characters of the hash are told apart by `-2` on the later one, so
+adding or removing one can move the other's links. Renaming a heading or a file changes
+its ids.
+
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
 ```jsonc

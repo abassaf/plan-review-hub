@@ -7,6 +7,7 @@ import html.entities
 import html.parser
 import os
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 
 from .config import CFG, _abs, read_text
@@ -418,6 +419,32 @@ def inline_svg_asset(name):
         return ""
 
 
+# ─── diff fences ───────────────────────────────────────────────────────────────
+
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")  # closed, or it has no counts
+
+
+def _diff_names(rows):
+    """The numbers of a diff's lines that only name a file: those starting "--- " or
+    "+++ " outside a hunk. A header's counts say how many lines are the hunk's, and
+    a header without counts runs to the next "@@" or "diff " line."""
+    old = new = 0  # lines the hunk has left
+    names = []
+    for k, row in enumerate(rows):
+        if row.startswith("@@"):
+            at = _HUNK.match(row)  # float: no limit on the digits; a count left out is 1
+            old, new = (float(at[1] or 1), float(at[2] or 1)) if at else (float("inf"), float("inf"))
+        elif row.startswith("diff "):
+            old = new = 0
+        elif old <= 0 and new <= 0:
+            if row.startswith(("--- ", "+++ ")):
+                names.append(str(k))
+        elif row[:1] != "\\":  # "\ No newline at end of file" is no line of the hunk
+            old -= row[:1] != "+"
+            new -= row[:1] != "-"
+    return " ".join(names)
+
+
 _CHECKBOX = re.compile(r"^\[([xX ])\]\s*")
 _HEADING_START = re.compile(r"^#{1,4}\s+")
 _HEADING = re.compile(r"^(#{1,4})\s+(.+)$")
@@ -484,11 +511,20 @@ def md_to_html(text):
             i += 1
             code = []
             while i < n and not is_fence(lines[i]):
-                code.append(html.escape(lines[i]))
+                code.append(lines[i])
                 i += 1
             i += 1  # consume the closing fence if present
+            attrs = "class='code-block'"
+            if line.strip().lstrip("`").lower().split()[:1] == ["diff"]:
+                # hub.js colours its lines. The text stays as written, because notes are
+                # anchored to it, so data-pad says how far in an indented fence's signs are
+                pad = len(line) - len(line.lstrip())
+                names = _diff_names(code if not pad else
+                                    (row[min(pad, len(row) - len(row.lstrip(" \t"))):] for row in code))
+                attrs = ("class='code-block diff'" + (f" data-names='{names}'" if names else "")
+                         + (f" data-pad='{pad}'" if pad else ""))
             out.append(
-                "<pre class='code-block'><code>" + "\n".join(code) + "</code></pre>"
+                f"<pre {attrs}><code>" + html.escape("\n".join(code)) + "</code></pre>"
             )
             continue
 
@@ -585,6 +621,58 @@ def md_to_html(text):
         out.append(f"<p>{inline(' '.join(parts))}</p>")
 
     return "\n".join(out)
+
+
+# ─── heading ids ───────────────────────────────────────────────────────────────
+
+SLUG_MAX = 64  # characters in a slug, before any -1, -2 … that sets a repeat apart
+_MD_HEADING = re.compile(r"<h([3-6]) class='md-h'>(.*?)</h\1>", re.S)
+_TAG = re.compile(r"<[^<>]+>")  # never past another "<", so stripping stays linear
+_SLUG_DROP = re.compile(r"[^\w\s-]")
+_SLUG_GAP = re.compile(r"[\s_-]+")
+
+
+def _keep_mark(m):
+    """Nothing, unless m is an accent or vowel sign on the letter before it, which
+    "\\w" does not count as part of a word."""
+    mark = lambda c: unicodedata.category(c)[0] == "M"
+    before = m.string[max(m.start() - 1, 0):m.start()]  # one character: no copy of all before it
+    return m.group() if mark(m.group()) and before and (before.isalnum() or mark(before)) else ""
+
+
+def slugify(text):
+    """An id part from a heading's HTML (escape a file name first): lower-case words
+    joined by single hyphens, so a slug never holds "--" (heading_ids joins its parts
+    with that). Only the first 4096 characters of the text are read."""
+    text = html.unescape(_TAG.sub("", text)[:4096]).lower()
+    text = _SLUG_GAP.sub("-", _SLUG_DROP.sub(_keep_mark, text)).strip("-")
+    return text[:SLUG_MAX].rstrip("-") or "section"
+
+
+def heading_ids(rendered, prefix):
+    """Rendered markdown with an id on every heading, prefix--slug, and the headings
+    as [(level, id, text as HTML)]. A repeated slug gets -1, -2 … Only attributes
+    are added, so the text that notes are anchored to is unchanged; and an id
+    depends on the heading's words (and, for a repeat, those above it in the same
+    document), so it stays put as other documents change."""
+    heads, used, tried = [], set(), {}
+
+    def mark(m):
+        level = int(m.group(1))
+        base = f"{prefix}--{slugify(m.group(2))}"
+        n = tried.get(base, 0)  # where the last repeat got to, so repeats stay linear
+        hid = f"{base}-{n}" if n else base
+        while hid in used:
+            n += 1
+            hid = f"{base}-{n}"
+        tried[base] = n
+        used.add(hid)
+        heads.append((level, hid, _TAG.sub("", m.group(2))))
+        # tabindex lets an outline link hand the heading the keyboard focus
+        focus = " tabindex='-1'" if level < 5 else ""
+        return f"<h{level} class='md-h' id='{hid}'{focus}>{m.group(2)}</h{level}>"
+
+    return _MD_HEADING.sub(mark, rendered), heads
 
 
 # ─── render cache ──────────────────────────────────────────────────────────────

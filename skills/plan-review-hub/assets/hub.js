@@ -35,6 +35,21 @@ all('input[name=theme]').forEach(r => {
   };
 });
 
+// diff fences are coloured here, text unchanged; data-names: the lines that only name a file
+all('pre.diff code').forEach(code => {
+  const {names = '', pad = 0} = code.parentNode.dataset, files = new Set(names.split(' ')), out = new DocumentFragment();
+  code.textContent.split('\n').forEach((row, i, rows) => {
+    // a fence's own indent stays, before the sign
+    const lead = Math.min(pad, row.search(/[^ \t]|$/));
+    const sign = !files.has('' + i) && /[-+ ]/.test(row[lead]) ? row[lead] : '', at = lead + sign.length;
+    const line = el({'+': 'ins', '-': 'del'}[sign] || 'span', row.startsWith('@@', lead) && 'hunk');
+    line.append(el('b', '', row.slice(0, at)), row.slice(at) + (i < rows.length - 1 ? '\n' : ''));
+    out.append(line);
+  });
+  code.replaceChildren(out);
+  code.parentNode.classList.add('lines');
+});
+
 let opener;
 function sheet(id) {
   let open = null;
@@ -71,7 +86,8 @@ on('click', e => {
     s?.focus();
   } else if (a) {
     // a browser does not scroll to what is hidden
-    const to = byId(a.hash.slice(1)), d = to.closest('details');
+    // a.hash would percent-encode a non-ASCII id
+    const to = byId(a.getAttribute('href').slice(1)), d = to.closest('details');
     if (d) d.open = true;
     opener = sheet(''); to.focus(); to.scrollIntoView();
   } else if (f && search) {
@@ -82,6 +98,16 @@ on('click', e => {
     byId('keys').showModal();
   }
 });
+
+// a link to a heading in a closed document opens it
+function reveal() {
+  let to;
+  try { to = byId(decodeURIComponent(location.hash.slice(1))); } catch {}
+  const d = to?.closest('details');
+  if (d && !d.open) { d.open = true; to.scrollIntoView(); }
+}
+addEventListener('hashchange', reveal);
+reveal();
 
 // read ticks: by hand, or as an open doc's end scrolls into view
 const ticks = all('.tick input');

@@ -58,6 +58,8 @@ def _components(theme):
   <label><input type='radio' name='sg-seg-{theme}'><span>Month</span></label></div>"""),
         _part("Tabs", """<div class='tabs'><button class='tab on' type='button'>Feedback <span class='badge'>2</span></button>
   <button class='tab' type='button'>Removed <span class='badge'>0</span></button></div>"""),
+        _part("Heading link", f"<h4 class='md-h' id='sg-{theme}--rollout-plan' tabindex='-1'>Rollout plan</h4>"
+                              f"<p><a href='#sg-{theme}--rollout-plan'>Link to this section</a></p>"),
         _part("Progress", "<div class='prog'><progress max='6' value='4' aria-label='Example progress'></progress>"
                           "<span>4 of 6 reviewed</span></div>"),
         _part("Breadcrumb", f"<nav class='breadcrumb' aria-label='Example breadcrumb'>"
@@ -90,6 +92,8 @@ def _components(theme):
 <tbody><tr><td><code>--ring</code></td><td>Focus outline</td></tr></tbody></table>
 <pre class='code-block'><code>def reading_width(viewport):
     return min(viewport - 32, 72 * 8)</code></pre></div>"""),
+        _part("Diff", "<pre class='code-block diff' data-names='0 1'><code>--- a/width.py\n+++ b/width.py\n@@ -1,2 +1,2 @@\n"
+                      " def reading_width(viewport):\n-    return viewport\n+    return min(viewport - 32, 576)</code></pre>"),
         _part("Icons", f"<p>{icons}</p>"),
     ))
 
