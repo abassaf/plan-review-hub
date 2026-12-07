@@ -421,11 +421,57 @@ class MarkdownGoldens(ProjectCase):
                    "<hr class='md-hr'>\n<p>next</p>")
 
     def test_nested_and_wrapped_lists(self):
-        # indented bullets are flattened into the surrounding list
-        self.check("- first item\n  wraps here\n  - nested\n- last\n\n1. one\n   wraps\n2. two", "\n".join([
-            "<ul class='md-ul'>", "<li>first item wraps here</li>", "<li>nested</li>",
-            "<li>last</li>", "</ul>",
+        self.check("- first item\n  wraps here\n  - nested\n    wraps too\n- last\n\n1. one\n   wraps\n2. two", "\n".join([
+            "<ul class='md-ul'>", "<li>first item wraps here",
+            "<ul class='md-ul'>", "<li>nested wraps too</li>", "</ul></li>", "<li>last</li>", "</ul>",
             "<ol class='md-ol'>", "<li>one wraps</li>", "<li>two</li>", "</ol>"]))
+
+    def test_mixed_nesting_keeps_each_lists_start_number(self):
+        self.check("3. three\n   - [x] done\n   - open\n       7. seven\n       8. eight\n   - back\n4. four\nafter", "\n".join([
+            "<ol class='md-ol' start='3'>", "<li>three",
+            "<ul class='md-ul'>", "<li><span class='chk chk-done'>&#9745;</span> done</li>", "<li>open",
+            "<ol class='md-ol' start='7'>", "<li>seven</li>", "<li>eight</li>", "</ol></li>",
+            "<li>back</li>", "</ul></li>", "<li>four after</li>", "</ol>"]))
+        self.check("0. zero", "<ol class='md-ol' start='0'>\n<li>zero</li>\n</ol>")
+        for number in ("1", "01", "1000000000", "9" * 5000):
+            with self.subTest(number=number[:12]):
+                self.check(f"{number}. x", "<ol class='md-ol'>\n<li>x</li>\n</ol>")
+
+    def test_list_indents_that_are_uneven_or_change_kind(self):
+        ul, ol, end = "<ul class='md-ul'>", "<ol class='md-ol'>", "</ul>"
+        for source, expected in (
+                # under two spaces past the item above is the same level
+                ("- a\n - b\n- c", [ul, "<li>a</li>", "<li>b</li>", "<li>c</li>", end]),
+                (" - a\n- b\n - c", [ul, "<li>a</li>", "<li>b</li>", "<li>c</li>", end]),
+                # a dedent that still is under the parent stays in the sub-list
+                ("- a\n   - b\n  - c", [ul, "<li>a", ul, "<li>b</li>", "<li>c</li>", "</ul></li>", end]),
+                ("- a\n\t- b\n- c", [ul, "<li>a", ul, "<li>b</li>", "</ul></li>", "<li>c</li>", end]),
+                # the other kind of list at one level ends the first, at the top or inside
+                ("- a\n1. b\n- c", [ul, "<li>a</li>", end, ol, "<li>b</li>", "</ol>", ul, "<li>c</li>", end]),
+                ("- a\n  - b\n  1. c", [ul, "<li>a", ul, "<li>b</li>", end, ol, "<li>c</li>", "</ol></li>", end])):
+            with self.subTest(source=source):
+                self.check(source, "\n".join(expected))
+
+    def test_a_blank_line_ends_a_list_unless_a_sub_item_follows(self):
+        self.check("- a\n\n  - b\n\n  - c\n\n- d", "\n".join([
+            "<ul class='md-ul'>", "<li>a", "<ul class='md-ul'>", "<li>b</li>", "<li>c</li>", "</ul></li>", "</ul>",
+            "<ul class='md-ul'>", "<li>d</li>", "</ul>"]))
+        self.check("1. a\n\n2. b", "<ol class='md-ol'>\n<li>a</li>\n</ol>\n<ol class='md-ol' start='2'>\n<li>b</li>\n</ol>")
+        self.check("- a\n\n  text", "<ul class='md-ul'>\n<li>a</li>\n</ul>\n<p>text</p>")
+
+    def test_fuzzed_lists_are_always_well_nested(self):
+        rng = random.Random(20261208)
+        for _ in range(3000):
+            source = "\n".join(" " * rng.randint(0, 9) + rng.choice(["- a", "* ", "1. b", "7. c", "text", "", "> - q"])
+                               for _ in range(rng.randint(1, 12)))
+            stack = []
+            for closing, tag in re.findall(r"<(/?)(ul|ol|li)\b", serve.md_to_html(source)):
+                if closing:
+                    self.assertEqual(stack.pop(), tag, source)
+                else:  # an item only sits in a list, and a list only at the top or in an item
+                    self.assertEqual(stack[-1:] in (["ul"], ["ol"]), tag == "li", source)
+                    stack.append(tag)
+            self.assertEqual(stack, [], source)
 
     def test_checkboxes(self):
         self.check("- [ ] open\n- [x] done\n- [X] also", "\n".join([

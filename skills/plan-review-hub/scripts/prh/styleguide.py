@@ -69,6 +69,9 @@ def _components(theme):
   <textarea placeholder='Feedback...' aria-label='Example comment'></textarea>
   <div class='kp-row'><button class='btn btn-sm' type='button'>{icon('check')}Comment</button>
   <button class='btn btn-sm btn-destructive' type='button'>{icon('x')}Cut</button></div></div>"""),
+        _part("Nested list", """<ol class='md-ol' start='3'><li>Ship the flag<ul class='md-ul'>
+<li><span class='chk chk-done'>&#9745;</span> Server</li><li><span class='chk'>&#9744;</span> Phone check</li></ul></li>
+<li>Remove the old path</li></ol>"""),
         _part("Tooltip", "<p><span class='tooltip' style='display:inline-block'>"
                          "<span class='anno-tip-kind'>Feedback</span>Who owns the audit?</span></p>"),
         _part("Toast", """<div class='popover toast' role='status' style='max-width:420px'><span>This plan was updated by the agent</span>

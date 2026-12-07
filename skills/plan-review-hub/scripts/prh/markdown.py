@@ -422,9 +422,8 @@ _CHECKBOX = re.compile(r"^\[([xX ])\]\s*")
 _HEADING_START = re.compile(r"^#{1,4}\s+")
 _HEADING = re.compile(r"^(#{1,4})\s+(.+)$")
 _BULLET = re.compile(r"^\s*[-*]\s+")
-_BULLET_ITEM = re.compile(r"^\s*[-*]\s+(.*)$")
 _OLIST = re.compile(r"^\s*\d+\.\s+")
-_OLIST_ITEM = re.compile(r"^\s*\d+\.\s+(.*)$")
+_LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|(\d+)\.)\s+(.*)$")  # indent, an ordered item's number, text
 _TABLE_SEP = re.compile(r"^\s*\|[\s\|\-:]+\|\s*$")
 _HR = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
 _QUOTE_MARK = re.compile(r"^\s*>\s?")
@@ -609,27 +608,54 @@ def md_to_html(text, document=True):
             out.append(f"<blockquote class='md-quote'>{inner}</blockquote>")
             continue
 
-        # bullet or ordered ("1. ") list: each item may wrap across indented continuation
-        # lines, and a bullet item may start with a checkbox
-        listed = ("ul", _BULLET_ITEM, checkbox) if is_bullet(line) else (
-            ("ol", _OLIST_ITEM, str) if is_olist(line) else None)
-        if listed:
-            tag, item, mark = listed
-            out.append(f"<{tag} class='md-{tag}'>")
+        # bullet or ordered ("1. ") list: each item may wrap across continuation lines, a
+        # bullet item may start with a checkbox, and an item indented two or more past the
+        # one above it is that one's sub-item. Blank lines end the list unless an indented
+        # item follows them.
+        if is_bullet(line) or is_olist(line):
+            lists = []  # (indent, tag) of each open list, outermost first; each has an open <li>
+
+            def close():
+                out[-1] += "</li>"
+                out.append(f"</{lists.pop()[1]}>")
+
             while i < n:
                 cur = lines[i]
                 if not cur.strip():
-                    break
-                mm = item.match(cur)
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    mm = _LIST_ITEM.match(lines[j]) if j < n else None
+                    if not mm or len(mm.group(1).expandtabs(4)) < lists[0][0] + 2:
+                        break
+                    i = j
+                    continue
+                mm = _LIST_ITEM.match(cur)
                 if not mm:
                     break
-                parts = [mm.group(1).strip()]
+                space, number, body = mm.groups()
+                indent, tag = len(space.expandtabs(4)) if space else 0, "ol" if number else "ul"
+                while len(lists) > 1 and indent < lists[-2][0] + 2:
+                    close()
+                nested = bool(lists) and indent >= lists[-1][0] + 2
+                if lists and not nested and lists[-1][1] == tag:
+                    out[-1] += "</li>"  # the next item of this list
+                else:
+                    if lists and not nested:
+                        close()  # the other kind of list takes this one's place
+                    # a number of ten digits or more is past what a browser counts from
+                    first = int(number) if number and len(number) < 10 else 1
+                    out.append(f"<{tag} class='md-{tag}'" + ("" if first == 1 else f" start='{first}'") + ">")
+                    lists.append((indent, tag))
+                parts = [body.strip()]
                 i += 1
                 while i < n and lines[i].strip() and not block_starts(lines[i]):
                     parts.append(lines[i].strip())
                     i += 1
-                out.append(f"<li>{mark(inline(' '.join(parts)))}</li>")
-            out.append(f"</{tag}>")
+                text = inline(" ".join(parts))
+                out.append(f"<li>{text if number else checkbox(text)}")
+            while lists:
+                close()
             continue
 
         # horizontal rule: ---, ***, ___

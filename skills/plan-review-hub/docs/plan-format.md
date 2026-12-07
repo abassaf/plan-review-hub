@@ -153,6 +153,12 @@ A fence that opens with ` ```diff ` shows `+`, `-` and `@@` lines in colour, wit
 in a gutter. A long line scrolls inside the block. The colour is added by the page's
 script, so without JavaScript the fence is a plain code block.
 
+#### Lists
+
+An item indented two or more spaces past the item above it is its sub-item, and bullets
+and numbers can be mixed. A numbered list starts from its first item's number. A blank
+line ends a list, unless an indented item follows it.
+
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
 ```jsonc
