@@ -564,11 +564,43 @@ class MarkdownGoldens(ProjectCase):
     def test_diff_fences_are_marked_for_hub_js_to_colour(self):
         self.check("```diff\n@@ -1 +1 @@\n-old\n+new\n same\n```\nafter",
                    "<pre class='code-block diff'><code>@@ -1 +1 @@\n-old\n+new\n same</code></pre>\n<p>after</p>")
-        # indented under a list item, its own indent goes so that the signs lead their lines
-        self.check("  ``` Diff x\n  +a\n   b\n+c\n  ```", "<pre class='code-block diff'><code>+a\n b\n+c</code></pre>")
+        # indented under a list item, the text stays as written and hub.js is told how far in it is
+        self.check("  ``` Diff x\n  +a\n   b\n+c\n  ```",
+                   "<pre class='code-block diff' data-pad='2'><code>  +a\n   b\n+c</code></pre>")
         for info in ("", "py", "diffx", "patch"):
             with self.subTest(info=info):
                 self.check(f"  ```{info}\n  +a\n  ```", "<pre class='code-block'><code>  +a</code></pre>")
+
+    def test_a_diffs_hunk_counts_tell_changes_from_file_names(self):
+        def names(*rows, pad=""):
+            out = serve.md_to_html("\n".join(pad + row for row in ("```diff", *rows, "```")))
+            return (re.findall(r"data-names='([^']*)'", out) or [""])[0]
+        head = ("diff --git a/x b/x", "--- a/x", "+++ b/x")
+        for pad in ("", "  "):
+            with self.subTest(pad=pad):
+                # the deletion "-- sample" and addition "++ sample" end a hunk, before the next
+                self.assertEqual(names(*head, "@@ -1,2 +1,2 @@", " same", "--- sample", "+++ sample", "@@ -9 +9 @@",
+                                       "--- sql", "+++ x", *head, pad=pad), "1 2 11 12")
+        # no counts: all of it, to the next "@@" or "diff " line
+        self.assertEqual(names("@@", "--- a", "+++ b", " c", *head), "5 6")
+        # a count of 0, and a "\\" line that is none of the hunk's
+        self.assertEqual(names("@@ -0,0 +1,2 @@", "+++ one", "+++ two", "+++ b/y"), "3")
+        self.assertEqual(names("@@ -1 +1 @@", "--- a", "\\ No newline at end of file", "+++ b"), "")
+        # a blank line is a context line, and lines before any hunk can name files
+        self.assertEqual(names("@@ -2 +2 @@", "", "--- a/y"), "2")
+        self.assertEqual(names("--- a", "+++ b", "-old", "+new"), "0 1")
+        self.assertEqual(names(f"@@ -1,{'9' * 5000} +1 @@", "--- a"), "")
+
+    def test_a_note_saved_before_still_finds_its_text_in_a_diff_fence(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "- item\n\n  ```diff\n  -prior\n  +after\n  ```\n")
+        plans = serve.load_plans()
+        page = serve.render_plan(plans[0], plans, "")
+        body = page.split("<div class='anno-content'", 1)[1].split(">", 1)[1].split("<footer", 1)[0]
+        text = html.unescape(re.sub(r"<[^>]*>", "", body))
+        # offsets as a hub from before diff fences were coloured (d105498) saved them
+        note = {"gstart": 8, "gend": 25, "selection": "  -prior\n  +after"}
+        self.assertEqual(text[note["gstart"]:note["gend"]], note["selection"])
 
     def test_hostile_diff_lines_are_only_ever_text(self):
         rows = ["+</code></pre><script>alert(1)</script>", "-<img src=x onerror=alert(1)>",

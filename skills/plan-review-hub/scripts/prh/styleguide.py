@@ -97,7 +97,7 @@ def _components(theme):
 <tbody><tr><td><code>--ring</code></td><td>Focus outline</td></tr></tbody></table>
 <pre class='code-block'><code>def reading_width(viewport):
     return min(viewport - 32, 72 * 8)</code></pre></div>"""),
-        _part("Diff", "<pre class='code-block diff'><code>--- a/width.py\n+++ b/width.py\n@@ -1,2 +1,2 @@\n"
+        _part("Diff", "<pre class='code-block diff' data-names='0 1'><code>--- a/width.py\n+++ b/width.py\n@@ -1,2 +1,2 @@\n"
                       " def reading_width(viewport):\n-    return viewport\n+    return min(viewport - 32, 576)</code></pre>"),
         _part("Icons", f"<p>{icons}</p>"),
     ))

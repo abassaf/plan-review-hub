@@ -35,15 +35,15 @@ all('input[name=theme]').forEach(r => {
   };
 });
 
-// diff fences get a gutter and line colours here, not as markup; their text is unchanged
+// diff fences are coloured here, text unchanged; data-names: the lines that only name a file
 all('pre.diff code').forEach(code => {
-  const rows = code.textContent.split('\n'), out = new DocumentFragment();
-  // "--- a/x" and "+++ b/x" above an "@@" name a file
-  const head = i => rows[i]?.startsWith('--- ') && rows[i + 1]?.startsWith('+++ ') && rows[i + 2]?.startsWith('@@');
-  rows.forEach((row, i) => {
-    const sign = !head(i) && !head(i - 1) && /^[-+ ]/.test(row) ? row[0] : '', hunk = row.startsWith('@@');
-    const line = el(sign === '+' ? 'ins' : sign === '-' ? 'del' : 'span', hunk && 'hunk');
-    line.append(el('b', '', sign), row.slice(sign.length) + (i < rows.length - 1 ? '\n' : ''));
+  const {names = '', pad = 0} = code.parentNode.dataset, files = new Set(names.split(' ')), out = new DocumentFragment();
+  code.textContent.split('\n').forEach((row, i, rows) => {
+    // a fence's own indent stays, before the sign
+    const lead = Math.min(pad, row.search(/[^ \t]|$/));
+    const sign = !files.has('' + i) && /[-+ ]/.test(row[lead]) ? row[lead] : '', at = lead + sign.length;
+    const line = el({'+': 'ins', '-': 'del'}[sign] || 'span', row.startsWith('@@', lead) && 'hunk');
+    line.append(el('b', '', row.slice(0, at)), row.slice(at) + (i < rows.length - 1 ? '\n' : ''));
     out.append(line);
   });
   code.replaceChildren(out);

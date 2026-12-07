@@ -150,7 +150,9 @@ rule.
 #### Diffs
 
 A fence that opens with ` ```diff ` shows `+`, `-` and `@@` lines in colour, with the signs
-in a gutter. A long line scrolls inside the block. The colour is added by the page's
+in a gutter. A long line scrolls inside the block. The line counts in `@@ -a,b +c,d @@` say
+where a hunk ends: inside one, a line starting `---` or `+++` is a change, and outside it
+names a file. The colour is added by the page's
 script, so without JavaScript the fence is a plain code block.
 
 #### Lists

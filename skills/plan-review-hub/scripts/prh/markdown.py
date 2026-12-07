@@ -419,6 +419,32 @@ def inline_svg_asset(name):
         return ""
 
 
+# ─── diff fences ───────────────────────────────────────────────────────────────
+
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))?")
+
+
+def _diff_names(rows):
+    """The numbers of a diff's lines that only name a file: those starting "--- " or
+    "+++ " outside a hunk. A header's counts say how many lines are the hunk's, and
+    a header without counts runs to the next "@@" or "diff " line."""
+    old = new = 0  # lines the hunk has left
+    names = []
+    for k, row in enumerate(rows):
+        if row.startswith("@@"):
+            at = _HUNK.match(row)  # float: no limit on the digits; a count left out is 1
+            old, new = (float(at[1] or 1), float(at[2] or 1)) if at else (float("inf"), float("inf"))
+        elif row.startswith("diff "):
+            old = new = 0
+        elif old <= 0 and new <= 0:
+            if row.startswith(("--- ", "+++ ")):
+                names.append(str(k))
+        elif row[:1] != "\\":  # "\ No newline at end of file" is no line of the hunk
+            old -= row[:1] != "+"
+            new -= row[:1] != "-"
+    return " ".join(names)
+
+
 _CHECKBOX = re.compile(r"^\[([xX ])\]\s*")
 _HEADING_START = re.compile(r"^#{1,4}\s+")
 _HEADING = re.compile(r"^(#{1,4})\s+(.+)$")
@@ -574,20 +600,21 @@ def md_to_html(text, document=True):
         if is_fence(line):
             i += 1
             code = []
-            cls, pad = "code-block", 0
-            if line.strip().lstrip("`").lower().split()[:1] == ["diff"]:
-                # hub.js colours its lines, so a sign must lead each one: the fence's
-                # own indent (under a list item) goes
-                cls, pad = "code-block diff", len(line) - len(line.lstrip())
             while i < n and not is_fence(lines[i]):
-                row = lines[i]
-                if pad:
-                    row = row[min(pad, len(row) - len(row.lstrip())):]
-                code.append(html.escape(row))
+                code.append(lines[i])
                 i += 1
             i += 1  # consume the closing fence if present
+            attrs = "class='code-block'"
+            if line.strip().lstrip("`").lower().split()[:1] == ["diff"]:
+                # hub.js colours its lines. The text stays as written, because notes are
+                # anchored to it, so data-pad says how far in an indented fence's signs are
+                pad = len(line) - len(line.lstrip())
+                names = _diff_names(code if not pad else
+                                    (row[min(pad, len(row) - len(row.lstrip(" \t"))):] for row in code))
+                attrs = ("class='code-block diff'" + (f" data-names='{names}'" if names else "")
+                         + (f" data-pad='{pad}'" if pad else ""))
             out.append(
-                f"<pre class='{cls}'><code>" + "\n".join(code) + "</code></pre>"
+                f"<pre {attrs}><code>" + html.escape("\n".join(code)) + "</code></pre>"
             )
             continue
 

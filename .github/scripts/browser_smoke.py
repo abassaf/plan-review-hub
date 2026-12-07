@@ -59,6 +59,30 @@ SAME_TEXT = """async () => {
 }"""
 
 
+# hunk counts and an indented fence, which only hub.js reads: each line's element and sign
+DIFFS = """```diff
+--- a/x
++++ b/x
+@@ -1,2 +1,2 @@
+ same
+--- sample
++++ sample
+@@
+--- gone
+diff --git a/y b/y
+--- a/y
+```
+
+  ```diff
+  @@ -1 +1 @@
+  -prior
+  +after
+  ```
+"""
+SIGNS = """ && [...document.querySelectorAll('pre.diff code>*')].map(
+  l => l.nodeName[0] + l.firstChild.textContent.trim()).join() === 'S,S,S,S,D-,I+,S,D-,S,S,S,D-,I+'"""
+
+
 def main():
     work = tempfile.mkdtemp(prefix="prh-browser-")
     examples = os.path.join(SKILL, "examples")
@@ -67,6 +91,11 @@ def main():
         bench = base
     else:
         bench_hub.build_hub(os.path.join(work, "bench"))
+        plan = os.path.join(work, "bench", "plans", "diffs")
+        os.mkdir(plan)
+        for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md"]}'), ("a.md", DIFFS)):
+            with open(os.path.join(plan, name), "w") as f:
+                f.write(text)
         hubs = [serve(os.path.join(examples, "plans"), os.path.join(work, "state"),
                       "--audits=" + os.path.join(examples, "audits")),
                 serve(os.path.join(work, "bench", "plans"), os.path.join(work, "bench", "state"))]
@@ -82,7 +111,8 @@ def main():
              (base + "/audit/operator-precedence-sweep", "Operator-precedence guard", ran),
              (base + "/_styleguide", "Style guide", ran + coloured),
              (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
-             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured)]
+             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
+             (bench + "/plan/diffs", "Diff cases", read + SIGNS)]
     problems = []
     with sync_playwright() as p:
         for kind in (p.chromium, p.webkit):
