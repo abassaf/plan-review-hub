@@ -577,16 +577,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
             return self._json(status, {"ok": False, "error": str(e)})
-        if hub not in ("", hub_id()):
-            return self._json(409, OTHER_HUB)
         try:
-            saved, rev = save_feedback(pid, data, rev)
+            ours = hub in ("", hub_id())  # reads, and may write, <state>/hub-id
+            if ours:
+                saved, rev = save_feedback(pid, data, rev)
         except UnreadableReview:  # replacing it would lose a review nobody has seen
             print("  [feedback] could not read the saved review")
             return self._json(500, {"ok": False, "error": "could not read the saved review"})
         except OSError:  # the default traceback would print a path named after the plan
             print("  [feedback] could not save")
             return self._json(500, {"ok": False, "error": "could not save"})
+        if not ours:
+            return self._json(409, OTHER_HUB)
         if not saved:  # rev is the stored review's: a resubmit that sends it replaces it
             return self._json(409, {"ok": False, "rev": rev, "error": "a newer review of this "
                                     "plan has been saved since this page loaded"})

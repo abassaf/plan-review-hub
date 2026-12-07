@@ -18,6 +18,7 @@ import importlib.util
 import io
 import json
 import locale
+import ntpath
 import os
 import random
 import re
@@ -589,6 +590,17 @@ class RenderCache(ProjectCase):
         self.assertIn(">Other heading</a>", page)
         self.assertNotIn(">First heading</a>", page)
 
+    def test_an_oversized_document_is_outlined_but_not_remembered(self):
+        pages = sys.modules["prh.pages"]
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "## Big heading\n\n" + "word " * 40000)
+        pages._outlined.cache_clear()
+        self.assertIn(">Big heading</a>", self.page())
+        self.assertEqual(pages._outlined.cache_info().currsize, 0)
+        write(self.plans, "x/a.md", "## Small heading\n")
+        self.assertIn(">Small heading</a>", self.page())
+        self.assertEqual(pages._outlined.cache_info().currsize, 1)
+
     def test_reading_makes_no_state_folder(self):
         # only a write makes the folder it writes into
         write(self.plans, "x/plan.json", {"docs": []})
@@ -731,6 +743,36 @@ class VersionLookup(ProjectCase):
         write(self.plans, "a/plan.json", {"tagline": "x"})
         loader.plan_dir("a")
         self.assertEqual(loader._parsed.cache_info().currsize, min(size + 1, 256))
+
+    def test_the_metadata_limit_counts_bytes(self):
+        loader = sys.modules["prh.loader"]
+        # 5,000 characters and 20,000 bytes of UTF-8
+        write(self.plans, "a/plan.json", json.dumps({"tagline": "\U0001F600" * 5000}, ensure_ascii=False))
+        loader._parsed.cache_clear()
+        self.assertEqual(loader.plan_dir("a"), os.path.join(self.plans, "a"))
+        self.assertEqual(loader._parsed.cache_info().currsize, 0)
+
+    def test_metadata_that_is_not_an_object_is_skipped(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "good/plan.json", {})
+        write(self.plans, "hub/plans/leaf/plan.json", {})
+        for text in ("[]", "5", '"x"', "null", '[{"id": "bad"}]'):
+            with self.subTest(text=text):
+                write(self.plans, "bad/plan.json", text)
+                write(self.plans, "hub/plan.json", text)
+                self.assertEqual((loader.plan_dir("bad"), loader.plan_dir("good")),
+                                 (None, os.path.join(self.plans, "good")))
+                self.assertEqual([p["id"] for p in serve.load_plans()], ["good", "hub"])
+                write(self.root, "openspec/changes/demo/plan.json", text)
+                write(self.root, "openspec/changes/demo/proposal.md", "# Demo")
+                with mock.patch.dict(serve.CFG, source="openspec"), mock.patch.object(loader, "REPO", self.root):
+                    self.assertEqual([p["title"] for p in serve.load_plans()], ["Demo"])
+
+    def test_another_windows_drive_is_outside(self):
+        loader = sys.modules["prh.loader"]
+        with mock.patch.object(os.path, "commonpath", ntpath.commonpath):
+            self.assertFalse(loader._within("C:\\hub\\plans", "D:\\hub\\plans\\a"))
+            self.assertTrue(loader._within("C:\\hub\\plans", "C:\\hub\\plans\\a"))
 
 
 class LinkedFiles(ProjectCase):
@@ -1785,6 +1827,26 @@ class InProcess(ProjectCase):
         self.assertRegex(reply, rb"^HTTP/1\.1 408 ")
         self.assertIn(b"Connection: close", reply)
         self.assertEqual(serve.load_annotations("alpha"), [])
+
+    def test_a_plan_json_that_is_a_list_drops_no_request(self):
+        write(self.plans, "good/plan.json", {})
+        write(self.plans, "bad/plan.json", "[]")
+        _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
+        for path, expected in (("/version?plan=good", 200), ("/version?plan=bad", 404),
+                               ("/", 200), ("/plan/good", 200)):
+            with self.subTest(path=path):
+                self.assertEqual(fetch(port, path)[0], expected)
+
+    def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
+        write(self.plans, "alpha/plan.json", {})
+        _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
+        handler = sys.modules["prh.handler"]
+        with mock.patch.object(handler, "hub_id", side_effect=PermissionError("hub-id")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status, _, body = fetch(port, "/submit", "POST", body=json.dumps({"planId": "alpha"}))
+        self.assertEqual((status, json.loads(body)), (500, {"ok": False, "error": "could not save"}))
+        self.assertEqual(out.getvalue(), "  [feedback] could not save\n")
+        self.assertIsNone(serve.get_feedback("alpha"))
 
     def serve_in_process(self, handler):
         server = serve.HubServer(("127.0.0.1", 0), handler)

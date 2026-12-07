@@ -60,7 +60,10 @@ def hub_plans_dir(segments):
 
 
 def _within(root, real):
-    return os.path.commonpath([root, real]) == root
+    try:
+        return os.path.commonpath([root, real]) == root
+    except ValueError:  # on Windows, another drive: outside
+        return False
 
 
 def _within_plans_dir(path):
@@ -190,6 +193,8 @@ def _load_generic(plans_dir):
         if os.path.isfile(pjson):
             try:
                 p = json.loads(read_text(pjson))
+                if not isinstance(p, dict):
+                    raise ValueError("plan.json is not an object")
             except Exception:
                 # a leaf with unreadable plan.json is skipped (as before); a sub-hub
                 # still renders using defaults so the level stays navigable
@@ -230,6 +235,8 @@ def _load_openspec(changes_dir):
         if os.path.isfile(pjson_path):
             try:
                 p = json.loads(read_text(pjson_path))
+                if not isinstance(p, dict):
+                    raise ValueError("plan.json is not an object")
             except Exception:
                 p = {}
         # infer title/tagline from proposal.md if not set
@@ -262,7 +269,7 @@ def find_plan(key):
     return leaf_plans(load_plans(segs)).get(leaf)
 
 
-_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB at most; read-only results
+_parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB of UTF-8 at most; read-only results
 
 
 def plan_dir(key):
@@ -279,8 +286,10 @@ def plan_dir(key):
             if not is_hub:
                 try:
                     text = read_text(os.path.join(pdir, "plan.json"))
-                    p = _parsed(text) if len(text) <= 16384 else json.loads(text)
+                    p = _parsed(text) if len(text.encode("utf-8")) <= 16384 else json.loads(text)
                 except Exception:  # skipped, as _load_generic skips it
+                    continue
+                if not isinstance(p, dict):  # and so is [] or 5
                     continue
                 dirs[p.get("id", name)] = pdir  # the last of an id wins, as in leaf_plans
             listed = True
