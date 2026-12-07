@@ -756,7 +756,7 @@ def _keep_mark(m):
     """Nothing, unless m is an accent or vowel sign on the letter before it, which
     "\\w" does not count as part of a word."""
     mark = lambda c: unicodedata.category(c)[0] == "M"
-    before = m.string[:m.start()][-1:]
+    before = m.string[max(m.start() - 1, 0):m.start()]  # one character: no copy of all before it
     return m.group() if mark(m.group()) and before and (before.isalnum() or mark(before)) else ""
 
 

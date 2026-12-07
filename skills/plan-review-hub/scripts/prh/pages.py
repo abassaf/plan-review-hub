@@ -203,14 +203,15 @@ def render_index(plans, theme_css, segments=()):
 
 
 def _doc_prefixes(docs):
-    """{doc name: the start of its heading ids}, from its name alone: a name that is
-    its own slug keeps it, any other adds six hex of the name's sha1. Should two still
-    meet, the later in (hashed, name) order takes -2, -3 …, so the ids stay unique."""
-    stem = lambda name: re.sub(r"\.md$", "", name)
+    """{doc name: the start of its heading ids}, from its name alone, so no other doc
+    moves them: "<slug>.md" keeps its slug; any other name adds "_", which no slug
+    holds, and six hex of the name's sha1. Should two hashes meet, the later name
+    takes -2, -3 …, so the ids stay unique."""
     out, used = {}, set()
-    for name in sorted({d for d in docs if isinstance(d, str)}, key=lambda d: (slugify(stem(d)) != stem(d), d)):
-        slug, digest = slugify(stem(name)), hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()
-        base = prefix = slug if slug == stem(name) else f"{slug}-{digest[:6]}"
+    for name in sorted({d for d in docs if isinstance(d, str)}):
+        slug = slugify(re.sub(r"\.md$", "", name))
+        digest = hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()
+        base = prefix = slug if name == slug + ".md" else f"{slug}_{digest[:6]}"
         n = 1
         while prefix in used:
             n += 1

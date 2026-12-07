@@ -174,12 +174,12 @@ An id is `<document>--<heading>`:
   is cut at 64 characters. A heading with nothing left is `section`.
 - A repeated heading in one document gets `-1`, `-2` and so on.
 - `<document>` is the file name without `.md`. A name that is not already in the form
-  above (it has capitals or spaces, say) is turned into it and gets `-` and six characters
-  of a hash of the name, so that two documents never share ids. For a research document,
-  at `/docs/<name>`, there is no hash.
+  above plus `.md` (it has capitals or spaces, say) is turned into that form and gets `_`
+  and six characters of a hash of the name, so that two documents never share ids. For a
+  research document, at `/docs/<name>`, there is no hash.
 
 An id depends on the heading's words and its document's name, so it does not move when
-other documents change. Renaming a heading or a file changes it.
+other documents are added, removed or renamed. Renaming a heading or a file changes it.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 

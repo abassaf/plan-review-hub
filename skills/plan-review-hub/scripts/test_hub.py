@@ -794,17 +794,31 @@ class HeadingIds(ProjectCase):
 
     def test_a_docs_prefix_depends_on_its_own_name_alone(self):
         ids = lambda page: re.findall(r"<h3 class='md-h' id='([^']+)'", page)
-        of = {"a b.md": "a-b-bb7ef9--head", "a-b.md": "a-b--head", "a_b.md": "a-b-3dbf70--head"}
+        of = {"a b.md": "a-b_bb7ef9--head", "a-b.md": "a-b--head", "a_b.md": "a-b_3dbf70--head"}
         for docs in (["a b.md", "a-b.md", "a_b.md"], ["a_b.md", "a b.md", "a-b.md"], ["a b.md"], ["a_b.md", "a-b.md"]):
             with self.subTest(docs=docs):
                 self.assertEqual(ids(self.page(docs)), [of[name] for name in docs])
-        # a name that is the hashed form of another still gets ids of its own
-        self.assertEqual(ids(self.page(["a b.md", "a-b-bb7ef9.md"])), ["a-b-bb7ef9-2--head", "a-b-bb7ef9--head"])
         # and a long name is cut like a heading, then told apart by its hash
         long = ids(self.page(["n" * 80 + ".md", "n" * 81 + ".md"]))
         self.assertEqual(len(set(long)), 2)
         for hid in long:
-            self.assertRegex(hid, "^" + "n" * 64 + "-[0-9a-f]{6}--head$")
+            self.assertRegex(hid, "^" + "n" * 64 + "_[0-9a-f]{6}--head$")
+
+    def test_adding_removing_or_renaming_other_docs_never_moves_a_link(self):
+        kept = {"a b.md": "a-b_bb7ef9--head", "a-b.md": "a-b--head"}
+        # names that look like the others' ids, their slug or their file
+        others = ["a-b-bb7ef9.md", "a-b_bb7ef9.md", "a_b.md", "A-b.md", "a-b", "a b", "z.md"]
+        for docs in ([*kept], ["a b.md"], ["a-b.md"], [*others, *kept], [*kept, *others[::-1]],
+                     *([other, *kept] for other in others)):
+            with self.subTest(docs=docs):
+                found = re.findall(r"<h3 class='md-h' id='([^']+)'", self.page(docs))
+                self.assertEqual(len(set(found)), len(docs))
+                for name, hid in zip(docs, found):
+                    if name in kept:
+                        self.assertEqual(hid, kept[name])
+
+    def test_a_long_run_of_punctuation_slugs_quickly(self):
+        self.assertEqual(render_in_child(["a" + "!" * 600000], "slugify"), [])
 
     def test_hostile_headings_and_names_stay_inside_their_id(self):
         text = "# \"'><script>alert(1)</script>\n## [x](javascript:alert(1)) id='main'\n"
