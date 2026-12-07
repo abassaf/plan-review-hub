@@ -51,6 +51,8 @@ def load_serve():
 
 
 serve = load_serve()
+import hubctl  # noqa: E402  (load_serve put this folder on the path)
+from prh import tokens  # noqa: E402
 
 
 def write(root, rel, content):
@@ -4052,7 +4054,7 @@ class BindDefault(unittest.TestCase):
             raise unittest.SkipTest("root ignores the folder's mode")
         os.makedirs(os.path.join(self.state, "feedback"))
         write(self.state, "hub-id", "0123456789abcdef")
-        serve.hubctl.mark_made_for(self.state, "hub-id")
+        tokens.mark_made_for(self.state, "hub-id")
         os.chmod(self.state, 0o555)
         self.addCleanup(os.chmod, self.state, 0o755)
         _, port, _ = launch(self, self.root)
@@ -4073,7 +4075,7 @@ class BindDefault(unittest.TestCase):
         self.assertEqual(len(token), 24)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         self.assertEqual(read(path + ".for").strip(), os.path.realpath(self.state))
-        self.assertEqual(serve.hubctl.read_token(self.state), token)
+        self.assertEqual(tokens.read_token(self.state), token)
         self.assertEqual(fetch(port, "/")[0], 401)
         status, headers, _ = fetch(port, "/?token=" + token)
         self.assertEqual((status, headers["Location"]), (302, "/"))
@@ -4103,7 +4105,7 @@ class BindDefault(unittest.TestCase):
         self.assertEqual(status, 302)
         cookie = headers["Set-Cookie"].split(";")[0]
         self.assertEqual(fetch(port, "/", headers={"Cookie": cookie})[0], 200)
-        self.assertIsNone(serve.hubctl.healthz("127.0.0.1", port, token)[0])
+        self.assertIsNone(hubctl.healthz("127.0.0.1", port, token)[0])
 
     def test_a_bad_token_file_never_yields_an_open_hub(self):
         empty = write(self.root, "empty", "\n")

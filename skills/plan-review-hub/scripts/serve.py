@@ -41,9 +41,9 @@ _SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import hubctl  # its token file functions (one format, one generator) and lan_ip
 # CFG is the package's own dict. The other names that main() does not use are
 # re-exported for code that imports this file, such as test_hub.py.
+from prh import lan_ip, tokens
 from prh.config import CFG, REPO, _abs, load_config, pick_port
 from prh.handler import HubHandler, HubServer
 from prh.loader import hub_url, load_audits, load_plans, plan_url
@@ -102,14 +102,14 @@ def main():
     token_kept = None
     try:
         if args.tokenFile is not None:  # even an empty path must not fall through
-            CFG["token"] = hubctl.token_from_file(args.tokenFile)
+            CFG["token"] = tokens.token_from_file(args.tokenFile)
         elif CFG.get("token") == "auto":
             os.makedirs(state_dir(), exist_ok=True)
-            if hubctl.ensure_token(state_dir()):
+            if tokens.ensure_token(state_dir()):
                 print("note: new token for this copied state directory (the old one opens the original hub)")
             token_kept = os.path.join(state_dir(), "token")
-            CFG["token"] = hubctl.token_from_file(token_kept)
-    except (hubctl.HubError, OSError) as exc:
+            CFG["token"] = tokens.token_from_file(token_kept)
+    except (tokens.HubError, OSError) as exc:
         sys.exit(f"plan-review-hub: {exc}")
 
     host = default_host(CFG["host"], CFG.get("token"), args.lan)
@@ -122,7 +122,7 @@ def main():
         plans = load_plans()
         audits = load_audits()
         bound = httpd.server_address[0]
-        ips = [hubctl.lan_ip() or "127.0.0.1"] if bound == "0.0.0.0" else [bound]
+        ips = [lan_ip() or "127.0.0.1"] if bound == "0.0.0.0" else [bound]
         print(f"\nplan-review-hub running on {host}:{port}")
         print(f"  source: {CFG['source']}  plans: {_abs(CFG['plansDir'])}  state: {state_dir()}")
         if CFG.get("token"):
