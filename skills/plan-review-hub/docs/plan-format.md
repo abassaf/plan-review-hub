@@ -183,7 +183,11 @@ An id is `<document>--<heading>`:
   research document, at `/docs/<name>`, there is no hash.
 
 An id depends on the heading's words and its document's name, so it does not move when
-other documents are added, removed or renamed. Renaming a heading or a file changes it.
+other documents are added, removed or renamed, with two exceptions. The same file listed
+twice repeats its ids, and a link goes to the first. Two names that share both the form
+above and the six characters of the hash are told apart by `-2` on the later one, so
+adding or removing one can move the other's links. Renaming a heading or a file changes
+its ids.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 

@@ -754,7 +754,7 @@ def md_to_html(text, document=True):
 
 SLUG_MAX = 64  # characters in a slug, before any -1, -2 … that sets a repeat apart
 _MD_HEADING = re.compile(r"<h([3-6]) class='md-h'>(.*?)</h\1>", re.S)
-_TAG = re.compile(r"<[^>]+>")
+_TAG = re.compile(r"<[^<>]+>")  # never past another "<", so stripping stays linear
 _SLUG_DROP = re.compile(r"[^\w\s-]")
 _SLUG_GAP = re.compile(r"[\s_-]+")
 
@@ -768,9 +768,10 @@ def _keep_mark(m):
 
 
 def slugify(text):
-    """An id part from a heading or file name: lower-case words joined by single
-    hyphens, so a slug never holds "--" (heading_ids joins its parts with that)."""
-    text = html.unescape(_TAG.sub("", text)).lower()
+    """An id part from a heading's HTML (escape a file name first): lower-case words
+    joined by single hyphens, so a slug never holds "--" (heading_ids joins its parts
+    with that). Only the first 4096 characters of the text are read."""
+    text = html.unescape(_TAG.sub("", text)[:4096]).lower()
     text = _SLUG_GAP.sub("-", _SLUG_DROP.sub(_keep_mark, text)).strip("-")
     return text[:SLUG_MAX].rstrip("-") or "section"
 

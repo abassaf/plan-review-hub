@@ -914,7 +914,30 @@ class HeadingIds(ProjectCase):
                         self.assertEqual(hid, kept[name])
 
     def test_a_long_run_of_punctuation_slugs_quickly(self):
-        self.assertEqual(render_in_child(["a" + "!" * 600000], "slugify"), [])
+        self.assertEqual(render_in_child(["a" + "!" * 600000, "<" * 128000, "a" + "<b" * 64000], "slugify"), [])
+
+    def test_hostile_names_and_headings_render_in_linear_time(self):
+        def seconds(docs, text="# Head"):
+            best = 60
+            for run in range(3):
+                write(self.plans, "x/plan.json", {"docs": docs})
+                write(self.plans, "x/a.md", f"{text}\n\nrun {run} {docs[0][:9]}\n")  # so no cache answers
+                plans = serve.load_plans()
+                start = time.process_time()
+                serve.render_plan(plans[0], plans, "")
+                best = min(best, time.process_time() - start)
+            return best
+
+        for case, page in (("name", lambda n: seconds(["<" * n + ".md", "a.md"])),
+                           ("heading", lambda n: seconds(["a.md"], "# " + "<" * n))):
+            with self.subTest(case=case):
+                small, middle, large = page(8000), page(32000), page(128000)
+                # 10 times d105498's time for the heading (7 ms; 0.4 ms for the name)
+                self.assertLess(large, 0.07, (small, middle, large))
+                self.assertLess(large, 8 * max(middle, 0.01), (small, middle, large))  # four times the text
+        # a name is plain text, not HTML: its tags and entities are only characters
+        self.assertLess(seconds(["&#" + "9" * 5000 + ";.md", "a.md"]), 0.07)
+        self.assertIn("id='rampd-b_", self.page(["R&amp;D <b>.md"], text="# Head\n"))
 
     def test_hostile_headings_and_names_stay_inside_their_id(self):
         text = "# \"'><script>alert(1)</script>\n## [x](javascript:alert(1)) id='main'\n"

@@ -209,7 +209,7 @@ def _doc_prefixes(docs):
     takes -2, -3 …, so the ids stay unique."""
     out, used = {}, set()
     for name in sorted({d for d in docs if isinstance(d, str)}):
-        slug = slugify(re.sub(r"\.md$", "", name))
+        slug = slugify(html.escape(re.sub(r"\.md$", "", name)))  # a name is text, not HTML
         digest = hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()
         base = prefix = slug if name == slug + ".md" else f"{slug}_{digest[:6]}"
         n = 1
@@ -617,7 +617,7 @@ def render_audit(audit, theme_css):
 
 
 def render_doc(doc, theme_css):
-    rendered, heads = _outline(md_file_to_html(doc['path'], "utf-8"), slugify(doc['id']))
+    rendered, heads = _outline(md_file_to_html(doc['path'], "utf-8"), slugify(html.escape(doc['id'])))
     nav = "".join(
         f"<a class='{'active' if d['id']==doc['id'] else ''}' href='/docs/{html.escape(d['id'])}'>"
         f"<span>{html.escape(d['title'])}</span></a>"
