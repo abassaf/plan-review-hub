@@ -161,7 +161,9 @@ def _put_new_token(path):
         except OSError as exc:
             if exc.errno not in _CANNOT_LINK:  # FileExistsError included: kept below
                 raise
-            _write_private(path, token)  # only if new: a concurrent start's token stays
+            # only if new: a concurrent start's token stays. Left as it is on failure, as
+            # on main: another start may already have replaced it, so it isn't ours to remove
+            _write_private(path, token, remove_on_failure=False)
             print("note: the new token could not be linked into place (%s), so it was "
                   "written in place, not atomically" % (exc.strerror or exc), file=sys.stderr)
     except FileExistsError:
@@ -177,10 +179,11 @@ _CANNOT_LINK = {errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.E
                 errno.EXDEV, errno.EINVAL}
 
 
-def _write_private(path, data):
+def _write_private(path, data, remove_on_failure=True):
     """Make path, only if new (FileExistsError otherwise, and that file is left alone),
-    and write data whole to it, synced to disk. If anything fails after path is made,
-    it is removed, so only a killed process leaves it short. It is 0600 whatever the
+    and write data whole to it, synced to disk. If anything fails after path is made
+    and remove_on_failure is set (a temporary name no one else can hold), it is
+    removed, so only a killed process leaves it short. It is 0600 whatever the
     umask: on POSIX the mode is set on the descriptor, never by a name that could
     meanwhile be a link. Windows can't say 0600, and its os.fchmod needs a handle that
     can read attributes."""
@@ -194,6 +197,7 @@ def _write_private(path, data):
         finally:
             os.close(fd)
     except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(path)
+        if remove_on_failure:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
         raise

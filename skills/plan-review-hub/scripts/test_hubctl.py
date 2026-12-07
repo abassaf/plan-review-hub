@@ -475,6 +475,50 @@ hubctl.ensure_token(sys.argv[2])
         with self.assertRaisesRegex(hubctl.HubError, "is empty; delete it and start again"):
             hubctl.ensure_token(self.state)
 
+    def test_without_hard_links_a_failed_write_leaves_the_token_as_main_does(self):
+        # Pins an accepted limit (#34): a fallback write that fails or is interrupted
+        # leaves token, possibly empty, as main does: another start may have replaced it
+        # meanwhile, so it isn't this start's to remove. The next start refuses it.
+        os.makedirs(self.state)
+        path, real_write = os.path.join(self.state, "token"), os.write
+        for failure in (OSError(errno.EIO, "injected"), KeyboardInterrupt()):
+            with self.subTest(type(failure).__name__):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+                linked = []
+
+                def no_links(*args):
+                    linked.append(None)
+                    raise OSError(errno.ENOTSUP, "no links")
+
+                def failing_in_the_fallback(fd, data):
+                    if linked:  # the fallback's write, after the link failed
+                        raise failure
+                    return real_write(fd, data)
+
+                with mock.patch.object(os, "link", no_links), \
+                        mock.patch.object(os, "write", failing_in_the_fallback), \
+                        self.assertRaises(type(failure)):
+                    hubctl.ensure_token(self.state)
+                self.assertEqual(os.path.getsize(path), 0)
+                self.assertEqual([n for n in os.listdir(self.state) if ".tmp-" in n], [])
+                with self.assertRaisesRegex(hubctl.HubError, "is empty; delete it and start again"):
+                    hubctl.ensure_token(self.state)
+
+    def test_a_failed_write_to_a_temporary_file_removes_it(self):
+        # a temporary name is this start's alone (O_EXCL), so it is removed on failure
+        os.makedirs(self.state)
+        hubctl.ensure_token(self.state)  # the .gitignore, so the writes below are the token's
+        for name, write in (("token", lambda: hubctl.ensure_token(self.state, fresh=True)),
+                            ("hub-id", lambda: tokens.mark_made_for(self.state, "hub-id"))):
+            with self.subTest(name), \
+                    mock.patch.object(os, "write", side_effect=OSError(errno.EIO, "injected")), \
+                    self.assertRaises(OSError):
+                write()
+            self.assertEqual([n for n in os.listdir(self.state) if ".tmp-" in n], [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "token")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "hub-id.for")))
+
     def test_without_hard_links_a_start_at_the_same_moment_can_read_part_of_the_token(self):
         # Pins an accepted limit (#34): in the fallback, as on main, another start can
         # read the token while it is written in place.
