@@ -3772,6 +3772,20 @@ class HttpSmoke(unittest.TestCase):
         for path, accept in (("/plan/alpha", "gzip;q=0"), ("/hub-assets/dot.png", "gzip")):
             self.assertNotIn("Content-Encoding", self.fetch(path, {"Accept-Encoding": accept})[1], path)
 
+    def test_a_body_over_a_mebibyte_is_packed_fast_and_not_kept(self):
+        handler = sys.modules["prh.handler"]
+        rng = random.Random(56)
+        small = "".join(rng.choices("&><", k=1 << 20)).encode()
+        big = small + b"&"
+        handler._gzipped_page.cache_clear()
+        with mock.patch.object(handler.gzip, "compress", wraps=gzip.compress) as packed:
+            for body in (small, small, big, big):
+                self.assertEqual(gzip.decompress(handler._gzipped(body)), body)
+        # the page of 1 MiB at level 6, once (it is kept); the larger body at level 1, each time
+        self.assertEqual(packed.call_args_list, [mock.call(small, 6), mock.call(big, 1), mock.call(big, 1)])
+        self.assertEqual(handler._gzipped_page.cache_info().currsize, 1)
+        handler._gzipped_page.cache_clear()
+
     def test_a_gzipped_page_follows_an_edit_that_keeps_its_size(self):
         # gzip output is cached by the page it compresses
         doc = os.path.join(self.root, "plans/alpha/proposal.md")

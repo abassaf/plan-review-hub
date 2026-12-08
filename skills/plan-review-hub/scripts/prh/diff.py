@@ -59,17 +59,23 @@ _MAX_PAIRS = 40000
 #   - setting up a matcher (difflib's SequenceMatcher, no autojunk): _CALL, and
 #     _ITEM per item of its two sequences (lines, block keys, words or
 #     characters), _QUICK per item for its quick_ratio, and, the first time it
-#     searches, _GROUPS per item for each size of group it searches by;
+#     searches, _GROUPS per item for each size of group it searches by, and for
+#     four items more (what grouping costs before its first item);
 #   - each search for a longest matching run: _SEARCH, then, before each before
 #     item it scans, _SCAN and _OCC per place in the after range searched where
 #     a matching run could go on (see _Matcher);
 #   - pairing blocks or lines in order: _CELL per pair it weighs;
+#   - stripping a changed run's lines of their indentation, once each, before
+#     they are matched and paired: _STRIP per character;
 #   - a block to align, a hunk's line, and each string of an edited block: _ROW.
 # MAX_WORK is about a fifth of a second of work, so a file that spends it all and
-# then falls back still takes well under the half second a fallback may.
+# then falls back still takes well under the half second a fallback may: the
+# renderer gives a file whose fallback is itself slow (megabytes of HTML) less
+# than MAX_WORK, by what that fallback costs (prh/review.py, _WHOLE).
 MAX_WORK = 200000000
 _LINE, _CHAR, _BAR, _FM, _WORDS = 3300, 8, 250, 300, 140
-_CALL, _ITEM, _QUICK, _GROUPS, _SEARCH, _SCAN, _OCC, _CELL, _ROW = 3000, 100, 130, 380, 3000, 400, 120, 500, 1200
+_CALL, _ITEM, _QUICK, _GROUPS, _SEARCH, _SCAN, _OCC, _CELL, _ROW = 3000, 100, 130, 500, 3000, 400, 120, 500, 1200
+_STRIP = 6
 _LONG = 100  # a sequence over this many items is searched by fours first
 
 # A text block or code line longer than this many characters gets no word
@@ -670,11 +676,11 @@ def align(before_blocks, after_blocks, budget=None):
     by_key = {}
     for i in left_a:
         if movable(before_blocks[i]):
-            by_key.setdefault(keys_a[i], []).append(i)
+            by_key.setdefault(keys_a[i], collections.deque()).append(i)
     for j in left_b:
         cands = by_key.get(keys_b[j])
         if cands:
-            i = cands.pop(0)
+            i = cands.popleft()  # (a list's pop(0) moves every twin left in the queue)
             moved_to[j] = (i, 1.0)
             used_a.add(i)
 
@@ -906,7 +912,7 @@ class _Matcher(difflib.SequenceMatcher):
         bhi = len(self.b) if bhi is None else bhi
         budget = self._budget
         if self._groups is None:
-            budget.charge(_GROUPS * (2 if len(self.b) > _LONG else 1) * (len(self.a) + len(self.b)))
+            budget.charge(_GROUPS * ((2 if len(self.b) > _LONG else 1) * (len(self.a) + len(self.b)) + 4))
             self._groups = self._grouped()
         budget.charge(_SEARCH)
         room, used = budget.left, 0
@@ -916,13 +922,17 @@ class _Matcher(difflib.SequenceMatcher):
             i, row = alo, {}  # row: the length of the run that ends at item i - 1, by its place in b
             while i < stop:
                 js, end = places[i], ends[i]
-                if js and end == i + 1 and (js[0] < blo or js[-1] >= top):
-                    js = js[bisect.bisect_left(js, blo):bisect.bisect_left(js, top)]
-                cost = _SCAN + _OCC * len(js) if js and end == i + 1 else _SCAN
+                cost, cut = _SCAN, None  # cut: the part of the item's places that is in the b range
+                if js and end == i + 1:
+                    if js[0] < blo or js[-1] >= top:
+                        cut = bisect.bisect_left(js, blo), bisect.bisect_left(js, top)
+                    cost += _OCC * (cut[1] - cut[0] if cut else len(js))
                 if used + cost > room:
                     budget.charge(used)
                     budget.charge(cost)  # more than is left: raises Spent
                 used += cost
+                if cut:
+                    js = js[cut[0]:cut[1]]  # (copied only once it is paid for)
                 if js is None:
                     row = {}
                 elif end > i + 1:  # one run: its items from first to last have their place in the b range
@@ -1005,6 +1015,9 @@ def _changes(opcodes):
     return sum(i2 - i1 + j2 - j1 for tag, i1, i2, j1, j2 in opcodes if tag != "equal")
 
 
+NO_EOL = "\n\\ No newline at end of file\n"  # after a last line that has no newline
+
+
 def _unified(a, b, opcodes, context):
     """Unified diff text for opcodes, laid out as difflib.unified_diff does;
     a last line without a newline gets git's "\\ No newline at end of file"
@@ -1018,7 +1031,7 @@ def _unified(a, b, opcodes, context):
                 out += [" " + l for l in a[x1:x2]]
             else:
                 out += ["-" + l for l in a[x1:x2]] + ["+" + l for l in b[y1:y2]]
-    return "".join(l if l.endswith("\n") else l + "\n\\ No newline at end of file\n" for l in out)
+    return "".join(l if l.endswith("\n") else l + NO_EOL for l in out)
 
 
 def _lines(text):
@@ -1046,8 +1059,9 @@ def unified(before, after, line_ops, context=3):
 
 
 def _line_sim(old, new, budget):
-    """Character-level difflib ratio of two lines, ignoring indentation."""
-    old, new = old.strip(), new.strip()
+    """Character-level difflib ratio of two lines, each already stripped of its
+    indentation: a line is stripped once (see _hunks), not for each line it is
+    weighed against."""
     return _ratio(old, new, budget, max(len(old), len(new)) > _MAX_CHARS)
 
 
@@ -1151,17 +1165,17 @@ def _hunks(a, b, opcodes, context, budget):
             # Pair removed and added lines in order: lines equal apart from
             # indentation first, so a re-indented block pairs line for line,
             # then similar lines, so an unrelated inserted line stays unpaired.
-            runs = _Matcher([o["text"].strip() for o in olds],
-                            [n["text"].strip() for n in news], budget).get_opcodes()
+            budget.charge(_STRIP * sum(len(l["text"]) for l in olds + news))
+            so, sn = [o["text"].strip() for o in olds], [n["text"].strip() for n in news]
+            runs = _Matcher(so, sn, budget).get_opcodes()
             for ptag, p1, p2, q1, q2 in runs:
                 pairs = []
                 if ptag == "equal":
                     pairs = [(k, k) for k in range(p2 - p1)]
                 elif ptag == "replace" and (p2 - p1) * (q2 - q1) <= _MAX_LINE_PAIRS:
-                    ro, rn = olds[p1:p2], news[q1:q2]
+                    ro, rn = so[p1:p2], sn[q1:q2]
                     pairs = [(x, y) for x, y, _ in _pair_in_order(
-                        len(ro), len(rn), lambda x, y: _line_sim(ro[x]["text"], rn[y]["text"], budget),
-                        budget)]
+                        len(ro), len(rn), lambda x, y: _line_sim(ro[x], rn[y], budget), budget)]
                 for x, y in pairs:
                     o, n = olds[p1 + x], news[q1 + y]
                     o["words"], n["words"] = _line_words(o["text"], n["text"], budget)

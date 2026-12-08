@@ -10,13 +10,17 @@ A second project holds one review plan: its summary and a 1,000-line resume with
 about a tenth of its lines edited. Single files are timed through the review
 renderer, read from snapshots on disk: the costliest generated file of each kind that
 still shows its views, files whose budget of work (prh/diff.py) runs out at each step
-and so fall back to plain text (among them every input that ran long in review
-cycles 1 to 3), files past the 5,000-changed-line threshold, and files over the
-size limit, which get only a notice. A file's budget is counted in units of work,
-not time, so what each file shows is the same on every machine; the times are
-checked against budgets, and the worst of each kind is printed against its target.
+and so fall back to plain text (among them every input that ran long in review),
+files past the 5,000-changed-line threshold, and files over the size limit, which
+get only a notice. A file's budget is counted in units of work, not time, so what
+each file shows is the same on every machine; the times are checked against
+budgets, and the worst of each kind is printed against its target. The slowest
+fallback and the largest page are then fetched from a server on a loopback port,
+with gzip and without: a fallback's budget is for the whole request.
 """
+import contextlib
 import gzip
+import http.client
 import json
 import os
 import random
@@ -24,10 +28,11 @@ import shutil
 import statistics
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from prh import markdown, pages, review  # noqa: E402
+from prh import handler, markdown, pages, review  # noqa: E402
 from prh.config import CFG  # noqa: E402
 from prh.loader import load_plans  # noqa: E402
 from prh.pages import render_index, render_plan  # noqa: E402
@@ -186,6 +191,14 @@ def single_files():
     section = "## Section\n\nSame text here.\n\n- one\n- two\n- three\n\n" * 2400
     spaces = ["# a%sb\n\nc%sd\n\n" % (" " * 1900, "\t" * 1900) for _ in range(450)]
     resume = resume_pair(n_lines=4000, rate=0.15, seed=3)
+    moved = ["- duplicate\n# moved %d\n" % i for i in range(1250)]
+    anchors = ["# anchor %d\n" % i for i in range(2503)]
+    rng56 = random.Random(56)
+    entities = ["".join("".join(rng56.choices("&><", k=99)) + "\n" for _ in range(20000)) for _ in range(2)]
+    controls = "".join(chr(c) for c in range(32) if c != 10) + "\x7f" + "&<>" * 10
+    pictures = ["".join("".join(rng56.choices(controls, k=99)) + "\n" for _ in range(20000)) for _ in range(2)]
+    letters = ["".join(rng56.choices("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", k=79)) + "\n" for _ in range(20000)]
+    ends = lambda text: "".join(l[:-4] + "!!!!\n" if i % 8 == 0 else l + "\n" for i, l in enumerate(text.split("\n")[:-1]))
     views = [
         ("the costliest of the 64 resumes (4,000 lines, 15% of bullets edited)", "a.md") + resume,
         ("4,000 equal list items, one replaced", "a.md") + one_changed(["- item\n"] * 4000, 2000, "- changed item\n"),
@@ -210,6 +223,11 @@ def single_files():
          "".join(l[:-1] + "  # x\n" if i % 199 == 7 else l for i, l in enumerate(code))),
         ("a JSON file of 16,000 lines, 60 values changed", "a.json", data, data.replace('"the ', '"THE ', 60)),
         ("19,999 one-character lines, one changed", "a.txt") + one_changed(["a\n"] * 19999, 9999, "b\n"),
+        # a changed line is stripped of its indentation once, not for each line it is weighed against
+        ("a line indented by 1,999,998 spaces, against 2,500 lines", "a.py", " " * 1999998 + "x\n", "y\n" * 2500),
+        ("a line indented by 666,666 em spaces, against 2,500 lines", "a.py", "\u2003" * 666666 + "x\n", "y\n" * 2500),
+        ("1,250 equal bullets and 1,250 headings moved past 2,503 headings", "a.md",
+         "".join(moved) + "".join(anchors), "".join(anchors) + "".join(moved)),
     ]
     spent = [  # the budget runs out: while matching, pairing, parsing, drawing or writing the HTML
         ("5,000 bullets, 2,500 edited in runs of 50", "a.md") + edited_lines(5000, in_runs, "- "),
@@ -237,6 +255,12 @@ def single_files():
         ("an 8-line section repeated 2,400 times, one line added", "a.md", section, section[:5000] + "extra\n" + section[5000:]),
         ("19,999 code lines of escaped characters, one changed", "a.py") + one_changed(escaped, 9999, "x\n"),
         ("a line of 2,000,000 bytes, its end changed", "a.md", "x" * 1999990 + " old\n", "x" * 1999990 + " new\n"),
+        ("a line indented by 333,332 em spaces against 1,249 lines, and 3 MB of '&'", "a.py",
+         "\u2003" * 333332 + "x\n" + "&" * 1000001 + "\n", "y\n" * 1249 + "&" * 1997499 + "\n"),
+        # the work and then a large fallback: the fallback's share of the budget is set aside first
+        (LETTERS, "a.py", "".join(letters), ends("".join(letters))),
+        (EDITED_ENTITIES, "a.py", entities[0], ends(entities[0])),
+        (EDITED_CONTROLS, "a.txt", pictures[0], ends(pictures[0])),
     ]
     past = [  # past the 5,000-changed-line threshold
         ("6,000 bullets rewritten", "a.md") + edited_lines(6000, lambda i, l: l[::-1], "- "),
@@ -245,11 +269,24 @@ def single_files():
          "".join("- l%d\n" % (i * 3 % 50) for i in range(4000))),
         ("12,000 lines of 100 kinds, reordered", "a.txt", "".join("l%d\n" % (i % 100) for i in range(12000)),
          "".join("l%d\n" % (i * 7 % 100) for i in range(12000))),
+        (ENTITIES, "a.py", entities[0], entities[1]),
+        (CONTROLS, "a.txt", pictures[0], pictures[1]),
     ]
     notices = [("one line changed above 720,000 equal lines", "a.txt", "old\n" + "a\n" * 720000, "new\n" + "a\n" * 720000),
                ("1,000,000 lines changed", "a.txt", "old\n" * 1000000, "new\n" * 1000000)]
     return ([c + ("views",) for c in views] + [c + ("fallback",) for c in spent + past]
             + [c + ("notice",) for c in notices])
+
+
+# the plain diffs that make the largest pages, rewritten (no work is done first) and
+# with the end of every eighth line edited (the lines are matched and paired, if
+# the budget allows): each is fetched from a server too
+ENTITIES = "20,000 lines of 99 random '&', '<' and '>' rewritten (two files of 2,000,000 bytes)"
+CONTROLS = "20,000 lines of 99 random control characters, '&', '<' and '>' rewritten"
+EDITED_ENTITIES = "20,000 lines of 99 random '&', '<' and '>', the end of every eighth edited"
+EDITED_CONTROLS = "20,000 lines of 99 random control characters, '&', '<' and '>', the end of every eighth edited"
+LETTERS = "20,000 lines of 79 random letters, the end of every eighth edited"
+SERVED = (ENTITIES, CONTROLS, EDITED_ENTITIES, EDITED_CONTROLS, LETTERS)
 
 
 def cold_file(pdir, path, new=False):
@@ -300,6 +337,39 @@ def build_hub(root):
         "srckey": "plan-00", "srclabel": "Synthetic plan 00", "selection": quote,
         "text": sentence(rng), "gstart": None, "gend": None}) + "\n"
         for i, quote in enumerate(quotes[:60])))
+
+
+def requests(root, plan, path):
+    """{encoding: (median ms, bytes sent)} of the whole request for the review page
+    of one changed file, whose snapshots are in root/plan: the page read, drawn,
+    tagged, packed and sent over a loopback port, with nothing cached."""
+    for name, text in (("summary.md", "# Review summary\n\nOne file changed.\n"), ("plan.json", json.dumps({
+            "id": plan, "kind": "review", "title": "Review: t3/file", "docs": ["summary.md", {
+                "path": path, "status": "M", "before": "before/" + path, "after": "after/" + path}]}))):
+        with open(os.path.join(root, plan, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    quiet = type("Quiet", (handler.HubHandler,), {"log_message": lambda *args: None})
+    sent = {}
+
+    def fetch(encoding):
+        for cache in (markdown._render_text, pages._outlined, review._views, review._new, handler._gzipped_page):
+            cache.cache_clear()
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+        with contextlib.closing(conn):
+            conn.request("GET", "/plan/" + plan, headers={"Accept-Encoding": encoding})
+            reply = conn.getresponse()
+            body = reply.read()
+        assert reply.status == 200 and reply.getheader("Content-Encoding", "identity") == encoding, reply.status
+        sent[encoding] = len(body)
+
+    with handler.HubServer(("127.0.0.1", 0), quiet) as server:
+        loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        loop.start()
+        try:
+            return {encoding: (median_ms(lambda: fetch(encoding), 5), sent[encoding]) for encoding in ("gzip", "identity")}
+        finally:
+            server.shutdown()
+            loop.join()
 
 
 def median_ms(fn, runs=RUNS):
@@ -362,11 +432,12 @@ def main():
         ]
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    worst = {}
+    worst, served, sizes, slowest = {}, {}, [], (0, "")
     root = tempfile.mkdtemp(prefix="prh-bench-files-")
     try:
         CFG.update(plansDir=root)
-        for n, (label, path, before, after, shown) in enumerate(single_files()):
+        files = single_files()
+        for n, (label, path, before, after, shown) in enumerate(files):
             pdir = os.path.join(root, str(n))
             for side, text in (("before", before), ("after", after)):
                 os.makedirs(os.path.join(pdir, side))
@@ -377,6 +448,19 @@ def main():
             took = median_ms(lambda: cold_file(pdir, path, before is None), 5)
             results.append((f"one file, {label} ({shown}), cold", took, FILE_BUDGETS[shown][0], "ms"))
             worst[shown] = max(worst.get(shown, (0, "")), (took, label))
+            if shown == "fallback" and before is not None:
+                served[label] = took, n, path
+        # the whole request, for the slowest fallback and for the largest pages
+        for label in dict.fromkeys((max(served, key=served.get),) + SERVED):
+            _, n, path = served[label]
+            for encoding, (took, sent) in requests(root, str(n), path).items():
+                results.append((f"the whole request, {encoding}: {label}", took, FILE_BUDGETS["fallback"][0], "ms"))
+                slowest = max(slowest, (took, f"{label}, {encoding}"))
+                sizes.append(f"{sent / 1024:,.0f} KB sent as {encoding}")
+            if label in (ENTITIES, CONTROLS):  # what level 6 would have sent, for comparison
+                plans = load_plans()
+                large = render_plan([p for p in plans if p["id"] == str(n)][0], plans, load_theme_css()).encode()
+                sizes.append(f"{len(gzip.compress(large, 6)) / 1024:,.0f} KB at gzip level 6")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -389,6 +473,8 @@ def main():
     print(f"       large plan page from the cache: {warm:.1f} ms; uncompressed: {len(page) / 1024:.0f} KB")
     for shown, (took, label) in worst.items():
         print(f"       slowest file that shows the {shown}: {took:.1f} ms (target {FILE_BUDGETS[shown][1]} ms): {label}")
+    print(f"       slowest whole request: {slowest[0]:.1f} ms (target {FILE_BUDGETS['fallback'][1]} ms): {slowest[1]}")
+    print(f"       the whole requests' pages, in order: {'; '.join(sizes)}")
     return 1 if missed else 0
 
 

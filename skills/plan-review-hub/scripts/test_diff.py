@@ -5,6 +5,7 @@ word diffs, code diffs and the fallback.
 Standard library only. Run: python3 -m unittest skills/plan-review-hub/scripts/test_diff.py
 """
 
+import collections
 import copy
 import difflib
 import itertools
@@ -522,7 +523,7 @@ class BudgetTests(unittest.TestCase):
         # search for one item stops at the first item of a that b holds
         a, b = ["x\n", "gone\n", "y\n"], ["y\n", "y\n", "x\n"]
         setup = diff._CALL + diff._ITEM * 6
-        first = diff._GROUPS * 6 + diff._SEARCH + 2 * diff._SCAN
+        first = diff._GROUPS * (6 + 4) + diff._SEARCH + 2 * diff._SCAN  # (+ 4: the groups' set-up)
         budget = diff.Budget()
         sm = diff._Matcher(a, b, budget)
         self.assertEqual(budget.spent, setup)
@@ -545,13 +546,13 @@ class BudgetTests(unittest.TestCase):
         budget = diff.Budget()
         sm = diff._Matcher(a, b, budget)
         self.assertEqual(sm.find_longest_match(0, 4, 0, 6), theirs(a, b, 0, 4, 0, 6))
-        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 10 + diff._SEARCH
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 14 + diff._SEARCH
                          + 3 * diff._SCAN + 8 * diff._OCC)
         self.assertEqual(sm.find_longest_match(0, 4, 2, 5), theirs(a, b, 0, 4, 2, 5))  # pairs at 2 and 3 only
-        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 10 + 2 * diff._SEARCH
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 14 + 2 * diff._SEARCH
                          + 6 * diff._SCAN + 11 * diff._OCC)
         # one it can't pay for is refused, after the items scanned so far are charged
-        some = diff._CALL + diff._ITEM * 10 + diff._GROUPS * 10 + diff._SEARCH + diff._SCAN + 3 * diff._OCC
+        some = diff._CALL + diff._ITEM * 10 + diff._GROUPS * 14 + diff._SEARCH + diff._SCAN + 3 * diff._OCC
         budget = diff.Budget(some + 1)
         with self.assertRaises(diff.Spent):
             diff._Matcher(a, b, budget).find_longest_match(0, 4, 0, 6)
@@ -559,13 +560,13 @@ class BudgetTests(unittest.TestCase):
         # nothing in common: every item of a is looked up
         budget = diff.Budget()
         self.assertEqual(diff._Matcher([1, 2, 3], [4, 5], budget).find_longest_match(0, 3, 0, 2), theirs([1, 2, 3], [4, 5], 0, 3, 0, 2))
-        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 5 + diff._GROUPS * 5 + diff._SEARCH + 4 * diff._SCAN)
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 5 + diff._GROUPS * 9 + diff._SEARCH + 4 * diff._SCAN)
         # a long sequence is searched by fours first, then by pairs: two sizes of group
         a, b = list(range(120)), list(range(60, 180))
         budget = diff.Budget()
         self.assertEqual(diff._Matcher(a, b, budget).find_longest_match(0, 120, 0, 120), theirs(a, b, 0, 120, 0, 120))
         # by fours: one stretch b lacks, then one run of 57 fours, each a place after the last
-        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 240 + 2 * diff._GROUPS * 240 + diff._SEARCH
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 240 + diff._GROUPS * (2 * 240 + 4) + diff._SEARCH
                          + 2 * diff._SCAN)
 
     def test_the_search_matches_difflib(self):
@@ -599,13 +600,56 @@ class BudgetTests(unittest.TestCase):
         with Spy() as spy:
             with self.assertRaises(diff.Spent):
                 diff._ratio(a, b, diff.Budget(setup))
-        self.assertEqual((len(spy.searches), spy.refused), (1, [(diff._GROUPS * 16, 0)]))
+        self.assertEqual((len(spy.searches), spy.refused), (1, [(diff._GROUPS * 20, 0)]))
         # nor is its quick_ratio, when the balance pays only for the set-up
         with Spy() as spy, mock.patch.object(difflib.SequenceMatcher, "quick_ratio",
                                              side_effect=AssertionError("unpaid quick_ratio")):
             with self.assertRaises(diff.Spent):
                 diff._ratio(a, b, diff.Budget(diff._CALL + diff._ITEM * 16))
         self.assertEqual(spy.refused, [(diff._QUICK * 16, 0)])
+
+    def test_a_changed_line_is_stripped_once_and_charged_for_it_first(self):
+        # a line's indentation costs its length once, however many lines the line is
+        # weighed against: without it the same file costs _STRIP less for each character
+        after = "y\n" * 50
+        plain = need(diff.code_diff, "x\n", after)
+        for space in (" ", "\t", "\u2003", "\u3000"):
+            for line in (space * 4000 + "x\n", "x" + space * 4000 + "\n"):
+                self.assertEqual(need(diff.code_diff, line, after) - plain, diff._STRIP * 4000, repr(line[:3]))
+        # the charge comes before the stripping, and before the lines are matched or paired
+        a, b = [" " * 4000 + "x\n"], ["y\n"] * 50
+        rows, strip = diff._ROW * 51, diff._STRIP * 4051
+        with Spy() as spy:
+            budget = diff.Budget(rows + strip - 1)
+            with self.assertRaises(diff.Spent):
+                diff._hunks(a, b, [("replace", 0, 1, 0, 50)], 3, budget)
+        self.assertEqual((budget.spent, spy.refused, spy.searches), (rows, [(strip, strip - 1)], []))
+        total = need(diff.code_diff, "".join(a), "".join(b))
+        with Spy(total - 1):
+            self.assertTrue(diff.code_diff("".join(a), "".join(b))["too_large"])
+        with Spy(total):
+            self.assertFalse(diff.code_diff("".join(a), "".join(b))["too_large"])
+
+    def test_exact_twins_are_taken_from_their_queue_in_one_step_each(self):
+        # 1,250 equal bullets and 1,250 headings moved past 2,503 other headings. Each
+        # moved block is taken from the front of its key's queue in one step: taking it
+        # from a list (pop(0)) moved every twin still queued, 780,625 moves for the bullets
+        taken = []
+
+        class Queue(collections.deque):
+            def popleft(self):
+                taken.append(len(self))
+                return super().popleft()
+
+        moved = [line for i in range(1250) for line in ("- duplicate\n", "# moved %d\n" % i)]
+        anchors = ["# anchor %d\n" % i for i in range(2503)]
+        ba, bb = diff.parse_blocks("".join(moved + anchors)), diff.parse_blocks("".join(anchors + moved))
+        with mock.patch.object(diff.collections, "deque", Queue):
+            ops = diff.align(ba, bb)
+        self.assertEqual([o["op"] for o in ops].count("move"), 2500)
+        self.assertEqual([(o["a"], o["score"]) for o in ops if o["op"] == "move"], [(i, 1.0) for i in range(2500)])
+        # 2,500 steps: the bullets' queue from 1,250 down to 1, and 1,250 queues of one heading
+        self.assertEqual(sorted(taken), sorted(list(range(1, 1251)) + [1] * 1250))
 
     def test_each_step_is_charged_its_units(self):
         # one edited paragraph between unchanged blocks, and one edited fence line
@@ -631,12 +675,12 @@ class BudgetTests(unittest.TestCase):
             "_pair_in_order": d._CELL * 3,  # the paragraphs, the fences, and the fence's lines
             "_block_words": d._ROW,
             "_word_diff": d._WORDS * (2 * len("alpha beta gamma") + 2 * len("y = 2")),
-            "_hunks": d._ROW * 4,
+            "_hunks": d._ROW * 4 + d._STRIP * 10,  # the fence's lines, and its two changed ones stripped
         })
         with Spy() as spy:
             diff.code_diff("a\nb = 1\nc\n", "a\nb = 2\nc\n")
         self.assertEqual({k: v for k, v in spy.by.items() if k != "find_longest_match"}, {
-            "__init__": 4 * d._CALL + d._ITEM * (2 + 2 + 10 + 10), "_hunks": d._ROW * 6,
+            "__init__": 4 * d._CALL + d._ITEM * (2 + 2 + 10 + 10), "_hunks": d._ROW * 6 + d._STRIP * 10,
             "_pair_in_order": d._CELL, "_ratio": d._QUICK * 10, "_word_diff": d._WORDS * 10})
         # blocks left over in two regions are weighed against each other, to find one moved and edited
         before = "# A\n\nThe quick brown fox jumps.\n\n# B\n\nOther words here.\n"
@@ -720,7 +764,7 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(diff.Spent):
             diff.align(ba, bb, diff.Budget(0))
         with self.assertRaises(diff.Spent):  # it pays for matching the blocks, not for pairing them
-            diff.align(ba, bb, diff.Budget(diff._ROW * 8 + diff._CALL + diff._ITEM * 6 + diff._GROUPS * 6
+            diff.align(ba, bb, diff.Budget(diff._ROW * 8 + diff._CALL + diff._ITEM * 6 + diff._GROUPS * 10
                                            + diff._SEARCH + 2 * diff._SCAN))
         self.assertEqual(diff.word_diff("a b", "a c"), [("equal", "a "), ("del", "b"), ("ins", "c")])
 

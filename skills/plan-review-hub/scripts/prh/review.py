@@ -289,8 +289,34 @@ def body(pdir, entry, key, n):
 # A step the budget can't pay for raises diff.Spent, and the file is shown plain:
 # its unified diff, or a new file's text. Nothing on that path is charged, parsed
 # as Markdown or matched: its cost is a pass over text the size limit bounds.
-_BLOCK, _TEXT, _CELL, _PARSE, _INLINE, _SPAN, _OPEN = 1500, 16, 600, 4000, 25, 300, 28
+# The same holds for the work no charge names, on either path: it is a pass or
+# two over the file's text or its HTML (a text's lines and their counts, the
+# opcodes put together, a moved block looked up, text escaped, rows joined), so
+# the size limits bound it, not the budget.
+_BLOCK, _TEXT, _CELL, _PARSE, _INLINE, _SPAN, _OPEN = 1500, 16, 900, 4000, 25, 300, 28
 _MARK, _LINE, _ROW, _OUT = 400, 1500, 3300, 10
+
+# A file whose budget runs out has taken that work and then its plain fallback,
+# and the fallback of a large file is not small: up to 20 MB of HTML to draw, pack
+# and send, when its text is all "&" or control characters. What the fallback
+# costs depends on its size alone, so it is known before any work is done: _PLAIN
+# units for each byte the text takes as HTML (the most a byte was measured to
+# cost over a whole request, gzip included). A file's work and its fallback
+# together get _WHOLE units; the fallback's share is set aside, and the views
+# get the rest, MAX_WORK at most. Only a file whose fallback is over 3.3 MB of
+# HTML gets less than MAX_WORK; one over 7.7 MB gets none, and is shown plain.
+_WHOLE, _PLAIN = 350000000, 45
+_CONTROLS = bytes(c for c in range(32) if c not in (9, 10)) + b"\x7f"
+
+
+def _budget(*texts):
+    """The budget of a file with these texts (see _WHOLE)."""
+    sent = 0
+    for text in texts:
+        raw = text.encode("utf-8", "surrogatepass")
+        sent += (len(raw) + 4 * raw.count(b"&") + 3 * (raw.count(b"<") + raw.count(b">"))
+                 + 2 * (len(raw) - len(raw.translate(None, _CONTROLS))))  # (a control's picture is three bytes)
+    return diff.Budget(max(0, min(diff.MAX_WORK, _WHOLE - _PLAIN * sent)))
 
 
 def _keep(rows, budget, before, after):
@@ -302,7 +328,7 @@ def _keep(rows, budget, before, after):
 @functools.lru_cache(maxsize=32)
 def _views(path, before, after, key, n):
     md = path.lower().endswith(_MARKDOWN)
-    budget = diff.Budget()
+    budget = _budget(before, after)
     if md:
         res = diff.diff_markdown(before, after, shown=lambda b: _seen(b, budget), budget=budget)
     else:
@@ -319,10 +345,13 @@ def _views(path, before, after, key, n):
                     "</div></div>")
         except diff.Spent:  # the lines are matched: the plain diff is laid out from them
             res = {"unified": diff.unified(before, after, res["line_ops"])}
+    # a CR that ends a last line with no newline is not a line ending: the newline
+    # after it is the marker's own
+    plain = res["unified"].replace("\r" + diff.NO_EOL, "␍" + diff.NO_EOL)
     return (f"<p class='alert alert-warning'>This file is shown as a plain unified diff: it has more "
             f"than {diff.MAX_CHANGED_LINES:,} changed lines, or its views would take too long to "
             "draw.</p><details class='fb'><summary>Show the unified diff</summary>"
-            f"<pre class='code-block'{root(key, 'u', path)}><code>{esc(_shown(res['unified']), False)}"
+            f"<pre class='code-block'{root(key, 'u', path)}><code>{esc(_shown(plain), False)}"
             "</code></pre></details>")
 
 
@@ -333,7 +362,7 @@ def _new(path, after, key):
     Markdown file the budget can't pay for, as plain text."""
     notice = ""
     if path.lower().endswith(_MARKDOWN):
-        budget, rows = diff.Budget(), []
+        budget, rows = _budget(after), []
         try:
             blocks = diff.parse_blocks(after, budget)
             budget.charge(_ROW * len(blocks))
@@ -414,6 +443,7 @@ def _pair(before_html, after_html, segs, budget):
 def _md(text, budget):
     """Inline markdown as HTML, charged to the file's budget before it is parsed, or
     plain text when it is longer than the engine word-diffs (diff._MAX_CHARS)."""
+    text = _pictures(text)  # (one character for one: the charges hold)
     if len(text) > diff._MAX_CHARS:
         return esc(text, False)
     if "[" in text or "`" in text or "*" in text:  # (else it is only escaped)
@@ -446,10 +476,26 @@ def _inline(b, budget):
                          else "<span class='chk'>&#9744;</span> ", rendered)
 
 
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+_PICTURES = [(chr(c), chr(0x2400 + c)) for c in range(32) if c not in (9, 10)] + [("\x7f", "\u2421")]
+
+
+def _pictures(text):
+    """text with each control character but TAB and LF as its Unicode control picture
+    (a NUL as ␀, a CR as ␍, DEL as ␡), one character for one. A browser would drop a
+    NUL, read a CR as a line break and draw nothing for the others; a reader sees
+    every one, in the views and in a plain fallback alike."""
+    if _CONTROL.search(text):
+        for char, picture in _PICTURES:
+            if char in text:
+                text = text.replace(char, picture)
+    return text
+
+
 def _shown(text):
-    """Code as shown: a line's CR is dropped, and any other CR shows as a symbol, as
-    an HTML parser would read it as a line break."""
-    return text.replace("\r\n", "\n").replace("\r", "␍")
+    """Code as shown: a line's CR is dropped, and any other control character but
+    TAB and LF shows as its picture (_pictures)."""
+    return _pictures(text.replace("\r\n", "\n"))
 
 
 def _cells(cells):
@@ -605,6 +651,8 @@ def _line_items(res, before, after, budget):
     Every line of both sides is charged to budget first, for its item and its row."""
     a, b = _lines(before), _lines(after)
     budget.charge(_LINE * (len(a) + len(b)))
+    if after.endswith("\r"):  # a last line with no newline: its CR is not a line ending
+        b[-1] = b[-1][:-1] + "␍"
     items, i2, j2 = [], 0, 0
     for h in res["hunks"]:
         i1, j1, hid = h["old_start"] - 1, h["new_start"] - 1, h["hidden_before"]
@@ -618,7 +666,7 @@ def _line_items(res, before, after, budget):
                           for t in range(max(len(olds), len(news)))]
                 olds, news = [], []
                 if line:
-                    items.append(("eq", line["old"], line["new"], line["text"]))
+                    items.append(("eq", line["old"], line["new"], b[line["new"] - 1]))
             else:
                 (olds if line["tag"] == "-" else news).append(line)
         i2, j2 = i1 + h["old_count"], j1 + h["new_count"]
@@ -629,7 +677,7 @@ def _line_items(res, before, after, budget):
 
 def _words(line, tag):
     """A changed line's text, its changed character ranges wrapped in <tag>."""
-    text = line["text"].replace("\r", "␍")  # one character for one: ranges hold
+    text = _pictures(line["text"])  # one character for one: ranges hold
     out, at = [], 0
     for s, e in line["words"] or ():
         out += [esc(text[at:s], False), f"<{tag}>{esc(text[s:e], False)}</{tag}>"]

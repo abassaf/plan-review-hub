@@ -5,9 +5,11 @@ snapshot containment and escaping (prh/review.py through pages.render_plan).
 Standard library only. Run: python3 -m unittest skills/plan-review-hub/scripts/test_review_page.py
 """
 
+import ast
 import difflib
 import html
 import html.parser
+import inspect
 import json
 import os
 import random
@@ -202,6 +204,85 @@ class ViewsTests(ReviewPageCase):
         page = self.page([self.entry("w.txt", "a\r\nb\r\n", "a\r\nb\n")])
         self.assertIn("<div class='cl x'><i data-o='2'></i>b<del>␍</del>\n</div>", page)
         self.assertIn("<div class='cl'><i data-o='1' data-n='1'></i>a\n</div>", page)
+
+
+# every control character but LF (TAB among them), and what each is shown as
+CONTROLS = "".join(chr(c) for c in range(32) if c != 10) + "\x7f"
+PICTURES = "".join("\t" if c == 9 else chr(0x2400 + c) for c in range(32) if c != 10) + "\u2421"
+
+
+class ControlCharacterTests(ReviewPageCase):
+    """A control character shows as its picture wherever a file's text is drawn: a
+    browser would drop a NUL, read a CR as a line break and draw nothing for the rest."""
+
+    def drawn(self, path, before, after, units=None):
+        from prh import diff, review
+        with mock.patch.object(diff, "MAX_WORK", diff.MAX_WORK if units is None else units):
+            if before is None:
+                return review._new.__wrapped__(path, after, "rev")
+            return review._views.__wrapped__(path, before, after, "rev", 1)
+
+    def test_the_fallback_keeps_a_nul_and_a_cr_that_ends_the_file(self):
+        # neither side ends in a newline: the CR before the marker's newline is the file's
+        out = self.drawn("x.py", "old\0\rinside\r", "new\0\rinside\r", 0)
+        self.assertEqual(out, PLAIN.format(path="x.py", text=(
+            "--- before\n+++ after\n@@ -1 +1 @@\n-old␀␍inside␍\n\\ No newline at end of file\n"
+            "+new␀␍inside␍\n\\ No newline at end of file\n")))
+        # a line's own CR (before its LF) is still dropped, and one before that shown
+        out = self.drawn("x.py", "a\r\nb\r\r\nc\r", "a\r\nB\r\r\nc\r", 0)
+        self.assertIn("<code>--- before\n+++ after\n@@ -1,3 +1,3 @@\n a\n-b␍\n+B␍\n c␍\n\\ No newline at end of file\n"
+                      "</code>", out)
+        # a line of the file that reads like the marker is not taken for it
+        out = self.drawn("x.py", "a\r\n\\ No newline at end of file\n", "b\r\n\\ No newline at end of file\n", 0)
+        self.assertIn("\n-a\n+b\n \\ No newline at end of file\n</code>", out)
+
+    def test_every_control_character_shows_as_its_picture(self):
+        line = "x " + CONTROLS + " y"
+        shown = "x " + PICTURES + " y"
+        raw = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+        cases = {
+            "a code line, edited": ("c.py", "a\n" + line + " old\n", "a\n" + line + " new\n"),
+            "a code line, unchanged": ("c.py", line + "\nold\n", line + "\nnew\n"),
+            "a hidden code line": ("c.py", line + "\n" + "l\n" * 9 + "old\n", line + "\n" + "l\n" * 9 + "new\n"),
+            "a paragraph, edited": ("d.md", "Old " + line + " end.\n", "New " + line + " end.\n"),
+            "a paragraph, unchanged": ("d.md", "# T\n\n" + line + "\n\nold\n", "# T\n\n" + line + "\n\nnew\n"),
+            "a paragraph with markup": ("d.md", "*a* " + line + " old\n", "*a* " + line + " new\n"),
+            "a deleted paragraph": ("d.md", "# T\n\n" + line + "\n\nkept\n", "# T\n\nkept\n"),
+            "a table cell": ("d.md", "| a | " + line + " |\n|---|---|\n| old | 1 |\n", "| a | " + line + " |\n|---|---|\n| new | 1 |\n"),
+            "a fence, unchanged": ("d.md", "```\n" + line + "\n```\n\nold\n", "```\n" + line + "\n```\n\nnew\n"),
+            "a fence line, edited": ("d.md", "```\n" + line + " old\nkept\n```\n", "```\n" + line + " new\nkept\n```\n"),
+            "frontmatter": ("d.md", "---\nk: " + line + "\n---\nold\n", "---\nk: " + line + "\n---\nnew\n"),
+            "a new Markdown file": ("n.md", None, "# T\n\n" + line + "\n\n```\n" + line + "\n```\n"),
+            "a new code file": ("n.py", None, line + "\n")}
+        for name, (path, before, after) in cases.items():
+            for units in (None, 0):
+                out = self.drawn(path, before, after, units)
+                rich = "class='rd" in out
+                self.assertEqual(rich, units is None and not (before is None and path == "n.py"), name)
+                self.assertIsNone(raw.search(out), (name, units))
+                if rich or name != "a hidden code line":  # (a plain diff leaves that line out)
+                    self.assertIn(shown, _text(out), (name, units))
+
+    def test_a_cr_that_ends_an_unchanged_last_line_shows_in_the_views(self):
+        # the line has no newline, so its CR is not a line ending: on a changed line it
+        # showed already, and now on an unchanged or hidden one too
+        out = self.drawn("x.py", "a\nlast\r", "A\nlast\r")
+        self.assertEqual(out.count("<div class='cl'><i data-o='2'></i>last␍\n</div>"), 1)
+        self.assertEqual(out.count("<div class='cl'><i data-o='2' data-n='2'></i>last␍\n</div>"), 1)
+        out = self.drawn("x.py", "a\n" + "l\n" * 9 + "last\r", "A\n" + "l\n" * 9 + "last\r")
+        self.assertEqual(out.count("last␍\n</div></details>"), 2)
+        # a line that ends in CR LF is unchanged: its CR stays out of an unchanged line
+        out = self.drawn("x.py", "a\r\nlast\r\n", "A\r\nlast\r\n")
+        self.assertIn("<div class='cl'><i data-o='2' data-n='2'></i>last\n</div>", out)
+        # an edited fence's lines are drawn the same way
+        out = self.drawn("x.md", "```\na\nlast\r", "```\nA\nlast\r")
+        self.assertIn("<del class='l'>a\n</del>last␍\n</code></pre>", out)
+        self.assertIn("<ins class='l'>A\n</ins>last␍\n</code></pre>", out)
+
+
+def _text(out):
+    """The text a reader sees of HTML: its tags gone and its entities read, data-t included."""
+    return html.unescape(re.sub(r"<[^>]*>", "", out))
 
 
 class FileListTests(ReviewPageCase):
@@ -436,6 +517,106 @@ class CostTests(ReviewPageCase):
             with Spy(total) as spy:
                 self.assertEqual(draw(), full, path)
             self.assertEqual((spy.refused, spy.budgets[0].left), ([], 0), path)
+
+    def test_a_large_fallback_is_paid_for_out_of_the_files_budget(self):
+        # a file's work and then its plain fallback stay within review._WHOLE: the
+        # fallback's cost, by the bytes its text takes as HTML, is set aside first
+        from prh import diff, review
+        whole, plain = review._WHOLE, review._PLAIN
+        self.assertEqual(review._budget("a\n", "b\n").left, diff.MAX_WORK)  # a small file's leaves it all
+        self.assertEqual(review._budget("x" * 3333333).left, diff.MAX_WORK)
+        self.assertEqual(review._budget("x" * 3333334).left, whole - plain * 3333334)
+        for char, size in (("&", 5), ("<", 4), (">", 4), ("\0", 3), ("\r", 3), ("\x1f", 3), ("\x7f", 3), ("\t", 1),
+                           ("\n", 1), ("\"", 1), ("é", 2), ("中", 3), ("😀", 4), ("\udc80", 3)):
+            self.assertEqual(review._budget(char * 1000000, "y" * 2500000).left,
+                             whole - plain * (size * 1000000 + 2500000), repr(char))
+        self.assertEqual((review._budget("&" * 1555555).left, review._budget("&" * 1555556).left), (whole - plain * 7777775, 0))
+        with mock.patch.object(diff, "MAX_WORK", 7):
+            self.assertEqual(review._budget("a", "b").left, 7)  # never more than MAX_WORK
+        # a file whose fallback takes it all is shown plain, and none of its lines are matched
+        before = ("&" * 99 + "\n") * 16000
+        after = before[:800000] + "x" + before[800001:]
+        for draw, text in ((lambda: review._views.__wrapped__("big.py", before, after, "rev", 1),
+                            diff.code_diff(before, after, max_changed=0)["unified"]),
+                           (lambda: review._views.__wrapped__("big.md", before, after, "rev", 1),
+                            diff.code_diff(before, after, max_changed=0)["unified"])):
+            with Spy() as spy:
+                out = draw()
+            self.assertEqual(hash(out), hash(PLAIN.format(path="big.py" if "big.py" in out else "big.md",
+                                                           text=html.escape(text, False))))
+            self.assertEqual((spy.searches, [(b.left, b.spent) for b in spy.budgets]), ([], [(0, 0)]))
+        with Spy() as spy:
+            out = review._new.__wrapped__("big.md", "&" * 1555556, "rev")
+        self.assertTrue(out.startswith(PLAIN_NEW + "<pre class='code-block'"), out[:200])
+        self.assertEqual([(b.left, b.spent) for b in spy.budgets], [(0, 0)])
+        # and a file left with part of the budget draws its views on that part
+        small = "&" * 500000 + "\nold\n"
+        with Spy() as spy:
+            out = review._views.__wrapped__("part.py", small, small[:-4] + "new\n", "rev", 1)
+        self.assertTrue(out.startswith("<div class='rv'>"), out[:200])
+        self.assertEqual(spy.budgets[0].left + spy.budgets[0].spent, whole - plain * 2 * 2500005)
+
+    def test_every_catch_of_spent_ends_in_the_whole_file_shown_plain(self):
+        from prh import diff, review
+
+        def handlers(module, caught):
+            """The functions of module with an except clause for one of the names in caught."""
+            return {fn.name for fn in ast.walk(ast.parse(inspect.getsource(module))) if isinstance(fn, ast.FunctionDef)
+                    for h in ast.walk(fn) if isinstance(h, ast.ExceptHandler)
+                    and (h.type is None or {n.attr if isinstance(n, ast.Attribute) else getattr(n, "id", "")
+                                            for n in ast.walk(h.type)} & caught)}
+
+        # Spent is caught in five places, and nothing else could swallow it: the one
+        # broader clause closes a snapshot's descriptors and raises again
+        self.assertEqual(handlers(diff, {"Spent"}), {"_opcodes", "code_diff", "diff_markdown"})
+        self.assertEqual(handlers(review, {"Spent"}), {"_views", "_new"})
+        self.assertEqual((handlers(diff, {"Exception", "BaseException"}), handlers(review, {"Exception", "BaseException"})),
+                         (set(), {"_read_walk"}))
+        md = ("# Plan\n\nKeep **this** line.\n\n```\nx = 1\ny = 2\n```\n",
+              "# Plan\n\nKeep **these** lines.\n\n```\nx = 1\ny = 3\n```\n")
+        py = ("a = 1\nb = 2\nc = 3\n", "a = 1\nb = 20\nc = 3\nd = 4\n")
+        spent = mock.Mock(side_effect=diff.Spent())
+        opcodes = diff._opcodes
+
+        def coarse_from(k):
+            """_opcodes, but its k-th call (from 0) and each one after can't be paid for."""
+            calls = []
+
+            def run(a, b, budget, max_changed=None):
+                calls.append(1)
+                if len(calls) > k:
+                    return [("replace", 0, len(a), 0, len(b))], True
+                return opcodes(a, b, budget, max_changed)
+            return run
+
+        # (what gives up, the file, where its Spent is caught, whether its lines were matched first)
+        for name, target, attr, new, (path, a, b), matched in (
+                ("matching the lines", diff, "_Matcher", spent, ("f.py",) + py, False),      # _opcodes, then code_diff
+                ("matching the lines", diff, "_Matcher", spent, ("f.md",) + md, False),      # _opcodes, then diff_markdown
+                ("a code file's hunks", diff, "_hunks", spent, ("f.py",) + py, True),        # code_diff
+                ("parsing the blocks", diff, "parse_blocks", spent, ("f.md",) + md, True),   # diff_markdown
+                ("aligning the blocks", diff, "align", spent, ("f.md",) + md, True),
+                ("matching the blocks", diff, "_opcodes", coarse_from(1), ("f.md",) + md, True),  # align raises again
+                ("matching a fence's lines", diff, "_opcodes", coarse_from(2), ("f.md",) + md, True),
+                ("a fence's hunks", diff, "_hunks", spent, ("f.md",) + md, True),
+                ("a block's word diff", diff, "_block_words", spent, ("f.md",) + md, True),
+                ("a block's text as shown", review, "_seen", spent, ("f.md",) + md, True),
+                ("drawing a Markdown file's rows", review, "_md_rows", spent, ("f.md",) + md, True),  # _views
+                ("drawing a block", review, "_inner_pair", spent, ("f.md",) + md, True),
+                ("keeping a row", review, "_keep", spent, ("f.md",) + md, True),
+                ("drawing a code file's rows", review, "_code_rows", spent, ("f.py",) + py, True),
+                ("keeping a code row", review, "_keep", spent, ("f.py",) + py, True)):
+            fn = diff.diff_markdown if path.endswith(".md") else diff.code_diff
+            unified = diff.unified(a, b, fn(a, b)["line_ops"]) if matched else fn(a, b, max_changed=0)["unified"]
+            with mock.patch.object(target, attr, new):
+                out = review._views.__wrapped__(path, a, b, "rev", 1)
+            self.assertEqual(out, PLAIN.format(path=path, text=html.escape(unified, False)), (name, path))
+        for name, target, attr in (("parsing the blocks", diff, "parse_blocks"), ("drawing a block", review, "_inner"),
+                                   ("a block's element", review, "_wrap"), ("keeping a row", review, "_keep")):
+            with mock.patch.object(target, attr, spent):
+                out = review._new.__wrapped__("n.md", md[1], "rev")
+            self.assertEqual(out, PLAIN_NEW + "<pre class='code-block' data-srckey='rev#a:n.md' data-srclabel='n.md'>"
+                             "<code>%s</code></pre>" % html.escape(md[1], False), name)
 
     def test_a_file_over_the_size_limit_gets_a_notice(self):
         from prh import diff, review
