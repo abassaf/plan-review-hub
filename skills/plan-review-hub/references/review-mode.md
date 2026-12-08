@@ -1,14 +1,11 @@
 # Review mode
 
 Review mode lets a reviewer read a branch's changes in the hub the way they read
-a plan: one plan folder per branch, the changed files as documents, and the
-usual verdict, decisions and annotations. This file defines the folder that
-`scripts/review_branch.py` writes.
-A later change folds the contract into `docs/plan-format.md`.
-
-For now the hub shows a review plan's `summary.md` and takes its verdict and
-feedback. The changed files (the object entries in `docs`) render from the
-next change (plan 04b) onwards.
+a plan: one plan folder per branch, the changed files as documents shown as
+diffs, and the usual verdict, decisions and notes. This file covers how
+`scripts/review_branch.py` writes that folder. The folder's contract, and how
+the hub shows it, is in
+[docs/plan-format.md](../docs/plan-format.md#review-plans).
 
 ## Generating a review
 
@@ -126,80 +123,9 @@ refused (see [Path safety](#path-safety)).
 
 ## plan.json
 
-```jsonc
-{
-  "id": "t3-refresh-site",              // the head ref, slugged, or --id
-  "kind": "review",
-  "title": "Review: t3/refresh-site",   // edit it by hand if you like; names are escaped (below)
-  "tagline": "11 files changed, +103 −51, t3/refresh-site against origin/main.",
-  "branch": "t3/refresh-site",
-  "generatedAt": "2026-12-06T09:30:00Z",
-  "review": {
-    "repo": "/Users/me/code/site",      // the repository's top level, symlinks resolved
-    "base": "origin/main",              // the refs as given
-    "baseSha": "…40 hex…",
-    "head": "t3/refresh-site",
-    "headSha": "…40 hex…",
-    "mergeBase": "…40 hex…",            // the diff runs mergeBase → headSha
-    "pr": "https://github.com/o/site/pull/17"   // or null
-  },
-  "docs": [
-    "summary.md",
-    // a modified file
-    {"path": "content/about.md", "status": "M",
-     "before": "before/content/about.md",
-     "after": "after/content/about.md",
-     "added": 12, "removed": 4, "oldMode": "100644", "newMode": "100644", "generated": true},
-    // an added file: no before
-    {"path": "content/new.md", "status": "A",
-     "before": null, "after": "after/content/new.md", "added": 30, "removed": 0,
-     "oldMode": null, "newMode": "100644", "generated": true},
-    // a deleted file: no after
-    {"path": "content/old.md", "status": "D",
-     "before": "before/content/old.md", "after": null, "added": 0, "removed": 9,
-     "oldMode": "100644", "newMode": null, "generated": true},
-    // a rename (git diff -M): before uses the old path, after the new one
-    {"path": "notes/name.md", "status": "R", "old": "docs/name.md",
-     "before": "before/docs/name.md",
-     "after": "after/notes/name.md",
-     "added": 1, "removed": 1, "oldMode": "100644", "newMode": "100644", "generated": true},
-    // a script made executable: only the mode changed, the snapshots match
-    {"path": "bin/run.sh", "status": "M",
-     "before": "before/bin/run.sh",
-     "after": "after/bin/run.sh", "added": 0, "removed": 0,
-     "oldMode": "100644", "newMode": "100755", "generated": true},
-    // a binary file or submodule: listed, never snapshotted; change is A, M, D or R
-    {"path": "public/resume.pdf", "status": "binary", "change": "M",
-     "before": null, "after": null, "oldMode": "100644", "newMode": "100644", "generated": true}
-  ],
-  "decisions": []
-}
-```
-
-- `title`, `tagline` and `branch` name the head and base escaped as in
-  `summary.md`: every character outside printable ASCII, and every space, is
-  written as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. That's because the hub shows
-  them as HTML text. `review.head` and `review.base` keep the refs exactly
-  as given.
-- `status` is one of `A`, `M`, `D`, `R` or `binary`. Type changes (for example
-  a file that became a symbolic link) are reported as `M`.
-- `path` is the file's path in the repository.
-- `before` and `after` are paths relative to the plan folder, or `null`.
-- `added` and `removed` are line counts from `git diff --numstat`. Binary
-  entries leave them out.
-- `oldMode` and `newMode` are git's file modes: `100644` a file, `100755` an
-  executable, `120000` a symbolic link, `160000` a submodule. A side the file
-  does not exist on is `null`. When only the mode changed, the entry is `M`
-  and the two snapshots are the same.
-- `generated: true` marks an entry the generator wrote. A future refresh
-  (see [Known limits](#known-limits)) will use it to tell generated entries
-  from yours.
-- `review` records where the review came from. Nothing reads it back yet; a
-  future refresh will need it.
-- A hand-written entry needs only `path`, `before` and `after`:
-  `{"path": "content/about.md", "before": "before/content/about.md", "after": "after/content/about.md"}`.
-  A missing `status` is read as `M`, or as `A` or `D` when one side is `null`.
-- Plain string entries are ordinary markdown documents, as in any plan.
+`plan.json` and its `docs` entries, including the hand-written
+`before`/`after` entry, are defined in
+[docs/plan-format.md](../docs/plan-format.md#review-plans).
 
 ### First run only
 
@@ -280,16 +206,14 @@ backslash-escaped. Other characters are written as `\xNN`, `\uNNNN` or
 
 So no value can start a new line. Commit records are split on LF only.
 
-## Diff engine (plan 04b)
+## Diff engine
 
-The diff engine that turns a `before`/`after` pair into the Changes, Side by
-side, After and Before views comes with the review page in plan 04b. Its
-draft, `scripts/prh/diff.py` with its tests, is in this change's history at
-commit `57c671b`. Before it ships, it must fix one open review finding: a
-fenced block that is both moved and edited (a line ending or an inner
-blank line) is reported as a move with score 1.0 and no code diff, so the
-edit is lost. A score of 1.0 must be kept for moves whose exact key
-matches.
+`scripts/prh/diff.py` turns a `before`/`after` pair into the blocks and line
+diffs the review page shows (see
+[How the hub shows a review plan](../docs/plan-format.md#how-the-hub-shows-a-review-plan)).
+It is pure: no HTML and no file or git access. A block that is moved and
+edited, including a fence whose only change is a line ending or a blank line,
+scores below 1.0 and carries its diff; only an exact move scores 1.0.
 
 ## Known limits
 

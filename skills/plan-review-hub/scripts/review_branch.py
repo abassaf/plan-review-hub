@@ -19,7 +19,8 @@ inside the repository's git storage are refused before anything is written.
 First run only: an existing <plans>/<id>/ is refused, whatever it holds.
 Refreshing a plan is not supported yet.
 
-The contract is documented in references/review-mode.md.
+The folder's contract is in docs/plan-format.md (Review plans); the generator is
+documented in references/review-mode.md.
 """
 
 import argparse

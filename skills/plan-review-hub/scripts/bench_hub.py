@@ -5,6 +5,10 @@ Builds 30 plans of 5 documents (about 600 lines each), gives plan-00 a 1,000-lin
 diff document and 60 saved annotations, then times what a request does. Render
 times are cold: the markdown and outline caches are emptied before every run. Exits 1 when a
 budget is missed. Run directly or through `validate_skill.py --bench`.
+
+A second project holds one review plan: its summary and a 1,000-line resume with
+about a tenth of its lines edited. Single files at the 5,000-changed-line threshold,
+and files past it or past the matching meter, are timed through the review renderer.
 """
 import gzip
 import json
@@ -17,7 +21,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from prh import markdown, pages  # noqa: E402
+from prh import markdown, pages, review  # noqa: E402
 from prh.config import CFG  # noqa: E402
 from prh.loader import load_plans  # noqa: E402
 from prh.pages import render_index, render_plan  # noqa: E402
@@ -58,6 +62,108 @@ def document(rng, title, lines=600):
 def diff_document(rng, lines=1000):
     body = [rng.choice(" +- ") + "    " + sentence(rng, 5, 10) for _ in range(lines)]
     return "# Code changes\n\n```diff\n" + "\n".join(body) + "\n```\n"
+
+
+def resume_pair(n_lines=1000, seed=11, rate=0.08):
+    """A generated ~1,000-line resume and an edited copy (bullets reworded at
+    rate, inserted, deleted and moved; a table cell and a fence changed)."""
+    rng = random.Random(seed)
+    verbs = ["Led", "Built", "Shipped", "Designed", "Migrated", "Automated", "Mentored", "Reduced"]
+    things = ["the billing platform", "a React Native app", "CI pipelines", "the data warehouse",
+              "an agent orchestration layer", "on-call tooling", "the design system"]
+    out = ["---", "title: Resume", "date: 2026-12-01", "tags: [resume, engineering]", "---", "",
+           "# Anthony Example", "", "AI enablement specialist and full-stack developer.", ""]
+    job = 0
+    while len(out) < n_lines:
+        job += 1
+        out += ["## Role %d at Company %d" % (job, job), "",
+                "Worked across product and platform teams on %s, with a focus on reliability"
+                " and developer experience." % rng.choice(things), "wrapped second line of the intro.", ""]
+        for _ in range(rng.randint(8, 14)):
+            out.append("- %s %s for %d teams, cutting costs by %d%%." % (
+                rng.choice(verbs), rng.choice(things), rng.randint(2, 40), rng.randint(5, 60)))
+        out += ["", "| Year | Impact |", "| --- | --- |", "| 20%d | %d users |" % (job % 30, rng.randint(100, 9000)), ""]
+        if job % 5 == 0:
+            out += ["```bash", "make deploy ENV=prod", "```", ""]
+    before = out[:n_lines]
+    after = list(before)
+    for k in range(len(after)):
+        if after[k].startswith("- ") and rng.random() < rate:
+            after[k] = after[k].replace("teams", "squads").replace("cutting", "trimming")
+        elif after[k].startswith("| 20") and rng.random() < 0.3:
+            after[k] = after[k].replace("users", "active users")
+    for _ in range(10):
+        k = rng.randrange(len(after))
+        if after[k].startswith("- "):
+            after.insert(k, "- Added a new bullet about %s." % rng.choice(things))
+    for _ in range(8):
+        k = rng.randrange(len(after))
+        if after[k].startswith("- "):
+            del after[k]
+    bullets = [k for k, l in enumerate(after) if l.startswith("- ")]
+    a, b = bullets[10], bullets[-10]
+    after[a], after[b] = after[b], after[a]
+    after = [l.replace("make deploy ENV=prod", "make deploy ENV=production") for l in after]
+    return "\n".join(before) + "\n", "\n".join(after) + "\n"
+
+
+
+def review_hub(root):
+    """Write a project of one review plan under root: plans/ and state/."""
+    before, after = resume_pair(rate=0.12)
+    pdir = os.path.join(root, "plans", "rev")
+    for rel, text in (("summary.md", "# Review summary\n\nOne file changed.\n"),
+                      ("before/resume.md", before), ("after/resume.md", after)):
+        os.makedirs(os.path.dirname(os.path.join(pdir, rel)), exist_ok=True)
+        with open(os.path.join(pdir, rel), "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+    entry = {"path": "resume.md", "status": "M", "before": "before/resume.md", "after": "after/resume.md",
+             "added": 0, "removed": 0, "oldMode": "100644", "newMode": "100644", "generated": True}
+    with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
+        json.dump({"id": "rev", "kind": "review", "title": "Review: t3/resume", "tagline": "1 file changed.",
+                   "branch": "t3/resume", "docs": ["summary.md", entry], "decisions": []}, fh)
+
+
+def edited_lines(n, edit, prefix=""):
+    """(before, after): n generated lines, and the same with edit(i, line) applied."""
+    rng = random.Random(3)
+    lines = [prefix + sentence(rng, 10, 16) for _ in range(n)]
+    return "".join(l + "\n" for l in lines), "".join(edit(i, l) + "\n" for i, l in enumerate(lines))
+
+
+def runs(count, size, heading):
+    """count changed runs of size similar long lines, each after an unchanged heading."""
+    rng = random.Random(4)
+    before, after = [], []
+    for r in range(count):
+        before.append(heading % r)
+        after.append(heading % r)
+        for _ in range(size):
+            line = sentence(rng, 10, 16)
+            before.append("- %s\n" % line)
+            after.append("- %s extra\n" % line.replace(" the ", " a "))
+    return "".join(before), "".join(after)
+
+
+def single_files():
+    """{label: (path, before, after)}: files at the threshold, which show the views,
+    and files past it or past the meter, which fall back."""
+    in_runs = lambda i, l: l.replace("the", "a") + " more" if i // 50 % 2 else l
+    every_other = lambda i, l: l.replace("the", "a") + " more" if i % 2 else l
+    views = {"5,000 bullets, 2,500 edited in runs of 50": ("a.md",) + edited_lines(5000, in_runs, "- "),
+             "5,000 code lines, 2,500 edited in runs of 50": ("a.py",) + edited_lines(5000, in_runs, "    "),
+             "24 regions of 100 edited bullets": ("a.md",) + runs(24, 100, "## Part %d\n"),
+             "50 runs of 50 edited code lines": ("a.py",) + runs(50, 50, "def part_%d():\n")}
+    fallbacks = {"6,000 bullets rewritten": ("a.md",) + edited_lines(6000, lambda i, l: l[::-1], "- "),
+                 "20,000 code lines rewritten": ("a.py",) + edited_lines(20000, lambda i, l: l[::-1]),
+                 "5,000 bullets, every other edited (meter)": ("a.md",) + edited_lines(5000, every_other, "- "),
+                 "5,000 code lines, every other edited (meter)": ("a.py",) + edited_lines(5000, every_other, "    ")}
+    return views, fallbacks
+
+
+def cold_file(path, before, after):
+    markdown._render_text.cache_clear()
+    return review._views.__wrapped__(path, before, after, "rev", 1)
 
 
 def build_hub(root):
@@ -132,6 +238,35 @@ def main():
         warm = median_ms(plan_page)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="prh-bench-review-")
+    try:
+        review_hub(root)
+        CFG.update(plansDir=os.path.join(root, "plans"), stateDir=os.path.join(root, "state"))
+
+        def cold_review_page():
+            markdown._render_text.cache_clear()
+            pages._outlined.cache_clear()
+            review._views.cache_clear()
+            plan_page()
+
+        review_page = plan_page().encode("utf-8")
+        assert "class='rv'" in review_page.decode("utf-8"), "the resume should show its views"
+        results += [
+            ("resume review page (1,000 lines, a tenth edited), cold", median_ms(cold_review_page), 150, "ms"),
+            ("resume review page, from the cache", median_ms(plan_page), 10, "ms"),
+            ("resume review page, gzipped", len(gzip.compress(review_page, 6)) / 1024, 48, "KB"),
+            ("resume review page, uncompressed", len(review_page) / 1024, 400, "KB"),
+        ]
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    views, fallbacks = single_files()
+    for label, (path, before, after), budget, shown in (
+            [(k, v, 1000, "views") for k, v in views.items()] + [(k, v, 500, "fallback") for k, v in fallbacks.items()]):
+        fell_back = "plain unified diff" in cold_file(path, before, after)
+        assert fell_back == (shown == "fallback"), f"{label} should show the {shown}"
+        results.append((f"one file, {label} ({shown}), cold", median_ms(lambda: cold_file(path, before, after), 5),
+                        budget, "ms"))
 
     print(f"Python {sys.version.split()[0]}, median of {RUNS} runs")
     missed = 0

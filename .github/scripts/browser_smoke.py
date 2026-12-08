@@ -91,6 +91,7 @@ def main():
         bench = base
     else:
         bench_hub.build_hub(os.path.join(work, "bench"))
+        bench_hub.review_hub(os.path.join(work, "bench"))
         plan = os.path.join(work, "bench", "plans", "diffs")
         os.mkdir(plan)
         for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md"]}'), ("a.md", DIFFS)):
@@ -103,6 +104,10 @@ def main():
     # url, the heading only that page has, and what hub.js does there once it has run
     ran = "!!document.querySelector('input[name=theme]').onchange"
     read = ran + " && /docs read/.test(document.querySelector('.read-count').textContent)"
+    # review.css hides the before text in Changes, the view a review page opens on
+    review = (" && document.querySelector('.rv input.vc').checked"
+              " && getComputedStyle(document.querySelector('.rs.rb')).display === 'none'"
+              " && getComputedStyle(document.querySelector('.rs.ra')).display !== 'none'")
     # (the style guide's sample opens with "--- a/…", a file header that is no removed line)
     coloured = (" && !!document.querySelector('pre.diff ins') && !!document.querySelector('pre.diff del b')"
                 " && !document.querySelector('pre.diff del').textContent.startsWith('--- ')")
@@ -112,7 +117,8 @@ def main():
              (base + "/_styleguide", "Style guide", ran + coloured),
              (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
              (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
-             (bench + "/plan/diffs", "Diff cases", read + SIGNS)]
+             (bench + "/plan/diffs", "Diff cases", read + SIGNS),
+             (bench + "/plan/rev", "Review: t3/resume", ran + review)]
     problems = []
     with sync_playwright() as p:
         for kind in (p.chromium, p.webkit):

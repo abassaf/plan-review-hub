@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from prh import diff  # noqa: E402
+from bench_hub import resume_pair  # noqa: E402
 
 PERF_BUDGET_MS = 150   # plan 04 budget for a 1,000-line resume diff on 3.9
 
@@ -676,49 +677,6 @@ class DiffRedesignTests(unittest.TestCase):
                           ("-", 4, None), ("+", None, 4), ("+", None, 5)])
         self.assertEqual([l["noeol"] for l in rows], [False] * 6 + [True])
         self.assertEqual(rows[2]["text"], "two \u2028 still two")
-
-
-def resume_pair(n_lines=1000, seed=11):
-    """A generated ~1,000-line resume and an edited copy (bullets reworded,
-    inserted, deleted and moved; a table cell and a fence changed)."""
-    rng = random.Random(seed)
-    verbs = ["Led", "Built", "Shipped", "Designed", "Migrated", "Automated", "Mentored", "Reduced"]
-    things = ["the billing platform", "a React Native app", "CI pipelines", "the data warehouse",
-              "an agent orchestration layer", "on-call tooling", "the design system"]
-    out = ["---", "title: Resume", "date: 2026-12-01", "tags: [resume, engineering]", "---", "",
-           "# Anthony Example", "", "AI enablement specialist and full-stack developer.", ""]
-    job = 0
-    while len(out) < n_lines:
-        job += 1
-        out += ["## Role %d at Company %d" % (job, job), "",
-                "Worked across product and platform teams on %s, with a focus on reliability"
-                " and developer experience." % rng.choice(things), "wrapped second line of the intro.", ""]
-        for _ in range(rng.randint(8, 14)):
-            out.append("- %s %s for %d teams, cutting costs by %d%%." % (
-                rng.choice(verbs), rng.choice(things), rng.randint(2, 40), rng.randint(5, 60)))
-        out += ["", "| Year | Impact |", "| --- | --- |", "| 20%d | %d users |" % (job % 30, rng.randint(100, 9000)), ""]
-        if job % 5 == 0:
-            out += ["```bash", "make deploy ENV=prod", "```", ""]
-    before = out[:n_lines]
-    after = list(before)
-    for k in range(len(after)):
-        if after[k].startswith("- ") and rng.random() < 0.08:
-            after[k] = after[k].replace("teams", "squads").replace("cutting", "trimming")
-        elif after[k].startswith("| 20") and rng.random() < 0.3:
-            after[k] = after[k].replace("users", "active users")
-    for _ in range(10):
-        k = rng.randrange(len(after))
-        if after[k].startswith("- "):
-            after.insert(k, "- Added a new bullet about %s." % rng.choice(things))
-    for _ in range(8):
-        k = rng.randrange(len(after))
-        if after[k].startswith("- "):
-            del after[k]
-    bullets = [k for k, l in enumerate(after) if l.startswith("- ")]
-    a, b = bullets[10], bullets[-10]
-    after[a], after[b] = after[b], after[a]
-    after = [l.replace("make deploy ENV=prod", "make deploy ENV=production") for l in after]
-    return "\n".join(before) + "\n", "\n".join(after) + "\n"
 
 
 class PerformanceTests(unittest.TestCase):
