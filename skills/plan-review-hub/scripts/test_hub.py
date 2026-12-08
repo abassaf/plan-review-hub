@@ -795,6 +795,17 @@ class RenderCache(ProjectCase):
         self.assertIn(">Other heading</a>", page)
         self.assertNotIn(">First heading</a>", page)
 
+    def test_a_document_that_renders_oversized_is_not_remembered(self):
+        markdown = sys.modules["prh.markdown"]
+        text = "<" * 40_000  # 40 KB of text, 160 KB of HTML
+        path = write(self.plans, "x/a.md", text)
+        self.assertLessEqual(sys.getsizeof(text), markdown.CACHE_MAX)
+        markdown._render_text.cache_clear()
+        rendered = markdown.md_file_to_html(path)
+        self.assertGreater(sys.getsizeof(rendered), markdown.CACHE_MAX)
+        self.assertEqual(rendered, markdown.md_to_html(text))
+        self.assertEqual(markdown._render_text.cache_info().currsize, 0)
+
     def test_an_oversized_document_is_outlined_but_not_remembered(self):
         pages = sys.modules["prh.pages"]
         write(self.plans, "x/plan.json", {"docs": ["a.md"]})
