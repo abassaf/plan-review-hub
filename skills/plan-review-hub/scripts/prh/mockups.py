@@ -51,8 +51,7 @@ def file_security_headers(ext):
 
 
 def mock_url(key, rel):
-    # surrogatepass: a name with a lone surrogate gets a link (to a 404), not an error
-    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"), errors="surrogatepass")
+    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"))
 
 
 def resolve_mock_path(plan_dir, rel):
@@ -70,44 +69,6 @@ def resolve_mock_path(plan_dir, rel):
     if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES:
         return None
     return full
-
-
-def mock_file(path, folder_of):
-    """(file, None) for the request path /mock/<key>/-/<file>, where folder_of(key) is
-    that plan's folder, else (None, why). The route and the version poll both resolve
-    a mockup here."""
-    key, sep, rel = urllib.parse.unquote(path.rstrip("/")[len("/mock/"):]).partition("/-/")
-    if not sep:
-        return None, "Malformed mockup URL (expected /mock/<plan>/-/<file>)"
-    folder = folder_of(key)
-    if not folder:
-        return None, f"Unknown plan '{key}'"
-    full = resolve_mock_path(folder, rel)
-    return (full, None) if full else (None, f"No mockup '{rel}' in plan '{key}'")
-
-
-def browser_path(path):
-    """An absolute URL path as a browser sends it: the dot segments removed (WHATWG),
-    with "\\" read as "/" and "%2e" as "."."""
-    segments, kept = path.replace("\\", "/").split("/")[1:], []
-    for i, segment in enumerate(segments):
-        dots = segment.lower().replace("%2e", ".")
-        if dots not in (".", ".."):
-            kept.append(segment)
-            continue
-        if dots == ".." and kept:
-            kept.pop()
-        if i == len(segments) - 1:
-            kept.append("")
-    return "/" + "/".join(kept)
-
-
-def shown_mock(plan_dir, key, rel):
-    """The file the page of plan key shows for its mockup rel, or None: the URL the
-    page writes, as a browser sends it, resolved as the route does. A URL that leaves
-    the plan's own /mock/<key>/-/ is not one of its mockups."""
-    path = browser_path(mock_url(key, rel))
-    return mock_file(path, {key: plan_dir}.get)[0] if path.startswith(mock_url(key, "")) else None
 
 
 def render_mock_frame(key, rel, label="", height=320):

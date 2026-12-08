@@ -294,7 +294,7 @@ Update `progress.json` manually or have the implementing agent update it as plan
 | `/assets/...` | The hub's stylesheet and script |
 | `/_styleguide` | Every component, in the light and the dark palette |
 | `/healthz` | Health check — `{"status":"ok"}`; with the token, also version, uptime and plan count |
-| `/version?plan=<id>` | A value that changes whenever a file in the plan folder, one the plan page shows, or a hub asset does |
+| `/version?plan=<id>` | A value that changes whenever a file in the plan folder does |
 
 ## Slow or unreachable hub
 

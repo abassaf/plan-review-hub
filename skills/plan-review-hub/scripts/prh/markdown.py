@@ -273,26 +273,19 @@ def contained_file(root, rel):
     if (not rel or rel.startswith("/") or "\\" in rel or "\0" in rel
             or ".." in rel.split("/")):
         return None
-    try:
-        full = os.path.realpath(os.path.join(root, rel))
-        if not _within(root, full) or not os.path.isfile(full):
-            return None
-    except ValueError:  # a lone surrogate: from realpath on 3.14, from stat before it
+    full = os.path.realpath(os.path.join(root, rel))
+    if not _within(root, full) or not os.path.isfile(full):
         return None
     return full
 
 
-def hub_assets_root():
-    """<plansDir>/../assets, which /hub-assets/ serves, or None when that directory is
-    a symlink to somewhere else."""
-    root = os.path.join(os.path.realpath(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep))), "assets")
-    return root if os.path.realpath(root) == root else None
-
-
 def hub_asset_file(rel):
-    """File under hub_assets_root(), or None."""
-    root = hub_assets_root()
-    return contained_file(root, rel) if root else None
+    """File under <plansDir>/../assets, or None. The assets directory itself must
+    not be a symlink to somewhere else."""
+    root = os.path.join(os.path.realpath(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep))), "assets")
+    if os.path.realpath(root) != root:
+        return None
+    return contained_file(root, rel)
 
 
 _SVG_NS = "{http://www.w3.org/2000/svg}"
