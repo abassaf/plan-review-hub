@@ -14,6 +14,7 @@ import glob
 import gzip
 import hashlib
 import html
+import html.parser
 import http.client
 import importlib.util
 import io
@@ -469,12 +470,156 @@ class MarkdownGoldens(ProjectCase):
                    "<p>soft wrapped <strong>bold</strong> <em>italic</em> <code>code</code></p>\n"
                    "<hr class='md-hr'>\n<p>next</p>")
 
+    def lists(self, source, expected):  # the list classes left out, to read the nesting
+        self.assertEqual(re.sub(r" class='md-(?:ul|ol)'", "", serve.md_to_html(source)), expected)
+
     def test_nested_and_wrapped_lists(self):
-        # indented bullets are flattened into the surrounding list
-        self.check("- first item\n  wraps here\n  - nested\n- last\n\n1. one\n   wraps\n2. two", "\n".join([
-            "<ul class='md-ul'>", "<li>first item wraps here</li>", "<li>nested</li>",
-            "<li>last</li>", "</ul>",
-            "<ol class='md-ol'>", "<li>one wraps</li>", "<li>two</li>", "</ol>"]))
+        self.lists("- first item\n  wraps here\n  - nested\n    wraps too\n- last\n\n1. one\n   wraps\n2. two",
+                   "<ul>\n<li>first item wraps here<ul>\n<li>nested wraps too</li></ul></li>\n<li>last</li>\n</ul>\n"
+                   "<ol>\n<li>one wraps</li>\n<li>two</li>\n</ol>")
+
+    def test_mixed_nesting_keeps_each_lists_start_number(self):
+        self.lists("3. three\n   - [x] done\n   - open\n       7. seven\n       8. eight\n   - back\n4. four\nafter",
+                   "<ol start='3'>\n<li>three\n\n<ul>\n<li><span class='chk chk-done'>&#9745;</span> done</li>\n<li>open"
+                   "\n\n<ol start='7'>\n<li>seven</li>\n<li>eight</li>\n</ol>\n</li>\n<li>back</li>\n</ul>\n</li>"
+                   "\n<li>four after</li>\n</ol>")
+        self.check("0. zero", "<ol class='md-ol' start='0'>\n<li>zero</li>\n</ol>")
+
+    def test_a_start_number_is_its_value_up_to_what_a_browser_counts_from(self):
+        for number, start in (("1", None), ("01", None), ("0000000000", 0), ("0000000007", 7), ("0" * 5000 + "2", 2),
+                              ("1000000000", 1000000000), ("2147483647", 2147483647), ("2147483648", None),
+                              ("9" * 5000, None),
+                              # any script's digits and zeroes, as "\\d" takes them
+                              ("\u0660" * 10 + "\u0667", 7), ("\uff10\uff10\uff17", 7), ("\u0661", None),
+                              ("\u0661\u0660", 10), ("\u0660", 0), ("\uff12" * 11, None), ("\u0663\u0966\u0e51", 301)):
+            with self.subTest(number=number[:12]):
+                attr = "" if start is None else f" start='{start}'"
+                self.check(f"{number}. x", f"<ol class='md-ol'{attr}>\n<li>x</li>\n</ol>")
+
+    def test_a_sub_item_is_measured_from_the_item_above_it(self):
+        self.lists("- A\n   - B\n  - C\n    - D", "<ul>\n<li>A<ul>\n<li>B</li>\n<li>C<ul>\n<li>D</li></ul></li></ul></li>\n</ul>")
+        self.lists("- a\n - b\n  - c", "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ul>")
+
+    def test_list_indents_that_are_uneven_or_change_kind(self):
+        flat = "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ul>"
+        for source, expected in (
+                # under two spaces past the item above is the same level
+                ("- a\n - b\n- c", flat),
+                (" - a\n- b\n - c", flat),
+                # a dedent that still is under the parent stays in the sub-list
+                ("- a\n   - b\n  - c", "<ul>\n<li>a<ul>\n<li>b</li>\n<li>c</li></ul></li>\n</ul>"),
+                ("- a\n\t- b\n- c", "<ul>\n<li>a<ul>\n<li>b</li></ul></li>\n<li>c</li>\n</ul>"),
+                # the other kind of list at one level ends the first, at the top or inside
+                ("- a\n1. b\n- c", "<ul>\n<li>a</li>\n</ul>\n<ol>\n<li>b</li>\n</ol>\n<ul>\n<li>c</li>\n</ul>"),
+                ("- a\n  - b\n  1. c", "<ul>\n<li>a<ul>\n<li>b</li>\n</ul>\n<ol>\n<li>c</li></ol></li>\n</ul>")):
+            with self.subTest(source=source):
+                self.lists(source, expected)
+
+    def test_a_blank_line_ends_a_list_unless_a_sub_item_follows(self):
+        self.lists("- a\n\n  - b\n\n  - c\n\n- d",
+                   "<ul>\n<li>a\n\n<ul>\n<li>b\n\n</li>\n<li>c</li></ul></li>\n</ul>\n<ul>\n<li>d</li>\n</ul>")
+        self.lists("1. a\n\n2. b", "<ol>\n<li>a</li>\n</ol>\n<ol start='2'>\n<li>b</li>\n</ol>")
+        self.lists("- a\n\n  text", "<ul>\n<li>a</li>\n</ul>\n<p>text</p>")
+
+    def test_a_quote_or_fence_indented_under_an_item_stays_in_it(self):
+        quote, pre = "<blockquote class='md-quote'><p>q</p></blockquote>", "<pre class='code-block'><code>  x</code></pre>"
+        for source, expected in (
+                ("- a\n  > q\n- b", f"<ul>\n<li>a\n\n{quote}\n</li>\n<li>b</li>\n</ul>"),
+                ("- a\n\n  ```\n  x\n  ```\n- b", f"<ul>\n<li>a\n\n{pre}\n</li>\n<li>b</li>\n</ul>"),
+                # under the sub-list, in the item above it, and then a sub-item after it
+                ("- a\n  - b\n  > q\n- c", f"<ul>\n<li>a<ul>\n<li>b</li>\n</ul>\n{quote}\n</li>\n<li>c</li>\n</ul>"),
+                ("- a\n  > q\n  - b", f"<ul>\n<li>a\n\n{quote}\n<ul>\n<li>b</li></ul></li>\n</ul>"),
+                # the list ends after it, as at a quote that is not indented under the item
+                ("- a\n  > q\nafter", f"<ul>\n<li>a\n\n{quote}</li></ul>\n<p>after</p>"),
+                ("- a\n> q\n- b", f"<ul>\n<li>a</li>\n</ul>\n{quote}\n<ul>\n<li>b</li>\n</ul>"),
+                ("- a\n\n  ```\n  x", f"<ul>\n<li>a\n\n{pre}</li></ul>")):
+            with self.subTest(source=source):
+                self.lists(source, expected)
+
+    def test_lists_nest_at_most_list_depth_levels(self):
+        # Chromium's parser reparses very deep nesting, which moves a saved note
+        def deepest(source):
+            level = deepest = 0
+            for closing in re.findall(r"<(/?)(?:ul|ol)\b", serve.md_to_html(source)):
+                level += -1 if closing else 1
+                deepest = max(deepest, level)
+            return deepest
+
+        cap = sys.modules["prh.markdown"].LIST_DEPTH
+        self.assertEqual(cap, 8)
+        stairs = lambda levels, lead="": "\n".join(lead + "  " * k + f"- l{k}" for k in range(levels))
+        self.assertEqual([deepest(stairs(k)) for k in (3, 8, 9, 12, 300)], [3, 8, 8, 8, 8])
+        # deeper items stay in the eighth level's list, and the next one up closes it
+        self.lists(stairs(10) + "\n" + "  " * 6 + "- back",
+                   "<ul>\n<li>l0" + "<ul>\n<li>l%d" * 7 % tuple(range(1, 8)) + "</li>\n<li>l8</li>\n<li>l9</li></ul></li>"
+                   "\n<li>back</li></ul></li>" + "</ul></li>" * 5 + "\n</ul>")
+        # lists around a quote count, and a list in a quote in an eighth-level item stays flat
+        self.assertEqual(deepest(stairs(4) + "\n" + "  " * 4 + "> " + stairs(9).replace("\n", "\n" + "  " * 4 + "> ")), 8)
+        self.assertEqual(deepest(stairs(8) + "\n" + "  " * 8 + "> " + stairs(3).replace("\n", "\n" + "  " * 8 + "> ")), 9)
+
+    def test_a_lists_text_is_what_it_was_when_every_list_was_flat(self):
+        def anchored(rendered):  # what hub.js anchors notes to: every text node, in order
+            parts = []
+            parser = html.parser.HTMLParser()
+            parser.handle_data = parts.append
+            parser.feed(rendered)
+            parser.close()
+            return "".join(parts)
+
+        # (source, that text as fd4a3fe rendered it, every list flat)
+        for source, before in (
+            ('- first item\n  wraps here\n  - nested\n    wraps too\n- last\n\n1. one\n   wraps\n2. two',
+             '\nfirst item wraps here\nnested wraps too\nlast\n\n\none wraps\ntwo\n'),
+            ('3. three\n   - [x] done\n   - open\n       7. seven\n       8. eight\n   - back\n4. four\nafter',
+             '\nthree\n\n\n\u2611 done\nopen\n\n\nseven\neight\n\n\nback\n\n\nfour after\n'),
+            ('- a\n - b\n- c', '\na\nb\nc\n'),
+            ('- a\n   - b\n  - c', '\na\nb\nc\n'),
+            ('- a\n\t- b\n- c', '\na\nb\nc\n'),
+            ('- a\n1. b\n- c', '\na\n\n\nb\n\n\nc\n'),
+            ('- a\n  - b\n  1. c', '\na\nb\n\n\nc\n'),
+            ('- a\n  1. b\n1. c', '\na\n\n\nb\nc\n'),
+            ('- a\n\n  - b\n\n  - c\n\n- d', '\na\n\n\nb\n\n\nc\n\n\nd\n'),
+            ('1. a\n\n2. b', '\na\n\n\nb\n'),
+            ('- a\n\n  text', '\na\n\ntext'),
+            ('- A\n   - B\n  - C\n    - D', '\nA\nB\nC\nD\n'),
+            ('1. a\n   - b\n\n\n   - c\n2. d', '\na\n\n\nb\n\n\nc\n\n\nd\n'),
+            ('- a\nlazy line\n  - b\nmore lazy\n- c', '\na lazy line\nb more lazy\nc\n'),
+            ('> - q\n>   - r\n> 1. s', '\nq\nr\n\n\ns\n'),
+            ('- a\n  > quoted\n  > more\n- b', '\na\n\nquoted more\n\nb\n'),
+            ('- a\n  > q\n  - b\n- c', '\na\n\nq\n\nb\nc\n'),
+            ('- a\n\n  > q\n\n  > r\n\n  - b\n\n- c', '\na\n\nq\nr\n\nb\n\n\nc\n'),
+            ('- a\n  > q\nafter', '\na\n\nq\nafter'),
+            ('- a\n  - b\n  > q\n- c', '\na\nb\n\nq\n\nc\n'),
+            ('1. a\n\n   ```\n   code\n     kept\n   ```\n2. b', '\na\n\n   code\n     kept\n\nb\n'),
+            ('- parent\n  - child\n\n  ```diff\n  -repeat\n  -repeat\n  ```', '\nparent\nchild\n\n  -repeat\n  -repeat'),
+            ('- a\n  ```\n  unclosed', '\na\n\n  unclosed'),
+            ('- a\n  > - q\n  >   - r\n- b', '\na\n\n\nq\nr\n\n\nb\n'),
+            ('- a\n> q\n- b', '\na\n\nq\n\nb\n'),
+            ('- a\n  ```\n  x\n  ```\n  > q\n  - b', '\na\n\n  x\nq\n\nb\n'),
+            ('\u0663. x\n   \u0660\u0667. y', '\nx\ny\n'),
+            ("\n".join("  " * k + "- l%d" % k for k in range(12)),
+             '\nl0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\n'),
+            ("\n".join("  " * k + "- l%d" % k for k in range(8)) + "\n" + "  " * 8 + "> q\n" + "  " * 8 + "> - r\n"
+             + "  " * 8 + ">   - s",
+             '\nl0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\n\nq\n\nr\ns\n'),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(anchored(serve.md_to_html(source)), before)
+
+    def test_fuzzed_lists_are_always_well_nested(self):
+        rng = random.Random(20261208)
+        for _ in range(3000):
+            source = "\n".join(" " * rng.randint(0, 9) + rng.choice(["- a", "* ", "1. b", "7. c", "text", "", "> - q",
+                                                                    "```", "> q"])
+                               for _ in range(rng.randint(1, 12)))
+            stack = []
+            for closing, tag in re.findall(r"<(/?)(ul|ol|li|blockquote)\b", serve.md_to_html(source)):
+                if closing:
+                    self.assertEqual(stack.pop(), tag, source)
+                else:  # an item only sits in a list, and a list only at the top, in an item or a quote
+                    self.assertEqual(stack[-1:] in (["ul"], ["ol"]), tag == "li", source)
+                    stack.append(tag)
+            self.assertEqual(stack, [], source)
 
     def test_checkboxes(self):
         self.check("- [ ] open\n- [x] done\n- [X] also", "\n".join([

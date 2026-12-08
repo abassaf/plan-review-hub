@@ -450,20 +450,50 @@ _CHECKBOX = re.compile(r"^\[([xX ])\]\s*")
 _HEADING_START = re.compile(r"^#{1,4}\s+")
 _HEADING = re.compile(r"^(#{1,4})\s+(.+)$")
 _BULLET = re.compile(r"^\s*[-*]\s+")
-_BULLET_ITEM = re.compile(r"^\s*[-*]\s+(.*)$")
 _OLIST = re.compile(r"^\s*\d+\.\s+")
-_OLIST_ITEM = re.compile(r"^\s*\d+\.\s+(.*)$")
+_LIST_ITEM = re.compile(r"^\s*(?:[-*]|(\d+)\.)\s+(.*)$")  # an ordered item's number, and the text
+# The most levels lists nest, counting those around a quote. Chromium's parser rebuilds
+# very deep nesting, which moves the newlines between items and so a saved note, and at
+# 360 px 8 levels still leave the text room.
+LIST_DEPTH = 8
 _TABLE_SEP = re.compile(r"^\s*\|[\s\|\-:]+\|\s*$")
 _HR = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
 _QUOTE_MARK = re.compile(r"^\s*>\s?")
 _INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$")
 
 
-def md_to_html(text):
+def _list_start(number):
+    """ start='n' for an ordered list whose first item has this number (digits of any
+    script), unless it is 1, or past what a browser counts from."""
+    digits = number.lstrip("".join(c for c in set(number) if not int(c)))  # zeroes of any script
+    first = int(digits or 0) if len(digits) <= 10 else 1  # int() refuses thousands of digits
+    return f" start='{first}'" if first != 1 and first < 2 ** 31 else ""
+
+
+def _spaced(tags, k):
+    """The tags between two pieces of a list's text, with k newlines among them: one in
+    each gap from the right, so a flat list's are where they always were, and any more
+    before the first tag."""
+    if k == len(tags) - 1:  # a flat list's
+        return "\n".join(tags)
+    split = max(len(tags) - k, 1)
+    return "\n" * (k - len(tags) + split) + "".join(tags[:split]) + "\n".join([""] + tags[split:])
+
+
+def _indent(line, rest):
+    """The columns of white space before rest, the line's text, a tab reaching the next
+    multiple of 4."""
+    at = len(line) - len(rest)
+    return len(line[:at].expandtabs(4)) if line.find("\t", 0, at) >= 0 else at
+
+
+def md_to_html(text, depth=0):
     """
     Minimal Markdown → HTML.
-    Block-level: ATX headings (#–####), bullet lists (- / *) with wrapped
-    continuation lines, blockquotes (>), fenced code blocks, and paragraphs.
+    Block-level: ATX headings (#–####), bullet lists (- / *) and numbered ones with
+    wrapped continuation lines and nested items, blockquotes (>), fenced code blocks,
+    and paragraphs. depth is how many list levels hold the text, when it is a quote in
+    a list item.
     Soft-wrapped source lines within a block are reflowed into one element, so
     hard-wrapped Markdown renders as continuous prose instead of one <p> per
     source line.
@@ -498,6 +528,35 @@ def md_to_html(text):
                 or is_quote(raw_line) or is_fence(raw_line) or is_table_row(raw_line)
                 or is_hr(raw_line))
 
+    def fence(i):
+        """The code block whose fence opens at lines[i], and the line after it."""
+        line = lines[i]
+        i += 1
+        code = []
+        while i < n and not is_fence(lines[i]):
+            code.append(lines[i])
+            i += 1
+        i += 1  # consume the closing fence if present
+        attrs = "class='code-block'"
+        if line.strip().lstrip("`").lower().split()[:1] == ["diff"]:
+            # hub.js colours its lines. The text stays as written, because notes are
+            # anchored to it, so data-pad says how far in an indented fence's signs are
+            pad = len(line) - len(line.lstrip())
+            names = _diff_names(code if not pad else
+                                (row[min(pad, len(row) - len(row.lstrip(" \t"))):] for row in code))
+            attrs = ("class='code-block diff'" + (f" data-names='{names}'" if names else "")
+                     + (f" data-pad='{pad}'" if pad else ""))
+        return f"<pre {attrs}><code>" + html.escape("\n".join(code)) + "</code></pre>", i
+
+    def quoted(i):
+        """The text of the quote that starts at lines[i], its marks stripped, and the line
+        after it. The caller renders it, so a deep quote takes one call per level."""
+        q_lines = []
+        while i < n and is_quote(lines[i]):
+            q_lines.append(_QUOTE_MARK.sub("", lines[i]))
+            i += 1
+        return "\n".join(q_lines), i
+
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -509,24 +568,8 @@ def md_to_html(text):
 
         # fenced code block (verbatim until the closing fence)
         if is_fence(line):
-            i += 1
-            code = []
-            while i < n and not is_fence(lines[i]):
-                code.append(lines[i])
-                i += 1
-            i += 1  # consume the closing fence if present
-            attrs = "class='code-block'"
-            if line.strip().lstrip("`").lower().split()[:1] == ["diff"]:
-                # hub.js colours its lines. The text stays as written, because notes are
-                # anchored to it, so data-pad says how far in an indented fence's signs are
-                pad = len(line) - len(line.lstrip())
-                names = _diff_names(code if not pad else
-                                    (row[min(pad, len(row) - len(row.lstrip(" \t"))):] for row in code))
-                attrs = ("class='code-block diff'" + (f" data-names='{names}'" if names else "")
-                         + (f" data-pad='{pad}'" if pad else ""))
-            out.append(
-                f"<pre {attrs}><code>" + html.escape("\n".join(code)) + "</code></pre>"
-            )
+            block, i = fence(i)
+            out.append(block)
             continue
 
         # heading (single line)
@@ -544,35 +587,81 @@ def md_to_html(text):
         # reflows correctly because the recursive paragraph handler reflows
         # soft-wrapped lines the same way.
         if is_quote(line):
-            q_lines = []
-            while i < n and is_quote(lines[i]):
-                q_lines.append(_QUOTE_MARK.sub("", lines[i]))
-                i += 1
-            inner = md_to_html("\n".join(q_lines))
-            out.append(f"<blockquote class='md-quote'>{inner}</blockquote>")
+            inner, i = quoted(i)
+            out.append(f"<blockquote class='md-quote'>{md_to_html(inner, depth)}</blockquote>")
             continue
 
-        # bullet or ordered ("1. ") list: each item may wrap across indented continuation
-        # lines, and a bullet item may start with a checkbox
-        listed = ("ul", _BULLET_ITEM, checkbox) if is_bullet(line) else (
-            ("ol", _OLIST_ITEM, str) if is_olist(line) else None)
-        if listed:
-            tag, item, mark = listed
-            out.append(f"<{tag} class='md-{tag}'>")
+        # bullet or ordered ("1. ") list. Each item may wrap across continuation lines, a
+        # bullet item may start with a checkbox, and a numbered list starts from its first
+        # number. An item indented two or more past the item above it opens a list inside
+        # that one, and an indented quote or code fence goes inside it too. A blank line
+        # ends the list, unless one of those follows it. Past LIST_DEPTH levels, items stay
+        # at the last level.
+        # Notes are anchored to the page's text, so it stays what it was when every list was
+        # flat: only the tags move, and the newlines between two pieces of a list's text
+        # are as many as a flat list's tags had between them.
+        if is_bullet(line) or is_olist(line):
+            lists = []  # [indent, tag] of each open list, outermost first; each has an open <li>
+            markup = []
+            flat = None  # the kind of list a flat rendering has open: none after a quote or fence
             while i < n:
-                cur = lines[i]
-                if not cur.strip():
+                cur, gap = lines[i], False
+                rest = cur.lstrip()
+                if not rest:
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j == n:
+                        break
+                    cur, gap = lines[j], True
+                    rest = cur.lstrip()
+                mm, at, tags = _LIST_ITEM.match(cur), _indent(cur, rest), []
+                # past a blank line, or other than an item: only what is indented under the list
+                if (gap or not mm) and not (at >= lists[0][0] + 2 and (
+                        mm or depth < LIST_DEPTH and (is_quote(cur) or is_fence(cur)))):
                     break
-                mm = item.match(cur)
-                if not mm:
-                    break
-                parts = [mm.group(1).strip()]
+                if gap:
+                    i = j
+                if not mm:  # a quote or fence, in the item it is indented under
+                    while at < lists[-1][0] + 2:
+                        tags += ["</li>", f"</{lists.pop()[1]}>"]
+                    if is_fence(cur):
+                        block, i = fence(i)
+                    else:
+                        inner, i = quoted(i)
+                        inner = md_to_html(inner, depth + len(lists))
+                        block = f"<blockquote class='md-quote'>{inner}</blockquote>"
+                    tags.append(block)
+                    markup.append(_spaced(tags, 2 if flat else 1))
+                    flat = None
+                    continue
+                number, body = mm.groups()
+                tag = "ol" if number else "ul"
+                while len(lists) > 1 and at < lists[-2][0] + 2:
+                    tags += ["</li>", f"</{lists.pop()[1]}>"]
+                level = lists and (at < lists[-1][0] + 2 or depth + len(lists) >= LIST_DEPTH)
+                if level and lists[-1][1] == tag:
+                    tags.append("</li>")  # the next item in this list
+                    lists[-1][0] = at  # which its sub-items are measured from
+                else:
+                    if level:  # the other kind of list takes this one's place
+                        tags += ["</li>", f"</{lists.pop()[1]}>"]
+                    tags.append(f"<{tag} class='md-{tag}'{_list_start(number) if number else ''}>")
+                    lists.append([at, tag])
+                # a flat rendering's newlines: one between two items in a list, and one
+                # either side of each list tag
+                k = 1 if not markup or flat == tag and not gap else (3 if flat else 2)
+                flat = tag
+                parts = [body.strip()]
                 i += 1
                 while i < n and lines[i].strip() and not block_starts(lines[i]):
                     parts.append(lines[i].strip())
                     i += 1
-                out.append(f"<li>{mark(inline(' '.join(parts)))}</li>")
-            out.append(f"</{tag}>")
+                text = inline(" ".join(parts))
+                tags.append("<li>")
+                markup.append(_spaced(tags, k) + (text if number else checkbox(text)))
+            ends = [t for _, tag in reversed(lists) for t in ("</li>", f"</{tag}>")]
+            out.append("".join(markup) + _spaced(ends, 1 if flat else 0))
             continue
 
         # horizontal rule: ---, ***, ___

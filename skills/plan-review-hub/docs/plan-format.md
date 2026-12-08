@@ -159,6 +159,17 @@ where a hunk ends: inside one, a line starting `---` or `+++` is a change, and o
 names a file. The colour is added by the page's
 script, so without JavaScript the fence is a plain code block.
 
+#### Lists
+
+An item indented two or more spaces past the item above it is its sub-item, and bullets
+and numbers can be mixed. A numbered list starts from its first item's number. A quote or
+code fence indented under an item stays in that item. A blank line ends a list, unless a
+sub-item, quote or fence indented under the list follows it.
+
+Lists nest at most 8 levels deep. A deeper item stays at the eighth level, and a list in a
+quote at that level stays flat. Chromium rebuilds very deep nesting as it reads a page,
+which would move a saved note, and on a phone 8 levels still leave room for the text.
+
 #### Heading links
 
 Every heading has an id, so you can link to a section, as in

@@ -9,7 +9,9 @@ says nothing there, as a browser that cannot start or dies on the way fails too.
 
 Needs Playwright for Python, which never ships with the skill."""
 import collections
+import html.parser
 import http.server
+import json
 import os
 import re
 import subprocess
@@ -89,6 +91,28 @@ SIGNS = """ && [...document.querySelectorAll('pre.diff code>*')].map(
   l => l.nodeName[0] + l.firstChild.textContent.trim()).join() === 'S,S,S,S,D-,I+,S,D-,S,S,S,D-,I+'"""
 
 
+# Nested lists 260 levels deep and back, and a quote and a fence in an item. Each browser's
+# text must be the server's, which notes are anchored to: Chromium reparses nesting this
+# deep and moves the newlines between the items coming back up, so lists stop at 8 levels.
+LISTS = ("\n".join("  " * k + f"- node {k}" for k in range(260)) + "\n"
+         + "\n".join("  " * k + f"- tail {k}" for k in range(258, -1, -1))
+         + "\n\n3. three\n   > quoted\n\n   ```\n   code\n   ```\n4. four\n")
+
+
+def text_of(rendered):
+    """The text a parser finds in HTML, every text node in order."""
+    parts = []
+    parser = html.parser.HTMLParser()
+    parser.handle_data = parts.append
+    parser.feed(rendered)
+    parser.close()
+    return "".join(parts)
+
+
+LISTED = " && document.querySelector('#doc-1>div').textContent === " + json.dumps(
+    text_of(bench_hub.markdown.md_to_html(LISTS)))
+
+
 # choosing a document in the outline opens it and gives its summary the keyboard focus
 FOCUS = """ && (window.chose ||= (document.querySelector('.outline a[href="#doc-1"]').click(), true))
   && document.querySelector('#doc-1').open && document.activeElement === document.querySelector('#doc-1>summary')"""
@@ -111,7 +135,7 @@ def pages_for(base, bench):
             (base + "/_styleguide", "Style guide", ran + coloured),
             (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
-            (bench + "/plan/diffs", "Diff cases", read + SIGNS)]
+            (bench + "/plan/diffs", "Diff cases", read + SIGNS + LISTED)]
 
 
 STUB_BENCH = "/bench"  # one stub stands in for both hubs, so each page keeps its own path
@@ -151,7 +175,8 @@ def main():
         bench_hub.build_hub(os.path.join(work, "bench"))
         plan = os.path.join(work, "bench", "plans", "diffs")
         os.mkdir(plan)
-        for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md"]}'), ("a.md", DIFFS)):
+        for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md", "lists.md"]}'), ("a.md", DIFFS),
+                           ("lists.md", LISTS)):
             with open(os.path.join(plan, name), "w") as f:
                 f.write(text)
         hubs = [serve(os.path.join(examples, "plans"), os.path.join(work, "state"),
