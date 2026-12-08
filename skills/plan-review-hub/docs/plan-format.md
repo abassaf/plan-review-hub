@@ -383,9 +383,10 @@ The page reads only the plan folder: it never runs git.
     is text: only spaces and tabs are trimmed. A line with a control character is never
     a fence's opening line, a table's delimiter row or the line that closes the
     frontmatter, because those lines are not drawn; it is drawn as text.
-  - **What is still not shown:** the destination of a link or an image; and, in a plain
-    diff, lines away from every change (it holds the changed lines and three lines
-    around them).
+  - **What is still not shown:** the destination of a link, and the destination and
+    alternative text of an image (they are in the element's attributes, not text on the
+    page); and, in a plain diff, lines away from every change (it holds the changed
+    lines and three lines around them).
 - **A snapshot must stay inside the plan folder, and no link may lead to it.** `before` and
   `after` must be relative paths. Each is normalised first: a `..` that stays inside is
   fine, but an absolute path (even one inside the plan folder), an empty one, or one that

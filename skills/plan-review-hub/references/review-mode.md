@@ -327,8 +327,9 @@ the line that closes the frontmatter, and it is drawn as text. So each root
 shows every control character of its side, in every view. What is not shown:
 
 - the CR of a CR LF, as in the table above;
-- the destination of a link or an image, which is not drawn, whatever
-  characters it holds;
+- the destination of a link, and the destination and alternative text of an
+  image: they go into the element's attributes (as pictures), and are not text
+  that is drawn;
 - in a plain diff, a line away from every change: a unified diff holds the
   changed lines and three lines around them.
 
