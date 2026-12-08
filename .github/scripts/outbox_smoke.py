@@ -452,8 +452,13 @@ def offline_two(run):
     run.online_add()
     run.hub.stop()
     tab.comment(PASSAGES[1], "First offline.")
+    run.must("banner-offline-1", lambda: "Offline · 1 change waiting" in tab.banner())
+    tab.js("() => { window.live = [...document.querySelectorAll('.toasts [role=status]')].find(c => !c.hidden); window.said = live.firstChild; }")
     tab.comment(PASSAGES[2], "Second offline.")
     run.must("banner-offline-2", lambda: "Offline · 2 changes waiting" in tab.banner())
+    # the same live region says so: its text changed, and no other card took its place
+    run.must("one-live-region", tab.js("() => said.parentNode === live && live.isConnected && said.textContent === 'Offline · 2 changes waiting'"
+                                       " && [...document.querySelectorAll('.toasts [role=status]')].filter(c => !c.hidden).length === 1"))
     # an edit is never queued: it says so, and the count stays
     first = tab.note("Online first.")["id"]
     tab.edit("Online first.", "Edited offline.")
@@ -1172,6 +1177,8 @@ def signed_out(run):
     run.must("one-probe-per-interval", lambda: probes() == 2)
     run.context.clock.run_for(1)
     run.must("retry-leaves-the-caret", typing())
+    tab.page.keyboard.type(" More.")
+    run.must("the-keys-reach-the-popup", tab.popup() == "Typed while signed out. More." and tab.editors() == ["An edit, open."])
     tab.js("() => T.wake(40)")
     run.quiet("and-no-more", probes)
     run.must("healthz-not-asked", len(health.seen) == 0)
@@ -1179,6 +1186,44 @@ def signed_out(run):
     run.skip(16.2)
     run.must("saved-after-sign-in", lambda: tab.saved("While signed out."))
     run.must("once", sorted(run.hub.added("alpha").values()) == [1, 1] and probes() == 3)
+    run.must("no-script-error", not tab.errors)
+
+
+def retry_caret(run):
+    """A retry redraws the tray under an editor being typed in: its caret, its selection and the keys that follow stay."""
+    tab = run.tab
+    run.online_add()
+    run.hub.stop()
+    run.hub.start(token="rotated-" + TOKEN)
+    tab.comment(PASSAGES[1], "While signed out.")
+    run.must("banner-signed-out", lambda: "Sign in again with the hub link · 1 change waiting" in tab.banner())
+    tab.edit("Online first.", "abcdef")
+    def keys(key, times):  # the caret moves as a reviewer's does, by the keyboard
+        for _ in range(times):
+            tab.page.keyboard.press(key)
+        tab.js("() => { window.was = document.querySelector('.anno-edit'); }")
+    caret = lambda: tab.js("() => { const a = document.activeElement;"
+                           " return a.matches('.fb-list .anno-edit') && [a.value, a.selectionStart, a.selectionEnd, a.selectionDirection]; }")
+    # the retry draws the row as sending, then as waiting again: the editor on screen is a new one
+    retried = lambda n: lambda: len(run.gate.seen) == n and tab.waiting("While signed out.") and tab.js("() => !was.isConnected")
+    keys("ArrowLeft", 4)
+    run.must("caret-after-ab", (caret() or [])[:3] == ["abcdef", 2, 2])
+    run.skip(16.2)
+    run.must("retry-redraws-the-editor", retried(2))
+    # typed with the keyboard, with no help: nothing here fires the page's due timers first
+    tab.page.keyboard.type("X")
+    run.must("typed-at-the-caret", (caret() or [])[:3] == ["abXcdef", 3, 3])
+    run.context.clock.run_for(1)
+    tab.page.keyboard.type("Y")
+    run.must("typed-there-after-the-editor's-own-timer", (caret() or [""])[0] == "abXYcdef")
+    keys("Shift+ArrowLeft", 3)
+    run.must("selected-backward", caret() == ["abXYcdef", 1, 4, "backward"])
+    run.skip(16.2)
+    run.must("second-retry-redraws-it", retried(3))
+    run.must("selection-kept-with-its-direction", caret() == ["abXYcdef", 1, 4, "backward"])
+    tab.page.keyboard.type("Z")
+    run.must("typed-over-the-selection", (caret() or [""])[0] == "aZcdef")
+    run.must("text-stored", lambda: "aZcdef" in "".join(tab.stored(":ed:").values()))
     run.must("no-script-error", not tab.errors)
 
 
@@ -1317,10 +1362,10 @@ CHECKS = [
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
-    ("signed-out", signed_out), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
+    ("signed-out", signed_out), ("retry-caret", retry_caret), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
 # with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none
 STUB = {
-    "offline-two": "banner-offline-2", "reply-shapes": "comment-replayed", "lost-reply": "replayed",
+    "offline-two": "banner-offline-1", "reply-shapes": "comment-replayed", "lost-reply": "replayed",
     "unknown-reply": "500-after-write-banner", "closed-after-commit": "replayed-with-the-cid",
     "stale-list": "not-saved-by-the-list", "discard": "waiting-is-stored", "discard-fails": "waiting-is-stored",
     "two-tabs": "first-tab-20-waiting", "duplicate-tab": "queued-in-first", "cross-page": "queued-on-alpha",
@@ -1328,6 +1373,7 @@ STUB = {
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
+    "retry-caret": "banner-signed-out",
     "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save",
     "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
@@ -1346,7 +1392,8 @@ MUTATIONS = [
      "kept.set('pause', '1'), mem.set('pause', 0);", "other-hub"),
     ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
     ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
-    ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults")]
+    ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults"),
+    ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret")]
 
 
 def fail_line(browser, width, check, assertion):

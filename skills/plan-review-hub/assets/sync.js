@@ -1,15 +1,13 @@
-/* The outbox and drafts, per tab: references/outbox-design.md. Runs after hub.js and uses its names. */
+/* The outbox and drafts, per tab: references/outbox-design.md. Runs after hub.js. */
 {
 const K = 'prh:' + HUB + ':2:', P = 'pop:' + PAGE, E = 'ed:' + PAGE, D = form && 'draft:' + form.planId.value, ADD = '/anno-feedback-add', CUT = '/anno-removed-add';
-const OTHER = 'this page is from a different hub', CANT = 'this browser could not remove it', AUTH = 'Sign in again with the hub link';
-const SAVE = 'The hub could not save';
+const OTHER = 'this page is from a different hub', CANT = 'this browser could not remove it', AUTH = 'Sign in again with the hub link', SAVE = 'The hub could not save';
 // kept: the tab's text; mem: keys not read back (1: storage may hold one); done: ids no list speaks for
 const kept = new Map(), mem = new Map(), q = new Map(), done = new Set(), es = () => [...q.values()];
-const tiny = one('.toast small'), stack = one('.toasts') || BODY.appendChild(el('div', 'toasts')), box = el('div');
+const tiny = one('.toast small'), stack = one('.toasts') || BODY.appendChild(el('div', 'toasts'));
 const forget0 = forget, draw = render, evaluate = evaluateSelection;
-let hold, going, ready, stale, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
+let hold, going, ready, stale, fall, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
 
-// every access is guarded and read back
 const raw = k => { try { return sessionStorage.getItem(k); } catch {} };
 const parse = k => { try { return JSON.parse(kept.get(k)); } catch {} };
 const put = (k, v) => {
@@ -27,12 +25,11 @@ const del = k => {
   if (ok) kept.delete(k), mem.delete(k), banner();
   return ok;
 };
-const lose = (quote, t) => put('lost:' + (Date.now() * 100 + lostN++), JSON.stringify({q: quote, t}));  // in the order lost
+const lose = (quote, t) => put('lost:' + (Date.now() * 100 + lostN++), JSON.stringify({q: quote, t}));
 // and a closed popup's slot that could not be removed
 const lost = () => [...kept.keys()].filter(k => k.startsWith('lost:') || k === P && ready && POP.hidden).sort();
 const slots = () => '' + [D, P, E].map(k => kept.get(k));
 
-// a stored add is checked before it is used
 const entry = (k, v) => {
   try {
     const {u, b, at} = JSON.parse(v), cid = k.slice(18), cut = u === CUT;
@@ -91,7 +88,6 @@ forget = id => {
   paint();
 };
 
-// one loop, one timer
 const rest = (s, secs) => {
   going = 0; state = s; wait = s ? secs || Math.min(16, wait * 2 || 1) : 0;
   if (s) next = Date.now() + wait * 1e3, timer = setTimeout(drain, wait * 1e3);
@@ -147,35 +143,38 @@ const paint = () => {
     s += e.id + (it._sync = it._why ? 'failed' : 'saving') + it._why;
   }
   if (s !== drawn) {
+    // a redraw here leaves the caret where it is
+    const a = doc.activeElement, id = a.matches('.anno-edit') && a.closest('[data-id]').dataset.id;
     drawn = s; render();
-    // an editor redrawn here leaves the caret in the field in use
-    if (one(':focus')) all('.anno-edit').forEach(t => t.focus = () => {});
+    const t = id && one(`[data-id="${id}"] .anno-edit`);
+    if (t) t.focus(), t.setSelectionRange(a.selectionStart, a.selectionEnd, a.selectionDirection);
+    if (one(':focus')) all('.anno-edit').forEach(x => x.focus = x.setSelectionRange = () => {});
   }
   banner();
 };
 const card = (...parts) => { const c = el('div', 'popover toast'); c.role = 'status'; c.append(...parts); return c; };
+const says = el('span'), live = card(says);
 const banner = () => {
   const n = q.size, bad = es().filter(e => kept.has('e:' + e.cid)).length, far = es().find(e => e.b.page !== PAGE);
-  const stop = kept.has('pause'), gone = lost(), ch = x => x + ' change' + (x > 1 ? 's' : ''), cards = [];
+  const stop = kept.has('pause'), gone = lost(), ch = x => x + ' change' + (x > 1 ? 's' : '');
   let text = !n ? '' : stop ? ch(n) + ' not sent: ' + OTHER + '. Kept in this tab'
     : state ? state + ' · ' + ch(n) + ' waiting' : bad ? ch(bad) + ' not saved' : '';
   if (mem.size) text += (text && ' · ') + 'Not saved on this device: keep this tab open';
   const now = [text, far?.at, gone.length, gone[0]] + '';
   if (now === sig) return;
   sig = now;
-  if (text) {
-    cards.push(card(el('span', '', text), far ? Object.assign(el('a', '', 'Open its page'), {href: far.at}) : '',
-      n && (stop || state) ? btn('Retry now', 'btn btn-sm', () => { del('pause'); drain(1); }) : ''));
-  }
+  says.textContent = text; live.hidden = !text;
+  live.replaceChildren(says, far ? Object.assign(el('a', '', 'Open its page'), {href: far.at}) : '',
+    n && (stop || state) ? btn('Retry now', 'btn btn-sm', () => { del('pause'); drain(1); }) : '');
+  fall?.remove();
   if (gone[0]) {
     const d = parse(gone[0]) || {}, ta = el('textarea'), why = el('small');
     ta.readOnly = true; ta.value = d.t;
-    cards.push(card(el('span', '', 'Unsent text, 1 of ' + gone.length), btn('Dismiss', 'btn btn-sm btn-outline',
+    live.after(fall = card(el('span', '', 'Unsent text, 1 of ' + gone.length), btn('Dismiss', 'btn btn-sm btn-outline',
       () => del(gone[0]) || (why.textContent = 'Not dismissed: ' + CANT)), el('small', '', d.q ?? d.s?.text), ta, why));
   }
-  box.replaceChildren(...cards);
 };
-box.style.display = 'contents'; stack.prepend(box);
+stack.prepend(live);
 // the stack scrolls inside the viewport, above the tab bar and a docked popup
 const lift = () => {
   const up = POP.hidden || POP.style.top ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
@@ -198,7 +197,6 @@ evaluateSelection = t => {
   else if (del(P) || !POP.hidden) lose(d.s.text, d.t);
 };
 on('keydown', e => { if (e.key === 'Escape' && !POP.hidden) del(P); }, true);
-// editors' text, as typed and as they open and close
 const stash = () => {
   const s = JSON.stringify(notes.filter(x => x._draft != null).map(x => [x.id, x._draft]));
   s === '[]' ? del(E) : s !== kept.get(E) && put(E, s);
@@ -218,7 +216,7 @@ stay = () => {
 };
 unsent.push(() => q.size || lost()[0] || kept.has(D));
 addEventListener('pagehide', () => { epoch++; going = 0; clearTimeout(timer); for (const e of q.values()) e.on = 0; });
-// back from the history cache behind a later page: its text wins, this page's is set aside, and the page loads again
+// back from the history cache behind a later page: this page's text is set aside and the page loads again
 const back = () => {
   const has = saved + slots(), aside = t => t && !has.includes(JSON.stringify(t).slice(1, -1)) && lose('', t);
   if (form) [values().notes, ...Object.values(values().decisionNotes)].map(aside);

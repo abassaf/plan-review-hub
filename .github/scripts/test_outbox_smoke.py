@@ -27,7 +27,7 @@ class StubControl(unittest.TestCase):
         self.assertEqual(sorted(outbox_smoke.STUB), sorted(set(names) - {"editor-fix"}))
         self.assertEqual(len(self.expected), 2 * 2 * (len(names) - 1))
         self.assertEqual(len(set(self.expected)), len(self.expected))
-        self.assertEqual(self.expected[0], "OUTBOX-FAIL chromium 360 offline-two banner-offline-2")
+        self.assertEqual(self.expected[0], "OUTBOX-FAIL chromium 360 offline-two banner-offline-1")
         self.assertEqual(self.expected[-1], LAST)
 
     def test_exactly_the_expected_lines_pass_in_any_order(self):
@@ -70,7 +70,7 @@ class Mutations(unittest.TestCase):
         with open(os.path.join(outbox_smoke.SKILL, "assets", "sync.js"), encoding="utf-8") as f:
             source = f.read()
         names = [name for name, _ in outbox_smoke.CHECKS]
-        self.assertEqual(len(outbox_smoke.MUTATIONS), 11)
+        self.assertEqual(len(outbox_smoke.MUTATIONS), 12)
         for rule, old, new, check in outbox_smoke.MUTATIONS:
             with self.subTest(rule=rule):
                 changed = outbox_smoke.mutated(source, old, new)
