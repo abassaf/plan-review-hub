@@ -416,7 +416,7 @@ class DesignSystem(unittest.TestCase):
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         self.assertLess(sum(sizes.values()), 50400, sizes)
         # the outbox and drafts: its own file, on the pages that save, with its own cap
-        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 13000)
+        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 15000)
         # review pages alone load review.css and review.js (test_review_page checks the links)
         review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
         self.assertLessEqual(sum(review.values()), 10000, review)

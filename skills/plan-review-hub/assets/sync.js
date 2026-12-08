@@ -160,9 +160,12 @@ box.style.display = 'contents'; stack.prepend(box);
 const lift = () => {
   const up = POP.hidden || POP.style.top ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
   stack.style.cssText = `display:grid;gap:8px;overflow:auto;bottom:calc(${up});max-height:calc(100dvh - (${up}) - 16px)`;
+  // a sheet as wide as the screen ends above the stack, clear of its buttons
+  const h = innerWidth > 900 ? 0 : stack.offsetHeight;
+  all('.sheet').forEach(s => s.style.paddingBottom = (h && h + 24) + 'px');
 };
 new MutationObserver(lift).observe(POP, {attributes: true});
-lift();
+new ResizeObserver(lift).observe(stack);
 
 // the popup's text outlives main's resets of its box
 COMMENT.addEventListener('input', () => COMMENT.value && snap ? put(P, JSON.stringify({s: snap, t: COMMENT.value})) : del(P));

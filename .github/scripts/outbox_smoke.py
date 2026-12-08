@@ -609,6 +609,28 @@ def discard_fails(run):
     run.must("no-script-error", not tab.errors)
 
 
+def tray_reach(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    tab.js(BREAK_WRITES)
+    tab.comment(PASSAGES[1], "Under the banner?")
+    tab.js(MEND_WRITES)
+    run.must("banner-with-the-storage-warning", lambda: "Offline · 1 change waiting · Not saved on this device" in tab.banner())
+    tab.js("() => sheet('cut-tray')")
+    run.settle(300)
+    # every button of the open tray can be scrolled clear of the stack and takes its own click
+    covered = tab.js("""() => [...document.querySelectorAll('#cut-tray button')].filter(b => b.getClientRects().length).filter(b => {
+      b.scrollIntoView({block: 'nearest'});
+      const r = b.getBoundingClientRect();
+      return !b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    }).map(b => b.textContent || b.ariaLabel)""")
+    run.must("tray-buttons-clear-of-the-stack", covered == [])
+    tab.page.click(".fb-item:has-text('Under the banner?') button:has-text('Discard')", timeout=run.wait)
+    run.must("discard-takes-its-click", lambda: not tab.note("Under the banner?"))
+    run.must("no-script-error", not tab.errors)
+
+
 def two_tabs(run):
     one, two = run.tab, Tab(run)
     run.online_add()
@@ -1136,7 +1158,7 @@ def bad_entry(run):
 CHECKS = [
     ("offline-two", offline_two), ("reply-shapes", reply_shapes), ("lost-reply", lost_reply),
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
-    ("discard", discard), ("discard-fails", discard_fails), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
+    ("discard", discard), ("discard-fails", discard_fails), ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
     ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
@@ -1152,7 +1174,7 @@ STUB = {
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
-    "other-hub": "banner-other-hub", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
+    "other-hub": "banner-other-hub", "tray-reach": "banner-with-the-storage-warning", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
 MUTATIONS = [
     ("a new cid for each attempt after the first", "await post(e.u, e.b)",
