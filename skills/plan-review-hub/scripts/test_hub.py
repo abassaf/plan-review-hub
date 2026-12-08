@@ -3027,6 +3027,20 @@ class InProcess(ProjectCase):
     def test_a_submit_error_that_cannot_be_written_logs_no_first_error(self):
         self.assert_a_failed_reply_logs_no_first_error(self.SUBMIT)
 
+    def test_a_refused_submit_that_cannot_be_written_logs_no_plan_id(self):
+        # the refusal quotes the submitted planId, which can hold anything that was pasted
+        write(self.plans, "alpha/plan.json", {})
+        address = self.serve_in_process(serve.HubHandler, quiet_errors=False)
+        for pid, status in (("marker-plan", 400), ("marker-hub/alpha", 404)):
+            with self.subTest(pid=pid):
+                log = io.StringIO()
+                with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                    with self.failing_reply_once():
+                        sent = json.dumps({"planId": pid})
+                        self.assertEqual(self.cut_off_status(address, "/submit", "POST", sent), status)
+                    self.assert_only_the_write_is_logged(log.getvalue(), "marker")
+                    self.assertEqual(fetch(address[1], "/submit", "POST", body=self.SUBMIT[2])[0], 200)
+
     def serve_in_process(self, handler, quiet_errors=True):
         server = serve.HubServer(("127.0.0.1", 0), handler)
         if quiet_errors:
