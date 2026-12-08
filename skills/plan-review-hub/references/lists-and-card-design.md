@@ -1,322 +1,288 @@
 # Nested lists, start numbers and the frontmatter card (#47, third attempt): design
 
-Status: Phase A, for the conductor's design check. No product code yet. Base `c4d3993`.
+Status: revision 2, for the build. Sol's design check of revision 1 (`f76509c`) gave P1
+"approve with changes" and P2 "redesign". The conductor approved the build on the changes made
+here, and decided the open questions:
+- the 12 px sub-list margin stays (0 B);
+- quotes and fences never move into items;
+- a blank line ends a run;
+- one limit of 8 covers quotes and levels together;
+- there is no style guide example;
+- the field note's shape is assumed, with a synthetic note in the tests. 04b-3 checks the
+  shape against the real PRs.
 
-One rule runs through both parts. A saved note is anchored to the text of the page: `hub.js`
-reads the `textContent` of the `[data-srckey]` container and stores `gstart`/`gend` into it.
-So every change here moves tags only, never a character of text, in the server's HTML and in
-both browsers. Any input where a change could not hold to that renders byte-identical to main.
+One rule runs through both parts. A saved note is anchored to the text of the page. `hub.js`
+measures a selection with `Range.toString()`, stores a `textContent` slice, and restores it
+with a `TreeWalker` and `surroundContents`. So every change here moves tags only, never a
+character of text. Where a change could not hold to that, the input renders byte-identical to
+main.
 
 ## P1: nested lists and the ordered start number
 
 ### What changes, and what doesn't
 
-- **A run** is what main renders as consecutive lists: items of either kind and their
-  continuation lines, up to a blank line or any other block. These are main's own boundaries,
-  unchanged. Main draws a run as flat `<ul>`/`<ol>` elements, a new one at each change of kind.
+- **A run** is what main renders as consecutive lists. It holds items of either kind and their
+  continuation lines, up to a blank line or a line that opens any other block. These are main's
+  boundaries, read by main's own rules. Main draws a run as flat `<ul>`/`<ol>` elements, a new
+  one at each change of kind.
 - **Nesting.** An item indented 2 or more columns past the item above it opens a list inside
   that item. Each level is measured from the item above, with a tab reaching the next multiple
-  of 4 (#41's cycle 2 rule). Bullets and numbers mix at any level.
-- **Start numbers.** An `<ol>` takes its first number as `start` only while its last number
-  (start + its own items − 1) is at most 99.
-- **Only items move into an item.** A quote, fence, table, heading or rule line ends the run
-  exactly as on main, and so does a blank line. So a nested run holds `ul`, `ol` and `li`,
-  and each item's inline HTML: `a`, `strong`, `em`, `code`, `img` and `span.chk`, at most 3
-  deep. A doc's own HTML is escaped. An inline-SVG image line inside a run is a continuation
-  line, and main draws it as an `<img>` too.
-- **This is narrower than #54 on purpose:** both of #54's final blockers came from moving
-  quotes into items. A numbered step broken by a fence still counts on: the list after the
-  fence takes its number as `start` (`1. a`, a fence, `2. b` → `<ol start='2'>`). So does a
-  numbered list whose items have blank lines between them.
+  of 4. Bullets and numbers mix at any level.
+- **What an item holds is main's.** A quote, fence, table, heading or rule line ends the run,
+  as on main.
+  - A line that opens no block is a lazy continuation of the item above, as on main. That
+    includes an inline-SVG image line straight after an item, which main draws as an `<img>`
+    inside the item.
+  - A standalone inline-SVG line (after a blank line) renders its `<figure>` outside any run.
+  - So a nested run holds `ul`, `ol` and `li`, and each item's inline HTML. Inline markup goes
+    5 elements deep at most (`a > em > strong > code > img`); Sol's
+    ``[*`**x**`*](https://example.com)`` makes 4.
 
-### The depth rule: one decision per run
+### The decision: one per run, before any of its HTML is committed
 
-- **`NEST_MAX = 8`.** A run nests only while the quotes around it plus the levels it would
-  reach come to at most 8. Otherwise the whole run renders byte-identical to main: both kinds,
-  every item, flat, with no `start`. The quotes are `md_to_html`'s recursion depth, passed down
-  as a new argument (an argument is not a stack frame). Adjacent ordered and unordered lists
-  are one run, so they share one decision.
-- **Why 8: depth.**
-  - Chromium's parser holds at most 512 open elements; #54 measured 513 in Chromium and 512 in
-    WebKit. Chromium rejoined `node 259` to `tail 258` at 260 list levels, which is 520
-    elements.
-  - A run holds at most 2 elements a level and 3 inline ones, under its quotes. With quotes +
-    levels ≤ 8, the most is 8 levels and no quote: 19 elements. On a plan page the doc's blocks
-    start at depth 8, so that is depth 26 at most, about 20 times below the limit.
-  - Nesting adds at most 14 levels to main's DOM. Nothing under 8 or more quotes is touched, so
-    main's own behaviour past the limit (deep quotes, an SVG past 512) stays byte for byte.
-- **Why 8: width,** by the CSS's own numbers (Phase B measures them in both browsers).
-  - At 320 px a doc's text column is 254 px. A list level takes 22 px and a quote 31 px.
-  - At the cap, the narrowest nested item keeps 24 px (6 quotes and 2 levels), and an 8-level
-    list keeps 78 px. Main already leaves 15 px for a flat list under 7 quotes.
-  - Every marker stays inside the card. #47's "14 quotes around an eight-level list" is 22
-    against the cap of 8, so it stays flat.
-- **Why 8: real documents.** The deepest list in the repo's 14 Markdown files nests 2 levels.
+- **Depth.** A run nests only while the quotes around it plus the levels it would reach come
+  to at most 8 (`NEST_MAX`). Adjacent ordered and unordered lists are one run, so they share
+  this decision.
+  - Chromium's parser holds at most 512 open elements: #54 measured 513 in Chromium and 512 in
+    WebKit, and #41 saw Chromium rejoin `node 259` to `tail 258` at 260 list levels.
+  - A nested run is at most 16 list elements and 5 inline ones deep. With quotes plus levels at
+    most 8, the deepest is 8 levels and no quote. A plan page's doc blocks start at depth 8, so
+    that is depth 28 at most.
+  - By the CSS's numbers, at 320 px the narrowest nested item keeps 24 px (6 quotes and 2
+    levels). Phase B measures it.
+- **Markers.** The rule covers every `<ol>` the nested rendering would emit, with an implicit
+  start (1) or an explicit one.
+  - An explicit start is kept while start + the list's own items − 1 ≤ 99. Otherwise the list
+    counts from 1, as on main.
+  - If any `<ol>` would then end past 99, the whole run keeps main's bytes. Take
+    `1. top\n  - child` repeated 1,000 times: main draws 1,000 one-item lists. Nesting would
+    join them into one list reaching `1000.`, which Sol measured at 43.2 px, clipped at 320 px.
+  - Long flat lists that main already draws with wide markers are main's, and out of scope.
+- **Otherwise the run is main's bytes,** for both kinds and every item: flat, with no `start`.
+  The same holds for a run with nothing to nest and no start to keep.
 
-### How it is built: the common path is main's code
+### How it is built
 
-- **Main's list loop stays.** It is still the only code a list under 8 or more quotes passes
-  through. It gains two checks, each a boolean test: an item line that starts with white space,
-  and a numbered list whose first marker is not `1.`. Without either, nothing can nest or keep a
-  start, so the run is main's HTML because main's code made it.
-- **Only a run that trips a check is read again.** When such a run ends under fewer than 8
-  quotes, `_list_run` reads it again from its first line. It counts the levels and starts of the
-  whole run, then decides, before it builds any HTML: nest the whole run, or keep main's. If it
-  nests, its HTML replaces main's for that run, all of it.
+- **The quote depth is passed down** as a new `quotes` argument to `md_to_html`. An argument is
+  not a stack frame.
+- **The common path is main's.** Main's list loop still renders every run into `out`, which
+  buffers the page until it is joined.
+  - Behind `quotes < 8`, the loop notes two things: an item line that starts with white space,
+    and a numbered list whose first marker is not `1.`.
+  - A run with neither can't nest or keep a start, so main's buffered entries stand. Under 8 or
+    more quotes, the loop is main's code with one false boolean test per item.
+- **A run that trips a check is replayed.** At the run's end, `_list_run` takes main's buffered
+  entries for the run and the lines between the run's first line and the line main stopped at.
+  - Main's own entries give each item's HTML (each `<li>…</li>`), so item content, lazy
+    continuations and the run's boundaries are main's by construction.
+  - Main's item patterns (`_BULLET_ITEM` and `_OLIST_ITEM`, as one pattern) pick out the item
+    lines, for each item's indent, kind and number. A test checks the two give the same answer.
+  - It first works out the whole run's structure: levels, each `<ol>`'s items and starts. Then
+    it decides, as above. Only if the run nests does it build the nested HTML, which replaces
+    the run's buffered entries.
 - **Text.** Between two items' text there are as many newlines as main's flat tags had: 1
   within a list, 3 across a change of kind. They go one per gap between tags, from the right,
-  with any extra before the first tag (`_spaced`, #41 cycle 2 and #54).
-- **Start value.** It is read from digits of any script, with leading zeros of any script
-  stripped. More than 2 significant digits is over 99, so `int()` never sees a long string.
-  This replaces the 10-digit guard. `start` is written in ASCII digits.
-- **Two scratch prototypes, measured against `c4d3993`** (not committed):
-  - The shape above: 20,000 fuzzed documents gave no text difference from main, and all were
-    well nested. Every byte difference was a nested list, a start or a card.
-  - The first prototype decided again on each change of kind. When a whole run was too deep,
-    it nested the run's later lists. Its text still matched, so only a per-run check finds this:
-    the fuzz below has a single-run property for it.
-  - Rendering the lines after a card's closing `---` on their own, then joining, gave main's
-    whole rendering for all 5,386 card-shaped documents tried (used in P2).
+  with any extra before the first tag.
+- **Start value.** It is read from digits of any script, with zeros of any script stripped
+  (`٠0７.` is 7). More than 2 significant digits is over 99, so `int()` never sees a long string.
+  `start` is written in ASCII digits.
 
 ### No new stack frame on the quote path
 
-- **Under 8 or more quotes, every block renders through main's code.** The new checks are inline
-  in `md_to_html`, with no call. `_list_run` runs only under fewer than 8 quotes, and P2 adds
-  nothing to `md_to_html`.
-- **`test_no_block_renders_less_deep_than_on_main`.** For each kind, the deepest quote depth
-  that still renders is found by bisection, for main's pinned renderer and for head's. Each
-  search runs in a fresh subprocess with caches warmed at depth 3. The two must be equal.
-  - The kinds: fence, diff fence, paragraph, heading, table, rule, an item with a link, an item
-    with a checkbox, a numbered item with a start, and a nested list.
-  - In one shared process, the bisection's own failed probes moved one result by a level (a
-    cold `re` template compile is the deepest call), hence a fresh process for each search.
-  - The prototype: equal for all ten kinds on 3.9.6 and 3.14.3 (a fence 995 and 996 deep,
-    called directly).
-- **Through a request.** Sol's case is a fence 980 quotes deep, 982 on 3.14. Served by a hub,
-  it must return 200 with its code block. On other Pythons the depth is main's, measured through
-  the same render path with the pinned renderer swapped in.
+- **The direct limit.** `test_no_block_renders_less_deep_than_on_main` covers ten block kinds:
+  fence, diff fence, paragraph, heading, table, rule, an item with a link, an item with a
+  checkbox, a numbered item with a start, and a nested list.
+  - For each kind, main's pinned renderer finds its deepest quote depth by bisection, in a
+    fresh subprocess with caches warmed at depth 3.
+  - Head must then render at that depth and fail one level deeper, again in a fresh process.
+  - In one shared process, a bisection's failed probes moved a result by a level, hence fresh
+    processes.
+  - Sol's probe: a fence 995 deep on 3.9.6 and 996 on 3.14.3; a `fence()` helper lowered both
+    by one.
+- **The served limit,** a separate guard. A fence at main's served limit (980 quotes on 3.9,
+  982 on 3.14) is served cold by a fresh hub process and must return 200 with its code block.
+  The limit is found the same way, with main's renderer swapped into a fresh hub process.
 
 ### The review path
 
-- **Review pages never call `md_to_html`.** `prh/diff.py` parses a file into blocks.
-  - A nested item is already its own `list_item` block, with `indent`, `ordered` and `start`.
-    `_key` holds the indent, and `_list_openers` gives an ordered list's start to alignment.
-  - `review._wrap` draws an item as `<div class='li dN' data-m='…'>`, with the marker as written
-    and the indent as `d0` to `d4`. Frontmatter is a block of its own, drawn as a code block.
-- **So nothing is added there.** Nested lists, start numbers and frontmatter already pass
-  through block alignment and the views. `diff.py` and `review.py` don't change, and nothing new
-  is charged to #56's budget.
-- **A review plan's own docs** (`summary.md`) are plan docs. They render through
-  `md_file_to_html` as on any plan page, outside the per-file budget, as on main.
-- **Guards.**
-  - The review views render with `md_to_html` and `md_file_to_html` patched to raise.
-  - The bench resume's review HTML, and the total charged to its budget, are pinned to main's.
+- **Changed-file views never call `md_to_html`.** They use `diff.parse_blocks`, the budgeted
+  `inline_md` and `review._wrap`.
+  - A nested item is already its own `list_item` block with `indent`, `ordered` and `start`.
+  - The views draw it as `.li .dN`, with the marker as written. Frontmatter is a code block.
+- **So nothing is added to #56's budget,** and `diff.py` and `review.py` don't change.
+- **Guard.** Cold per-file views of a fixture with nested lists, starts and frontmatter render
+  with `md_to_html` and `md_file_to_html` patched to raise. Their HTML and the total charged to
+  their budget are pinned to main's values.
+- **A review plan's own docs** (`summary.md`) render through the plan renderer, so they can
+  change, as any plan doc can. That stays within #56's budgets; the PR says so.
 
 ### CSS: 0 B
 
-- Nested lists use main's `.md-ul`/`.md-ol` rules: 22 px a level, and the browser's own nested
-  bullets.
-- One difference from #54: a sub-list keeps main's 12 px bottom margin. Making it 0 needs
-  `:not(li)>` in the existing rule, +16 B, which does not fit beside #59 without a deletion.
-- I found no dead CSS to delete: the classes that look unused (`ci-*`, `fi-*`, `line-*`) are
-  built in `hub.js` and `pages.py`.
-- **Conductor:** accept the 12 px, or approve +16 B and say what pays for it.
+Nested lists use main's `.md-ul`/`.md-ol` rules. A sub-list keeps main's 12 px bottom margin.
 
-## P2: the frontmatter card, under text identity
+## P2: the frontmatter card, under a stricter rule
 
-### What main renders
+### What Sol found in revision 1
 
-A leading `---` block renders on main as a rule, one paragraph and a rule. It is not a setext
-heading: `---` is read as a rule before it can end a paragraph. For a field note's shape:
+Sol tested `hub.js`'s real anchoring in Chromium and WebKit. Hidden characters broke it:
+- a saved note on `title:` restored with no visible highlight;
+- a native selection left out the hidden characters;
+- a note across fields wrapped spaces in spans that became grid items, which moved the date row.
 
-```html
-<hr class='md-hr'>
-<p>title: &quot;Baton: a relay&quot; date: &quot;2026-06-19&quot; tags: [&quot;a a&quot;, &quot;b&quot;]</p>
-<hr class='md-hr'>
-```
+### The rule now
 
-### The card is that HTML, with classes and spans added
+- Every character of main's text stays visible and selectable. No text is hidden, and nothing
+  hides a highlight.
+- No grid or flex container holds anything an annotation span could wrap.
+- Rules carry no text, so they may be hidden.
+- Labels and tags only restyle visible text. Tag badges are dropped: they needed hidden quotes
+  and brackets.
+
+### The card that fits the rule
+
+Main renders a leading `---` block as a rule, one paragraph and a rule. The card is that HTML
+with classes, spans and line breaks added:
 
 ```html
 <hr class='md-hr fm-hr'>
-<p class='fm'><span class='fm-k fm-x'>title:</span> <span class='fm-v fm-title'><span class='fm-x'>&quot;</span>Baton: a relay<span class='fm-x'>&quot;</span></span> <span class='fm-k'>date:</span> <span class='fm-v'><span class='fm-x'>&quot;</span>2026-06-19<span class='fm-x'>&quot;</span></span> <span class='fm-k'>tags:</span> <span class='fm-v'><span class='fm-x'>[&quot;</span><span class='fm-tag'>a a</span><span class='fm-x'>&quot;, &quot;</span><span class='fm-tag'>b</span><span class='fm-x'>&quot;]</span></span></p>
+<p class='fm'><span class='fm-k'>title:</span> <span class='fm-v fm-title'>&quot;Baton: a relay&quot;</span> <br><span class='fm-k'>date:</span> <span class='fm-v'>&quot;2026-06-19&quot;</span> <br><span class='fm-k'>tags:</span> <span class='fm-v'>[&quot;a a&quot;, &quot;b&quot;]</span></p>
 <hr class='md-hr fm-hr'>
 ```
 
-- **Only tags change.** The elements are main's, in main's order, so `hub.js`'s block list for
-  scroll restore is unchanged. Remove the spans and the added classes, and you have main's
-  bytes.
-- **How it looks.** CSS hides `.fm-x` and `.fm-hr`. `display:none` keeps them in the DOM, so
-  `textContent` and saved offsets don't change.
-  - `p.fm` is a two-column grid. White space between grid items is not drawn.
-  - The title shows large, with its key hidden. Other keys are muted labels.
-  - A list's entries are tag badges; its brackets, quotes and commas are hidden.
-- **How it is built.** Each source segment is escaped on its own. `html.escape` works one
-  character at a time, so the segments join into main's escaped text exactly.
-- **Checked as it renders.** If `inline_md` would add any markup to the joined lines, or the
-  paragraph with its spans stripped is not `html.escape` of them, there is no card.
-- **Where it runs.** `md_file_to_html`, the document entry point, calls `_card` only when the
-  text starts with `---`. The rest of the document renders through `md_to_html` as before.
-  Main's blocks keep no state from one block to the next, so the result equals main's whole
-  rendering, joined.
-  - A quote never reaches it.
-  - P2 adds nothing to `md_to_html` or its recursion.
-  - Either part can be reverted on its own.
+- **Text.** The text nodes, joined, are main's paragraph exactly. Strip the spans, the `<br>`s
+  and the added classes, and you have main's bytes. `<br>` has no text, and `Range.toString()`
+  and the `TreeWalker` skip it.
+- **One field a line.** The space main put between two fields stays in the DOM. It falls at the
+  end of a line, where white space collapses as it does anywhere. A highlight that wraps it
+  draws nothing, and the highlights around it still do.
+- **The look.**
+  - `p.fm` is an ordinary block: border, padding and radius. It is not a grid or flex box.
+  - Keys are muted, and the title's value is larger.
+  - Quotes and brackets show as written.
+  - The rules are hidden.
+- **Highlights can't move a field.** An annotation span is inline, in an inline context. `.anno`
+  has no padding or margin (an inset shadow and, while syncing, a bottom border), so wrapping
+  text moves nothing.
+- **When it renders.**
+  - It is built by escaping each source segment on its own, so the segments join into main's
+    escaped text.
+  - If `inline_md` would add markup, or the stripped paragraph isn't `html.escape` of the
+    joined lines, there is no card.
+  - It runs in `md_file_to_html`, the document entry point. The rest of the document renders
+    through `md_to_html` and is joined on. P2 adds nothing to `md_to_html`, so either part can
+    be reverted alone.
+  - A prototype gave main's whole rendering this way for all 5,386 card-shaped documents tried.
+- **What makes a card.** The rules are unchanged from revision 1:
+  - the document's first line is `---`, and a later line is `---`;
+  - every line between is `key: value` at column 0;
+  - the value is double-quoted with no `"` or `\` inside; single-quoted with no `'` inside; a
+    flow list of non-empty plain or quoted entries; or plain, with no YAML indicator first and
+    none of `"'[]{}#*` or a backtick, no `: `, and not ending in `:`;
+  - main's paragraph holds no inline markup.
 
-### What makes a card; anything else renders byte-identical to main
+  Anything else is main's bytes. Exact bytes are pinned for: #47's five cases, a `---` inside a
+  fence, a flow mapping, a value with markup, and the synthetic field note's card.
+- **`assets/card.css`** holds the card's CSS (about 300 B, held to 600 B by a test). A plan or
+  research page that shows a card links it once; any other page, fallbacks included, never
+  does. The shared files gain 0 B.
 
-- **Where.** The first line of the document is exactly `---`, a later line is exactly `---`,
-  and there is at least one line between them.
-- **Lines.** Every line between is `key: value`, starting at column 0. The key matches
-  `[A-Za-z_][A-Za-z0-9_-]*`; after it come a colon and spaces.
-- **Values.** A value is one of these:
-  - `"double-quoted"`, with no `"` or `\` inside;
-  - `'single-quoted'`, with no `'` inside;
-  - a flow list `[…]` of one or more non-empty entries, each quoted as above or plain;
-  - plain: no YAML indicator first; no quotes, brackets, braces, `#`, `*` or backtick; no `: `;
-    not ending in `:`.
-- **Markup.** Main's paragraph must hold no inline markup: bold, italic, code, a link and an
-  image each mean main's bytes.
-- **#47's cases all render as main's bytes:**
-  - `---\n**Notice**\n---` has no key;
-  - `title:` has no value;
-  - `tags: [a,,b]` has an empty entry;
-  - a bare `-` is a list on main;
-  - `"a\q"` holds a backslash.
-- **The field note.** The real field notes make a card. They have a title with a `: ` inside
-  quotes, a quoted date and status, and a flow list of quoted tags with spaces.
-  - I did not read the 3–4 Dec hub's copy, which is off limits. The golden uses a synthetic
-    note of the same shape.
-  - **Conductor:** confirm that the field note in the acceptance criterion has this shape.
-- **`card.css`.** The card's CSS goes in a new `assets/card.css`. The draft measures 510 B.
-  Like `review.css`, it is linked only by a page whose rendered docs hold `<p class='fm'>`: a
-  plan page or a research doc page. The three shared files gain 0 B.
+**P2 survives the rule.** The card is a bordered box with one field a line, muted keys and a
+larger title, drawn over main's own visible text. The tag badges are gone.
 
-**P2 is viable.** Text identity leaves a usable card: a title, labelled rows and tag badges,
-drawn by CSS over main's own text.
-
-## Both parts: size, speed, sameness
-
-- **Size.**
-  - Shared CSS + JS is 50,209 B on main, and stays 50,209 B (+0).
-  - With #59 it is 50,390 B, under the test's strict `< 50,400`, which leaves 9 B.
-  - `card.css` is new: about 510 B, held to 600 B by the budget test, which also lists it among
-    the assets. #59 adds `sync.js` to that list, a one-line conflict.
-- **Speed.** The prototype measured `md_to_html` over plan-00's five docs and its diff doc:
-
-  | Python | Main | Prototype | Change |
-  |---|---|---|---|
-  | 3.9.6 | 4.94 ms | 5.02 ms | +0.08 ms |
-  | 3.14.3 | 3.45 ms | 3.51 ms | +0.06 ms |
-
-  - A first prototype that read every run twice cost +0.7 to +1.0 ms. That is why lists now go
-    through main's loop with the two checks.
-  - Expected on the cold large plan page: about +0.1 ms, against the 1 ms allowance.
-  - The bench's lists are flat and its docs don't start with `---`, so plan-00's page should be
-    byte-identical. Its gzipped size should then stay 59.5 KB.
-  - The resume review page should be byte-identical, and stay within 150 ms and 48 KB.
-- **Sameness.**
-  - A plan page with no nested list, no list starting other than at 1, and no card-shaped
-    `---` block is byte-identical to main, by construction.
-  - Of the repo's 14 Markdown files, 8 are byte-identical. The 6 that differ all nest, and all
-    14 are text-identical: `README.md`, `SKILL.md`, `plan-format.md`, `remote-review.md`,
-    `review-mode.md` and the dark-mode proposal.
-
-## Phase B tests, against the bar
+## Tests (Phase B)
 
 - **Pinned main.** `scripts/testdata/markdown_c4d3993.py` is a byte copy of `c4d3993`'s
-  `prh/markdown.py`. A test checks its git blob id, and it is imported as `prh.markdown_c4d3993`.
-- **Server fuzz.** 100,000 inputs or more (4 seeds × 25,000), with 5,000 in the suite.
-  - Inputs: runs of both kinds at varied indents (spaces, tabs, NBSP, U+3000) and with start
-    numbers (Unicode, zero-padded, 10 digits); 0 to 12 quotes; fences, quotes and inline-SVG
-    lines after items; checkboxes; inline Markdown; CRLF.
-  - A third of inputs are a single run under 0 to 12 quotes. A sixth start with a
-    frontmatter-shaped block.
-  - Every output must have main's text (`html.parser`; html5lib too in a throwaway venv for the
-    full run) and be well nested. Every byte difference must be a nested list, a start or a card.
-  - A single run nests if and only if quotes + levels ≤ 8. Otherwise it is main's bytes; when it
-    nests, it equals the uncapped rendering.
-  - A card with its spans and classes stripped is main's bytes.
-- **Browsers.** The smoke serves the same plans from two hubs: one renders with the pinned main
-  renderer, one with head's. Chromium and WebKit each load them at 320, 360 and 1,280 px.
-  - Each doc's text must equal the main hub's.
-  - **Saved notes:** offsets are taken from the main hub's page and written to the head hub's
-    state. Each note must highlight exactly its text.
-  - **Markers:** every `ol[start]` marker has 8 px inside the `details` clip box. A list going on
-    to `100.` is the control, and must be found clipped.
-  - **The cap:** no nested `li` sits under more than 8 lists and quotes.
-- **Controls.**
-  - `--stub` works as now.
-  - `--mutant nocap` serves the head hub from a temporary copy with `NEST_MAX = 10**6`.
-    `--mutant cardtext` serves one whose card drops a hidden character.
-  - `--check-mutant` passes only when the list or card pages fail in both browsers: by text in
-    Chromium, and by the cap check or text in WebKit.
-- **The browser corpus:**
-  - #41's 260-level staircase;
-  - #54's leaf, inner, outer and tail case (489 quotes in an eighth-level item);
-  - #54's inline SVG past the limit inside a quote after an item;
-  - the 980-quote fence;
-  - quotes + levels at 8 and at 9, for every split;
-  - a sample of #54's 224 shapes;
-  - `98.`, `99.`, `٧.`, `007.` and 10-digit markers;
-  - lists of both kinds side by side;
-  - the five card fallbacks and the field-note card, each followed by `repeat` twice, with a
-    note on the second;
-  - a later doc on the same plan page, with a note.
-- **Goldens** in `test_hub.py` for nested lists, start numbers and the card. The suite runs on
-  3.9 and 3.15 under `-X dev -W always::ResourceWarning`, with `validate_skill.py --smoke
-  --bench`.
+  `prh/markdown.py`. A test checks its git blob id, and it is imported as
+  `prh.markdown_c4d3993`.
+- **Server fuzz.** 100,000 inputs or more (4 seeds × 25,000) offline, and 5,000 in the suite.
+  - Every output has main's text, both from `html.parser` and, for the full run, from html5lib
+    in a throwaway venv. Every output is well nested.
+  - Every byte difference is a nested list, a start or a card.
+  - **An independent oracle.** For single runs under 0 to 12 quotes, a separate tree builder
+    (parent links, not a stack) gives the exact expected bytes. It decides depth, markers and
+    starts on its own, and falls back to the pinned main.
+  - With spans, `<br>`s and classes stripped, a card is main's bytes.
+- **Goldens.**
+  - Nesting and starts, at 7 quotes:
+    - a flat run that keeps a safe start;
+    - a two-level run of both kinds, which keeps main's bytes.
+  - Lists under 8 and 9 quotes, and the 14-quote fixture: each compared directly with main.
+  - Lexical and depth edges:
+    - `1. a\n- b\n٧. c`;
+    - spaces and tabs mixed after a quote's mark is stripped;
+    - NBSP;
+    - lazy continuations;
+    - the two SVG cases, as separate tests;
+    - `٠0７.`;
+    - escaped HTML;
+    - composed inline markup;
+    - the implicit-start merge;
+    - the 99 boundary.
+  - The card's fallbacks and the card itself.
+  - `card.css` linked once on card pages, and never on others.
+- **Browsers.** The smoke serves the same plans from a hub running main's pinned renderer and
+  one running head's. Chromium and WebKit load both at 320, 360 and 1,280 px.
+  - **Lists:**
+    - each doc's text equals the main hub's;
+    - notes saved at offsets taken from the main hub's page highlight exactly their text;
+    - every `ol` marker has 8 px inside the `details` clip box, with explicit (`98.`, `99.`)
+      and implicit (the merge case, which must stay main's) controls;
+    - no nested `li` sits under more than 8 lists and quotes.
+  - **Card:**
+    - notes are saved on the main hub and on the head hub: wholly inside the card, on `title:`,
+      entering it, leaving it and crossing it, and on the second `repeat` after it;
+    - each restores on the head hub with visible highlight rectangles;
+    - each field's position is the same before highlighting, after it and after a reload.
+- **Controls.** Each must fail the checks it targets in both browsers, through
+  `--check-mutant`:
+  - `--stub`, as now;
+  - `--mutant nocap`, no depth cap;
+  - `--mutant cardtext`, a card whose text differs;
+  - `--mutant cardhide`, every character kept but the keys hidden, so a highlight vanishes;
+  - `--mutant cardmove`, the card laid out as a grid, so a highlight moves a field.
+- **Speed.** Paired cold full-page renders of the large plan page against main, within +1 ms,
+  and plan-00's gzipped size (main: 60,954 B).
 
 | Mutation | Caught by |
 |---|---|
-| No cap (`NEST_MAX = 10**6`) | `test_a_run_nests_only_while_its_quotes_and_levels_come_to_8`; fuzz; smoke staircase (Chromium text, both browsers' cap check); `--mutant nocap` |
-| Quotes left out of the count | the same golden (2 levels under 7 quotes is main's bytes); fuzz; smoke: an 8-level list under 500 quotes |
-| Levels left out of the count | the same golden (a 9-level run is main's bytes); smoke staircase |
-| A quote, fence or inline-SVG line moved into an item | `test_a_quote_fence_or_svg_line_ends_a_run_as_on_main`; fuzz; smoke: #54's SVG case |
-| The 99 limit removed | `test_a_start_stays_only_while_the_last_number_is_at_most_99`; smoke marker check |
-| A frame added on the quote path (#54's `fence()`) | `test_no_block_renders_less_deep_than_on_main`; the served 980/982 fence |
-| A card whose text differs | `test_a_card_is_mains_html_with_spans_and_classes_added`; fuzz; smoke text and note; `--mutant cardtext` |
-| A decision per list instead of per run | fuzz single-run property; golden for lists of both kinds side by side |
-| A step added to the review views | `test_review_views_never_render_markdown`; the pinned review HTML and budget total |
+| No cap | depth golden; fuzz oracle; smoke cap check; `--mutant nocap` |
+| Quotes or levels left out of the count | depth goldens at 7 and 8 quotes; fuzz oracle; smoke |
+| The 99 limit removed, explicit or implicit | marker goldens; fuzz oracle; smoke marker checks |
+| An SVG or quote line moved into an item | the two SVG goldens; fuzz |
+| A decision per list, not per run | fuzz oracle; golden for both kinds side by side |
+| A frame on the quote path | the direct-limit test; the served-limit test |
+| A card whose text differs | strip-to-main golden; fuzz; smoke text; `--mutant cardtext` |
+| A hidden character or highlight | smoke rectangles; `--mutant cardhide` |
+| A field moved by a highlight | smoke positions; `--mutant cardmove` |
+| A step added to the review views | the raising-renderer guard; pinned HTML and charges |
 
 ## Each lesson in #47, and what answers it
 
 | # | From #47 | Design | Test |
 |---|---|---|---|
-| 1 | Body: the card changed the page's text, so a note moved | The card is main's HTML with spans and classes added | strip-to-main golden; fuzz; smoke note after the card |
-| 2 | Body: `---\n**Notice**\n---` fell back to a code block and a note moved | No card: main's bytes, never a code block | golden; smoke note on the second `repeat` |
-| 3 | Body: `---\ntitle:\n---` emitted nothing and a note moved | No card: main's bytes | golden; smoke note |
-| 4 | Body: Chromium reparses 260 levels | Quotes + levels ≤ 8 | smoke staircase in both browsers; cap check |
-| 5 | Body: test text in both browsers, not only on the server | Main hub and head hub in one smoke run | smoke text at 3 widths |
-| 6 | Body: reuse cycle 2's fixes | Indent from the item above; start from digit values; newlines between tags | goldens; fuzz |
-| 7 | Body, lower risk: `[a,,b]`, a bare `-`, `"a\q"` | Each is main's bytes | golden |
-| 8 | Body, lower risk: 55 levels at 360 px | At most 8; the narrowest item keeps 24 px at 320 px | smoke width and marker check at the cap |
-| 9 | Comment, blocker: an SVG in a quote moved into an item | Only items move into an item; nothing under 8 quotes is touched | golden; smoke #54 case |
-| 10 | Comment, blocker: a fence 980 quotes deep, plus a frame | Main's code under 8 quotes; no new call there | fresh-process depth test; served fence |
-| 11 | Comment: decide per top-level list, before emitting | `_list_run` decides for the whole run, then builds; main's HTML is replaced whole or kept | fuzz single-run property |
-| 12 | Comment: last number ≤ 99; every marker at 320 px; `details` clips | Start kept only while the last number ≤ 99 | smoke marker check with a `100.` control |
-| 13 | Comment: note offsets from main's rendering | Taken from the main hub in the same run | smoke notes |
-| 14 | Comment, lower risk: lists of both kinds share one decision | A run spans both kinds | golden; fuzz |
-| 15 | Comment, lower risk: 14 quotes around 8 levels | 22 is past 8: flat | smoke at quotes + levels = 8 and 9 |
-| 16 | Plan 04: the field note shows as a card | Quoted values, a `: ` in quotes and quoted tag lists make a card | golden; smoke card page |
+| 1 | Body: the card changed the page's text, so a note moved | Main's text, all of it visible | strip golden; smoke |
+| 2 | Body: `**Notice**` fell back to a code block, and a note moved | Main's bytes | pinned golden; smoke note |
+| 3 | Body: `title:` emitted nothing, and a note moved | Main's bytes | pinned golden; smoke note |
+| 4 | Body: Chromium reparses 260 levels | Quotes + levels ≤ 8 | smoke staircase; cap check |
+| 5 | Body: text in both browsers | A main hub and a head hub in one smoke run | smoke at 3 widths |
+| 6 | Body: reuse cycle 2's fixes | Indent from the item above; digit values; newlines between tags | goldens; oracle |
+| 7 | Body: `[a,,b]`, a bare `-`, `"a\q"` | Main's bytes | pinned goldens |
+| 8 | Body: 55 levels at 360 px | At most 8 | smoke widths |
+| 9 | Comment: an SVG in a quote moved into an item | Only main's lazy continuations join an item | two SVG goldens; smoke #54 case |
+| 10 | Comment: a fence 980 quotes deep, plus a frame | Main's code under 8 quotes | direct and served limit tests |
+| 11 | Comment: decide per list, before emitting | One decision per run, before its HTML is built | oracle |
+| 12 | Comment: last number ≤ 99, every marker at 320 px | Every `<ol>`, implicit or explicit | marker goldens; smoke controls |
+| 13 | Comment: note offsets from main's rendering | Taken from the main hub | smoke notes |
+| 14 | Comment: lists of both kinds share one decision | A run spans both kinds | golden; oracle |
+| 15 | Comment: 14 quotes around 8 levels | Past 8, so main's | 14-quote golden; smoke |
+| 16 | Plan 04: the field note shows as a card | Card over main's visible text | golden; smoke card page |
 
-## Choices worth checking
-
-1. Quotes and fences never move into items, unlike #54.
-2. A blank line ends a run, as on main. A sub-item after a blank line starts a new list.
-3. One limit for quotes and levels together (8), instead of #54's two (8 and 64).
-4. The 12 px margin below a sub-list (0 B), or +16 B to remove it.
-5. The card shows every key but the title's as a label. Only `title` is drawn differently, and
-   any flow list becomes badges.
-6. The card's CSS is in its own file. The style guide gets no card example.
-
-## Fallback, agreed before review (also in the PR body)
+## Fallback, agreed before review
 
 - At most three GPT Sol cycles on the build, each with a verdict for P1 and one for P2.
 - A part still blocked after cycle 3 is reverted with revert commits, newest first, and the
   other part merges if it passed. If both are blocked, the PR goes back to draft and #47 gets
   the lessons.
-- Each part has its own commits. P2 does not touch `md_to_html`. Shared files (`test_hub.py`,
-  `plan-format.md`, the smoke script) get each part's additions in separate places, and each
-  revert is rehearsed in a throwaway clone before review.
-- This design check does not count as a cycle.
+- The test scaffolding shared by both parts (the pinned main, the fuzz harness and the smoke's
+  main hub) is its own commit, before either part, so each part's commits can be reverted alone.
+- The design check does not count as a cycle.
