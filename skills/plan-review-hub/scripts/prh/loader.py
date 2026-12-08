@@ -1,14 +1,18 @@
 """What the hub shows: plans (generic and OpenSpec), nested hubs, findings audits
 and research docs, read from disk on every call."""
+import contextlib
 import functools
 import hashlib
 import json
 import os
 import re
+import stat
 import sys
+import urllib.parse
 
 from .config import CFG, REPO, _abs, read_text
-from .markdown import _within, md_file_to_html
+from .markdown import _within, hub_asset_file, md_file_to_html
+from .mockups import HUB_ASSET_TYPES, resolve_mock_path
 from .state import state_dir
 
 
@@ -228,6 +232,9 @@ def _count_children(pdir):
     return sum(1 for _ in _entries(os.path.join(pdir, "plans")))
 
 
+_OPENSPEC_DOCS = ("proposal.md", "design.md", "tasks.md")  # shown when plan.json names none
+
+
 def _load_openspec(changes_dir):
     """Load plans from openspec/changes/<id>/ directories."""
     if not os.path.isdir(changes_dir):
@@ -259,8 +266,7 @@ def _load_openspec(changes_dir):
             p.setdefault(k, v)
         # docs: use all md files that exist in the change dir
         if "docs" not in p:
-            candidate_docs = ["proposal.md", "design.md", "tasks.md"]
-            p["docs"] = [d for d in candidate_docs if os.path.isfile(os.path.join(cdir, d))]
+            p["docs"] = [d for d in _OPENSPEC_DOCS if os.path.isfile(os.path.join(cdir, d))]
         p["_dir"] = cdir
         plans.append(p)
     return plans
@@ -310,31 +316,113 @@ def file_version(st):
     return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
 
 
+# a Markdown image from the hub's assets, as inline_md and the inline SVG rule read
+# one. No "[" in its text, so a document full of "![" is still searched in one pass
+_HUB_IMAGE = re.compile(r"!\[[^\[\]]*\]\(/hub-assets/([^)\s?#]+)")
+
+
+def _nonblocking(path, flags):
+    # should a FIFO take a file's place after it is checked, opening it still returns
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def _shown_files(pdir, folder, listing):
+    """(label, stat) of each file the plan's page shows, found as plan.json names it,
+    through whatever hidden or linked folder: its documents, its mockups and the hub
+    images in its documents. A name no file can have, a file outside its root, and
+    anything but a regular file is left out, and never opened."""
+    def found(name, root):
+        try:
+            real = os.path.realpath(os.path.join(pdir, name))
+            if not _within(root, real):
+                return None
+            st = os.lstat(real)
+        except (OSError, ValueError):  # missing, or a name with "\0" or a lone surrogate
+            return None
+        return (real, st) if stat.S_ISREG(st.st_mode) else None
+
+    def text(real):
+        try:
+            return read_text(real, opener=_nonblocking)
+        except Exception:
+            return ""
+
+    def listed(value):
+        return value if isinstance(value, list) else []
+
+    meta, hit = {}, found("plan.json", listing)
+    if hit:
+        try:
+            meta = _metadata(json.loads(text(hit[0])))
+        except Exception:  # the page takes defaults too, or is not shown
+            pass
+    openspec = os.path.dirname(pdir) == os.path.join(REPO, "openspec", "changes")
+    docs = meta.get("docs", list(_OPENSPEC_DOCS) if openspec else [])
+    for name in listed(docs):
+        hit = found(name, folder) if isinstance(name, str) else None
+        if not hit:
+            continue
+        yield "doc " + name, hit[1]
+        for ref in dict.fromkeys(_HUB_IMAGE.findall(text(hit[0]))):  # each once
+            ref = urllib.parse.unquote(ref)  # as /hub-assets/ reads its URL
+            asset = hub_asset_file(ref)
+            if asset and os.path.splitext(asset)[1].lower() in HUB_ASSET_TYPES:
+                with contextlib.suppress(OSError):
+                    yield "asset " + ref, os.stat(asset)
+    mocks = [m.get("file") if isinstance(m, dict) else m for m in listed(meta.get("mockups"))]
+    mocks += [o.get("preview") for d in listed(meta.get("decisions")) if isinstance(d, dict)
+              for o in listed(d.get("options")) if isinstance(o, dict)]
+    for rel in mocks:
+        full = resolve_mock_path(pdir, rel.lstrip("/")) if isinstance(rel, str) else None
+        if full:
+            with contextlib.suppress(OSError):
+                yield "mock " + rel, os.stat(full)
+
+
 def plan_version(plan_dir):
-    """Short hash of the names and file versions in a plan folder (dot files aside),
-    so an open page can tell that the plan changed without rendering it."""
+    """Short hash of the names and file versions in a plan folder (dot files aside) and
+    of the files its page shows (_shown_files), so an open page can tell that the plan
+    changed without rendering it. No link is followed to a file the page cannot show,
+    and a folder that resolves outside the directory it is listed from counts for
+    nothing."""
     seen = []
-    for root, dirs, files in os.walk(plan_dir):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-        for name in sorted(files):
-            if name.startswith("."):
-                continue
-            path = os.path.join(root, name)
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue
-            seen.append(f"{os.path.relpath(path, plan_dir)} {file_version(st)}")
-    return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    folder, listing = os.path.realpath(plan_dir), os.path.realpath(_listing(plan_dir))
+    if _within(listing, folder):
+        for root, dirs, files in os.walk(plan_dir):
+            # os.walk goes into a Windows junction, wherever it leads
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".")
+                             and _within(folder, os.path.realpath(os.path.join(root, d))))
+            for name in sorted(files):
+                if name.startswith("."):
+                    continue
+                path = os.path.join(root, name)
+                rel = os.path.relpath(path, plan_dir)
+                try:
+                    st = os.lstat(path)
+                    if stat.S_ISLNK(st.st_mode):
+                        # its target counts only where the page can show it (plan.json is
+                        # read from anywhere in the listing); otherwise just the link
+                        target = os.path.realpath(path)
+                        if _within(listing if rel == "plan.json" else folder, target):
+                            st = os.stat(target)
+                except OSError:
+                    continue
+                seen.append(f"{rel} {file_version(st)}")
+        seen += [f"{label} {file_version(st)}" for label, st in _shown_files(plan_dir, folder, listing)]
+    return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def _listing(pdir):
+    """The directory a plan folder is listed from: plansDir, or OpenSpec's changes."""
+    changes = os.path.join(REPO, "openspec", "changes")
+    return changes if os.path.dirname(pdir) == changes else _abs(CFG["plansDir"])
 
 
 def _doc_in_plan(pdir, path):
     """True when a plan's document, links resolved, is inside its plan folder, and
     that folder inside the directory the plan is listed from, as for mockups."""
-    changes = os.path.join(REPO, "openspec", "changes")
-    listing = changes if os.path.dirname(pdir) == changes else _abs(CFG["plansDir"])
     folder = os.path.realpath(pdir)
-    return _within(os.path.realpath(listing), folder) and _within(folder, os.path.realpath(path))
+    return _within(os.path.realpath(_listing(pdir)), folder) and _within(folder, os.path.realpath(path))
 
 
 def plan_doc_html(plan, filename):

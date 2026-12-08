@@ -51,7 +51,8 @@ def file_security_headers(ext):
 
 
 def mock_url(key, rel):
-    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"))
+    # surrogatepass: a name with a lone surrogate gets a link (to a 404), not an error
+    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"), errors="surrogatepass")
 
 
 def resolve_mock_path(plan_dir, rel):

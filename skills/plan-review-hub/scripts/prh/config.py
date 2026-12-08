@@ -72,20 +72,20 @@ def pick_port(flag, configured, lowest=0):
     return port
 
 
-def read_text(path, encoding=None):
+def read_text(path, encoding=None, opener=None):
     """A text file's contents, decoded strictly. Without an encoding: UTF-8, or for a
     file that is not, the locale's encoding, which older builds read every file
     with. For files people and agents write (config, plans, documents, audits,
     progress), so one that loaded before on Windows still does; the hub's own
     state is ASCII or UTF-8."""
     if encoding:
-        with open(path, encoding=encoding) as f:
+        with open(path, encoding=encoding, opener=opener) as f:
             return f.read()
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", opener=opener) as f:
             return f.read()
     except UnicodeDecodeError:
-        with open(path, encoding=locale.getpreferredencoding(False)) as f:
+        with open(path, encoding=locale.getpreferredencoding(False), opener=opener) as f:
             return f.read()
 
 

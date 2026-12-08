@@ -273,8 +273,11 @@ def contained_file(root, rel):
     if (not rel or rel.startswith("/") or "\\" in rel or "\0" in rel
             or ".." in rel.split("/")):
         return None
-    full = os.path.realpath(os.path.join(root, rel))
-    if not _within(root, full) or not os.path.isfile(full):
+    try:
+        full = os.path.realpath(os.path.join(root, rel))
+        if not _within(root, full) or not os.path.isfile(full):
+            return None
+    except ValueError:  # a lone surrogate: from realpath on 3.14, from stat before it
         return None
     return full
 

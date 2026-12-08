@@ -997,6 +997,118 @@ class VersionLookup(ProjectCase):
             self.assertTrue(loader._within("C:\\hub\\plans", "C:\\hub\\plans\\a"))
 
 
+class PlanVersion(ProjectCase):
+    """/version follows the files a plan's page shows, and nothing outside its roots."""
+
+    def version(self, key="a"):
+        loader = sys.modules["prh.loader"]
+        return loader.plan_version(loader.plan_dir(key))
+
+    def changed_by(self, rel, key="a"):
+        """Whether an edit to the file at rel changes the version of key."""
+        before = self.version(key)
+        with open(os.path.join(self.root, rel), "a", encoding="utf-8") as fh:
+            fh.write("\n")  # JSON stays JSON
+        return self.version(key) != before
+
+    def link(self, target, rel):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(os.path.join(self.root, target), path)
+
+    def test_an_edit_to_a_shown_file_in_a_hidden_or_linked_folder_counts(self):
+        shown = ["plans/a/.drafts/d.md", "plans/a/.dot.md", "plans/a/.v1/c.md", "plans/a/.mocks/m.html",
+                 "plans/a/.mocks/n.html", "plans/a/.mocks/p.html", "assets/.img/a.png", "assets/.v1/b.png",
+                 "assets/.img/c d.png", "assets/.img/inline.svg"]
+        for rel in shown + ["plans/a/.v2/c.md"]:
+            write(self.root, rel, SVG if rel.endswith(".svg") else "words\n")
+        self.link("plans/a/.v1", "plans/a/current")
+        self.link("assets/.v1", "assets/linked")
+        self.link("assets/.img/inline.svg", "assets/inline.svg")
+        write(self.plans, "a/.drafts/d.md", "![a](/hub-assets/.img/a.png)\n\n![b](/hub-assets/linked/b.png?w=1)\n\n"
+              "![c](/hub-assets/.img/c%20d.png)\n\n![d](/hub-assets/inline.svg?inline)\n")
+        write(self.plans, "a/plan.json", {
+            "docs": [".drafts/d.md", ".dot.md", "current/c.md"],
+            "mockups": [".mocks/m.html", {"file": "/.mocks/n.html"}],
+            "decisions": [{"id": "d", "options": [{"v": "x", "label": "X", "preview": ".mocks/p.html"}]}]})
+        for rel in shown:
+            with self.subTest(rel=rel):
+                self.assertTrue(self.changed_by(rel))
+        before = self.version()
+        os.unlink(os.path.join(self.plans, "a", "current"))
+        self.link("plans/a/.v2", "plans/a/current")
+        self.assertNotEqual(self.version(), before, "a link that now leads elsewhere")
+
+    def test_nested_and_openspec_plans_count_their_hidden_files(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "hub/plans/a/plan.json", {"docs": [".d.md"]})
+        write(self.plans, "hub/plans/a/.d.md", "words\n")
+        self.assertTrue(self.changed_by("plans/hub/plans/a/.d.md", "hub/a"))
+        # an OpenSpec change shows proposal.md without naming it
+        write(self.root, "openspec/changes/demo/.v/p.md", "![a](/hub-assets/.a.png)\n")
+        self.link("openspec/changes/demo/.v/p.md", "openspec/changes/demo/proposal.md")
+        write(self.root, "assets/.a.png", "png")
+        serve.CFG["source"] = "openspec"
+        with mock.patch.object(loader, "REPO", self.root):
+            for rel in ("openspec/changes/demo/.v/p.md", "assets/.a.png"):
+                with self.subTest(rel=rel):
+                    self.assertTrue(self.changed_by(rel, "demo"))
+
+    def test_files_the_page_does_not_show_are_left_alone(self):
+        write(self.plans, "a/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "a/a.md", "[a link](/hub-assets/linked.png)\n\n![page](/hub-assets/page.html)\n")
+        for rel in ("plans/a/.drafts/other.md", "plans/a/.other.md", "assets/linked.png",
+                    "assets/page.html", "assets/unused.png"):
+            write(self.root, rel, "words\n")
+            with self.subTest(rel=rel):
+                self.assertFalse(self.changed_by(rel))
+
+    def test_an_edit_outside_the_roots_is_not_followed(self):
+        loader = sys.modules["prh.loader"]
+        for rel in ("outside/file.md", "outside/dir/in.md", "outside/up.md", "outside/m.html",
+                    "outside/i.png", "plans/other/n.md", "outside/change/proposal.md"):
+            write(self.root, rel, "words\n")
+        self.link("outside/file.md", "plans/a/file.md")
+        self.link("outside/dir", "plans/a/dir")
+        self.link("outside/m.html", "plans/a/m.html")
+        self.link("plans/other/n.md", "plans/a/neighbour.md")
+        self.link("outside/i.png", "assets/i.png")
+        self.link("outside/change", "openspec/changes/away")
+        write(self.plans, "a/own.md", "![i](/hub-assets/i.png)\n\n![j](/hub-assets/../outside/i.png)\n")
+        write(self.plans, "a/plan.json", {"docs": [
+            "own.md", "file.md", "dir/in.md", "../../outside/up.md", "neighbour.md"],
+            "mockups": ["m.html", "../../outside/m.html"]})
+        for rel in ("outside/file.md", "outside/dir/in.md", "outside/up.md", "outside/m.html",
+                    "outside/i.png", "plans/other/n.md"):
+            with self.subTest(rel=rel):
+                self.assertFalse(self.changed_by(rel))
+        with mock.patch.object(loader, "REPO", self.root):
+            folder = os.path.join(self.root, "openspec", "changes", "away")
+            before = loader.plan_version(folder)
+            write(self.root, "outside/change/proposal.md", "other words\n")
+            self.assertEqual(loader.plan_version(folder), before)
+
+    def test_a_linked_plan_json_counts_only_inside_the_plans_directory(self):
+        write(self.plans, "shared/in.json", {})
+        write(self.root, "outside/out.json", {})
+        self.link("plans/shared/in.json", "plans/a/plan.json")
+        self.link("outside/out.json", "plans/b/plan.json")
+        self.assertTrue(self.changed_by("plans/shared/in.json", "a"))
+        self.assertFalse(self.changed_by("outside/out.json", "b"))
+
+    def test_a_junction_out_of_the_plan_folder_is_not_walked(self):
+        # a Windows junction is no symlink to os.walk, but realpath follows it
+        write(self.plans, "a/plan.json", {})
+        write(self.plans, "a/junction/f.md", "words\n")
+        real, inside = os.path.realpath, os.path.join(self.plans, "a", "junction")
+
+        def resolved(path, *args, **kwargs):
+            return os.path.join(real(self.root), "outside") if path == inside else real(path, *args, **kwargs)
+
+        with mock.patch.object(os.path, "realpath", resolved):
+            self.assertFalse(self.changed_by("plans/a/junction/f.md"))
+
+
 class LinkedFiles(ProjectCase):
     """A document linked in from outside the folder that lists it is not shown."""
 
@@ -2283,6 +2395,76 @@ class InProcess(ProjectCase):
         with mock.patch.object(loader, "REPO", self.root):
             address = self.quiet_server()
             self.assertEqual(self.get_status(address, "/version?plan=demo"), 200)
+
+    def test_the_version_survives_names_no_file_can_have(self):
+        address = self.quiet_server()
+        names = ["bad\0", "bad\ud800", "bad\udcff", "x" * 300]
+        write(self.plans, "a/own.md", "".join(f"![i](/hub-assets/{n}.png)\n\n"
+                                               for n in ("%00", "%ED%A0%80", "%FF", "x" * 300, "\0")))
+        write(self.plans, "a/plan.json", json.dumps({
+            "docs": ["own.md"] + [n + ".md" for n in names], "mockups": [n + ".html" for n in names],
+            "decisions": [{"id": "d", "options": [{"v": n, "label": "x", "preview": n + ".html"}
+                                                  for n in names]}]}))
+        for path in ("/version?plan=a", "/plan/a"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get_status(address, path), 200)
+
+    def test_the_version_survives_metadata_of_the_wrong_shape(self):
+        address = self.quiet_server()
+        for value in (5, "x", {}, None, [5, None, [], {}, {"options": 5}, {"options": [5]}]):
+            with self.subTest(value=value):
+                write(self.plans, "a/plan.json", {"docs": value, "mockups": value, "decisions": value})
+                self.assertEqual(self.get_status(address, "/version?plan=a"), 200)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_fifo_a_plan_names_is_never_opened(self):
+        loader = sys.modules["prh.loader"]
+        held = []
+
+        def fifo(rel, data):
+            path = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.mkfifo(path)
+            # holding both ends: nobody can block on it, and whoever reads it takes the data
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd)
+            os.write(fd, data)
+            held.append((rel, fd, data))
+
+        for rel in ("plans/a/doc.md", "plans/a/.h/doc.md", "plans/a/m.html", "plans/a/unnamed", "assets/f.png"):
+            fifo(rel, b"words")
+        fifo("openspec/changes/demo/plan.json", b'{"docs": []}')
+        write(self.root, "openspec/changes/demo/proposal.md", "# Demo")
+        os.symlink(os.path.join(self.plans, "a", "doc.md"), os.path.join(self.plans, "a", "link.md"))
+        write(self.plans, "a/own.md", "![f](/hub-assets/f.png)\n")
+        write(self.plans, "a/plan.json", {"docs": ["own.md", "doc.md", ".h/doc.md", "link.md"],
+                                          "mockups": ["m.html"]})
+        address = self.quiet_server()
+        for path in ("/version?plan=a", "/plan/a"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get_status(address, path), 200)
+        serve.CFG["source"] = "openspec"
+        with mock.patch.object(loader, "REPO", self.root):
+            for path in ("/version?plan=demo", "/plan/demo"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.get_status(address, path), 200)
+        for rel, fd, data in held:
+            with self.subTest(read=rel):
+                self.assertEqual(os.read(fd, 100), data)
+
+    def test_the_version_answers_for_links_that_lead_out_or_nowhere(self):
+        write(self.root, "outside/o.md", "words")
+        os.makedirs(os.path.join(self.plans, "a"))
+        for name, target in (("out.md", os.path.join(self.root, "outside", "o.md")), ("gone.md", "missing"),
+                             ("loop.md", "loop.md"), ("outdir", os.path.join(self.root, "outside"))):
+            os.symlink(target, os.path.join(self.plans, "a", name))
+        odd = ["outdir/bad\ud800.html", "outdir/bad\0.html", "loop.md/x.html"]
+        write(self.plans, "a/plan.json", json.dumps({
+            "docs": ["out.md", "gone.md", "loop.md", "outdir/o.md"] + odd, "mockups": odd}))
+        address = self.quiet_server()
+        for path in ("/version?plan=a", "/plan/a"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get_status(address, path), 200)
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs folder permissions")
     def test_an_unreadable_plans_folder_gets_an_answer(self):
