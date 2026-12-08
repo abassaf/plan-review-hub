@@ -365,6 +365,21 @@ class CostTests(ReviewPageCase):
             with self.assertRaises(diff.Spent):
                 review._md(text, diff.Budget(budget.spent - 1))
 
+    def test_the_cap_applies_to_each_cell_of_a_table_row(self):
+        # a row of 2,401 characters in 400 short cells: every cell keeps its formatting and its word marks
+        from prh import review
+        row = "|" + "**a**|" * 400 + "\n"
+        self.assertEqual(len(row), 2402)
+        self.assertEqual(review._new.__wrapped__("t.md", row, "rev").count("<span><strong>a</strong></span>"), 400)
+        head = "|" + " h |" * 400 + "\n|" + "---|" * 400 + "\n"
+        out = review._views.__wrapped__("t.md", head + row, head + row[:-7] + "**b**|\n", "rev", 1)
+        self.assertEqual(out.count("<span><strong><del data-t='a'></del><ins>b</ins></strong></span>"), 1)
+        self.assertEqual(out.count("<span><strong>a</strong></span>"), 2 * 399)
+        # a cell over the cap is literal text, and the cell beside it is not
+        out = review._new.__wrapped__("t.md", "|" + "**a** " * 334 + "| **b** |\n", "rev")
+        self.assertEqual((out.count("<strong>a</strong>"), out.count("**a**"), out.count("<span><strong>b</strong></span>")),
+                         (0, 334, 1))
+
     def test_each_step_of_drawing_is_charged_its_units(self):
         from prh import diff, review
         r = review

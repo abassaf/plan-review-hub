@@ -307,8 +307,11 @@ The page reads only the plan folder: it never runs git.
   side stacks below 1,100 px wide. Code scrolls inside its own box.
 - **A new file** shows as a document (Markdown) or a code block, under a New badge. A new
   Markdown file is drawn by the review renderer, on the same budget as a changed file (see
-  below), not by the renderer of plan pages. A deleted or binary file is listed without its
-  text, and a mode-only change says there is no change to the text.
+  below), not by the renderer of plan pages.
+- **A deleted file shows only its badge.** Its section has the Deleted badge and the line
+  "This file was deleted."; its old text is not shown, for Markdown or any other file. A
+  binary file is listed without text too, and a mode-only change says there is no change
+  to the text.
 - **A file too large to review is not diffed.** A file over 20,000 lines or 2,000,000 bytes
   on either side (a new file's one side included) shows only "Too large to review here: N
   lines before, M after. Review it with git." Its size is checked before anything is
@@ -332,23 +335,43 @@ The page reads only the plan folder: it never runs git.
 
   A plain file is not parsed as Markdown or matched any further, so its cost depends only
   on its size, which the size limit bounds. A file is never partly simplified: it shows all
-  four views, or it is plain. On the bench (Python 3.9) the slowest file shown as views is
-  drawn in under 700 ms and the slowest plain file in under 350 ms; the bench fails at
-  1,000 ms and 500 ms. The costliest of the bench's 64 generated resumes (4,000 lines, 15%
-  of them changed) spends under three quarters of the budget. A file near the size limit
-  can spend it all: 19,990 list items with one changed, or a table of 400 rows by 1,000
-  cells, is shown plain.
-- **In review views, a long block gets no word marks and no formatting.** An edited block
-  or code line over 2,000 characters is struck through whole and shown again whole, with
-  no word marks. A block over 2,000 characters is shown as literal text: its links, bold
-  and code are not parsed. So a side of 1,999 characters keeps its formatting and one of
-  2,001 does not, and the two sides of one edit can differ this way. The budget never
-  causes such a mix, as a file that spends it is plain as a whole. Shorter blocks have
-  their inline Markdown rendered once, and the same render is compared and drawn. This
-  rule is the review renderer's only: `summary.md` and the documents of every other plan
-  are rendered as before, whatever their length.
+  four views, or it is plain.
+
+  A large plain diff takes time too: text that is mostly `&`, `<`, `>` or control
+  characters can make 20 MB of HTML. So that cost is set aside from the file's budget
+  first. A file whose two texts make over 3.3 MB of HTML gets a smaller budget for its
+  views, and one that makes over 7.7 MB is shown plain at once. Other files are not
+  affected. The hub compresses a reply over 1 MiB lightly (gzip level 1), so a large
+  plain diff is not held up by compression.
+
+  On the bench (Python 3.9) the slowest file shown as views is drawn in under 700 ms.
+  The slowest plain file takes under 350 ms as a whole request: drawn, compressed and
+  sent. The bench fails at 1,000 ms and 500 ms. The costliest of the bench's 64
+  generated resumes (4,000 lines, 15% of them changed) spends under four fifths of the
+  budget. A file near the size limit can spend it all: 19,990 list items with one
+  changed, or a table of 400 rows by 1,000 cells, is shown plain.
+- **In review views, a long text gets no word marks and no formatting.** The limit is 2,000
+  characters, and it applies to each text that is drawn: a block's content, a code line,
+  or each cell of a table row.
+  - An edited text over the limit is struck through whole and shown again whole, with no
+    word marks.
+  - A text over the limit is shown as literal text: its links, bold and code are not
+    parsed. So a paragraph of 1,999 characters keeps its formatting and one of 2,001
+    does not, and the two sides of one edit can differ this way.
+  - A table row is judged cell by cell. A row of 2,401 characters in 400 short cells
+    keeps the formatting and the word marks of every cell.
+
+  The budget never causes such a mix, as a file that spends it is plain as a whole.
+  Shorter texts have their inline Markdown rendered once, and the same render is compared
+  and drawn. This rule is the review renderer's only: `summary.md` and the documents of
+  every other plan are rendered as before, whatever their length.
 - **Snapshots are read as UTF-8 bytes**, with no newline translation, so a line-ending
-  change shows. A carriage return that does not end a line shows as `␍`.
+  change shows.
+- **Control characters show as symbols.** Every control character except TAB and LF shows
+  as its Unicode control picture, in every view and in a plain file: `␀` for NUL, `␛` for
+  ESC, `␡` for DEL. A browser would drop a NUL and draw nothing for most of the others. A
+  carriage return that does not end a line shows as `␍`, and so does one that ends a file
+  with no final newline, before the "No newline at end of file" marker of a plain diff.
 - **A snapshot must stay inside the plan folder, and no link may lead to it.** `before` and
   `after` must be relative paths. Each is normalised first: a `..` that stays inside is
   fine, but an absolute path (even one inside the plan folder), an empty one, or one that

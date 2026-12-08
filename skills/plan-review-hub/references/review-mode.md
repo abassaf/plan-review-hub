@@ -232,23 +232,70 @@ A unit is about a nanosecond of CPython 3.9 on the bench machine, and each
 charge is at least what its step was measured to take on the input that makes
 it slowest. The budget counts work, not time, so a file shows the same way on
 every machine. A charge the balance can't pay raises `diff.Spent` and takes
-nothing. Only the renderer's `_views` (a changed file) and `_new` (a new
-Markdown file) catch it, and the whole file is then shown plain: its unified
-diff, or the new file's escaped text. Nothing on that path is parsed as
-Markdown, matched or charged, so its cost is a pass over text the size limit
-bounds. A new Markdown file is drawn by the review renderer on this budget,
-never by the plan pages' `md_to_html`.
+nothing.
+
+`Spent` is caught in five places, and each ends with the whole file shown
+plain: its unified diff, or a new file's escaped text. No catch leaves part of
+a file drawn as views.
+
+| Where | What ran out | What it gives |
+|---|---|---|
+| `diff._opcodes` | matching two sequences | one coarse replace for the part that differs, and `coarse` set. For a file's lines, `code_diff` and `diff_markdown` then give the plain diff with that one replace. For a file's blocks (`align`) or a fence's lines, the caller raises `Spent` again, so nothing is paired or drawn against a guess |
+| `diff.code_diff` | a code file's hunks: stripping, pairing or word marks | `too_large` and the plain diff of the lines as matched |
+| `diff.diff_markdown` | parsing, aligning, or an edited block's words or lines | `too_large` and the plain diff of the lines as matched |
+| `review._views` | drawing a changed file's rows or writing its HTML | the plain diff, laid out from the lines the engine matched (`diff.unified`) |
+| `review._new` | parsing or drawing a new Markdown file | a notice and the file's text |
+
+Nothing on the plain path is parsed as Markdown, matched or charged, so its
+cost is a pass over text the size limit bounds. The same holds for work that
+no charge names, on either path: a text's line scans and counts, putting
+opcodes together, looking up a moved block, escaping text, joining rows and a
+root's attributes, the outline, assembling the page, its ETag and the socket
+writes. Each is a pass or two over the file's text or its HTML, so the size
+limits bound it, not the budget. A new Markdown file is drawn by the review
+renderer on this budget, never by the plan pages' `md_to_html`.
+
+A fallback is not free when it is large: a file of 2,000,000 bytes of `&` on
+each side makes 20 MB of HTML to draw, compress and send. So a file's work and
+its fallback share one allowance (`_WHOLE` in `prh/review.py`, 350,000,000
+units). The fallback's cost depends on its size alone, so it is set aside
+before any work is done: `_PLAIN` units for each byte the two texts take as
+HTML (an `&` is five bytes, a control character's picture three). The views
+get what is left, `MAX_WORK` at most. Only a file whose texts make over
+3.3 MB of HTML gets less than `MAX_WORK`; one that makes over 7.7 MB gets
+nothing, and is shown plain without its lines being matched. The server
+compresses a reply over 1 MiB at gzip level 1 (`_gzipped` in
+`prh/handler.py`; smaller replies stay at level 6 and are cached): level 6
+took four to ten times as long on a large plain diff. On the bench the
+slowest whole request for a fallback, gzip included, takes about 330 ms on
+Python 3.9; the target is 350 ms and the bench fails at 500 ms.
 
 The renderer (`prh/review.py`) bounds the rest by size. A file over 20,000
 lines or 2,000,000 bytes on either side never reaches the engine: its size is
 checked first, and it gets only a notice with its line counts. Each block's
 inline Markdown is rendered once, for both the engine's comparison and the
-views. In the review renderer only, a block over 2,000 characters is shown as
-literal text, so a side of 1,999 characters keeps its formatting and one of
-2,001 does not. Plan pages are rendered as before.
+views. In the review renderer only, a text over 2,000 characters is shown as
+literal text and gets no word marks. The rule applies to each string that is
+rendered: a block's content, or each cell of a table row. So a paragraph of
+1,999 characters keeps its formatting and one of 2,001 does not, while a
+table row of 2,401 characters in 400 short cells keeps the formatting of
+every cell. (An edited block over 2,000 characters, a table row included, is
+still paired with its old version by its word counts alone.) Plan pages are
+rendered as before.
+
+Every control character except TAB and LF is shown as its Unicode control
+picture (U+2400 plus its code, and U+2421 for DEL), by one helper
+(`_pictures`) that the views and both fallbacks share: a browser drops a NUL,
+reads a CR as a line break and draws nothing for the rest. A line's CR before
+its LF is its line ending, and is shown only where it changes. A CR that ends
+a file with no final newline is not a line ending, so it is shown as `␍`,
+before the "No newline at end of file" marker in a plain diff.
 
 ## Known limits
 
+- **A deleted file's text is not shown.** Its section has the Deleted badge
+  and the line "This file was deleted.", whatever the file's type. Showing the
+  deleted text is left to a later change (04c).
 - **Refresh is deferred.** Re-running for an existing `--id` refuses. Until
   then, move the old folder out of the plans folder (or delete it) and run
   again with the same `--id`: notes attach again where the same path and side
