@@ -209,13 +209,17 @@ tags: ["a a", "b"]
 - Each line between is `key: value`, at the start of the line.
 - A value is one of these:
   - quoted with `"` (no `"` or `\` inside) or with `'` (no `'` inside);
-  - a list in brackets of such values, or of plain words, with none left empty;
+  - a list in brackets of such values, or of plain words, with none left empty. The list is
+    split at every comma, so a quoted entry can't hold one: `tags: ["a,b"]` makes no card;
   - plain words, which don't start with a YAML symbol such as `-`, `&` or `!`. They hold
     no quotes, brackets, braces, `#`, `*` or backtick, and no `: `.
+- No value holds Markdown formatting, quoted or not: `title: "**bold**"`, a backtick or a
+  link makes no card.
 - The card shows the text as written, quotes and brackets included, so notes keep their
   place.
-- Frontmatter of any other shape shows as hubs before #47 showed it: a rule, a paragraph
-  and a rule.
+- Anything else renders as ordinary Markdown, as it did before #47. Each `---` line shows as
+  a rule, and the lines between show as Markdown, often one paragraph. An empty block (`---`
+  and then `---`) shows as two rules.
 
 ### Review plans
 

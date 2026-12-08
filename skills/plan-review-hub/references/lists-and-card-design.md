@@ -168,20 +168,23 @@ with classes, spans and line breaks added:
     escaped text.
   - If `inline_md` would add markup, or the stripped paragraph isn't `html.escape` of the
     joined lines, there is no card.
-  - It runs in `md_file_to_html`, the document entry point. The rest of the document renders
-    through `md_to_html` and is joined on. P2 adds nothing to `md_to_html`, so either part can
+  - It runs in `md_file_to_html`, the document entry point. The rest of the document (the
+    text after the closing `---`, as written, never split and rejoined) renders through
+    `md_to_html` and is joined on. P2 adds nothing to `md_to_html`, so either part can
     be reverted alone.
   - A prototype gave main's whole rendering this way for all 5,386 card-shaped documents tried.
 - **What makes a card.** The rules are unchanged from revision 1:
   - the document's first line is `---`, and a later line is `---`;
   - every line between is `key: value` at column 0;
   - the value is double-quoted with no `"` or `\` inside; single-quoted with no `'` inside; a
-    flow list of non-empty plain or quoted entries; or plain, with no YAML indicator first and
-    none of `"'[]{}#*` or a backtick, no `: `, and not ending in `:`;
+    flow list of non-empty plain or quoted entries, split at every comma (so a quoted entry
+    holding one makes no card); or plain, with no YAML indicator first and none of `"'[]{}#*`
+    or a backtick, no `: `, and not ending in `:`;
   - main's paragraph holds no inline markup.
 
-  Anything else is main's bytes. Exact bytes are pinned for: #47's five cases, a `---` inside a
-  fence, a flow mapping, a value with markup, and the synthetic field note's card.
+  Anything else is main's bytes: ordinary Markdown, where each `---` line is a rule. Exact bytes
+  are pinned for: #47's five cases, a `---` inside a fence, a flow mapping, a value with markup,
+  quoted or not, a comma inside a quoted list entry, and the synthetic field note's card.
 - **`assets/card.css`** holds the card's CSS (487 B, held to 600 B by a test). A plan or
   research page that shows a card links it once; any other page, fallbacks included, never
   does. The shared files gain 0 B.
