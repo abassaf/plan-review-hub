@@ -86,7 +86,7 @@ class Mutations(unittest.TestCase):
         with open(os.path.join(outbox_smoke.SKILL, "assets", "sync.js"), encoding="utf-8") as f:
             source = f.read()
         names = [name for name, _ in outbox_smoke.CHECKS]
-        self.assertEqual(len(outbox_smoke.MUTATIONS), 21)
+        self.assertEqual(len(outbox_smoke.MUTATIONS), 23)
         for rule, old, new, check in outbox_smoke.MUTATIONS:
             with self.subTest(rule=rule):
                 changed = outbox_smoke.mutated(source, old, new)

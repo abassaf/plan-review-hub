@@ -581,6 +581,36 @@ def stale_list(run):
     run.must("no-script-error", not tab.errors)
 
 
+def refusal(run):
+    """The hub refuses an add: it is not sent again until the note's Retry, which says so if it cannot take."""
+    tab, text = run.tab, "Refused by the hub."
+    run.online_add()
+    run.gate.plan = [("reply", 400, json.dumps({"ok": False, "error": "no such passage"}))]
+    tab.comment(PASSAGES[1], text)
+    refused = lambda: (tab.note(text) or {}).get("why") == "Not saved: no such passage"
+    run.must("refusal-is-stored", lambda: len(tab.stored(":e:")) == 1 and len(tab.stored(":q:")) == 1)
+    run.must("refusal-shown", lambda: refused() and tab.banner().startswith("1 change not saved"))
+    sent = lambda: len(run.gate.seen)
+    for when in ("", "-after-a-reload"):
+        tab.js("() => T.wake(40)")
+        run.skip(60)
+        tab.js("() => T.wake(40)")
+        run.quiet("not-sent-again" + when, sent)
+        run.must("still-refused" + when, sent() == 1 and refused() and tab.js("() => T.leaves()"))
+        tab.reload()
+    tab.js(NO_REMOVAL)
+    retry = lambda: tab.page.click(".fb-item:has-text('%s') button:has-text('Retry')" % text)
+    tab.js("() => sheet('cut-tray')")
+    retry()
+    run.must("retry-says-why", lambda: tab.note(text)["why"] == "Not retried: this browser could not remove it")
+    run.quiet("nothing-sent-by-that-retry", sent)
+    tab.js(REMOVAL)
+    retry()
+    run.must("saved-by-the-next-retry", lambda: tab.saved(text) and not tab.stored(":e:") and not tab.stored(":q:"))
+    run.must("once", sent() == 2 and sorted(run.hub.added("alpha").values()) == [1, 1])
+    run.must("no-script-error", not tab.errors)
+
+
 def discard(run):
     tab = run.tab
     run.online_add()
@@ -1763,7 +1793,7 @@ def bad_entry(run):
 CHECKS = [
     ("offline-two", offline_two), ("reply-shapes", reply_shapes), ("lost-reply", lost_reply),
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
-    ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
+    ("refusal", refusal), ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
     ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-memory-draft", back_memory_draft),
     ("back-memory-add", back_memory_add), ("back-editor", back_editor), ("slot-cas", slot_cas), ("editor-cancel", editor_cancel),
@@ -1777,7 +1807,7 @@ CHECKS = [
 STUB = {
     "offline-two": "banner-offline-1", "reply-shapes": "comment-replayed", "lost-reply": "replayed",
     "unknown-reply": "500-after-write-banner", "closed-after-commit": "replayed-with-the-cid",
-    "stale-list": "not-saved-by-the-list", "discard": "waiting-is-stored", "discard-fails": "waiting-is-stored",
+    "stale-list": "not-saved-by-the-list", "refusal": "refusal-is-stored", "discard": "waiting-is-stored", "discard-fails": "waiting-is-stored",
     "two-tabs": "first-tab-20-waiting", "duplicate-tab": "queued-in-first", "cross-page": "queued-on-alpha",
     "history": "memory-only-says-so", "submit-409": "draft-stored", "two-tab-drafts": "first-tab-draft-stored",
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
@@ -1802,6 +1832,9 @@ MUTATIONS = [
     ("the entry check removed", re.compile(r"if \(/\^q:.*?\) return \{k,", re.S), "return {k,", "bad-entry"),
     ("the wrong-hub pause held in memory only", "put('pause', '1')",
      "(kept.set('pause', '1'), mem.set('pause', 0))", "other-hub"),
+    ("a refused add sent again by itself", "put('e:' + e.cid, r.error);", "bad = SAVE;", "refusal"),
+    ("a Retry that cannot clear the refusal says nothing", "e.why = del('e:' + cid) ? 0 : 'Not retried: ' + CANT;",
+     "e.why = (del('e:' + cid), 0);", "refusal"),
     ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
     ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
     ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults"),

@@ -10,16 +10,17 @@ const tiny = one('.toast small'), stack = one('.toasts') || BODY.appendChild(el(
 const forget0 = forget, draw = render, evaluate = evaluateSelection;
 let hold, going, ready, stale, fall, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
 
-const raw = k => { try { return sessionStorage.getItem(k); } catch {} };
+const raw = k => { try { const v = sessionStorage.getItem(k); if (v === null || v.trim) return v; } catch {} };
 const parse = k => { try { return JSON.parse(kept.get(k)); } catch {} };
 const stamp = () => Date.now() * 100 + lostN++;  // in the order lost
-// a draft slot is written only while storage holds what this page last saw there (1); unread: 0.
+// a draft slot is written only while storage holds what this page last saw (1); unread: 0.
 // A later page's: never again, and this page's text is set aside
 const own = (k, v) => {
   const cur = at.has(k) ? raw(K + k) : at;
   if (cur === undefined) return 0;
   if (cur === at || cur === at.get(k) || cur === kept.get(k)) return 1;
   at.get(k) > 0 || at.set(k, stamp());
+  v ||= kept.get(k);
   kept.delete(k); mem.delete(k); stale = 1;
   if (v) put('lost:' + at.get(k), v);
 };
@@ -38,7 +39,7 @@ const out = k => { try { sessionStorage.removeItem(K + k); } catch {} return raw
 // gone only if storage says so, or cannot say and never had it
 const del = k => {
   const o = own(k);
-  if (o == null) return 1;
+  if (o == null) return;
   const got = o ? out(k) : void 0, ok = got === null || got === undefined && mem.get(k) === 0;
   if (ok) kept.delete(k), mem.delete(k), at.has(k) && at.set(k, null), banner();
   return ok;
@@ -66,7 +67,7 @@ const entry = (k, v) => {
 // storage again: a later page may have settled an add
 const sync = () => {
   let keys;
-  try { keys = Object.keys(sessionStorage).sort(); } catch {}
+  try { keys = Object.keys(sessionStorage).map(k => k.slice()).sort(); } catch {}
   if (hold = !keys) return;
   for (const k of kept.keys()) if (!mem.has(k) && !at.has(k) && !keys.includes(K + k)) kept.delete(k);
   for (const key of keys) {
@@ -91,13 +92,13 @@ skip = x => done.has(x.id) || es().some(e => e.id === x.id);
 sendAdd = it => {
   const cut = it._cut, cid = it.id.slice(cut ? 2 : 3), {id, srckey, srclabel, gstart, gend, text} = it, e = es().find(e => e.id === id);
   if (e) {
-    e.why = e.p = next = 0; del('e:' + cid);
+    e.p = next = 0; e.why = del('e:' + cid) ? 0 : 'Not retried: ' + CANT;
   } else {
     const k = 'q:' + (Date.now() + '').padStart(15, 0) + '-' + cid;
     put(k, JSON.stringify({u: cut ? CUT : ADD, at: location.pathname, b: {page: PAGE, hub: HUB, cid, srckey, srclabel, gstart, gend,
       ...cut ? {id, text, reason: it.reason} : {text: it.selection, comment: text}}}));
     q.set(k, entry(k, kept.get(k)));
-    del(P);  // the outbox first, the popup's text second
+    del(P);  // the outbox first, then the popup's text
   }
   drain();
 };
@@ -150,7 +151,7 @@ const go = async now => {
       // no reply: to the back, so it cannot hold the rest
       else return q.delete(e.k), q.set(e.k, e), rest('Offline');
     } catch {
-      // an add that throws is unknown too: on to the next
+      // an add that throws is unknown: on to the next
       e.on = 0; bad = SAVE;
     }
   }
@@ -194,11 +195,11 @@ const banner = () => {
   }
 };
 stack.prepend(live);
-// the stack scrolls inside the viewport, above the tab bar and a docked popup
+// the stack scrolls in the viewport, above the tab bar and a docked popup
 const lift = () => {
   const up = POP.hidden || POP.style.top ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
   stack.style.cssText = `display:grid;gap:8px;overflow:auto;bottom:calc(${up});max-height:calc(100dvh - (${up}) - 16px)`;
-  // a full-width sheet ends above the stack, clear of its buttons
+  // a full-width sheet ends above the stack
   const h = innerWidth > 900 ? 0 : stack.offsetHeight;
   all('.sheet').forEach(s => s.style.paddingBottom = (h && h + 24) + 'px');
 };
@@ -223,7 +224,7 @@ const stash = () => {
 render = () => { draw(); ready && stash(); };
 on('input', e => e.target.matches('.anno-edit') && stash());
 
-// the toast's Reload: every slot must read back as what the tab shows
+// the toast's Reload: every slot must read back as shown
 stay = () => {
   keep?.(); stash();
   let ok = raw(RELOAD) != null;
@@ -235,9 +236,9 @@ stay = () => {
 };
 unsent.push(() => q.size || lost()[0] || kept.has(D));
 addEventListener('pagehide', () => { epoch++; going = 0; clearTimeout(timer); for (const e of q.values()) e.on = 0; });
-// from the history cache: a later page's slots stay; reload if nothing is in memory only
+// back from the history cache: reload unless something is in memory only
 addEventListener('pageshow', () => {
-  [D, P, E].map(k => own(k, kept.get(k)));
+  [D, P, E].map(k => own(k));
   stale && !mem.size ? (unsent.length = 0, location.reload()) : drain();
 });
 addEventListener('online', () => drain());
