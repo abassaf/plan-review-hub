@@ -89,9 +89,9 @@ on('click', e => {
     // a.hash would percent-encode a non-ASCII id
     const to = byId(a.getAttribute('href').slice(1)), d = to.closest('details');
     if (d) d.open = true;
-    opener = sheet(''); to.scrollIntoView();
-    // once the link is followed, which focuses the page when it goes to a document
-    setTimeout(() => (to == d ? d.firstChild : to).focus());
+    opener = sheet(''); to.focus(); to.scrollIntoView();
+    // a document's summary, once the link is followed (which focuses the page), unless focus moved on
+    if (to == d) setTimeout(() => { const f = doc.activeElement; if (location.hash == '#' + d.id && (!f || f == BODY || f == a)) d.firstChild.focus(); });
   } else if (f && search) {
     status = f.dataset.f;
     all('.filter').forEach(x => x.ariaPressed = x === f);

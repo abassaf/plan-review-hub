@@ -3522,12 +3522,12 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("<div class='card'><h2>Which layout?</h2><div class='mock-grid'>",
                       page[:page.index("<form id='fbform'")])
         self.assertNotIn("prev-", page)
-        # hub.js closes the sheet a link is in and scrolls to its target, then, once the link
-        # is followed, focuses it, or a document's summary (the browser smoke checks it runs)
+        # hub.js closes the sheet a link is in, focuses and scrolls to its target, then, once a
+        # link to a document is followed, focuses its summary (the browser smoke checks it runs)
         script = read(os.path.join(ASSETS, "hub.js"))
         self.assertIn("closest('.sheet a[href^=\"#\"]')", script)
-        self.assertRegex(script, r"opener = sheet\(''\); to\.scrollIntoView\(\);\n.*\n"
-                                 r"\s+setTimeout\(\(\) => \(to == d \? d\.firstChild : to\)\.focus\(\)\);")
+        self.assertRegex(script, r"opener = sheet\(''\); to\.focus\(\); to\.scrollIntoView\(\);\n.*\n"
+                                 r"\s+if \(to == d\) setTimeout\(.*d\.firstChild\.focus\(\); \}\);\n")
         self.assertIn(".md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}", read(os.path.join(ASSETS, "hub.css")))
 
     def test_the_notes_button_is_named_by_its_label_and_count(self):

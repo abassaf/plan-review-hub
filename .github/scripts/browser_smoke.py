@@ -113,9 +113,22 @@ LISTED = " && document.querySelector('#doc-1>div').textContent === " + json.dump
     text_of(bench_hub.markdown.md_to_html(LISTS)))
 
 
-# choosing a document in the outline opens it and gives its summary the keyboard focus
-FOCUS = """ && (window.chose ||= (document.querySelector('.outline a[href="#doc-1"]').click(), true))
-  && document.querySelector('#doc-1').open && document.activeElement === document.querySelector('#doc-1>summary')"""
+def _again(then):
+    """Clicks the outline's link to doc-1 again, with a listener that runs then in a task the
+    click queues; window.kept says, 100 ms on, whether doc-1's summary was left unfocused."""
+    return ("(window.kept = false, (a => (a.addEventListener('click', () => setTimeout(() => { " + then + "; "
+            "setTimeout(() => window.kept = document.activeElement !== document.querySelector('#doc-1>summary'), 100); }), "
+            "{once: true}), a.click(), true))(document.querySelector('.outline a[href=\"#doc-1\"]')))")
+
+
+# choosing a document in the outline opens it and gives its summary the keyboard focus, but
+# not once the page has moved focus, or the address, on
+FOCUS = (""" && (window.chose ||= (document.querySelector('.outline a[href="#doc-1"]').click(), true))
+  && (window.focused ||= document.querySelector('#doc-1').open
+      && document.activeElement === document.querySelector('#doc-1>summary'))"""
+         " && (window.moved ||= " + _again("document.querySelector('#doc-0>summary').focus()") + ")"
+         " && (window.left ||= window.kept)"
+         " && (window.went ||= " + _again("location.hash = '#doc-0'") + ") && window.kept")
 
 
 BROWSERS = ("chromium", "webkit")
