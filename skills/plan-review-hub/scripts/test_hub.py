@@ -2286,7 +2286,8 @@ class InProcess(ProjectCase):
 
     def test_openspec_docs_of_the_wrong_type_are_found_as_when_left_out(self):
         loader = sys.modules["prh.loader"]
-        write(self.root, "openspec/changes/demo/proposal.md", "# Demo\n\nProposal words.\n")
+        # the first paragraph is the inferred tagline; only the document shows the second
+        write(self.root, "openspec/changes/demo/proposal.md", "# Demo\n\nTagline words.\n\nBody-only words.\n")
         serve.CFG["source"] = "openspec"
         address = self.quiet_server()
         with mock.patch.object(loader, "REPO", self.root):
@@ -2295,7 +2296,8 @@ class InProcess(ProjectCase):
                     write(self.root, "openspec/changes/demo/plan.json", {"docs": value, "decisions": value})
                     status, page = self.get_page(address, "/plan/demo")
                     self.assertEqual(status, 200)
-                    self.assertIn("Proposal words.", page)
+                    # a list of nothing but wrong items is still a list: an empty one, as written
+                    (self.assertNotIn if isinstance(value, list) else self.assertIn)("Body-only words.", page)
                     for path in ("/", "/version?plan=demo"):
                         self.assertEqual(self.get_status(address, path), 200, path)
 

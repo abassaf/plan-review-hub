@@ -75,7 +75,8 @@ A field that holds the wrong type is handled so the rest of the plan still shows
 
 - **Text fields** (`id`, `num`, `title`, `tagline`, `branch`, `effort`, `risk`,
   `headline`): `null` counts as left out. Any other value that is not a string makes
-  `plan.json` invalid, and the plan is not listed.
+  `plan.json` invalid. A plan in the plans folder is then not listed, while an OpenSpec
+  change or a sub-hub takes its defaults, as when it has no `plan.json`.
 - **Lists and objects** (`docs`, `mockups`, `decisions`, a decision's `options`):
   one of the wrong type, such as `"docs": 5` or an object where a list goes, counts as
   left out, as `null` does. An item of the wrong type in a list is skipped on its own.
