@@ -988,6 +988,10 @@ class PageFrame(ProjectCase):
                            ("research", pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, ""))):
             # after hub.js, whose names it uses
             self.assertEqual(tags(page), ["hub.js", "sync.js"], view)
+        # a frontmatter card changes neither (#47)
+        write(self.plans, "x/a.md", FrontmatterCard.NOTE)
+        for page in (serve.render_plan(plans[0], plans, ""), pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, "")):
+            self.assertEqual((page.count(CARD), tags(page)), (1, ["hub.js", "sync.js"]))
         for view, page in (("index", serve.render_index(plans, "")),
                            ("style guide", sys.modules["prh.styleguide"].render_styleguide(""))):
             self.assertEqual(tags(page), ["hub.js"], view)
