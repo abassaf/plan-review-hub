@@ -364,11 +364,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if not doc:
                 return self._404(f"Unknown research doc '{did}'")
             theme_css = load_theme_css()
+            failed = None
             try:
                 page = render_doc(doc, theme_css)
             except UnreadableDocument:  # gone, not a regular file or undecodable since it was listed
-                return self._404(f"Unknown research doc '{did}'")
+                failed = 404
             except OSError:  # building the page around it: the default traceback would print a path
+                failed = 500
+            # replied to out here: in an except, a failed write would log what it caught, paths and all
+            if failed == 404:
+                return self._404(f"Unknown research doc '{did}'")
+            if failed:
                 print("  [docs] could not render")
                 return self._send(500, "500 Internal Server Error", "text/plain")
             return self._page(page)

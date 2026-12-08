@@ -2640,6 +2640,58 @@ class InProcess(ProjectCase):
             self.assertIn("UnicodeDecodeError", log.getvalue())  # logged before the close
             self.assertEqual(self.get_status(address, "/docs/real"), 200)
 
+    def failing_reply_once(self):
+        """The next reply's write fails once its headers are out."""
+        end_headers, failures = serve.HubHandler.end_headers, [OSError(errno.EIO, "reply write failed")]
+
+        def write_then_fail(handler):
+            end_headers(handler)
+            if failures:
+                raise failures.pop()
+
+        return mock.patch.object(serve.HubHandler, "end_headers", write_then_fail)
+
+    def cut_off_status(self, address, path):
+        """The status of a reply whose body never comes."""
+        conn = http.client.HTTPConnection(*address, timeout=2)
+        with contextlib.closing(conn):
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            with self.assertRaises(http.client.IncompleteRead):
+                resp.read()
+            return resp.status
+
+    def assert_only_the_write_is_logged(self, log, path):
+        self.assertEqual((log.count("Traceback"), log.count("reply write failed")), (1, 1), log)
+        self.assertNotIn("During handling of the above exception", log)
+        self.assertNotIn(path, log)
+
+    def test_a_500_that_cannot_be_written_logs_no_render_error(self):
+        css = os.path.join(sys.modules["prh.shell"].REPO, "assets", "hub.css")
+        with self.stylesheet_failing_once(OSError(errno.EIO, "I/O error", css)) as (address, log):
+            with self.failing_reply_once():
+                self.assertEqual(self.cut_off_status(address, "/docs/real"), 500)
+            self.assert_only_the_write_is_logged(log.getvalue(), css)
+            self.assertIn("  [docs] could not render\n", log.getvalue())
+            self.assertEqual(self.get_status(address, "/docs/real"), 200)
+
+    def test_a_404_that_cannot_be_written_logs_no_read_error(self):
+        pages = sys.modules["prh.pages"]
+        doc = write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        address = self.serve_in_process(serve.HubHandler, quiet_errors=False)
+        render, log = pages.md_file_to_html, io.StringIO()
+
+        def garble_then_render(path, *args):
+            self.garble(path)
+            return render(path, *args)
+
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            with mock.patch.object(pages, "md_file_to_html", garble_then_render), self.failing_reply_once():
+                self.assertEqual(self.cut_off_status(address, "/docs/real"), 404)
+            self.assert_only_the_write_is_logged(log.getvalue(), doc)
+            write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+            self.assertEqual(self.get_status(address, "/docs/real"), 200)
+
     def test_an_undecodable_openspec_proposal_takes_the_defaults(self):
         loader = sys.modules["prh.loader"]
         self.garble(write(self.root, "openspec/changes/demo/proposal.md", ""))
