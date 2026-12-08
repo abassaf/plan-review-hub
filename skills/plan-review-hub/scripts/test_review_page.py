@@ -13,8 +13,10 @@ import os
 import random
 import re
 import shutil
+import stat
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -455,10 +457,37 @@ class CostTests(ReviewPageCase):
         self.assertEqual((md.call_count, code.call_count), (0, 1))  # only the file at the limit was diffed
         for n in (1, 2, 4):
             self.assertNotIn("data-srckey", self.section(page, n))  # no root, so no note can anchor there
-        # a count reads no more than _COUNT_MAX, then says "more than"
+        # a count reads no more than _COUNT_MAX and a byte, then says "more than"
         with mock.patch.object(review, "_COUNT_MAX", 3000000):
-            page = self.page([self.entry("huge.txt", "ab\n" * 1000000, "ab\n" * 1000001)])
+            page = self.page([self.entry("huge.txt", "ab\n" * 1000001, "ab\n" * 1000000 + "c")])
         self.assertIn("Too large to review here: more than 1,000,000 lines before, more than 1,000,000 after.", page)
+
+    def test_a_count_that_ends_at_the_cap_is_exact(self):
+        # a file of exactly _COUNT_MAX bytes is counted to its end, a last line with
+        # no newline included; one byte longer and the count is "more than"
+        from prh import review
+        cap, half = 3000000, "a" * 1499999 + "\n"
+        plan, reads = os.path.join(self.plans, "rev"), []
+        real = review._take
+
+        def take(fh):
+            read = fh.read
+            fh.read = lambda n=-1: reads.append(n) or read(n)  # noqa: E731
+            return real(fh)
+
+        with mock.patch.object(review, "_COUNT_MAX", cap), mock.patch.object(review, "_take", take):
+            for text, count in ((half + half, (2, False)), (half + "b" * 1500000, (2, False)),
+                                (half + half + "c", (2, True)), (half + "b" * 1500001, (1, True)),
+                                ("ab\n" * 1000000, (1000000, False)), ("a" * cap, (1, False)),
+                                ("a" * (cap + 1), (0, True))):
+                del reads[:]
+                self.write("after/cap.txt", text)
+                self.assertEqual(review._load(plan, "after/cap.txt"), count, (len(text), text[-2:]))
+                self.assertTrue(all(0 < n <= 1 << 20 for n in reads) and sum(reads) == cap + 1, reads)
+            self.write("before/cap.txt", half + half)
+            self.write("after/cap.txt", half + "b" * 1500000)
+            page = self.page([{"path": "cap.txt", "before": "before/cap.txt", "after": "after/cap.txt"}])
+        self.assertIn("Too large to review here: 2 lines before, 2 after.", page)
 
     def test_a_large_snapshot_is_not_read_whole(self):
         # over MAX_BYTES, a snapshot is read in chunks for its count, never at once
@@ -663,9 +692,51 @@ class ContainmentTests(ReviewPageCase):
     def test_without_dir_fd_each_part_is_checked(self):
         from prh import review
         rels = self.links()
+        plan = os.path.join(self.plans, "rev")
         with mock.patch.object(review, "_WALK", False):
             self.refused(rels)
-            self.assertEqual(review.snapshot(os.path.join(self.plans, "rev"), "after/deep/ok.md"), "fine\n")
+            self.assertEqual(review.snapshot(plan, "after/deep/ok.md"), "fine\n")
+            # a link the check does not see as one still can't lead out of the plan folder
+            unseen = types.SimpleNamespace(S_ISLNK=lambda mode: False, S_ISREG=stat.S_ISREG)
+            with mock.patch.object(review, "stat", unseen):
+                self.assertEqual(review.snapshot(plan, "after/in-dir/ok.md"), "fine\n")
+                self.assertIsNone(review.snapshot(plan, "after/deep/out-dir/secret.md"))
+
+    def test_an_openspec_snapshot_is_read_with_and_without_dir_fd(self):
+        # an OpenSpec change is listed from openspec/changes, not plansDir: its
+        # snapshots are checked against the change folder, in both readers
+        from prh import review
+        changes = os.path.join(self.root, "openspec", "changes")
+        change = os.path.join(changes, "rev")
+        for rel, text in (("before/a.md", "x\n"), ("after/a.md", "y\n"), ("after/deep/ok.md", "fine\n"),
+                          ("summary.md", "# Review summary\n")):
+            os.makedirs(os.path.dirname(os.path.join(change, rel)), exist_ok=True)
+            with open(os.path.join(change, rel), "w") as f:
+                f.write(text)
+        with open(os.path.join(change, "plan.json"), "w") as f:
+            json.dump({"kind": "review", "title": "Review: t3/x",
+                       "docs": ["summary.md", {"path": "a.md", "before": "before/a.md", "after": "after/a.md"}]}, f)
+        os.makedirs(self.plans)  # plansDir is another folder
+        with open(os.path.join(self.root, "secret.md"), "w") as f:
+            f.write("SECRET\n")
+        os.symlink(os.path.join(self.root, "secret.md"), os.path.join(change, "after", "out.md"))
+        os.symlink(os.path.join(change, "after", "deep"), os.path.join(change, "after", "in-dir"))
+        os.symlink(change, os.path.join(changes, "linked"))
+        with mock.patch.object(loader, "REPO", self.root), mock.patch.dict(loader.CFG, source="openspec"):
+            plans = loader._load_openspec(changes)
+            plan = [p for p in plans if p["id"] == "rev"][0]
+            for walk in (True, False):
+                with mock.patch.object(review, "_WALK", walk):
+                    self.assertEqual(review.snapshot(change, "after/a.md"), "y\n", walk)
+                    self.assertEqual(review.snapshot(change, "after/deep/ok.md"), "fine\n", walk)
+                    review._views.cache_clear()
+                    section = self.section(pages.render_plan(plan, plans, ""), 1)
+                    self.assertIn("class='rv'", section, walk)
+                    self.assertNotIn(review.MISSING, section, walk)
+                    # a link in the change, and a change folder that is a link, are still refused
+                    for pdir, rel in ((change, "after/out.md"), (change, "after/in-dir/ok.md"),
+                                      (os.path.join(changes, "linked"), "after/a.md")):
+                        self.assertIsNone(review.snapshot(pdir, rel), (walk, rel))
 
     def test_a_link_swapped_in_before_any_open_is_not_followed(self):
         # the walk has no separate check: each part, the plan folder's own included, is

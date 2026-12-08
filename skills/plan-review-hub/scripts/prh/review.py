@@ -113,16 +113,16 @@ def _read_walk(listing, parts, take):
         return take(fh)
 
 
-def _read_checked(listing, parts, take):
-    """_read_walk without dir_fd: no part may be a link (or junction), and the file
-    opened must be the one checked."""
+def _read_checked(listing, parts, take, pdir):
+    """_read_walk without dir_fd: no part may be a link (or junction), the file must
+    resolve inside the plan folder pdir, and the file opened must be the one checked."""
     path = listing
     for part in parts:
         path = os.path.join(path, part)
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:  # a reparse point
             return None
-    if not stat.S_ISREG(st.st_mode) or not _doc_in_plan(os.path.join(listing, *parts[:-1]), path):
+    if not stat.S_ISREG(st.st_mode) or not _doc_in_plan(pdir, path):
         return None
     with open(path, "rb") as fh:
         now = os.fstat(fh.fileno())
@@ -133,7 +133,7 @@ def _read_checked(listing, parts, take):
 # counts. Its size is checked before it is read, so a huge snapshot costs one count.
 MAX_LINES = 20000
 MAX_BYTES = 2000000
-_COUNT_MAX = 64 << 20  # a count reads no more than this; past it, "more than"
+_COUNT_MAX = 64 << 20  # a count reads this and one byte more; a longer file has "more than"
 
 
 def _take(fh):
@@ -145,12 +145,13 @@ def _take(fh):
         lines = head.count(b"\n") + (bool(head) and not head.endswith(b"\n"))
         return head if lines <= MAX_LINES else (lines, False)
     count, read, last = head.count(b"\n"), len(head), head[-1:]
-    while read < _COUNT_MAX:
-        chunk = fh.read(min(1 << 20, _COUNT_MAX - read))
+    while True:
+        chunk = fh.read(min(1 << 20, max(_COUNT_MAX - read, 1)))  # at the cap, one byte: is this the end?
         if not chunk:
             return count + (last not in (b"", b"\n")), False
+        if read >= _COUNT_MAX:
+            return count, True
         count, read, last = count + chunk.count(b"\n"), read + len(chunk), chunk[-1:]
-    return count, True
 
 
 def _load(pdir, rel):
@@ -167,7 +168,10 @@ def _load(pdir, rel):
         folder = os.path.relpath(os.path.abspath(pdir), listing).split(os.sep)  # (another drive: ValueError)
         if folder[0] in (os.curdir, os.pardir):
             return None
-        data = (_read_walk if _WALK else _read_checked)(listing, folder + parts, _take)
+        if _WALK:
+            data = _read_walk(listing, folder + parts, _take)
+        else:
+            data = _read_checked(listing, folder + parts, _take, pdir)
         return data.decode("utf-8") if isinstance(data, bytes) else data
     except (OSError, ValueError):  # a path the file system can't take; not UTF-8
         return None
