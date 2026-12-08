@@ -7,6 +7,7 @@ Standard library only. Run: python3 -m unittest skills/plan-review-hub/scripts/t
 
 import copy
 import difflib
+import itertools
 import json
 import os
 import random
@@ -438,44 +439,42 @@ def rewritten_runs(runs, size, heading, words_per_line=(10, 16)):
     return "".join(before), "".join(after)
 
 
-class Spent:
-    """Patches the engine's meters: each one made is kept in .meters, with every
-    charge it refused in .refused, and the matchers of the searches started in
-    .searches.
-    budget and fallback, when given, replace _MAX_WORK and _FALLBACK_WORK."""
+class Spy:
+    """Patches the engine's Budget: each one made is kept in .budgets, every charge
+    refused in .refused as (work, what was left), the units charged by each function
+    in .by, and the matchers of the searches started in .searches. units, when given,
+    replaces MAX_WORK."""
 
-    def __init__(self, budget=None, fallback=None):
-        self.budget, self.fallback = budget, fallback
-        self.meters, self.refused, self.searches = [], [], []
+    def __init__(self, units=None):
+        self.units = units
+        self.budgets, self.refused, self.searches, self.by = [], [], [], {}
 
     def __enter__(self):
         spy = self
-        made, charge = diff._meter, diff._Meter.charge
+        init, charge, search = diff.Budget.__init__, diff.Budget.charge, diff._Matcher.find_longest_match
 
-        def charged(m, work, stage=False):
+        def made(b, units=None):
+            init(b, units)
+            spy.budgets.append(b)
+
+        def charged(b, work):
+            step = sys._getframe(1).f_code.co_name
             try:
-                charge(m, work, stage)
-            except diff._TooCostly:
-                spy.refused.append((work, m.left, m.spent, stage))
+                charge(b, work)
+            except diff.Spent:
+                spy.refused.append((work, b.left))
                 raise
-
-        def meter():
-            spy.meters.append(made())
-            return spy.meters[-1]
-
-        search = diff._MeteredMatcher.find_longest_match
+            spy.by[step] = spy.by.get(step, 0) + work
 
         def counted(sm, *args):
             spy.searches.append(sm)
             return search(sm, *args)
 
-        self.patches = [mock.patch.object(diff, "_meter", meter),
-                        mock.patch.object(diff._Meter, "charge", charged),
-                        mock.patch.object(diff._MeteredMatcher, "find_longest_match", counted)]
-        if self.budget is not None:
-            self.patches.append(mock.patch.object(diff, "_MAX_WORK", self.budget))
-        if self.fallback is not None:
-            self.patches.append(mock.patch.object(diff, "_FALLBACK_WORK", self.fallback))
+        self.patches = [mock.patch.object(diff.Budget, "__init__", made),
+                        mock.patch.object(diff.Budget, "charge", charged),
+                        mock.patch.object(diff._Matcher, "find_longest_match", counted)]
+        if self.units is not None:
+            self.patches.append(mock.patch.object(diff, "MAX_WORK", self.units))
         for p in self.patches:
             p.start()
         return self
@@ -485,114 +484,228 @@ class Spent:
             p.stop()
 
     def check(self, case):
-        """Every meter stayed within its budget, and every refusal took nothing."""
-        for m in self.meters:
-            case.assertGreaterEqual(m.left, 0)
-            case.assertLessEqual(m.spent, diff._MAX_WORK if self.budget is None else self.budget)
-        for work, left, spent, stage in self.refused:
-            case.assertTrue(work > left or (stage and spent + work > (
-                diff._FALLBACK_WORK if self.fallback is None else self.fallback)))
+        """Every budget stayed within its units, and every refusal took nothing."""
+        for b in self.budgets:
+            case.assertGreaterEqual(b.left, 0)
+            case.assertEqual(b.spent, sum(self.by.values()) if len(self.budgets) == 1 else b.spent)
+        for work, left in self.refused:
+            case.assertGreater(work, left)
 
 
-def unmetered_work(fn, *args, **kw):
-    """The work fn(*args) does with no budget."""
-    inf = float("inf")
-    with Spent(inf, inf) as spy:
+def need(fn, *args, **kw):
+    """The units fn(*args) charges with nothing to stop it."""
+    with Spy(float("inf")) as spy:
         fn(*args, **kw)
-    return spy.meters[0].spent
+    return spy.budgets[0].spent
 
 
-class MeterTests(unittest.TestCase):
-    """The meter bounds a whole file's matching work, and charges each step before
-    it runs: a step the balance can't pay for never runs. When line or block
-    matching can't be paid for, the file falls back to the plain unified diff;
-    once pairing and word diffs have spent the rest, the blocks or lines left
-    stay plain deletes and inserts, or one whole replace. No test here times
-    anything: bench_hub.py does."""
+class BudgetTests(unittest.TestCase):
+    """One budget bounds a whole file's work, and each step is charged before it
+    runs: a step the balance can't pay for never runs, and the file is then the
+    plain unified diff, whatever step that was. No test here times anything:
+    bench_hub.py does."""
 
     def test_a_charge_past_the_balance_is_refused_and_takes_nothing(self):
-        m = diff._Meter(100, 60)
-        with self.assertRaises(diff._TooCostly):
-            m.charge(101)
-        self.assertEqual((m.left, m.spent), (100, 0))
-        m.charge(50, stage=True)
-        with self.assertRaises(diff._TooCostly):
-            m.charge(20, stage=True)  # past the fallback stage's 60
-        m.charge(20)
-        self.assertEqual((m.left, m.spent), (30, 70))
+        b = diff.Budget(100)
+        with self.assertRaises(diff.Spent):
+            b.charge(101)
+        self.assertEqual((b.left, b.spent), (100, 0))
+        b.charge(100)
+        with self.assertRaises(diff.Spent):
+            b.charge(1)
+        self.assertEqual((b.left, b.spent), (0, 100))
+        self.assertEqual((diff.Budget().left, diff.Budget(0).left), (diff.MAX_WORK, 0))
 
-    def test_a_search_charges_each_item_before_scanning_it(self):
-        # _SEARCH, then before each before line it scans, _SCAN and _OCC per
-        # occurrence of the line in the after range: a line absent from the after
-        # side still costs a lookup
+    def test_a_search_charges_each_step_before_taking_it(self):
+        theirs = lambda a, b, *r: difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match(*r)  # noqa: E731
+        # no pair of a is in b: its pairs are one stretch, taken in one step, and the
+        # search for one item stops at the first item of a that b holds
         a, b = ["x\n", "gone\n", "y\n"], ["y\n", "y\n", "x\n"]
         setup = diff._CALL + diff._ITEM * 6
-        x, gone, y = diff._SCAN + diff._OCC, diff._SCAN, diff._SCAN + 2 * diff._OCC
-        meter = diff._Meter()
-        sm = diff._MeteredMatcher(a, b, meter)
-        self.assertEqual(sm.find_longest_match(0, 3, 0, 3),
-                         difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match(0, 3, 0, 3))
-        self.assertEqual(meter.spent, setup + diff._SEARCH + x + gone + y)
-        self.assertEqual(diff._MeteredMatcher(a, b, meter).find_longest_match(0, 3, 1, 2).size, 1)
-        # in b[1:2] only one "y\n" is in range
-        self.assertEqual(meter.spent, 2 * (setup + diff._SEARCH) + x + gone + y + 3 * diff._SCAN + diff._OCC)
-        with Spent() as spy:
-            meter = diff._Meter(setup + diff._SEARCH + x + gone)
-            sm = diff._MeteredMatcher(a, b, meter)
-            with self.assertRaises(diff._TooCostly):
-                sm.find_longest_match(0, 3, 0, 3)
-        # charged for the two lines it scanned, and refused the third
-        self.assertEqual((meter.left, meter.spent), (0, setup + diff._SEARCH + x + gone))
-        self.assertEqual(spy.refused, [(y, 0, meter.spent, False)])
-        with self.assertRaises(diff._TooCostly):
-            diff._MeteredMatcher(a, b, diff._Meter(setup - 1))
+        first = diff._GROUPS * 6 + diff._SEARCH + 2 * diff._SCAN
+        budget = diff.Budget()
+        sm = diff._Matcher(a, b, budget)
+        self.assertEqual(budget.spent, setup)
+        self.assertEqual(sm.find_longest_match(0, 3, 0, 3), theirs(a, b, 0, 3, 0, 3))
+        self.assertEqual(budget.spent, setup + first)
+        # the groups are made once; in b[0:2] "x\n" has no place, so "gone\n" and "y\n" are scanned too
+        self.assertEqual(sm.find_longest_match(0, 3, 0, 2), theirs(a, b, 0, 3, 0, 2))
+        self.assertEqual(budget.spent, setup + first + diff._SEARCH + 4 * diff._SCAN)
+        with Spy() as spy:
+            budget = diff.Budget(setup + first - 1)
+            with self.assertRaises(diff.Spent):
+                diff._Matcher(a, b, budget).find_longest_match(0, 3, 0, 3)
+        # charged for the stretch it took, and refused the item
+        self.assertEqual((budget.left, budget.spent), (diff._SCAN - 1, setup + first - diff._SCAN))
+        self.assertEqual(spy.refused, [(diff._SCAN, diff._SCAN - 1)])
+        with self.assertRaises(diff.Spent):
+            diff._Matcher(a, b, diff.Budget(setup - 1))
+        # a pair with several places costs _OCC for each place in the range searched
+        a, b = [1, 2, 1, 2], [1, 2, 1, 2, 1, 2]
+        budget = diff.Budget()
+        sm = diff._Matcher(a, b, budget)
+        self.assertEqual(sm.find_longest_match(0, 4, 0, 6), theirs(a, b, 0, 4, 0, 6))
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 10 + diff._SEARCH
+                         + 3 * diff._SCAN + 8 * diff._OCC)
+        self.assertEqual(sm.find_longest_match(0, 4, 2, 5), theirs(a, b, 0, 4, 2, 5))  # pairs at 2 and 3 only
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 10 + 2 * diff._SEARCH
+                         + 6 * diff._SCAN + 11 * diff._OCC)
+        # one it can't pay for is refused, after the items scanned so far are charged
+        some = diff._CALL + diff._ITEM * 10 + diff._GROUPS * 10 + diff._SEARCH + diff._SCAN + 3 * diff._OCC
+        budget = diff.Budget(some + 1)
+        with self.assertRaises(diff.Spent):
+            diff._Matcher(a, b, budget).find_longest_match(0, 4, 0, 6)
+        self.assertEqual((budget.left, budget.spent), (1, some))
+        # nothing in common: every item of a is looked up
+        budget = diff.Budget()
+        self.assertEqual(diff._Matcher([1, 2, 3], [4, 5], budget).find_longest_match(0, 3, 0, 2), theirs([1, 2, 3], [4, 5], 0, 3, 0, 2))
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 5 + diff._GROUPS * 5 + diff._SEARCH + 4 * diff._SCAN)
+        # a long sequence is searched by fours first, then by pairs: two sizes of group
+        a, b = list(range(120)), list(range(60, 180))
+        budget = diff.Budget()
+        self.assertEqual(diff._Matcher(a, b, budget).find_longest_match(0, 120, 0, 120), theirs(a, b, 0, 120, 0, 120))
+        # by fours: one stretch b lacks, then one run of 57 fours, each a place after the last
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 240 + 2 * diff._GROUPS * 240 + diff._SEARCH
+                         + 2 * diff._SCAN)
 
-    def test_the_metered_search_matches_difflib(self):
+    def test_the_search_matches_difflib(self):
         rng = random.Random(2)
-        for _ in range(2000):
-            k = rng.randint(1, 6)
-            a = [rng.randint(0, k) for _ in range(rng.randint(0, 30))]
-            b = [rng.randint(0, k) for _ in range(rng.randint(0, 30))]
-            self.assertEqual(diff._MeteredMatcher(a, b, diff._Meter()).get_opcodes(),
-                             difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes(), (a, b))
+        for long in (diff._LONG, 3):  # 3: short sequences are searched by fours too
+            with mock.patch.object(diff, "_LONG", long):
+                for case in range(1500):
+                    if case % 3:
+                        k = rng.randint(1, 6)
+                        a = [rng.randint(0, k) for _ in range(rng.randint(0, 40))]
+                        b = [rng.randint(0, k) for _ in range(rng.randint(0, 40))]
+                    else:  # mostly distinct items, with parts moved, dropped and repeated: long runs
+                        a = list(range(rng.randint(0, 60)))
+                        b = list(a)
+                        for _ in range(rng.randint(0, 5)):
+                            i, j, at = (rng.randint(0, len(b)) for _ in range(3))
+                            part = b[min(i, j):max(i, j)]
+                            b = b[:min(i, j)] + b[max(i, j):] if rng.random() < .5 else b
+                            b[at:at] = part if rng.random() < .7 else [-1]
+                    theirs = difflib.SequenceMatcher(None, a, b, autojunk=False)
+                    ours = diff._Matcher(a, b, diff.Budget(float("inf")))
+                    self.assertEqual(ours.get_opcodes(), theirs.get_opcodes(), (a, b))
+                    (alo, ahi), (blo, bhi) = (sorted(rng.randint(0, len(s)) for _ in range(2)) for s in (a, b))
+                    self.assertEqual(ours.find_longest_match(alo, ahi, blo, bhi),
+                                     theirs.find_longest_match(alo, ahi, blo, bhi), (a, b, alo, ahi, blo, bhi))
 
     def test_a_ratio_the_balance_cant_pay_for_is_not_scored(self):
         a, b = list("abcdefgh"), list("abcdxfgh")
         setup = diff._CALL + (diff._ITEM + diff._QUICK) * 16
-        with Spent() as spy:
-            self.assertEqual(diff._ratio(a, b, diff._Meter(setup)), 0.0)
-            self.assertEqual(len(spy.searches), 1)
-            self.assertEqual([work for work, *_ in spy.refused], [diff._SEARCH])
-            self.assertEqual(diff._ratio(a, b, diff._Meter()), 0.875)
+        self.assertEqual(diff._ratio(a, b, diff.Budget()), 0.875)
+        with Spy() as spy:
+            with self.assertRaises(diff.Spent):
+                diff._ratio(a, b, diff.Budget(setup))
+        self.assertEqual((len(spy.searches), spy.refused), (1, [(diff._GROUPS * 16, 0)]))
         # nor is its quick_ratio, when the balance pays only for the set-up
-        with Spent() as spy, mock.patch.object(difflib.SequenceMatcher, "quick_ratio",
-                                               side_effect=AssertionError("unpaid quick_ratio")):
-            self.assertEqual(diff._ratio(a, b, diff._Meter(diff._CALL + diff._ITEM * 16)), 0.0)
-        self.assertEqual([work for work, *_ in spy.refused], [diff._QUICK * 16])
+        with Spy() as spy, mock.patch.object(difflib.SequenceMatcher, "quick_ratio",
+                                             side_effect=AssertionError("unpaid quick_ratio")):
+            with self.assertRaises(diff.Spent):
+                diff._ratio(a, b, diff.Budget(diff._CALL + diff._ITEM * 16))
+        self.assertEqual(spy.refused, [(diff._QUICK * 16, 0)])
 
-    def test_repetitive_12000_lines_fall_back_without_running_unpaid_searches(self):
-        # every line occurs 120 times on each side: no count difference to stop
-        # early, and too many candidates for line matching's share of the budget
+    def test_each_step_is_charged_its_units(self):
+        # one edited paragraph between unchanged blocks, and one edited fence line
+        before = "# T\n\nalpha beta gamma\n\n- one\n\n```\nx = 1\ny = 2\n```\n"
+        after = "# T\n\nalpha beta delta\n\n- one\n\n```\nx = 1\ny = 3\n```\n"
+        with Spy() as spy:
+            r = diff.diff_markdown(before, after)
+        self.assertEqual([o["op"] for o in r["ops"]], ["equal", "replace", "equal", "replace"])
+        d = diff
+        self.assertEqual(spy.by.pop("find_longest_match") > 0, True)  # counted in the search test
+        self.assertEqual(spy.by, {
+            # two texts of 10 lines (and the text after the last "\n") and 50 characters
+            "parse_blocks": 2 * (d._LINE * 11 + d._CHAR * 50),
+            "align": d._ROW * 8,
+            # nine matchers: the lines (3 to 9 of each side), the block keys (2 to 4), the
+            # paragraphs' three words and the fences' six, the paragraphs' five tokens, the
+            # fences' second lines twice (once stripped, to pair them), and the lines "y = 2"
+            # and "y = 3" by character, then by their five tokens
+            "__init__": 9 * d._CALL + d._ITEM * (14 + 6 + 6 + 12 + 10 + 2 + 2 + 10 + 10),
+            # each side's paragraph and fence, to pair them
+            "words": d._WORDS * 2 * (len("alpha beta gamma") + len("x = 1\ny = 2\n")),
+            "_ratio": d._QUICK * (6 + 12 + 10),
+            "_pair_in_order": d._CELL * 3,  # the paragraphs, the fences, and the fence's lines
+            "_block_words": d._ROW,
+            "_word_diff": d._WORDS * (2 * len("alpha beta gamma") + 2 * len("y = 2")),
+            "_hunks": d._ROW * 4,
+        })
+        with Spy() as spy:
+            diff.code_diff("a\nb = 1\nc\n", "a\nb = 2\nc\n")
+        self.assertEqual({k: v for k, v in spy.by.items() if k != "find_longest_match"}, {
+            "__init__": 4 * d._CALL + d._ITEM * (2 + 2 + 10 + 10), "_hunks": d._ROW * 6,
+            "_pair_in_order": d._CELL, "_ratio": d._QUICK * 10, "_word_diff": d._WORDS * 10})
+        # blocks left over in two regions are weighed against each other, to find one moved and edited
+        before = "# A\n\nThe quick brown fox jumps.\n\n# B\n\nOther words here.\n"
+        after = "# A\n\n# B\n\nOther words here.\n\nThe quick brown fox leaps.\n"
+        with Spy() as spy:
+            r = diff.diff_markdown(before, after)
+        self.assertEqual([o["op"] for o in r["ops"]], ["equal", "equal", "equal", "move"])
+        self.assertEqual(spy.by["align"], d._ROW * 8 + d._CELL)
+        # a table cell and frontmatter cost more to parse, and are charged for it
+        budget = diff.Budget()
+        diff.parse_blocks("---\nk: v\n---\n|a|b|\n", budget)
+        self.assertEqual(budget.spent, d._LINE * 5 + d._CHAR * 19 + d._BAR * 3 + d._FM * 13)
+
+    def test_when_the_budget_runs_out_the_whole_file_is_the_plain_diff(self):
+        # at any step: matching lines or blocks, pairing, word diffs, a fence's lines
+        body = ["l%d\n" % (i % 50) for i in range(150)]
+        fence = ("```\n" + "".join(body) + "```\n",
+                 "```\n" + "".join("x\n" if i % 10 == 0 else line for i, line in enumerate(body)) + "```\n")
+        for name, fn, (a, b) in (("code", diff.code_diff, rewritten_runs(4, 8, "def section_%d():\n")),
+                                 ("md", diff.diff_markdown, rewritten_runs(3, 8, "## Section %d\n")),
+                                 ("one region", diff.diff_markdown, rewritten_runs(1, 6, "## Section %d\n", (60, 80))),
+                                 ("fence", diff.diff_markdown, fence),
+                                 ("words", diff.diff_markdown, ("- the quick brown fox\n", "- the slow brown fox\n"))):
+            total = need(fn, a, b)
+            with Spy(total) as spy:
+                full = fn(a, b)
+            self.assertEqual((full["too_large"], spy.refused), (False, []), name)
+            matched = diff.unified(a, b, full["line_ops"])
+            coarse = fn(a, b, max_changed=0)["unified"]
+            for units in [total - 1] + [total * k // 40 for k in (30, 20, 10, 3, 1, 0)]:
+                with Spy(units) as spy:
+                    r = fn(a, b)
+                spy.check(self)
+                self.assertTrue(r["too_large"] and spy.refused, (name, units))
+                self.assertLessEqual(spy.budgets[0].spent, units)
+                self.assertIn(r["unified"], (matched, coarse), (name, units))
+                self.assertFalse(r.get("hunks") or r.get("ops"), (name, units))
+                # the lines' matching is kept when it was paid for, and one replace when not
+                if units in (total - 1, 0):
+                    self.assertEqual(r["unified"], matched if units else coarse, (name, units))
+            self.assertNotEqual(matched, coarse, name) if name in ("code", "md", "fence") else None
+
+    def test_blocks_that_cant_be_matched_are_never_aligned_coarsely(self):
+        # 250 delimiter rows against 250 others: blocks that are never paired or moved, so
+        # nothing after their matching is charged. The budget can't set up their matcher:
+        # align refuses, and does not give 250 deletes and 250 inserts for nothing
+        ba, bb = diff.parse_blocks("|---|\n" * 250), diff.parse_blocks("|:--|\n" * 250)
+        self.assertEqual(len(diff.align(ba, bb)), 500)
+        with self.assertRaises(diff.Spent):
+            diff.align(ba, bb, diff.Budget(diff._ROW * 500 + diff._CALL + diff._ITEM * 500 - 1))
+
+    def test_repetitive_lines_are_matched_or_fall_back_within_the_budget(self):
+        # every line occurs 120 times on each side: no count difference to stop early
         a = "".join("l%d\n" % (i % 100) for i in range(12000))
         b = "".join("l%d\n" % ((i * 7) % 100) for i in range(12000))
-        for fn in (diff.code_diff, diff.diff_markdown):
-            with Spent() as spy:
-                r = fn(a, b)
-            spy.check(self)
-            self.assertTrue(r["too_large"])
-            self.assertTrue(r["unified"].startswith("--- before\n+++ after\n@@ -1,12000 +1,12000 @@\n l0\n-l1\n"))
-            self.assertTrue(spy.refused and all(stage for *_, stage in spy.refused), fn.__name__)
-            self.assertLessEqual(spy.meters[0].spent, diff._FALLBACK_WORK)
-
-    def test_repetitive_input_falls_back_within_the_meter(self):
-        a = "".join("line %d\n" % (i % 10) for i in range(3300))
-        b = "".join("line %d\n" % (i % 7) for i in range(3300))
-        for fn in (diff.diff_markdown, diff.code_diff):
-            with Spent() as spy:
-                r = fn(a, b)
-            spy.check(self)
-            self.assertTrue(r["too_large"])
-            self.assertIn("+line 6\n", r["unified"])
+        c = "".join("line %d\n" % (i % 10) for i in range(3300))
+        d = "".join("line %d\n" % (i % 7) for i in range(3300))
+        for before, after in ((a, b), (c, d)):
+            for fn in (diff.code_diff, diff.diff_markdown):
+                with Spy() as spy:
+                    r = fn(before, after)
+                spy.check(self)
+                self.assertTrue(r["too_large"])
+                check_unified(self, r["unified"], before, after)
+                with Spy(diff.MAX_WORK // 100) as spy:
+                    r = fn(before, after)
+                spy.check(self)
+                self.assertTrue(r["too_large"] and spy.refused)
+                check_unified(self, r["unified"], before, after)
         # a long file with one change in the middle stays structured
         big = ["unique line %d\n" % i for i in range(20000)]
         edited = list(big)
@@ -601,109 +714,112 @@ class MeterTests(unittest.TestCase):
         self.assertEqual([h["header"] for h in r["hunks"]], ["@@ -9998,7 +9998,7 @@"])
         self.assertEqual((r["hunks"][0]["hidden_before"], r["hidden_after"]), (9997, 9996))
 
-    def test_a_spent_meter_leaves_later_code_runs_unpaired(self):
-        # 10 runs of 20 removed x 20 added lines, each run under the per-run pair
-        # cap; with half the work they need, the later runs go unpaired
-        a, b = rewritten_runs(10, 20, "def section_%d():\n")
-        need = unmetered_work(diff.code_diff, a, b)
-        with Spent(need // 2) as spy:
-            r = diff.code_diff(a, b)
-        spy.check(self)
-        self.assertTrue(spy.refused)
-        self.assertFalse(r["too_large"])
-        removed = [l for h in r["hunks"] for l in h["lines"] if l["tag"] == "-"]
-        self.assertEqual(len(removed), 200)
-        self.assertIsNotNone(removed[0]["words"])
-        self.assertIsNone(removed[-1]["words"])
-        with Spent(need):
-            removed = [l for h in diff.code_diff(a, b)["hunks"] for l in h["lines"] if l["tag"] == "-"]
-        self.assertIsNotNone(removed[-1]["words"])
-
-    def test_a_spent_meter_leaves_later_markdown_regions_unpaired(self):
-        a, b = rewritten_runs(8, 30, "## Section %d\n")
-        need = unmetered_work(diff.diff_markdown, a, b)
-        with Spent(need // 2) as spy:
-            r = diff.diff_markdown(a, b)
-        spy.check(self)
-        self.assertFalse(r["too_large"])
-        kinds = [o["op"] for o in r["ops"] if o["op"] != "equal"]
-        self.assertEqual(kinds[:30], ["replace"] * 30)
-        self.assertEqual(set(kinds[-60:]), {"delete", "insert"})
-        with Spent(need):
-            kinds = [o["op"] for o in diff.diff_markdown(a, b)["ops"] if o["op"] != "equal"]
-        self.assertEqual(kinds, ["replace"] * 240)
-
-    def test_a_spent_meter_stops_pairing_inside_one_region(self):
-        a, b = rewritten_runs(1, 20, "## Section %d\n", (100, 120))
-        need = unmetered_work(diff.diff_markdown, a, b)
-        with Spent(need // 3) as spy:
-            r = diff.diff_markdown(a, b)
-        spy.check(self)
-        kinds = [o["op"] for o in r["ops"] if o["op"] != "equal"]
-        self.assertEqual(kinds[0], "replace")
-        self.assertLess(kinds.count("replace"), 20)
-        self.assertEqual(kinds.count("delete"), kinds.count("insert"))
-        self.assertGreater(kinds.count("delete"), 0)
-
-    def test_word_diffs_are_metered_and_degrade_to_a_whole_replace(self):
-        # the meter pays for line and block matching and pairing, not the word diff
-        before, after = "- the quick brown fox\n", "- the slow brown fox\n"
-        need = unmetered_work(diff.diff_markdown, before, after)
-        words = diff.diff_markdown(before, after)["ops"][0]["words"]
-        self.assertEqual(words, [[("equal", "the "), ("del", "quick"), ("ins", "slow"), ("equal", " brown fox")]])
-        for budget in range(need - 1, need - 40, -1):
-            with Spent(budget) as spy:
-                ops = diff.diff_markdown(before, after)["ops"]
-            spy.check(self)
-            if ops[0]["op"] == "replace":
-                self.assertEqual(ops[0]["words"], [[("del", "the quick brown fox"), ("ins", "the slow brown fox")]])
-                break
-        else:
-            self.fail("no budget left the pair scored but its word diff unpaid")
-
-    def test_a_fence_whose_line_matching_spends_the_meter_is_one_whole_replace(self):
-        # a fence matched after the file's line matching shares its meter; when
-        # it can't be paid for, its lines are one replace, not a fallback
-        body = ["l%d\n" % (i % 50) for i in range(1000)]
-        edited = [("x\n" if i % 10 == 0 else line) for i, line in enumerate(body)]
-        before, after = "```\n" + "".join(body) + "```\n", "```\n" + "".join(edited) + "```\n"
-        need = unmetered_work(diff.diff_markdown, before, after)
-        with Spent(need, need):
-            self.assertEqual(diff.diff_markdown(before, after)["ops"][0]["code"]["removed"], 100)
-        for budget in range(need, need // 2, -need // 100):
-            with Spent(budget, need) as spy:
-                r = diff.diff_markdown(before, after)
-            spy.check(self)
-            self.assertFalse(r["too_large"])
-            code = r["ops"][0].get("code")
-            if code and code["removed"] != 100:
-                break
-        else:
-            self.fail("no budget left the fence paired but its lines unmatched")
-        self.assertEqual(r["ops"][0]["op"], "replace")
-        # between the fence's shared first and last lines, one removed run then one added run
-        tags = "".join(l["tag"] for h in code["hunks"] for l in h["lines"]).strip()
-        self.assertEqual(tags, "-" * code["removed"] + "+" * code["added"])
-        self.assertGreater(code["removed"], 900)
-
     def test_align_alone_is_not_bounded(self):
         ba, bb = (diff.parse_blocks(t) for t in rewritten_runs(1, 3, "## Section %d\n"))
         self.assertEqual([o["op"] for o in diff.align(ba, bb)], ["equal"] + ["replace"] * 3)
-        with self.assertRaises(diff._TooCostly):  # it can't pay for matching the blocks
-            diff.align(ba, bb, diff._Meter(0))
-        keys = diff._CALL + diff._ITEM * 6 + diff._SEARCH + 3 * diff._SCAN
-        self.assertNotIn("replace", [o["op"] for o in diff.align(ba, bb, diff._Meter(keys))])
+        with self.assertRaises(diff.Spent):
+            diff.align(ba, bb, diff.Budget(0))
+        with self.assertRaises(diff.Spent):  # it pays for matching the blocks, not for pairing them
+            diff.align(ba, bb, diff.Budget(diff._ROW * 8 + diff._CALL + diff._ITEM * 6 + diff._GROUPS * 6
+                                           + diff._SEARCH + 2 * diff._SCAN))
+        self.assertEqual(diff.word_diff("a b", "a c"), [("equal", "a "), ("del", "b"), ("ins", "c")])
+
+
+class RecogniserTests(unittest.TestCase):
+    """The parser reads each line in one pass. These are the patterns it used before,
+    which could take time in the square of a long line's length (a run of spaces
+    matched at two places): each recogniser gives exactly what its pattern gave."""
+
+    OLD = {
+        "heading": re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$"),
+        "fence": re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$"),
+        "list": re.compile(r"^([ \t]*)([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*)|[ \t]*$)"),
+        "hr": re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$"),
+        "table": re.compile(r"^\s*\|"),
+        "sep": re.compile(r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$"),
+        "key": re.compile(r"^([A-Za-z0-9_][\w .-]*?)\s*:(?:\s+(.*?))?\s*$"),
+        "item": re.compile(r"^\s*-(?:\s+(.*?))?\s*$"),
+    }
+
+    @staticmethod
+    def old_cells(line):
+        s = line.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|") and not s.endswith("\\|"):
+            s = s[:-1]
+        cells, buf, i = [], "", 0
+        while i < len(s):
+            if s[i] == "\\" and s[i + 1:i + 2] == "|":
+                buf, i = buf + "\\|", i + 2
+                continue
+            if s[i] == "|":
+                cells.append(buf.strip())
+                buf = ""
+            else:
+                buf += s[i]
+            i += 1
+        return cells + [buf.strip()]
+
+    @staticmethod
+    def old_openers(blocks):
+        out = set()
+        for idx, b in enumerate(blocks):
+            if b["type"] != "list_item" or not b["ordered"]:
+                continue
+            k = idx - 1
+            while k >= 0 and blocks[k]["type"] == "list_item" and blocks[k]["indent"] > b["indent"]:
+                k -= 1
+            prev = blocks[k] if k >= 0 else None
+            if not (prev and prev["type"] == "list_item" and prev["ordered"]
+                    and prev["indent"] == b["indent"] and prev["marker"][-1] == b["marker"][-1]):
+                out.add(idx)
+        return out
+
+    def test_each_recogniser_gives_what_its_pattern_gave(self):
+        old = self.OLD
+        match = lambda name, line, groups: (lambda m: m and groups(m))(old[name].match(line))  # noqa: E731
+        checks = (
+            (" \t#ax\x0b\\", lambda l: match("heading", l, lambda m: (len(m.group(1)), (m.group(2) or "").strip())), diff._heading),
+            (" \t`~a\x0bx", lambda l: match("fence", l, lambda m: (m.group(2), m.group(3))), diff._fence),
+            (" \t-1.)a\x0b", lambda l: match("list", l, lambda m: m.groups()), diff._list),
+            (" \t*+9)-", lambda l: match("list", l, lambda m: m.groups()), diff._list),
+            (" \t-*_a", lambda l: bool(old["hr"].match(l)), diff._hr),
+            (" \t|a\x0b\x1c\xa0 　", lambda l: bool(old["table"].match(l)), diff._table),
+            (" \t|:-x\x0b", lambda l: "|" in l and "-" in l and bool(old["sep"].match(l)), diff._is_table_sep),
+            (" |\\a\t", self.old_cells, diff._table_cells),
+            (" \t:a-.#\x0b_", lambda l: match("key", l, lambda m: (m.group(1), m.group(2))), diff._fm_key),
+            (" \t-a\x0b", lambda l: match("item", l, lambda m: m.group(1) or ""), diff._fm_item),
+            (" \t#a\x0b", lambda v: re.sub(r"\s+#.*$", "", v),
+             lambda v: (lambda m: v[:m.start()].rstrip() if m else v)(diff._FM_COMMENT.search(v))),
+            (" \t`~a", lambda l: bool(re.match(r"^ {0,3}`{3,}[ \t]*$", l)), lambda l: diff._closes(l, "```")),
+            (" \t`~a", lambda l: bool(re.match(r"^ {0,3}~{4,}[ \t]*$", l)), lambda l: diff._closes(l, "~~~~")),
+        )
+        rng = random.Random(1)
+        for alphabet, was, now in checks:
+            lines = ["".join(chars) for size in range(5) for chars in itertools.product(alphabet, repeat=size)]
+            lines += ["".join(rng.choice(alphabet) for _ in range(rng.randint(5, 30))) for _ in range(3000)]
+            for line in lines:
+                self.assertEqual(now(line) or None, was(line) or None, (line, now.__name__))
+
+    def test_list_openers_match_the_search_they_replace(self):
+        rng = random.Random(3)
+        for _ in range(300):
+            text = "".join(rng.choice(["  " * rng.randint(0, 3) + rng.choice(["1. a", "2) b", "- c", "7. d"]), "", "para"]) + "\n"
+                           for _ in range(rng.randint(0, 25)))
+            blocks = diff.parse_blocks(text)
+            self.assertEqual(diff._list_openers(blocks), self.old_openers(blocks), text)
 
 
 class AdversarialTests(unittest.TestCase):
-    """Sol's cycle 1 inputs that ran unmetered matching for seconds: each now stays
-    within the meter, and a text over _MAX_CHARS gets no word diff."""
+    """Sol's cycle 1 inputs that ran unpaid matching for seconds: each now stays
+    within the budget, and a text over _MAX_CHARS gets no word diff."""
 
     def test_a_4000_item_list_with_one_replacement(self):
         items = ["- item\n"] * 4000
         edited = list(items)
         edited[2000] = "- changed item\n"
-        with Spent() as spy:
+        with Spy() as spy:
             r = diff.diff_markdown("".join(items), "".join(edited))
         spy.check(self)
         self.assertEqual([(o["op"], o["a"], o["b"]) for o in changed(r["ops"])], [("replace", 2000, 2000)])
@@ -711,7 +827,7 @@ class AdversarialTests(unittest.TestCase):
 
     def test_a_one_line_paragraph_over_the_cap_is_one_whole_replace(self):
         before, after = "review sample " * 2500 + "pending\n", "review sample " * 2500 + "approved\n"
-        with Spent() as spy:
+        with Spy() as spy:
             r = diff.diff_markdown(before, after)
         spy.check(self)
         self.assertEqual([o["op"] for o in r["ops"]], ["replace"])
@@ -721,7 +837,7 @@ class AdversarialTests(unittest.TestCase):
     def test_a_one_line_json_array_over_the_cap_gets_no_highlights(self):
         before = json.dumps(["x"] * 4500 + ["a"]) + "\n"
         after = json.dumps(["x"] * 4500 + ["b"]) + "\n"
-        with Spent() as spy:
+        with Spy() as spy:
             r = diff.code_diff(before, after)
         spy.check(self)
         lines = r["hunks"][0]["lines"]
@@ -733,10 +849,10 @@ class AdversarialTests(unittest.TestCase):
         r = diff.code_diff(line + "a\n", line + "b\n")
         self.assertEqual([l["words"] for l in r["hunks"][0]["lines"]], [[[diff._MAX_CHARS - 1, diff._MAX_CHARS]]] * 2)
 
-    def test_repeated_lists_fall_back_or_stay_within_the_meter(self):
+    def test_repeated_lists_fall_back_within_the_budget(self):
         a = "".join("- l%d\n" % (i % 50) for i in range(4000))
         b = "".join("- l%d\n" % ((i * 3) % 50) for i in range(4000))
-        with Spent() as spy:
+        with Spy() as spy:
             r = diff.diff_markdown(a, b)
         spy.check(self)
         self.assertTrue(r["too_large"])
@@ -882,17 +998,17 @@ class DiffRedesignTests(unittest.TestCase):
 class ResumeTests(unittest.TestCase):
     """The 1,000-line resume that bench_hub.py times (no test here times anything)."""
 
-    def test_the_meter_does_not_change_a_resume_within_its_budget(self):
+    def test_the_budget_does_not_change_a_resume(self):
         # Sol's cycle 1 corpus is 64 of these (1,000 to 4,000 lines, rates .02 to
         # .15, seeds 0 to 3): all identical; these are its quickest
-        inf = float("inf")
         for lines, rate, seed in ((1000, .02, 0), (1000, .15, 3), (2000, .05, 1), (2000, .10, 2)):
             before, after = resume_pair(n_lines=lines, rate=rate, seed=seed)
-            with Spent(inf, inf):
+            with Spy(float("inf")):
                 free = diff.diff_markdown(before, after)
-            with Spent() as spy:
+            with Spy() as spy:
                 self.assertEqual(diff.diff_markdown(before, after), free, (lines, rate, seed))
             self.assertEqual(spy.refused, [])
+            self.assertLess(spy.budgets[0].spent, diff.MAX_WORK * 3 // 4)
 
     def test_resume_diff(self):
         before, after = resume_pair()

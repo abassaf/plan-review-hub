@@ -8,10 +8,13 @@ budget is missed. Run directly or through `validate_skill.py --bench`.
 
 A second project holds one review plan: its summary and a 1,000-line resume with
 about a tenth of its lines edited. Single files are timed through the review
-renderer, read from snapshots on disk: files at the 5,000-changed-line threshold,
-files that spend the matching meter or the inline-parsing budget (among them inputs
-that ran for seconds in review cycles 1 and 2), files past the threshold or the
-meter's fallback stage, and files over the size limit, which get only a notice.
+renderer, read from snapshots on disk: the costliest generated file of each kind that
+still shows its views, files whose budget of work (prh/diff.py) runs out at each step
+and so fall back to plain text (among them every input that ran long in review
+cycles 1 to 3), files past the 5,000-changed-line threshold, and files over the
+size limit, which get only a notice. A file's budget is counted in units of work,
+not time, so what each file shows is the same on every machine; the times are
+checked against budgets, and the worst of each kind is printed against its target.
 """
 import gzip
 import json
@@ -31,6 +34,9 @@ from prh.pages import render_index, render_plan  # noqa: E402
 from prh.shell import load_theme_css  # noqa: E402
 
 RUNS = 15
+# what a single file may take, by what it shows: (the budget this script fails on, the
+# target the budget of work is set for on Python 3.9), in ms
+FILE_BUDGETS = {"views": (1000, 700), "fallback": (500, 350), "notice": (500, 350)}
 
 WORDS = """the a of to and in is it that for on with as this be by not or at from plan hub page
 server reviewer agent note save slow phone link request reply file folder state branch change test
@@ -156,54 +162,110 @@ def one_changed(items, at, changed):
 
 
 def single_files():
-    """({label: (path, before, after)}, ...) for files that show the views (at the
-    threshold, spending the meter, or costly to parse as inline markdown), files past
-    the threshold or the meter's fallback stage, which fall back, and files over the
-    size limit, which only get a notice."""
+    """[(label, path, before, after, shown)]: files that show the views, files whose
+    budget runs out or that are past the changed-line threshold, which fall back to
+    plain text, and files over the size limit, which only get a notice. before is
+    None for a new file."""
     in_runs = lambda i, l: l.replace("the", "a") + " more" if i // 50 % 2 else l
     every_other = lambda i, l: l.replace("the", "a") + " more" if i % 2 else l
+    every_third = lambda i, l: l + " x" if i % 3 == 0 else l
     rng = random.Random(6)
-    paragraphs = [" ".join(rng.choice(WORDS) for _ in range(650)) for _ in range(40)]
-    views = {"5,000 bullets, 2,500 edited in runs of 50": ("a.md",) + edited_lines(5000, in_runs, "- "),
-             "5,000 code lines, 2,500 edited in runs of 50": ("a.py",) + edited_lines(5000, in_runs, "    "),
-             "24 regions of 100 edited bullets": ("a.md",) + runs(24, 100, "## Part %d\n"),
-             "50 runs of 50 edited code lines": ("a.py",) + runs(50, 50, "def part_%d():\n"),
-             "4,000 equal list items, one replaced": ("a.md",) + one_changed(["- item\n"] * 4000, 2000,
-                                                                             "- changed item\n"),
-             "a 22.5 KB JSON array on one line, one value changed": (
-                 "a.json", json.dumps(["x"] * 4500 + ["a"]) + "\n", json.dumps(["x"] * 4500 + ["b"]) + "\n"),
-             "a 35 KB paragraph on one line, its last word changed": (
-                 "a.md", "review sample " * 2500 + "pending\n", "review sample " * 2500 + "approved\n"),
-             "40 paragraphs of 650 words, each edited": (
-                 "a.md", "\n\n".join(paragraphs) + "\n",
-                 "\n\n".join(p.replace(" hub ", " HUB ", 30) for p in paragraphs) + "\n"),
-             # inline parsing: these paragraphs are over the cap; 989 under it spend the budget
-             "two lines of 7,200 '[', a word changed in each": (
-                 "a.md", ("[" * 7200 + " old\n\n") * 2, ("[" * 7200 + " new\n\n") * 2),
-             "989 lines of 2,000 characters, nearly all '[', and one edited": ("a.md",) + one_changed(
-                 ["%s %d\n\n" % ("[" * 1990, i) for i in range(989)] + ["last old\n"], 989, "last new\n")}
-    fallbacks = {"6,000 bullets rewritten": ("a.md",) + edited_lines(6000, lambda i, l: l[::-1], "- "),
-                 "20,000 code lines rewritten": ("a.py",) + edited_lines(20000, lambda i, l: l[::-1]),
-                 "5,000 bullets, every other edited (meter)": ("a.md",) + edited_lines(5000, every_other, "- "),
-                 "5,000 code lines, every other edited (meter)": ("a.py",) + edited_lines(5000, every_other, "    "),
-                 "4,000 bullets of 50 kinds, reordered (meter)": (
-                     "a.md", "".join("- l%d\n" % (i % 50) for i in range(4000)),
-                     "".join("- l%d\n" % (i * 3 % 50) for i in range(4000))),
-                 "12,000 lines of 100 kinds, reordered (meter)": (
-                     "a.txt", "".join("l%d\n" % (i % 100) for i in range(12000)),
-                     "".join("l%d\n" % (i * 7 % 100) for i in range(12000)))}
-    notices = {"one line changed above 720,000 equal lines": ("a.txt", "old\n" + "a\n" * 720000,
-                                                               "new\n" + "a\n" * 720000),
-               "1,000,000 lines changed": ("a.txt", "old\n" * 1000000, "new\n" * 1000000)}
-    return views, fallbacks, notices
+    words = lambda n: " ".join(rng.choice(WORDS) for _ in range(n))
+    paragraphs = [words(650) for _ in range(40)]
+    blocks = [words(330)[:1990] for _ in range(900)]
+    bullets = ["- %s\n" % words(8) for _ in range(19990)]
+    nested = "".join("%s- %s\n> %s\n" % ("  " * (i % 5), words(5), words(6)) for i in range(9000))
+    code = ["    %s = %s(%d)\n" % (rng.choice(WORDS), rng.choice(WORDS), i) for i in range(19999)]
+    data = json.dumps({"k%d" % i: [words(3), i] for i in range(4000)}, indent=1) + "\n"
+    tall = "| a | b |\n|---|---|\n" + "".join("| %s | %s |\n" % (words(3), words(4)) for _ in range(9000))
+    wide = "|h" * 1000 + "|\n" + "|-" * 1000 + "|\n" + "".join(
+        "|" + "|".join(str((i * 7 + j) % 1000) for j in range(1000)) + "|\n" for i in range(400))
+    prose = ["".join(words(12) + "\n" for _ in range(3)) + "\n" for _ in range(3750)]
+    fence = [words(6) + "\n" for _ in range(9000)]
+    escaped = ["<&>" * 30 + "\n"] * 19999
+    section = "## Section\n\nSame text here.\n\n- one\n- two\n- three\n\n" * 2400
+    spaces = ["# a%sb\n\nc%sd\n\n" % (" " * 1900, "\t" * 1900) for _ in range(450)]
+    resume = resume_pair(n_lines=4000, rate=0.15, seed=3)
+    views = [
+        ("the costliest of the 64 resumes (4,000 lines, 15% of bullets edited)", "a.md") + resume,
+        ("4,000 equal list items, one replaced", "a.md") + one_changed(["- item\n"] * 4000, 2000, "- changed item\n"),
+        ("a 22.5 KB JSON array on one line, one value changed", "a.json",
+         json.dumps(["x"] * 4500 + ["a"]) + "\n", json.dumps(["x"] * 4500 + ["b"]) + "\n"),
+        ("a 35 KB paragraph on one line, its last word changed", "a.md",
+         "review sample " * 2500 + "pending\n", "review sample " * 2500 + "approved\n"),
+        # inline parsing: a paragraph over the cap is shown as written, not parsed
+        ("two lines of 7,200 '[', a word changed in each", "a.md",
+         ("[" * 7200 + " old\n\n") * 2, ("[" * 7200 + " new\n\n") * 2),
+        ("a new file of three paragraphs of 7,200 '['", "a.md", None, ("[" * 7200 + "\n\n") * 3),
+        ("a new file of 15,000 bullets", "a.md", None, "".join(bullets[:15000])),
+        ("a new file of 18,000 lines of nested lists and quotes", "a.md", None, nested),
+        ("a new file of 15,000 lines of prose", "a.md", None, "".join(prose)),
+        ("a new file of a 9,000-row table", "a.md", None, tall),
+        ("a new file of 2,000 lines of 180 spans of emphasis and code", "a.md", None,
+         ("**a** *b* `c` " * 60 + "\n") * 2000),
+        ("a new file of 900 paragraphs of 1,990 characters", "a.md", None, "\n\n".join(blocks) + "\n"),
+        ("450 headings and paragraphs with runs of 1,900 spaces and tabs, one edited", "a.md")
+        + one_changed(spaces, 200, "# a b\n\nc d\n\n"),
+        ("19,999 code lines, 100 edited", "a.py", "".join(code),
+         "".join(l[:-1] + "  # x\n" if i % 199 == 7 else l for i, l in enumerate(code))),
+        ("a JSON file of 16,000 lines, 60 values changed", "a.json", data, data.replace('"the ', '"THE ', 60)),
+        ("19,999 one-character lines, one changed", "a.txt") + one_changed(["a\n"] * 19999, 9999, "b\n"),
+    ]
+    spent = [  # the budget runs out: while matching, pairing, parsing, drawing or writing the HTML
+        ("5,000 bullets, 2,500 edited in runs of 50", "a.md") + edited_lines(5000, in_runs, "- "),
+        ("5,000 code lines, 2,500 edited in runs of 50", "a.py") + edited_lines(5000, in_runs, "    "),
+        ("5,000 bullets, every other edited", "a.md") + edited_lines(5000, every_other, "- "),
+        ("5,000 code lines, every other edited", "a.py") + edited_lines(5000, every_other, "    "),
+        ("6,000 lines, every third edited", "a.txt") + edited_lines(6000, every_third),
+        ("24 regions of 100 edited bullets", "a.md") + runs(24, 100, "## Part %d\n"),
+        ("50 runs of 50 edited code lines", "a.py") + runs(50, 50, "def part_%d():\n"),
+        ("40 paragraphs of 650 words, each edited", "a.md", "\n\n".join(paragraphs) + "\n",
+         "\n\n".join(p.replace(" hub ", " HUB ", 30) for p in paragraphs) + "\n"),
+        ("900 paragraphs of 1,990 characters, each edited", "a.md", "\n\n".join(blocks) + "\n",
+         "\n\n".join(b.replace(" hub ", " HUB ", 1) + " x" for b in blocks) + "\n"),
+        ("989 lines of 2,000 characters, nearly all '[', and one edited", "a.md") + one_changed(
+            ["%s %d\n\n" % ("[" * 1990, i) for i in range(989)] + ["last old\n"], 989, "last new\n"),
+        ("a new file of 900 lines of 1,998 characters of mixed markup", "a.md", None, ("`*[a](" * 333 + "\n\n") * 900),
+        ("a 400 x 1,000 table, one cell changed", "a.md", wide.replace("|500|", "|x|", 1), wide),
+        ("a new file of a 400 x 1,000 table", "a.md", None, wide),
+        ("a 9,000-row table, one row added", "a.md", tall, tall.replace("|---|---|\n", "|---|---|\n| new | row |\n")),
+        ("19,990 bullets, one changed", "a.md") + one_changed(bullets, 9000, "- changed\n"),
+        ("15,000 lines of prose, 200 paragraphs edited", "a.md", "".join(prose),
+         "".join(p.replace("\n", " more\n", 1) if i % 19 == 5 else p for i, p in enumerate(prose))),
+        ("a 9,000-line fence, 300 lines edited", "a.md", "```\n" + "".join(fence) + "```\n",
+         "```\n" + "".join(l[:-1] + " x\n" if i % 30 == 9 else l for i, l in enumerate(fence)) + "```\n"),
+        ("an 8-line section repeated 2,400 times, one line added", "a.md", section, section[:5000] + "extra\n" + section[5000:]),
+        ("19,999 code lines of escaped characters, one changed", "a.py") + one_changed(escaped, 9999, "x\n"),
+        ("a line of 2,000,000 bytes, its end changed", "a.md", "x" * 1999990 + " old\n", "x" * 1999990 + " new\n"),
+    ]
+    past = [  # past the 5,000-changed-line threshold
+        ("6,000 bullets rewritten", "a.md") + edited_lines(6000, lambda i, l: l[::-1], "- "),
+        ("20,000 code lines rewritten", "a.py") + edited_lines(20000, lambda i, l: l[::-1]),
+        ("4,000 bullets of 50 kinds, reordered", "a.md", "".join("- l%d\n" % (i % 50) for i in range(4000)),
+         "".join("- l%d\n" % (i * 3 % 50) for i in range(4000))),
+        ("12,000 lines of 100 kinds, reordered", "a.txt", "".join("l%d\n" % (i % 100) for i in range(12000)),
+         "".join("l%d\n" % (i * 7 % 100) for i in range(12000))),
+    ]
+    notices = [("one line changed above 720,000 equal lines", "a.txt", "old\n" + "a\n" * 720000, "new\n" + "a\n" * 720000),
+               ("1,000,000 lines changed", "a.txt", "old\n" * 1000000, "new\n" * 1000000)]
+    return ([c + ("views",) for c in views] + [c + ("fallback",) for c in spent + past]
+            + [c + ("notice",) for c in notices])
 
 
-def cold_file(pdir, path):
+def cold_file(pdir, path, new=False):
     """A changed file's section body, read from its snapshots in pdir, caches emptied."""
     markdown._render_text.cache_clear()
     review._views.cache_clear()
-    return review.body(pdir, {"path": path, "status": "M", "before": "before/" + path,
+    review._new.cache_clear()
+    return review.body(pdir, {"path": path, "status": "A" if new else "M", "before": None if new else "before/" + path,
                               "after": "after/" + path}, "rev", 1)
+
+
+def shows(body):
+    """What a file's section shows: its views, the plain fallback or the notice."""
+    if "Too large to review here" in body:
+        return "notice"
+    return "fallback" if "class='rs " not in body else "views"
 
 
 def build_hub(root):
@@ -300,22 +362,21 @@ def main():
         ]
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    views, fallbacks, notices = single_files()
-    marks = {"views": "class='rv'", "fallback": "plain unified diff", "notice": "Too large to review here"}
+    worst = {}
     root = tempfile.mkdtemp(prefix="prh-bench-files-")
     try:
         CFG.update(plansDir=root)
-        for n, (label, (path, before, after), budget, shown) in enumerate(
-                [(k, v, 1000, "views") for k, v in views.items()] + [(k, v, 500, "fallback") for k, v in fallbacks.items()]
-                + [(k, v, 500, "notice") for k, v in notices.items()]):
+        for n, (label, path, before, after, shown) in enumerate(single_files()):
             pdir = os.path.join(root, str(n))
             for side, text in (("before", before), ("after", after)):
                 os.makedirs(os.path.join(pdir, side))
-                with open(os.path.join(pdir, side, path), "w", encoding="utf-8", newline="") as fh:
-                    fh.write(text)
-            assert marks[shown] in cold_file(pdir, path), f"{label} should show the {shown}"
-            results.append((f"one file, {label} ({shown}), cold", median_ms(lambda: cold_file(pdir, path), 5),
-                            budget, "ms"))
+                if text is not None:
+                    with open(os.path.join(pdir, side, path), "w", encoding="utf-8", newline="") as fh:
+                        fh.write(text)
+            assert shows(cold_file(pdir, path, before is None)) == shown, f"{label} should show the {shown}"
+            took = median_ms(lambda: cold_file(pdir, path, before is None), 5)
+            results.append((f"one file, {label} ({shown}), cold", took, FILE_BUDGETS[shown][0], "ms"))
+            worst[shown] = max(worst.get(shown, (0, "")), (took, label))
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -326,6 +387,8 @@ def main():
         missed += not ok
         print(f"  {'ok  ' if ok else 'MISS'} {label}: {value:.1f} {unit} (budget {budget} {unit})")
     print(f"       large plan page from the cache: {warm:.1f} ms; uncompressed: {len(page) / 1024:.0f} KB")
+    for shown, (took, label) in worst.items():
+        print(f"       slowest file that shows the {shown}: {took:.1f} ms (target {FILE_BUDGETS[shown][1]} ms): {label}")
     return 1 if missed else 0
 
 

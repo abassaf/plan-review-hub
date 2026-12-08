@@ -25,7 +25,8 @@ import re
 
 __all__ = [
     "RawText", "parse_frontmatter", "parse_blocks", "align", "word_diff",
-    "code_diff", "diff_markdown", "MAX_CHANGED_LINES", "SIMILARITY",
+    "code_diff", "diff_markdown", "unified", "Budget", "Spent", "MAX_WORK",
+    "MAX_CHANGED_LINES", "SIMILARITY",
 ]
 
 # Above this many changed lines (removed + added), code_diff and diff_markdown
@@ -41,31 +42,35 @@ SIMILARITY = 0.5
 # bounded on pathological input.
 _MAX_PAIRS = 40000
 
-# A file's matching is metered, in units of work: the meter counts work, not
-# time, so a file gets the same result on every machine. A unit is about a
-# nanosecond of CPython 3.9 on the bench machine: measured matching takes 1.0
-# to 1.25 times the meter's count. Each costly step is charged before it runs,
-# and a step the balance can't pay for does not run:
+# Showing a file's diff draws on one budget of work (Budget), MAX_WORK units
+# for the file: every step here that costs more than a pass over the text, and
+# every step the renderer takes with the result (prh/review.py lists its
+# charges). It counts work, not time, so a file gets the same result on every
+# machine; a unit is about a nanosecond of CPython 3.9 on the bench machine, and
+# each charge is at least what its step was measured to take on the input that
+# makes it slowest. Each step is charged before it runs. A step the balance
+# can't pay for does not run: the charge raises Spent, and the file is shown as
+# a plain unified diff, whose cost depends on the file's size alone. The
+# engine's steps:
+#   - parsing a text's blocks: _LINE per line, _CHAR per character and _BAR per
+#     "|" (a table cell), and _FM per character of its frontmatter;
+#   - splitting text into words, to pair blocks or to diff them: _WORDS per
+#     character;
 #   - setting up a matcher (difflib's SequenceMatcher, no autojunk): _CALL, and
 #     _ITEM per item of its two sequences (lines, block keys, words or
-#     characters), and _QUICK per item for its quick_ratio;
+#     characters), _QUICK per item for its quick_ratio, and, the first time it
+#     searches, _GROUPS per item for each size of group it searches by;
 #   - each search for a longest matching run: _SEARCH, then, before each before
-#     item it scans, _SCAN and _OCC per occurrence of the item in the after
-#     range searched;
-#   - pairing blocks or lines in order: _CELL per pair it weighs.
-# Line matching (and, in Markdown, block matching) may spend at most
-# _FALLBACK_WORK; when it would spend more, the file falls back to the plain
-# unified diff, so a fallback stays under half a second. What follows (scoring
-# pairs of blocks or lines for similarity, and word diffs) shares the rest of
-# _MAX_WORK: a pair it can't score stays a plain delete and insert, and an
-# edited block or line it can't word-diff is one whole replace. _MAX_WORK is a
-# little over 600 ms of matching, so the meter doesn't change the diff of a file
-# whose matching takes less, unless its line matching alone takes more than
-# about 400 ms (a 5,000-line resume with 15% of its lines edited does): such a
-# file falls back, as keeping it would let a fallback take over half a second.
-_MAX_WORK = 620000000
-_FALLBACK_WORK = 380000000
-_CALL, _ITEM, _QUICK, _SEARCH, _SCAN, _OCC, _CELL = 3000, 100, 50, 3000, 300, 90, 500
+#     item it scans, _SCAN and _OCC per place in the after range searched where
+#     a matching run could go on (see _Matcher);
+#   - pairing blocks or lines in order: _CELL per pair it weighs;
+#   - a block to align, a hunk's line, and each string of an edited block: _ROW.
+# MAX_WORK is about a fifth of a second of work, so a file that spends it all and
+# then falls back still takes well under the half second a fallback may.
+MAX_WORK = 200000000
+_LINE, _CHAR, _BAR, _FM, _WORDS = 3300, 8, 250, 300, 140
+_CALL, _ITEM, _QUICK, _GROUPS, _SEARCH, _SCAN, _OCC, _CELL, _ROW = 3000, 100, 130, 380, 3000, 400, 120, 500, 1200
+_LONG = 100  # a sequence over this many items is searched by fours first
 
 # A text block or code line longer than this many characters gets no word
 # diff: an edited one is one whole replace, and it is paired with its old
@@ -90,8 +95,29 @@ class RawText(str):
     """
 
 
-_FM_KEY = re.compile(r"^([A-Za-z0-9_][\w .-]*?)\s*:(?:\s+(.*?))?\s*$")
-_FM_ITEM = re.compile(r"^\s*-(?:\s+(.*?))?\s*$")
+# The lines the parser recognises are read in one pass each: a pattern that can
+# match the same run of spaces at two places would take time in the square of a
+# long line's length, which no budget here pays for.
+_FM_NAME = re.compile(r"[A-Za-z0-9_][\w .-]*")
+_FM_COMMENT = re.compile(r"\s#")
+
+
+def _fm_key(line):
+    """(key, value) of a "key: value" line, or None when it is not one. value is
+    the text after the colon, stripped, or None when the line ends at the colon."""
+    head, colon, tail = line.partition(":")
+    key = head.rstrip()
+    if not colon or not _FM_NAME.fullmatch(key) or (tail and not tail[0].isspace()):
+        return None
+    return key, tail.strip() if tail else None
+
+
+def _fm_item(line):
+    """The text of a "- item" line ("" for a bare "-"), or None when it is not one."""
+    s = line.lstrip()
+    if not s.startswith("-") or (len(s) > 1 and not s[1].isspace()):
+        return None
+    return s[1:].strip()
 
 
 def _fm_scalar(raw):
@@ -110,7 +136,8 @@ def _fm_scalar(raw):
     if v.startswith(("'", '"', "|", ">", "{", "&", "*", "!")):
         return None  # unterminated quote, block scalar, flow map, anchor, tag
     # Plain scalar: drop a trailing " # comment".
-    return re.sub(r"\s+#.*$", "", v)
+    m = _FM_COMMENT.search(v)
+    return v[:m.start()].rstrip() if m else v
 
 
 def _fm_inline_list(raw):
@@ -168,7 +195,7 @@ def _is_yaml_block(lines):
         if l[:1].isspace() or l.startswith("-"):
             if not seen_key:
                 return False
-        elif _FM_KEY.match(l):
+        elif _fm_key(l):
             seen_key = True
         else:
             return False
@@ -220,12 +247,12 @@ def parse_frontmatter(md):
         if not line.strip():
             i += 1
             continue
-        m = _FM_KEY.match(line) if not line[:1].isspace() else None
+        m = _fm_key(line) if not line[:1].isspace() else None
         if not m:
             pairs.append((None, RawText(line)))
             i += 1
             continue
-        key, val = m.group(1), m.group(2)
+        key, val = m
         # Gather the entry's continuation: indented lines and "- item" lines.
         j = i + 1
         while j < len(lines) and (lines[j][:1].isspace() or lines[j].startswith("-") or not lines[j].strip()):
@@ -236,11 +263,11 @@ def parse_frontmatter(md):
         raw = RawText("\n".join(lines[i:j]))
         value = None
         if val is None or val == "" or val.startswith("#"):
-            items = [_FM_ITEM.match(c) for c in cont if c.strip()]
-            if cont and all(items):
+            items = [_fm_item(c) for c in cont if c.strip()]
+            if cont and None not in items:
                 value = []
                 for it in items:
-                    s = _fm_scalar(it.group(1) or "")
+                    s = _fm_scalar(it)
                     if s is None:
                         value = None
                         break
@@ -256,17 +283,67 @@ def parse_frontmatter(md):
 
 # ─── blocks ───────────────────────────────────────────────────────────────────
 
-_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
-_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$")
-_LIST = re.compile(r"^([ \t]*)([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*)|[ \t]*$)")
-_HR = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-_TABLE = re.compile(r"^\s*\|")
-_TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$")
+_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+|$)")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_WORD = re.compile(r"\S*")
+_LIST = re.compile(r"([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*)|[ \t]*$)")  # an item, after its indent
+_TABLE_SEP = re.compile(r"\s*:?-+:?\s*")  # one cell of a delimiter row
+_PIPE = re.compile(r"(?<!\\)\|")  # a cell boundary: a pipe that no backslash escapes
 _QUOTE = re.compile(r"^ {0,3}>")
 
 
 def _indent_width(s):
     return len(s.expandtabs(4))
+
+
+def _heading(line):
+    """(level, text) of an ATX heading line, or None. A closing run of "#" after
+    a space is not part of the text."""
+    m = _HEADING.match(line)
+    if not m:
+        return None
+    text = line[m.end():].rstrip(" \t")
+    body = text.rstrip("#")
+    if body != text and body[-1:] in (" ", "\t"):
+        text = body
+    return len(m.group(1)), text.strip()
+
+
+def _fence(line):
+    """(opening run, language) of a line that opens a fence, or None: a run of
+    backticks or tildes with no backtick after it."""
+    m = _FENCE.match(line)
+    if not m or "`" in line[m.end():]:
+        return None
+    return m.group(1), _WORD.match(line[m.end():].lstrip(" \t")).group()
+
+
+def _closes(line, fence):
+    """True when line closes a fence opened by the run fence."""
+    run = line.rstrip(" \t").lstrip(" ")
+    return (len(line) - len(line.lstrip(" ")) <= 3 and len(run) >= len(fence)
+            and not run.strip(fence[0]))
+
+
+def _list(line):
+    """(indent, marker, number or None, text or None) of a line that opens a list
+    item, or None."""
+    s = line.lstrip(" \t")
+    m = _LIST.match(s)
+    return m and (line[:len(line) - len(s)],) + m.groups()
+
+
+def _hr(line):
+    """True for a rule: three or more of one of "-", "*" and "_", with only spaces
+    and tabs between and after them, indented by at most three spaces."""
+    s = line.lstrip(" ")
+    return (len(line) - len(s) <= 3 and s[:1] in ("-", "*", "_")
+            and s.count(s[0]) >= 3 and not s.strip(s[0] + " \t"))
+
+
+def _table(line):
+    """True for a line that starts with a pipe, after any whitespace."""
+    return line.lstrip().startswith("|")
 
 
 def _table_cells(line):
@@ -275,20 +352,7 @@ def _table_cells(line):
         s = s[1:]
     if s.endswith("|") and not s.endswith("\\|"):
         s = s[:-1]
-    cells, buf, i = [], "", 0
-    while i < len(s):
-        if s[i] == "\\" and s[i + 1:i + 2] == "|":
-            buf += "\\|"
-            i += 2
-            continue
-        if s[i] == "|":
-            cells.append(buf.strip())
-            buf = ""
-        else:
-            buf += s[i]
-        i += 1
-    cells.append(buf.strip())
-    return cells
+    return [c.strip() for c in _PIPE.split(s)]
 
 
 def _block(btype, lines, first, content, **extra):
@@ -299,7 +363,14 @@ def _block(btype, lines, first, content, **extra):
 
 
 def _is_table_sep(line):
-    return "|" in line and "-" in line and bool(_TABLE_SEP.match(line))
+    """True for a table's delimiter row: cells of dashes, each with an optional
+    colon at either end, between pipes; the first and last pipe are optional."""
+    if "|" not in line or "-" not in line:
+        return False
+    s = line.strip()
+    s = s[1:] if s.startswith("|") else s
+    s = s[:-1] if s.endswith("|") else s
+    return all(_TABLE_SEP.fullmatch(c) for c in s.split("|"))
 
 
 def _table_row(line, i):
@@ -309,11 +380,11 @@ def _table_row(line, i):
 
 def _starts_block(line):
     """True when line opens a block that ends the current paragraph or item."""
-    return bool(_HEADING.match(line) or _FENCE.match(line) or _LIST.match(line)
-                or _HR.match(line) or _TABLE.match(line) or _QUOTE.match(line))
+    return bool(_HEADING.match(line) or _fence(line) or _list(line)
+                or _hr(line) or _table(line) or _QUOTE.match(line))
 
 
-def parse_blocks(md):
+def parse_blocks(md, budget=None):
     """Split markdown into a flat list of diffable blocks.
 
     Each block is a dict with:
@@ -339,8 +410,11 @@ def parse_blocks(md):
     Blank lines separate blocks and are not blocks themselves. Lines that wrap
     a paragraph, list item or quote join that block. A list item's
     continuation lines must not open another block. Nested items are separate
-    blocks with a larger indent. Never raises.
+    blocks with a larger indent. Never raises, unless budget, which is charged
+    for the parsing before it starts, can't pay for it (Spent).
     """
+    if budget:
+        budget.charge(_LINE * (md.count("\n") + 1) + _CHAR * len(md) + _BAR * md.count("|"))
     raw = md.split("\n")
     lines = raw[:-1] if raw and raw[-1] == "" else raw[:]
     lines = [l.rstrip("\r") for l in lines]
@@ -353,7 +427,9 @@ def parse_blocks(md):
     i = 0
     span = _frontmatter_span(md)
     if span is not None:
-        _, _, n = span
+        _, body, n = span
+        if budget:
+            budget.charge(_FM * (len(md) - len(body)))
         pairs, _ = parse_frontmatter(md)
         blocks.append(_block("frontmatter", lines[:n], 1, exact(1, n - 1), pairs=pairs))
         i = n
@@ -362,30 +438,28 @@ def parse_blocks(md):
         if not line.strip():
             i += 1
             continue
-        m = _FENCE.match(line)
+        m = _fence(line)
         if m:
-            fence = m.group(2)
+            fence, lang = m
             j = i + 1
-            closer = re.compile(r"^ {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*$")
-            while j < len(lines) and not closer.match(lines[j]):
+            while j < len(lines) and not _closes(lines[j], fence):
                 j += 1
             closed = j < len(lines)
             end = j + 1 if closed else j
             blocks.append(_block("fence", lines[i:end], i + 1, exact(i + 1, j),
-                                 lang=m.group(3), fence=fence, closed=closed))
+                                 lang=lang, fence=fence, closed=closed))
             i = end
             continue
-        m = _HEADING.match(line)
+        m = _heading(line)
         if m:
-            blocks.append(_block("heading", [line], i + 1, (m.group(2) or "").strip(),
-                                 level=len(m.group(1))))
+            blocks.append(_block("heading", [line], i + 1, m[1], level=m[0]))
             i += 1
             continue
-        if _HR.match(line):
+        if _hr(line):
             blocks.append(_block("hr", [line], i + 1, ""))
             i += 1
             continue
-        if _TABLE.match(line):
+        if _table(line):
             blocks.append(_table_row(line, i))
             i += 1
             continue
@@ -397,17 +471,17 @@ def parse_blocks(md):
             blocks.extend(_table_row(lines[k], k) for k in range(i, j))
             i = j
             continue
-        m = _LIST.match(line)
+        m = _list(line)
         if m:
+            indent, marker, num, text = m
             j = i + 1
             while j < len(lines) and lines[j].strip() and not _starts_block(lines[j]):
                 j += 1
-            parts = [m.group(4) or ""] + [l.strip() for l in lines[i + 1:j]]
-            num = m.group(3)
+            parts = [text or ""] + [l.strip() for l in lines[i + 1:j]]
             blocks.append(_block("list_item", lines[i:j], i + 1, " ".join(p for p in parts if p),
-                                 indent=_indent_width(m.group(1)), ordered=num is not None,
+                                 indent=_indent_width(indent), ordered=num is not None,
                                  start=int(num) if num is not None else None,
-                                 marker=m.group(2)))
+                                 marker=marker))
             i = j
             continue
         if _QUOTE.match(line):
@@ -441,17 +515,18 @@ def _list_openers(blocks):
     """Indexes of ordered list items that open their list, whose number is
     the list's start number. Changing the delimiter ("." or ")") starts a
     new list, as in CommonMark."""
-    out = set()
+    out, above = set(), []  # above: the items of this run a later one can follow, by indent
     for idx, b in enumerate(blocks):
-        if b["type"] != "list_item" or not b["ordered"]:
+        if b["type"] != "list_item":
+            above = []
             continue
-        k = idx - 1
-        while k >= 0 and blocks[k]["type"] == "list_item" and blocks[k]["indent"] > b["indent"]:
-            k -= 1  # skip the previous item's nested items
-        prev = blocks[k] if k >= 0 else None
-        if not (prev and prev["type"] == "list_item" and prev["ordered"]
-                and prev["indent"] == b["indent"] and prev["marker"][-1] == b["marker"][-1]):
+        while above and above[-1]["indent"] > b["indent"]:
+            above.pop()  # the previous item's nested items
+        prev = above[-1] if above else None
+        if b["ordered"] and not (prev and prev["ordered"] and prev["indent"] == b["indent"]
+                                 and prev["marker"][-1] == b["marker"][-1]):
             out.add(idx)
+        above.append(b)
     return out
 
 
@@ -474,9 +549,9 @@ def _key(b, opener=False):
     return (t, extra, " ".join(b["content"].split()))
 
 
-def _similarity(a, b, words, meter):
+def _similarity(a, b, words, budget):
     """Word-level difflib ratio of two blocks, 0.0 for different types.
-    words(block) returns the block's word tokens; meter is charged the work."""
+    words(block) returns the block's word tokens; budget is charged the work."""
     if a["type"] != b["type"]:
         return 0.0
     if a["type"] in ("hr", "frontmatter"):
@@ -486,35 +561,31 @@ def _similarity(a, b, words, meter):
     wa, wb = words(a), words(b)
     if not wa and not wb:
         return 1.0
-    return _ratio(wa, wb, meter, max(len(a["content"]), len(b["content"])) > _MAX_CHARS)
+    return _ratio(wa, wb, budget, max(len(a["content"]), len(b["content"])) > _MAX_CHARS)
 
 
-def _ratio(a, b, meter, rough=False):
-    """difflib's ratio of two sequences, charged to meter; 0.0 when it is plainly
-    below SIMILARITY, or when the meter can't pay for it (the pair is not
-    scored). rough gives the quick_ratio, from the items' counts alone."""
+def _ratio(a, b, budget, rough=False):
+    """difflib's ratio of two sequences, charged to budget; 0.0 when it is plainly
+    below SIMILARITY. rough gives the quick_ratio, from the items' counts alone."""
     if 2.0 * min(len(a), len(b)) < SIMILARITY * (len(a) + len(b)):  # real_quick_ratio
         return 0.0
-    try:
-        sm = _MeteredMatcher(a, b, meter)
-        meter.charge(_QUICK * (len(a) + len(b)))
-        quick = sm.quick_ratio()
-        if quick < SIMILARITY or rough:
-            return quick if quick >= SIMILARITY else 0.0
-        return sm.ratio()
-    except _TooCostly:
-        return 0.0
+    sm = _Matcher(a, b, budget)
+    budget.charge(_QUICK * (len(a) + len(b)))
+    quick = sm.quick_ratio()
+    if quick < SIMILARITY or rough:
+        return quick if quick >= SIMILARITY else 0.0
+    return sm.ratio()
 
 
-def _pair_in_order(n, m, score, meter):
+def _pair_in_order(n, m, score, budget):
     """Best order-preserving pairing of n old and m new items.
 
     A small DP maximises the summed similarity of pairs at or above
     SIMILARITY, so pairs never cross and unrelated items stay unpaired.
     score(x, y) rates item x against item y. Returns [(x, y, score)] in order.
-    Raises _TooCostly, having done nothing, when meter can't pay for the DP.
+    Raises Spent, having done nothing, when budget can't pay for the DP.
     """
-    meter.charge(_CELL * n * m)
+    budget.charge(_CELL * n * m)
     sim = [[score(x, y) for y in range(m)] for x in range(n)]
     best = [[0.0] * (m + 1) for _ in range(n + 1)]
     for x in range(n - 1, -1, -1):
@@ -539,7 +610,7 @@ def _pair_in_order(n, m, score, meter):
     return pairs
 
 
-def align(before_blocks, after_blocks, meter=None):
+def align(before_blocks, after_blocks, budget=None):
     """Align two block lists (from parse_blocks) into display-ordered ops.
 
     Each op is a dict {"op", "a", "b"} where a and b are indexes into
@@ -565,17 +636,17 @@ def align(before_blocks, after_blocks, meter=None):
     neighbours stay equal); finally similar blocks left across regions become
     moves.
 
-    meter, when given, is charged all of this work: when it can't pay for the
-    exact LCS, align raises _TooCostly, and a pairing it can't pay for is not
-    made (those blocks stay deletes and inserts). Without one the work is not
-    bounded.
+    budget, when given, is charged all of this work, and align raises Spent at
+    the first step it can't pay for. Without one the work is not bounded.
     """
-    meter = meter or _Meter()
+    budget = budget or Budget(float("inf"))
+    budget.charge(_ROW * (len(before_blocks) + len(after_blocks)))
     cache = {}  # id(block) -> word tokens; never stored on the caller's blocks
 
     def words(b):
         w = cache.get(id(b))
         if w is None:
+            budget.charge(_WORDS * len(b["content"]))
             w = cache[id(b)] = [t for t in _tokens(b["content"]) if not t.isspace()]
         return w
 
@@ -585,9 +656,9 @@ def align(before_blocks, after_blocks, meter=None):
     open_a, open_b = _list_openers(before_blocks), _list_openers(after_blocks)
     keys_a = [_key(b, i in open_a) for i, b in enumerate(before_blocks)]
     keys_b = [_key(b, j in open_b) for j, b in enumerate(after_blocks)]
-    opcodes, coarse = _opcodes(keys_a, keys_b, meter)
+    opcodes, coarse = _opcodes(keys_a, keys_b, budget)
     if coarse:
-        raise _TooCostly()
+        raise Spent()
     regions = [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in opcodes if tag != "equal"]
 
     left_a = [i for r in regions for i in range(r[0], r[1])]
@@ -614,24 +685,21 @@ def align(before_blocks, after_blocks, meter=None):
         ra = [i for i in range(i1, i2) if i not in used_a]
         rb = [j for j in range(j1, j2) if j not in used_b]
         if ra and rb and len(ra) * len(rb) <= _MAX_PAIRS:
-            sim = lambda x, y: _similarity(before_blocks[ra[x]], after_blocks[rb[y]], words, meter)
-            try:
-                for x, y, s in _pair_in_order(len(ra), len(rb), sim, meter):
-                    replaced[ra[x]] = (rb[y], s)
-            except _TooCostly:
-                pass
+            sim = lambda x, y: _similarity(before_blocks[ra[x]], after_blocks[rb[y]], words, budget)
+            for x, y, s in _pair_in_order(len(ra), len(rb), sim, budget):
+                replaced[ra[x]] = (rb[y], s)
     used_a.update(replaced)
     used_b.update(j for j, _ in replaced.values())
 
     # Pass 3: similar blocks across regions are moved and edited.
     rest_a = [i for i in left_a if i not in used_a and movable(before_blocks[i])]
     rest_b = [j for j in left_b if j not in used_b and movable(after_blocks[j])]
-    if rest_a and rest_b and len(rest_a) * len(rest_b) <= _MAX_PAIRS and meter.afford(
-            _CELL * len(rest_a) * len(rest_b)):
+    if rest_a and rest_b and len(rest_a) * len(rest_b) <= _MAX_PAIRS:
+        budget.charge(_CELL * len(rest_a) * len(rest_b))
         cands = []
         for i in rest_a:
             for j in rest_b:
-                s = _similarity(before_blocks[i], after_blocks[j], words, meter)
+                s = _similarity(before_blocks[i], after_blocks[j], words, budget)
                 if s >= SIMILARITY:
                     cands.append((-s, i, j))
         cands.sort()
@@ -688,13 +756,14 @@ def word_diff(a, b):
     rather than a ragged alternation. Within a change, del comes before ins.
     Adjacent tokens with the same tag are merged.
     """
-    return _word_diff(a, b, _Meter())
+    return _word_diff(a, b, Budget(float("inf")))
 
 
-def _word_diff(a, b, meter):
-    """word_diff with its matching charged to meter (raises _TooCostly)."""
+def _word_diff(a, b, budget):
+    """word_diff with its work charged to budget (raises Spent)."""
+    budget.charge(_WORDS * (len(a) + len(b)))
     ta, tb = _tokens(a), _tokens(b)
-    sm = _MeteredMatcher(ta, tb, meter)
+    sm = _Matcher(ta, tb, budget)
     raw = []  # (tag, a_text, b_text)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -752,96 +821,151 @@ class _Opcodes(difflib.SequenceMatcher):
         return self._ops
 
 
-class _TooCostly(Exception):
-    pass
+class Spent(Exception):
+    """A file's budget can't pay for a step: the file is shown as a plain diff."""
 
 
-class _Meter:
-    """A file's work budget (see _MAX_WORK). Work is charged before it is done:
-    charge refuses work the balance can't pay for by raising _TooCostly, and
-    takes nothing then. Work in the fallback stage (line and block matching)
-    is also refused when it would bring all the work spent so far past
-    fallback. Without arguments the meter never refuses."""
+class Budget:
+    """A file's budget of work (see MAX_WORK): units of MAX_WORK when not given.
+    Work is charged before it is done: charge refuses work the balance can't pay
+    for by raising Spent, and takes nothing then. Every step of showing a file
+    that costs more than a pass over its text is charged here, and nowhere else."""
 
-    def __init__(self, budget=float("inf"), fallback=float("inf")):
-        self.left, self.fallback, self.spent = budget, fallback, 0
+    def __init__(self, units=None):
+        self.left, self.spent = MAX_WORK if units is None else units, 0
 
-    def room(self, stage=False):
-        """The most that charge would take now."""
-        return min(self.left, self.fallback - self.spent) if stage else self.left
-
-    def charge(self, work, stage=False):
-        if work > self.room(stage):
-            raise _TooCostly()
+    def charge(self, work):
+        if work > self.left:
+            raise Spent()
         self.left -= work
         self.spent += work
 
-    def afford(self, work):
-        """charge, as a bool."""
-        try:
-            self.charge(work)
-        except _TooCostly:
-            return False
-        return True
 
+class _Matcher(difflib.SequenceMatcher):
+    """A SequenceMatcher (no autojunk) whose work is charged to budget before it
+    is done: the set-up, then each longest-match search (see MAX_WORK).
 
-def _meter():
-    return _Meter(_MAX_WORK, _FALLBACK_WORK)
+    The search gives difflib's result in less work. difflib visits every place
+    where an item of a is also in b, in order of a then b, and keeps the first
+    place where the run that ends there is the longest. A run of n items or
+    more is a run of groups of n neighbours, n - 1 shorter, that ends n - 1
+    places earlier in both, so the same loop over groups finds the same run;
+    and groups match at far fewer places than items do (a blank line is in
+    every part of a file; a blank line with the three lines after it is in
+    one). So a search looks for a run of groups of four, then of pairs, and
+    only when the ranges share no pair for one item, where the answer is the
+    first item of a that is in the b range, at its first place there."""
 
-
-class _MeteredMatcher(difflib.SequenceMatcher):
-    """A SequenceMatcher (no autojunk) whose work is charged to meter before it
-    is done: the set-up, then each longest-match search (see _MAX_WORK). stage
-    marks work in the fallback stage."""
-
-    def __init__(self, a, b, meter, stage=False):
-        meter.charge(_CALL + _ITEM * (len(a) + len(b)), stage)
+    def __init__(self, a, b, budget):
+        budget.charge(_CALL + _ITEM * (len(a) + len(b)))
         super().__init__(None, a, b, autojunk=False)
-        self._meter, self._stage = meter, stage
+        self._budget, self._groups = budget, None
+
+    def _grouped(self):
+        """[(n, places, ends)] for groups of n = 4 (long sequences only) and 2
+        neighbours. places[i] is the places in b of the group that starts at item
+        i of a, or None for a group b lacks. ends[i] is where the stretch that
+        starts at i ends: a stretch of groups b lacks, or of groups with one
+        place each, every one a place after the last (the stretch is one
+        matching run, and nothing else matches in it); else i + 1."""
+        ids, out, n = {}, [], 1
+        nb = [ids.setdefault(x, len(ids)) for x in self.b]
+        na = [ids.get(x, -1) for x in self.a]
+        while n < (4 if len(nb) > _LONG else 2):  # pairs, then pairs of pairs
+            base, ids = len(ids), {}
+            nb = [ids.setdefault(nb[j] * base + nb[j + n], len(ids)) for j in range(len(nb) - n)]
+            na = [ids.get(na[i] * base + na[i + n], -1) if na[i] >= 0 and na[i + n] >= 0 else -1
+                  for i in range(len(na) - n)]
+            n *= 2
+            index = [[] for _ in ids]
+            for j, group in enumerate(nb):
+                index[group].append(j)
+            places = [index[group] if group >= 0 else None for group in na]
+            ends, after = [0] * len(places), 0  # after: the next item's places (0 past the last)
+            for i in range(len(places) - 1, -1, -1):
+                js = places[i]
+                if (after is None if js is None else
+                        len(js) == 1 and after and len(after) == 1 and after[0] == js[0] + 1):
+                    ends[i] = ends[i + 1]
+                else:
+                    ends[i] = i + 1
+                after = js
+            out.insert(0, (n, places, ends))
+        return out
 
     def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
         """difflib's search for the longest matching run of a[alo:ahi] and
         b[blo:bhi], with the same result (with no junk, the run its loop finds
-        can't be extended), charged as it goes: _SEARCH, then before each
-        before item it scans, _SCAN and _OCC per occurrence of the item inside
-        b[blo:bhi]. When the meter can't pay for the next item, it is charged
-        the work done and refuses the item (_TooCostly)."""
+        can't be extended).
+
+        Charged before the work: _SEARCH, then _SCAN for each stretch or item of
+        a it takes, and _OCC per place in the b range of an item's group; in the
+        search for one item, _SCAN per item. When the budget can't pay for the
+        next step, it is charged the work done and refuses the step (Spent)."""
         ahi = len(self.a) if ahi is None else ahi
         bhi = len(self.b) if bhi is None else bhi
-        meter, stage = self._meter, self._stage
-        meter.charge(_SEARCH, stage)
-        room, used = meter.room(stage), 0
-        a, b2j, nothing, whole = self.a, self.b2j, (), blo == 0 and bhi == len(self.b)
-        besti, bestj, bestsize, j2len = alo, blo, 0, {}
+        budget = self._budget
+        if self._groups is None:
+            budget.charge(_GROUPS * (2 if len(self.b) > _LONG else 1) * (len(self.a) + len(self.b)))
+            self._groups = self._grouped()
+        budget.charge(_SEARCH)
+        room, used = budget.left, 0
+        for n, places, ends in self._groups:
+            stop, top = ahi - n + 1, bhi - n + 1
+            besti, bestj, bestsize = alo, blo, 0
+            i, row = alo, {}  # row: the length of the run that ends at item i - 1, by its place in b
+            while i < stop:
+                js, end = places[i], ends[i]
+                if js and end == i + 1 and (js[0] < blo or js[-1] >= top):
+                    js = js[bisect.bisect_left(js, blo):bisect.bisect_left(js, top)]
+                cost = _SCAN + _OCC * len(js) if js and end == i + 1 else _SCAN
+                if used + cost > room:
+                    budget.charge(used)
+                    budget.charge(cost)  # more than is left: raises Spent
+                used += cost
+                if js is None:
+                    row = {}
+                elif end > i + 1:  # one run: its items from first to last have their place in the b range
+                    j = js[0]
+                    first, last = max(i, i + blo - j), min(end, stop, i + top - j) - 1
+                    k = (row.get(j - 1, 0) if first == i else 0) + last - first + 1
+                    if last >= first and k > bestsize:
+                        besti, bestj, bestsize = last - k + 1, j + last - i - k + 1, k
+                    row = {j + last - i: k} if first <= last == end - 1 else {}
+                else:
+                    get, row = row.get, {}
+                    for j in js:
+                        k = row[j] = get(j - 1, 0) + 1
+                        if k > bestsize:
+                            besti, bestj, bestsize = i - k + 1, j - k + 1, k
+                i = end
+            if bestsize:
+                budget.charge(used)
+                return difflib.Match(besti, bestj, bestsize + n - 1)
+        a, b2j, nothing = self.a, self.b2j, ()
         for i in range(alo, ahi):
+            if used + _SCAN > room:
+                budget.charge(used)
+                budget.charge(_SCAN)
+            used += _SCAN
             js = b2j.get(a[i], nothing)
-            if not whole:
-                js = js[bisect.bisect_left(js, blo):bisect.bisect_left(js, bhi)]
-            cost = _SCAN + _OCC * len(js)
-            if used + cost > room:
-                meter.charge(used, stage)
-                meter.charge(cost, stage)  # more than is left: raises _TooCostly
-            used += cost
-            j2lenget, newj2len = j2len.get, {}
-            for j in js:
-                k = newj2len[j] = j2lenget(j - 1, 0) + 1
-                if k > bestsize:
-                    besti, bestj, bestsize = i - k + 1, j - k + 1, k
-            j2len = newj2len
-        meter.charge(used, stage)
-        return difflib.Match(besti, bestj, bestsize)
+            at = bisect.bisect_left(js, blo)
+            if at < len(js) and js[at] < bhi:
+                budget.charge(used)
+                return difflib.Match(i, js[at], 1)
+        budget.charge(used)
+        return difflib.Match(alo, blo, 0)
 
 
-def _opcodes(a, b, meter, max_changed=None, stage=True):
-    """(opcodes, coarse) of sequence a against b, matched with meter.
+def _opcodes(a, b, budget, max_changed=None):
+    """(opcodes, coarse) of sequence a against b, matched on budget.
 
     The shared prefix and suffix are taken as unchanged first, so an edit
     next to repeated items is anchored before the repeated run (difflib can
     place it elsewhere), and only the middle is matched. When its items
     whose counts differ already make more than max_changed changes, or the
-    meter can't pay for matching it, the middle becomes one coarse replace
-    and coarse is True: no unmetered matching ever runs. stage marks the
-    matching as the fallback stage.
+    budget can't pay for matching it, the middle becomes one coarse replace
+    and coarse is True: no matching ever runs unpaid.
     """
     n, m = len(a), len(b)
     p = 0
@@ -857,8 +981,8 @@ def _opcodes(a, b, meter, max_changed=None, stage=True):
     elif max_changed is None or sum(((collections.Counter(ma) - collections.Counter(mb))
                                      + (collections.Counter(mb) - collections.Counter(ma))).values()) <= max_changed:
         try:
-            mid = _MeteredMatcher(ma, mb, meter, stage).get_opcodes()
-        except _TooCostly:
+            mid = _Matcher(ma, mb, budget).get_opcodes()
+        except Spent:
             pass
     coarse = mid is None
     if coarse:
@@ -914,22 +1038,26 @@ def _too_large(a, b, opcodes, context):
             "removed": sum(i2 - i1 for tag, i1, i2, j1, j2 in opcodes if tag != "equal")}
 
 
-def _line_sim(old, new, meter):
+def unified(before, after, line_ops, context=3):
+    """The plain unified diff of two texts, given a structured result's
+    "line_ops": what a renderer shows when its budget is spent after the engine's
+    work. It only lays the lines out, so it costs a pass over the text."""
+    return _unified(_lines(before), _lines(after), line_ops, context)
+
+
+def _line_sim(old, new, budget):
     """Character-level difflib ratio of two lines, ignoring indentation."""
     old, new = old.strip(), new.strip()
-    return _ratio(old, new, meter, max(len(old), len(new)) > _MAX_CHARS)
+    return _ratio(old, new, budget, max(len(old), len(new)) > _MAX_CHARS)
 
 
-def _line_words(old, new, meter):
+def _line_words(old, new, budget):
     """Changed character ranges for a paired old/new line, or (None, None)
-    when the lines share too little for word highlights to help, a line is
-    longer than _MAX_CHARS, or the meter can't pay for the word diff."""
+    when the lines share too little for word highlights to help, or a line is
+    longer than _MAX_CHARS."""
     if max(len(old), len(new)) > _MAX_CHARS:
         return None, None
-    try:
-        tokens = _word_diff(old, new, meter)
-    except _TooCostly:
-        return None, None
+    tokens = _word_diff(old, new, budget)
     same = sum(len(t) for tag, t in tokens if tag == "equal" and not t.isspace())
     if same * 3 < max(len(old.strip()), len(new.strip())):
         return None, None
@@ -947,16 +1075,20 @@ def _line_words(old, new, meter):
     return ro, rn
 
 
-def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
+def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES, budget=None):
     """Line diff of two texts with line numbers and intra-line word ranges.
 
+    budget is the file's Budget (a new one of MAX_WORK when not given), charged
+    for the work before it is done.
+
     Returns a dict:
-      too_large  True when removed + added lines exceed max_changed, or
-                 matching the lines would cost too much; then hunks is []
-                 and unified holds a plain unified diff, whose unmatched
-                 middle may be one coarse replace
+      too_large  True when removed + added lines exceed max_changed, or the
+                 budget can't pay for a step; then hunks is [] and unified
+                 holds a plain unified diff, whose middle is one coarse
+                 replace when the budget ran out while the lines were matched
       unified    the plain unified diff (only when too_large)
       added, removed   line counts
+      line_ops   the lines' opcodes, for unified() (not when too_large)
       hunks      list of hunks, grouped as difflib.unified_diff(n=context)
                  groups them; the shared prefix and suffix are matched
                  first, so next to repeated lines a change can sit in a
@@ -977,21 +1109,24 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
       hidden_after  unchanged lines collapsed after the last hunk (the whole
                     file when nothing changed)
     """
-    meter = _meter()
+    budget = budget or Budget()
     a, b = _lines(before), _lines(after)
-    opcodes, coarse = _opcodes(a, b, meter, max_changed)
-    if coarse or _changes(opcodes) > max_changed:
-        return _too_large(a, b, opcodes, context)
-    return _hunks(a, b, opcodes, context, meter)
+    opcodes, coarse = _opcodes(a, b, budget, max_changed)
+    if not coarse and _changes(opcodes) <= max_changed:
+        try:
+            return _hunks(a, b, opcodes, context, budget)
+        except Spent:
+            pass
+    return _too_large(a, b, opcodes, context)
 
 
-def _hunks(a, b, opcodes, context, meter):
+def _hunks(a, b, opcodes, context, budget):
     """code_diff's structured result for line lists a and b and their opcodes;
-    pairing lines and their word diffs are charged to meter."""
+    its lines, pairing them and their word diffs are charged to budget."""
     added = sum(j2 - j1 for tag, i1, i2, j1, j2 in opcodes if tag in ("insert", "replace"))
     removed = sum(i2 - i1 for tag, i1, i2, j1, j2 in opcodes if tag in ("delete", "replace"))
     result = {"too_large": False, "added": added, "removed": removed, "hunks": [],
-              "hidden_after": 0}
+              "hidden_after": 0, "line_ops": opcodes}
 
     def line(tag, old, new, text, words=None):
         return {"tag": tag, "old": old, "new": new, "text": text[:-1] if text.endswith("\n") else text,
@@ -1000,6 +1135,7 @@ def _hunks(a, b, opcodes, context, meter):
     shown_to = 0  # old-side index after the last hunk
     for group in _Opcodes(opcodes).get_grouped_opcodes(context):
         i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
+        budget.charge(_ROW * (i2 - i1 + j2 - j1))
         hunk = {"header": "@@ -%s +%s @@" % (_range(i1, i2 - i1), _range(j1, j2 - j1)),
                 "old_start": i1 + 1, "old_count": i2 - i1,
                 "new_start": j1 + 1, "new_count": j2 - j1,
@@ -1015,26 +1151,20 @@ def _hunks(a, b, opcodes, context, meter):
             # Pair removed and added lines in order: lines equal apart from
             # indentation first, so a re-indented block pairs line for line,
             # then similar lines, so an unrelated inserted line stays unpaired.
-            try:
-                runs = _MeteredMatcher([o["text"].strip() for o in olds],
-                                       [n["text"].strip() for n in news], meter).get_opcodes()
-            except _TooCostly:
-                runs = []
+            runs = _Matcher([o["text"].strip() for o in olds],
+                            [n["text"].strip() for n in news], budget).get_opcodes()
             for ptag, p1, p2, q1, q2 in runs:
                 pairs = []
                 if ptag == "equal":
                     pairs = [(k, k) for k in range(p2 - p1)]
                 elif ptag == "replace" and (p2 - p1) * (q2 - q1) <= _MAX_LINE_PAIRS:
                     ro, rn = olds[p1:p2], news[q1:q2]
-                    try:
-                        pairs = [(x, y) for x, y, _ in _pair_in_order(
-                            len(ro), len(rn), lambda x, y: _line_sim(ro[x]["text"], rn[y]["text"], meter),
-                            meter)]
-                    except _TooCostly:
-                        pass
+                    pairs = [(x, y) for x, y, _ in _pair_in_order(
+                        len(ro), len(rn), lambda x, y: _line_sim(ro[x]["text"], rn[y]["text"], budget),
+                        budget)]
                 for x, y in pairs:
                     o, n = olds[p1 + x], news[q1 + y]
-                    o["words"], n["words"] = _line_words(o["text"], n["text"], meter)
+                    o["words"], n["words"] = _line_words(o["text"], n["text"], budget)
             out.extend(olds)
             out.extend(news)
         result["hunks"].append(hunk)
@@ -1049,67 +1179,70 @@ def _content(block):
     return block["cells"] if block["type"] == "table_row" else [block["content"]]
 
 
-def _block_words(sa, sb, meter):
+def _block_words(sa, sb, budget):
     """Word diffs of two blocks' strings, paired by position (a missing one is
-    ""). A pair with a string longer than _MAX_CHARS, or one the meter can't
-    pay for, is one whole replace."""
+    ""). A pair with a string longer than _MAX_CHARS is one whole replace."""
+    budget.charge(_ROW * max(len(sa), len(sb)))
     out = []
     for k in range(max(len(sa), len(sb))):
         x, y = sa[k] if k < len(sa) else "", sb[k] if k < len(sb) else ""
-        words = None
         if x == y:
-            words = [("equal", x)] if x else []
+            out.append([("equal", x)] if x else [])
         elif max(len(x), len(y)) <= _MAX_CHARS:
-            try:
-                words = _word_diff(x, y, meter)
-            except _TooCostly:
-                pass
-        out.append(words if words is not None else [(t, v) for t, v in (("del", x), ("ins", y)) if v])
+            out.append(_word_diff(x, y, budget))
+        else:
+            out.append([(t, v) for t, v in (("del", x), ("ins", y)) if v])
     return out
 
 
-def diff_markdown(before, after, max_changed=MAX_CHANGED_LINES, shown=None):
+def diff_markdown(before, after, max_changed=MAX_CHANGED_LINES, shown=None, budget=None):
     """Parse, align and word-diff two markdown texts in one call.
 
-    Returns {"too_large", "before": blocks, "after": blocks, "ops": ops}
-    where blocks come from parse_blocks and ops from align. Every replace
-    and every edited move (score < 1) also carries:
+    budget is the file's Budget (a new one of MAX_WORK when not given), charged
+    for the work before it is done.
+
+    Returns {"too_large", "before": blocks, "after": blocks, "ops": ops,
+    "line_ops": the lines' opcodes, for unified()} where blocks come from
+    parse_blocks and ops from align. Every replace and every edited move
+    (score < 1) also carries:
       words  for a text block, a list of word diffs (word_diff's form), one
              per string that shown(block) gives, compared by position: by
              default a table row's cells, or any other block's content. A
              renderer passes shown to compare the text a reader sees. A
-             string longer than _MAX_CHARS, or a word diff the file's meter
-             can't pay for, is one whole replace (a "del" and an "ins")
+             string longer than _MAX_CHARS is one whole replace (a "del" and
+             an "ins")
       code   code_diff's structured result for the block's content, for
-             fence and frontmatter blocks; when the meter can't pay for
-             matching its lines, they are one whole replace
-    When more than max_changed lines changed, or matching the lines or the
-    blocks would cost too much, the result is instead
+             fence and frontmatter blocks
+    When more than max_changed lines changed, or the budget can't pay for a
+    step (shown's own charges included), the result is instead
       {"too_large": True, "before": [], "after": [], "ops": [], "unified": str}
     where unified is a plain unified diff with 3 lines of context, laid out
-    as in code_diff's fallback. Unlike code_diff's, it has no added or
-    removed counts: the plan.json entry already carries them.
+    as in code_diff's fallback: of the lines as matched, or with one coarse
+    replace in the middle when the budget ran out while they were matched.
+    Unlike code_diff's, it has no added or removed counts: the plan.json entry
+    already carries them.
     """
     shown = shown or _content
+    budget = budget or Budget()
     la, lb = _lines(before), _lines(after)
-    meter = _meter()
-    opcodes, coarse = _opcodes(la, lb, meter, max_changed)
-    ops = None
+    opcodes, coarse = _opcodes(la, lb, budget, max_changed)
     if not coarse and _changes(opcodes) <= max_changed:
-        ba, bb = parse_blocks(before), parse_blocks(after)
         try:
-            ops = align(ba, bb, meter)
-        except _TooCostly:
+            ba, bb = parse_blocks(before, budget), parse_blocks(after, budget)
+            ops = align(ba, bb, budget)
+            for op in ops:
+                if op["op"] == "replace" or (op["op"] == "move" and op["score"] < 1.0):
+                    x, y = ba[op["a"]], bb[op["b"]]
+                    if x["type"] in ("fence", "frontmatter"):  # content keeps its line endings
+                        ca, cb = _lines(x["content"]), _lines(y["content"])
+                        inner, coarse = _opcodes(ca, cb, budget)
+                        if coarse:
+                            raise Spent()
+                        op["code"] = _hunks(ca, cb, inner, 3, budget)
+                    else:
+                        op["words"] = _block_words(shown(x), shown(y), budget)
+            return {"too_large": False, "before": ba, "after": bb, "ops": ops, "line_ops": opcodes}
+        except Spent:
             pass
-    if ops is None:
-        return {"too_large": True, "before": [], "after": [], "ops": [],
-                "unified": _unified(la, lb, opcodes, 3)}
-    for op in ops:
-        if op["op"] == "replace" or (op["op"] == "move" and op["score"] < 1.0):
-            x, y = ba[op["a"]], bb[op["b"]]
-            if x["type"] in ("fence", "frontmatter"):  # content keeps its line endings
-                ca, cb = _lines(x["content"]), _lines(y["content"])
-                op["code"] = _hunks(ca, cb, _opcodes(ca, cb, meter, stage=False)[0], 3, meter)
-            else:
-                op["words"] = _block_words(shown(x), shown(y), meter)
-    return {"too_large": False, "before": ba, "after": bb, "ops": ops}
+    return {"too_large": True, "before": [], "after": [], "ops": [],
+            "unified": _unified(la, lb, opcodes, 3)}

@@ -5,10 +5,12 @@ snapshot containment and escaping (prh/review.py through pages.render_plan).
 Standard library only. Run: python3 -m unittest skills/plan-review-hub/scripts/test_review_page.py
 """
 
+import difflib
 import html
 import html.parser
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -20,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from prh import loader, pages, state  # noqa: E402
+from test_diff import Spy, check_unified  # noqa: E402
 
 SMALL_BEFORE = "# T\n\nThe **quick** fox.\n\n- one\n- two\n\nGone.\n"
 SMALL_AFTER = "# T\n\nThe **slow** fox.\n\n- two\n- one\n\n| A |\n|---|\n"
@@ -51,6 +54,15 @@ CODE_GOLDEN = (
     "<div class='cl x' data-t='    2      b'><i data-n='2'></i>B\n</div>"
     "<div class='cl'><i data-o='3' data-n='3'></i>c\n</div><div class='cl n ne'><i data-n='4'></i>d</div>"
     "</div></div></div>")
+
+
+# what a file shows when its budget runs out: its unified diff, or a new file's text
+PLAIN = ("<p class='alert alert-warning'>This file is shown as a plain unified diff: it has more than 5,000 "
+         "changed lines, or its views would take too long to draw.</p><details class='fb'><summary>Show the "
+         "unified diff</summary><pre class='code-block' data-srckey='rev#u:{path}' data-srclabel='{path} (diff)'>"
+         "<code>{text}</code></pre></details>")
+PLAIN_NEW = ("<p class='alert alert-warning'>This file is shown as plain text: its Markdown would take too long "
+             "to draw.</p>")
 
 
 class Roots(html.parser.HTMLParser):
@@ -132,13 +144,13 @@ class ViewsTests(ReviewPageCase):
         ra = re.findall(r"<div class='rs ra'([^>]*)>", page)[1]
         self.assertIn(CODE_GOLDEN.format(rb=rb, ra=ra), page)
 
-    def test_words_come_from_the_engine_and_its_meter(self):
+    def test_words_come_from_the_engine_and_its_budget(self):
         # the renderer never word-diffs on its own: it draws diff_markdown's words,
         # compared as the reader sees them (here, without the ** markers)
         from prh import diff, review
         before = "Keep **this** line and that one.\n\n| A | B |\n|---|---|\n| one | two |\n"
         after = "Keep **these** lines and that one.\n\n| A | B |\n|---|---|\n| one | three |\n"
-        res = diff.diff_markdown(before, after, shown=lambda b: review._seen(b, review._Ink()))
+        res = diff.diff_markdown(before, after, shown=lambda b: review._seen(b, diff.Budget()))
         words = [o["words"] for o in res["ops"] if o["op"] == "replace"]
         self.assertEqual(words[0], [[("equal", "Keep "), ("del", "this line"), ("ins", "these lines"),
                                      ("equal", " and that one.")]])
@@ -232,7 +244,9 @@ class FileListTests(ReviewPageCase):
 
 
 class CostTests(ReviewPageCase):
-    """What a file costs to show is bounded before the work is done."""
+    """What a file costs to show is bounded before the work is done: every step draws
+    on the file's one budget (diff.Budget), and a file whose budget runs out at any
+    step is shown plain: its unified diff, or a new file's text."""
 
     def test_each_block_is_parsed_once(self):
         # the engine compares a block's rendered text, and the views draw the same render
@@ -245,8 +259,8 @@ class CostTests(ReviewPageCase):
         self.assertEqual(sorted(texts), sorted(["Keep **this** line.", "Keep **these** lines.", "A", "B", "A", "B",
                                                 "[x](/a)", "two", "[x](/a)", "three", "Same *here*.", "Same *here*."]))
 
-    def test_inline_parsing_is_bounded(self):
-        from prh import review
+    def test_a_text_over_the_cap_is_never_parsed_and_markup_is_charged_first(self):
+        from prh import diff, review
         # a block over the word-diff cap is never parsed: it shows as plain text
         long = "[" * 7200 + " **old**"
         with mock.patch.object(review, "inline_md", wraps=review.inline_md) as parse:
@@ -254,24 +268,172 @@ class CostTests(ReviewPageCase):
         self.assertEqual(parse.call_count, 0)
         self.assertIn(" **old**</del>", out)  # literal: a whole replace, not parsed
         self.assertNotIn("<strong>", out)
-        # each text is charged len * (count of "[" + 10) before it is parsed; one the
-        # file's budget can't pay for shows as plain text, and later cheaper ones still fit
-        lines = ["**a%d** [b](/c)" % i for i in range(5)]
-        cost = len(lines[0]) * (1 + 10)  # one "["
-        text = "\n\n".join(lines) + "\n\nend\n"  # "end" -> "fin": nothing to parse, so free
-        with mock.patch.object(review, "INLINE_WORK", cost * 3 + cost // 2):
-            out = review._views.__wrapped__("c.md", text, text.replace("end", "fin"), "rev", 1)
-        rb = re.search(r"<div class='rs rb'.*?(?=<div class='rs ra')", out, re.S).group(0)
-        ra = re.search(r"<div class='rs ra'.*", out, re.S).group(0)
-        # the before side is drawn first: its first three are parsed, then nothing fits
-        self.assertEqual((rb.count("<strong>"), ra.count("<strong>")), (3, 0))
-        self.assertIn("**a3** [b](/c)", rb)
-        ink = review._Ink()
-        self.assertEqual(review._md("x" * 2001, ink), "x" * 2001)
-        review._md("[a](/b) " * 10, ink)
-        self.assertEqual(ink.left, review.INLINE_WORK - 80 * 20)
-        review._md("plain words, nothing to parse", ink)
-        self.assertEqual(ink.left, review.INLINE_WORK - 80 * 20)
+        budget = diff.Budget()
+        self.assertEqual(review._md("x" * 2001, budget), "x" * 2001)
+        review._md("plain words, nothing to parse", budget)
+        self.assertEqual(budget.spent, 0)
+        # markup is charged before it is parsed: a pass, each span, and a scan for each "["
+        text = "[a](/b) [c] `d` *e* \"f\""
+        self.assertEqual(len(html.escape(text)), len(text) + 10)
+        review._md(text, budget)
+        self.assertEqual(budget.spent, review._PARSE + (len(text) + 10) * (review._INLINE + 2 * review._OPEN)
+                         + 4 * review._SPAN)
+        with mock.patch.object(review, "inline_md", side_effect=AssertionError("parsed unpaid")):
+            with self.assertRaises(diff.Spent):
+                review._md(text, diff.Budget(budget.spent - 1))
+
+    def test_each_step_of_drawing_is_charged_its_units(self):
+        from prh import diff, review
+        r = review
+        before = "Keep **this** line.\n\n| A | B |\n|---|---|\n| one | two |\n\nGone & lost.\n"
+        after = "Keep **these** lines.\n\n| A | B |\n|---|---|\n| one | two |\n"
+        with Spy() as spy:
+            out = review._views.__wrapped__("s.md", before, after, "rev", 1)
+        roots = re.search(r"<i class='rh' data-h='Before'></i>(.*)</div><div class='rs ra'[^>]*>"
+                          r"<i class='rh' data-h='After'></i>(.*)</div></div></div>$", out, re.S).groups()
+        mine = {k: spy.by[k] for k in ("_html", "_md", "_read", "_pair", "_md_rows", "_keep")}
+        self.assertEqual(mine, {
+            # both paragraphs, the header and the row of each side (two cells each), and the
+            # deleted paragraph; a delimiter row has no text
+            "_html": r._BLOCK * 7 + r._TEXT * (19 + 21 + 2 * 9 + 2 * 13 + 12) + r._CELL * 8,
+            # the two paragraphs: four "*" each, and no "["
+            "_md": 2 * r._PARSE + r._INLINE * (19 + 21) + r._SPAN * 8,
+            # "Keep <strong>this</strong> line." (32 characters, two tags) and the after one (34),
+            # each read once for the engine's words and twice for its marks; then the deleted
+            # "Gone &amp; lost." (16, one entity)
+            "_read": 3 * (r._MARK * 6 + r._TEXT * 32) + 3 * (r._MARK * 6 + r._TEXT * 34) + r._MARK * 5 + r._TEXT * 16,
+            "_pair": r._MARK * 2 * 4,  # "Keep ", the two changed runs, "."
+            "_md_rows": r._ROW * 5,
+            "_keep": r._OUT * (len(roots[0]) + len(roots[1])),
+        })
+        self.assertEqual(spy.budgets[0].spent, sum(spy.by.values()))
+        with Spy() as spy:
+            out = review._views.__wrapped__("s.py", "a\nb = 1\nc\n", "a\nb = 2\nc\n", "rev", 1)
+        roots = re.search(r"<i class='rh' data-h='Before'></i>(.*)</div><div class='rs ra'[^>]*>"
+                          r"<i class='rh' data-h='After'></i>(.*)</div></div></div>$", out, re.S).groups()
+        self.assertEqual((spy.by["_line_items"], spy.by["_keep"]),
+                         (r._LINE * 6, r._OUT * (len(roots[0]) + len(roots[1]))))
+        # a new Markdown file: its blocks are parsed, charged as rows and drawn on the same budget
+        text = "# T\n\n| *a* | b |\n"
+        with Spy() as spy:
+            out = review._new.__wrapped__("n.md", text, "rev")
+        inner = re.search(r"<div class='rd'><div class='rs ra'[^>]*>(.*)</div></div>$", out, re.S).group(1)
+        self.assertEqual(spy.by, {
+            "parse_blocks": diff._LINE * 4 + diff._CHAR * len(text) + diff._BAR * 3,
+            "_new": r._ROW * 2,
+            "_html": r._BLOCK * 2 + r._TEXT * (1 + 11) + r._CELL * 2,
+            "_md": r._PARSE + r._INLINE * 3 + r._SPAN * 2,
+            "_keep": r._OUT * len(inner)})
+
+    def body(self, entry):
+        """What the entry's section shows, drawn afresh (a drawn file is kept, whatever its budget)."""
+        from prh import review
+        review._views.cache_clear()
+        review._new.cache_clear()
+        return review.body(os.path.join(self.plans, "rev"), entry, "rev", 1)
+
+    def test_with_no_budget_nothing_is_parsed_matched_or_drawn_as_markdown(self):
+        # every kind of file, with every costly step patched to fail: the plain path calls none
+        from prh import diff, markdown, review
+        table = "| A | B |\n|---|---|\n| [x](/y) | `two` |\n"
+        kinds = {"doc.md": ("# T\n\nThe **quick** fox.\n\n- one\n", "# T\n\nThe **slow** fox.\n\n- two\n"),
+                 "table.md": (table, table.replace("two", "three")),
+                 "notes.txt": ("one\ntwo\n", "one\n2\n"),
+                 "code.py": ("def f():\n    return 1\n", "def f():\n    return 2\n"),
+                 "data.json": ('{\n "a": 1\n}\n', '{\n "a": 2\n}\n')}
+        coarse = {p: diff.code_diff(b, a, max_changed=0)["unified"] for p, (b, a) in kinds.items()}
+        self.write("after/big.md", "x\n" * 20001)
+        fail = lambda name: mock.Mock(side_effect=AssertionError(name + " ran with no budget"))  # noqa: E731
+        patches = [mock.patch.object(markdown, "md_to_html", fail("the plan page's Markdown renderer")),
+                   mock.patch.object(markdown, "inline_md", fail("inline parsing")),
+                   mock.patch.object(review, "inline_md", fail("inline parsing")),
+                   mock.patch.object(review, "_cells", fail("the table renderer")),
+                   mock.patch.object(review, "_wrap", fail("a block's element")),
+                   mock.patch.object(review, "_code_rows", fail("code rows")),
+                   mock.patch.object(diff, "_word_diff", fail("a word diff")),
+                   mock.patch.object(diff, "_tokens", fail("splitting into words")),
+                   mock.patch.object(diff, "_frontmatter_span", fail("the block parser")),
+                   mock.patch.object(diff._Matcher, "find_longest_match", fail("matching")),
+                   mock.patch.object(difflib.SequenceMatcher, "find_longest_match", fail("matching")),
+                   mock.patch.object(diff, "MAX_WORK", 0)]
+        with Spy() as spy:
+            for p in patches:
+                p.start()
+            try:
+                for path, (before, after) in kinds.items():
+                    plain = PLAIN.format(path=path, text=html.escape(coarse[path], False))
+                    self.assertEqual(self.body(self.entry(path, before, after)), plain, path)
+                    renamed = self.entry(path, before, after, status="R", old="old/" + path)
+                    self.assertEqual(self.body(renamed), plain, path)
+                    new = self.body(dict(self.entry(path, None, after), status="A"))
+                    notice = PLAIN_NEW if path.endswith(".md") else ""
+                    self.assertEqual(new, notice + "<pre class='code-block' data-srckey='rev#a:%s' data-srclabel='%s'>"
+                                     "<code>%s</code></pre>" % (path, path, html.escape(after, False)), path)
+                    self.assertEqual(self.body(dict(self.entry(path, before, None), status="D")),
+                                     "<p class='muted'>This file was deleted.</p>")
+                self.assertIn("A binary file", self.body({"path": "logo.png", "status": "binary", "before": None, "after": None}))
+                self.assertIn("is not valid", self.body({"path": "x.md", "status": "M", "invalid": ["after"]}))
+                self.assertIn("Too large to review here: 0 lines before, 20,001 after.",
+                              self.body({"path": "big.md", "status": "A", "before": None, "after": "after/big.md"}))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        # 5 modified, 5 renamed and 2 new Markdown files drew on a budget, and none spent a unit
+        self.assertEqual([(b.left, b.spent) for b in spy.budgets], [(0, 0)] * 12)
+
+    def boundaries(self, draw):
+        """(the output, [(units spent once a step was charged, the step)]) of draw()
+        with nothing to stop it."""
+        from prh import diff
+        marks, charge = [], diff.Budget.charge
+
+        def charged(b, work):
+            charge(b, work)
+            marks.append((b.spent, sys._getframe(1).f_code.co_name))
+
+        with mock.patch.object(diff, "MAX_WORK", float("inf")), mock.patch.object(diff.Budget, "charge", charged):
+            return draw(), marks
+
+    def test_one_unit_short_of_any_step_is_the_plain_fallback(self):
+        from prh import diff, review
+        before = ("---\ntitle: T\n---\n# Plan\n\nKeep **this** line & [a link](/x).\n\n- one\n- two\n\n"
+                  "| A | B |\n|---|---|\n| one | two |\n\n```\nx = 1\ny = 2\n```\n\nGone.\n\nMoved words here.\n")
+        after = ("---\ntitle: U\n---\n# Plan\n\nMoved words there.\n\nKeep **these** lines & [a link](/x).\n\n- two\n- one\n\n"
+                 "| A | B |\n|---|---|\n| one | three |\n\n```\nx = 1\ny = 3\n```\n\nNew.\n")
+        code = ("a = 1\nb = 2\nc = 3\n", "a = 1\nb = 20\nc = 3\nd = 4\n")
+        cases = (("f.md", before, after, {"parse_blocks", "align", "words", "__init__", "find_longest_match", "_ratio",
+                                           "_pair_in_order", "_block_words", "_word_diff", "_hunks", "_html", "_md",
+                                           "_read", "_pair", "_md_rows", "_line_items", "_keep"}),
+                 ("f.py", code[0], code[1], {"__init__", "find_longest_match", "_ratio", "_pair_in_order", "_word_diff",
+                                             "_hunks", "_line_items", "_keep"}),
+                 ("n.md", None, after, {"parse_blocks", "_new", "_html", "_md", "_keep"}))
+        for path, a, b, steps in cases:
+            if a is None:
+                draw = lambda: review._new.__wrapped__(path, b, "rev")  # noqa: E731
+                plains = {PLAIN_NEW + "<pre class='code-block' data-srckey='rev#a:n.md' data-srclabel='n.md'><code>%s"
+                          "</code></pre>" % html.escape(b, False)}
+            else:
+                draw = lambda: review._views.__wrapped__(path, a, b, "rev", 1)  # noqa: E731
+                fn = diff.diff_markdown if path.endswith(".md") else diff.code_diff
+                matched = diff.unified(a, b, fn(a, b)["line_ops"])
+                plains = {PLAIN.format(path=path, text=html.escape(u, False))
+                          for u in (matched, fn(a, b, max_changed=0)["unified"])}
+                self.assertEqual(len(plains), 2)
+            full, marks = self.boundaries(draw)
+            self.assertEqual({step for _, step in marks}, steps, path)  # every step is on the budget
+            total = marks[-1][0]
+            seen = set()
+            for spent, step in marks:
+                with Spy(spent - 1) as spy:
+                    out = draw()
+                spy.check(self)
+                self.assertIn(out, plains, (path, step, spent))
+                self.assertTrue(spy.refused and spy.budgets[0].spent < spent, (path, step, spent))
+                seen.add(out)
+            self.assertEqual(seen, plains, path)  # (a modified file: of its matched lines, and before that coarse)
+            with Spy(total) as spy:
+                self.assertEqual(draw(), full, path)
+            self.assertEqual((spy.refused, spy.budgets[0].left), ([], 0), path)
 
     def test_a_file_over_the_size_limit_gets_a_notice(self):
         from prh import diff, review
@@ -313,6 +475,132 @@ class CostTests(ReviewPageCase):
         with mock.patch.object(review, "_take", take):
             self.assertEqual(review._load(os.path.join(self.plans, "rev"), "after/big.txt"), (1100000, False))
         self.assertTrue(reads and all(0 < n <= 1 << 20 for n in reads), reads)
+
+
+def generated(scale):
+    """(label, path, before, after) of generated files of each kind of content, about
+    scale * 40 lines each: the after text, and a before text with lines edited, dropped
+    and moved."""
+    rng = random.Random(11)
+    words = "the a of to and in plan hub page server note save branch change test budget render".split()
+    sent = lambda n: " ".join(rng.choice(words) for _ in range(n))  # noqa: E731
+    n = 40 * scale
+    texts = {
+        "prose.md": "".join(sent(12) + "\n" + ("\n" if i % 4 == 3 else "") for i in range(n)),
+        "markup.md": "".join("%s [%s](/%d) `%s` *%s* **%s** [[ `` ** [x](javascript:y) ![i](/p.png)\n\n"
+                             % (sent(3), sent(1), i, sent(1), sent(1), sent(2)) for i in range(n // 2)),
+        "wide-table.md": "".join("|" + "|".join("c%d" % (i * 50 + j) for j in range(25 * scale)) + "|\n"
+                                 + ("|-" * (25 * scale) + "|\n" if not i else "") for i in range(8)),
+        "tall-table.md": "| a | b |\n|---|---|\n" + "".join("| %s | %s |\n" % (sent(2), sent(3)) for _ in range(n)),
+        "long-lines.md": "".join(("x" * 1990 + " " + sent(1))[:1999] + "\n\n" for _ in range(scale)) + sent(900) + "\n",
+        "crlf.md": "".join(sent(8) + "\r\n" + ("\r\n" if i % 3 == 2 else "") for i in range(n)),
+        "nested.md": "".join("%s%s %s\n" % ("  " * (i % 4), "%d." % i if i % 3 else "-", sent(4))
+                             + ("> %s\n> %s\n\n" % (sent(3), sent(2)) if i % 7 == 6 else "") for i in range(n)),
+        "fence.md": "# T\n\n```py\n" + "".join("%s = %d\n" % (rng.choice(words), i) for i in range(n)) + "```\n",
+        "code.py": "".join("    %s = %s(%d)  # <&>\n" % (rng.choice(words), rng.choice(words), i) for i in range(n)),
+        "data.json": json.dumps({"k%d" % i: [sent(2), i] for i in range(n // 4)}, indent=1) + "\n",
+        "notes.txt": "".join(sent(6) + "\n" for _ in range(n)),
+    }
+    for path, after in texts.items():
+        lines = after.split("\n")
+        for k in range(3, len(lines), 9):  # edit a word of every ninth line
+            lines[k] = lines[k].replace(" ", " old ", 1) if " " in lines[k] else lines[k] + "x"
+        del lines[len(lines) // 3:len(lines) // 3 + 2]  # two lines dropped
+        lines[4:4] = [lines.pop() for _ in range(min(3, len(lines) - 5))][::-1]  # the last lines, moved up
+        yield path, "\n".join(lines) + ("" if path == "notes.txt" else "\n"), after
+
+
+class GeneratedFileTests(ReviewPageCase):
+    """Generated files of every kind (modified, added, deleted, renamed) and content:
+    whatever the budget, a file spends no more than it, and shows either exactly what
+    it shows with no limit or the plain fallback. Counts only: bench_hub.py times."""
+
+    def draw(self, entry, units=None):
+        """(the section's body, the budgets made) for the entry, on a budget of units."""
+        from prh import review
+        review._views.cache_clear()
+        review._new.cache_clear()
+        with Spy(units) as spy:
+            out = review.body(os.path.join(self.plans, "rev"), entry, "rev", 1)
+        spy.check(self)
+        self.assertLessEqual(len(spy.budgets), 1)
+        return out, spy.budgets
+
+    def plain(self, entry, after, out):
+        """The diff text that out, a modified file's plain fallback, shows (True for a
+        new file's plain text), or None when out is anything else."""
+        from prh import review
+        path = entry["path"]
+        if entry["status"] == "A":
+            notice = PLAIN_NEW if path.endswith(".md") else ""
+            return out == notice + ("<pre class='code-block' data-srckey='rev#a:%s' data-srclabel='%s'><code>%s</code></pre>"
+                                    % (path, path, html.escape(review._shown(after), False))) or None
+        m = re.fullmatch(re.escape(PLAIN).replace(r"\{path\}", re.escape(path)).replace(r"\{text\}", "([^<]*)"), out, re.S)
+        return m and html.unescape(m.group(1))
+
+    def test_any_budget_gives_the_views_or_the_plain_fallback(self):
+        from prh import diff, review
+        for path, before, after in generated(2):
+            entries = [self.entry(path, before, after), self.entry(path, before, after, status="R", old="old/" + path),
+                       dict(self.entry(path, None, after), status="A"), dict(self.entry(path, before, None), status="D")]
+            for entry in entries:
+                full, budgets = self.draw(entry, float("inf"))
+                if entry["status"] == "D" or (entry["status"] == "A" and not path.endswith(".md")):
+                    self.assertEqual(budgets, [], path)  # nothing to pay for: a line, or plain text
+                    continue
+                total = budgets[0].spent
+                self.assertEqual(self.draw(entry, float("inf"))[1][0].spent, total)  # the same count each time
+                if entry["status"] != "A":  # the diff a fallback may show: of the lines as matched, or coarse
+                    fn = diff.diff_markdown if path.endswith(".md") else diff.code_diff
+                    with mock.patch.object(diff, "MAX_WORK", float("inf")):
+                        plains = [review._shown(u) for u in (diff.unified(before, after, fn(before, after)["line_ops"]),
+                                                             fn(before, after, max_changed=0)["unified"])]
+                self.assertTrue("class='rs ra'" in full and total > 0, path)
+                for units in (0, 1, total // 9, total // 2, total - 1, total, 2 * total):
+                    out, budgets = self.draw(entry, units)
+                    self.assertLessEqual(budgets[0].spent, units, (path, entry["status"], units))
+                    if units >= total:
+                        self.assertEqual((out, budgets[0].spent), (full, total), (path, entry["status"], units))
+                    else:
+                        shown = self.plain(entry, after, out)
+                        self.assertTrue(shown, (path, entry["status"], units, out[:300]))
+                        self.assertTrue(shown is True or shown in plains, (path, entry["status"], units))
+
+    def test_files_near_the_limits_spend_no_more_than_the_budget(self):
+        # the default budget, on files near the size limit and the inputs Sol's reviews found
+        from prh import diff
+        rng = random.Random(5)
+        words = "the a of to and in plan hub page server note save".split()
+        sent = lambda n: " ".join(rng.choice(words) for _ in range(n))  # noqa: E731
+        wide = "|h" * 1000 + "|\n" + "|-" * 1000 + "|\n" + "".join(
+            "|" + "|".join(str((i * 7 + j) % 1000) for j in range(1000)) + "|\n" for i in range(400))
+        bullets = "".join("- %s\n" % sent(8) for _ in range(19990))
+        blocks = "".join("`*[a](" * 333 + "\n\n" for _ in range(900))
+        prose = "".join(sent(12) + "\n" for _ in range(19999))
+        cases = (("a 400 x 1,000 table, one cell changed", "t.md", wide.replace("|500|", "|x|", 1), wide, "plain"),
+                 ("a 400 x 1,000 table, added", "t.md", None, wide, "plain"),
+                 ("19,990 bullets, one changed", "b.md", bullets.replace("- ", "- changed ", 1), bullets, "plain"),
+                 ("12,000 bullets, added", "b.md", None, bullets[:bullets.index("\n", 400000) + 1], "views"),
+                 ("900 blocks of 1,998 characters of markup, added", "m.md", None, blocks, "plain"),
+                 ("900 blocks of 1,998 characters of markup, one changed", "m.md", blocks.replace("a", "b", 1), blocks, "plain"),
+                 ("three paragraphs of 7,200 [, added", "k.md", None, ("[" * 7200 + "\n\n") * 3, "views"),
+                 ("19,999 lines of prose in a text file, one changed", "p.txt", prose.replace(" ", " x ", 1), prose, "views"),
+                 ("19,999 lines of prose, every third edited", "p.md",
+                  "".join(l + " x\n" if i % 3 == 0 else l + "\n" for i, l in enumerate(prose.split("\n")[:-1])), prose, "plain"),
+                 ("a line of 2,000,000 bytes, its end changed", "l.md", "x" * 1999990 + " old\n", "x" * 1999990 + " new\n", "plain"))
+        for label, path, before, after, shows in cases:
+            entry = dict(self.entry(path, before, after), status="M" if before is not None else "A")
+            out, budgets = self.draw(entry)
+            self.assertEqual(len(budgets), 1, label)  # (not over the size limit: it is drawn)
+            self.assertLessEqual(budgets[0].spent, diff.MAX_WORK, label)
+            if shows == "views":
+                self.assertTrue("class='rs ra'" in out, label)
+            else:
+                shown = self.plain(entry, after, out)
+                self.assertTrue(shown, (label, out[:200]))
+                if shown is not True:
+                    check_unified(self, shown, before, after)
+            shutil.rmtree(self.plans)
 
 
 class ContainmentTests(ReviewPageCase):
@@ -629,7 +917,7 @@ class NoteRootTests(ReviewPageCase):
         self.write("after/new.md", "# Fresh\n")
         big = self.entry("big.txt", "".join("a%d\n" % i for i in range(2600)), "".join("b%d\n" % i for i in range(2600)))
         page = self.page([{"path": "new.md", "before": None, "after": "after/new.md"}, big])
-        self.assertIn("<div class='prose' data-srckey='rev#a:new.md' data-srclabel='new.md'>", page)
+        self.assertIn("<div class='rd'><div class='rs ra' data-srckey='rev#a:new.md' data-srclabel='new.md'>", page)
         self.assertIn("<pre class='code-block' data-srckey='rev#u:big.txt' data-srclabel='big.txt (diff)'>", page)
 
 

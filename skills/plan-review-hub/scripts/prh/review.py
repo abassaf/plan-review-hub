@@ -2,6 +2,8 @@
 views of a file's diff, badges, and the plain fallback for a diff too large to show.
 
 prh/diff.py computes the diff; this module reads the snapshots and writes HTML.
+Both draw on one budget of work for each file (diff.Budget): a file that would
+cost more than it holds is shown as plain text, never half drawn.
 Each diffed file has two text roots: the before root holds the before text and
 nothing else, the after root the after text. What a view shows of the other side
 (a deleted word in the Changes view, a hunk header, a count of hidden lines) is
@@ -17,7 +19,7 @@ import urllib.parse
 
 from . import diff
 from .loader import _doc_in_plan, plan_listing
-from .markdown import _CHECKBOX, inline_md, md_to_html
+from .markdown import _CHECKBOX, inline_md
 from .names import label
 
 _MARKDOWN = (".md", ".markdown")
@@ -252,9 +254,7 @@ def body(pdir, entry, key, n):
     if s == "A":
         if isinstance(after, tuple):
             return _too_large(None, after)
-        if path.lower().endswith(_MARKDOWN):
-            return f"<div class='prose'{root(key, 'a', path)}>{md_to_html(after)}</div>"
-        return f"<pre class='code-block'{root(key, 'a', path)}><code>{esc(_shown(after), False)}</code></pre>"
+        return (_new if len(after) <= 1 << 20 else _new.__wrapped__)(path, after, key)
     before = _load(pdir, entry.get("before"))
     if before is None:
         return MISSING
@@ -267,29 +267,80 @@ def body(pdir, entry, key, n):
     return _views.__wrapped__(path, before, after, key, n)
 
 
+# What drawing a file charges its budget (diff.Budget), in the engine's units, on
+# top of the engine's own charges; each is charged before the work it pays for:
+#   - a text block's inline HTML: _BLOCK, and _TEXT per character; for a table
+#     row, _CELL per cell too, short and empty ones included;
+#   - inline Markdown with a "[", "`" or "*" to parse: _PARSE, _SPAN per "`" and
+#     "*", and per character of its escaped text _INLINE, and _OPEN for each "[":
+#     every "[" starts a scan of the text for a link;
+#   - reading HTML back as text (an edited block's words, its marks, a deleted
+#     block's stand-in): _MARK per tag and per entity, and _TEXT per character;
+#     an edited text's marks, _MARK per run of its words on each side;
+#   - a code line, or a line of an edited fence: _LINE for each line of either
+#     side, the hidden ones too;
+#   - a row of a Markdown file: _ROW;
+#   - the HTML itself: _OUT per character that either root is given. The four
+#     views are drawn from the two roots, so that is all the HTML a file sends.
+# A step the budget can't pay for raises diff.Spent, and the file is shown plain:
+# its unified diff, or a new file's text. Nothing on that path is charged, parsed
+# as Markdown or matched: its cost is a pass over text the size limit bounds.
+_BLOCK, _TEXT, _CELL, _PARSE, _INLINE, _SPAN, _OPEN = 1500, 16, 600, 4000, 25, 300, 28
+_MARK, _LINE, _ROW, _OUT = 400, 1500, 3300, 10
+
+
+def _keep(rows, budget, before, after):
+    """Add a row, (before HTML, after HTML), to a file's rows, charged first."""
+    budget.charge(_OUT * (len(before) + len(after)))
+    rows.append((before, after))
+
+
 @functools.lru_cache(maxsize=32)
 def _views(path, before, after, key, n):
     md = path.lower().endswith(_MARKDOWN)
-    ink = _Ink()
-    res = diff.diff_markdown(before, after, shown=lambda b: _seen(b, ink)) if md else diff.code_diff(before, after)
-    if res["too_large"]:
-        return (f"<p class='alert alert-warning'>This file is shown as a plain unified diff: it has more "
-                f"than {diff.MAX_CHANGED_LINES:,} changed lines, or its changes would take too long to "
-                "match.</p><details class='fb'><summary>Show the unified diff</summary>"
-                f"<pre class='code-block'{root(key, 'u', path)}><code>{esc(_shown(res['unified']), False)}"
-                "</code></pre></details>")
-    if md:  # the blocks the engine did not word-diff, in file order
-        for b in res["before"] + res["after"]:
-            if _has_text(b):
-                _html(b, ink)
-    rows = _md_rows(res) if md else _code_rows(res, before, after)
-    radios = "".join(
-        f"<input type='radio' name='v{n}' id='v{n}{v}' class='v{v}'{' checked' if v == 'c' else ''}>"
-        f"<label for='v{n}{v}'>{label}</label>" for v, label in VIEWS)
-    return (f"<div class='rv'>{radios}<div class='rd{'' if md else ' code'}'>"
-            f"<div class='rs rb'{root(key, 'b', path)}><i class='rh' data-h='Before'></i>{''.join(r[0] for r in rows)}</div>"
-            f"<div class='rs ra'{root(key, 'a', path)}><i class='rh' data-h='After'></i>{''.join(r[1] for r in rows)}</div>"
-            "</div></div>")
+    budget = diff.Budget()
+    if md:
+        res = diff.diff_markdown(before, after, shown=lambda b: _seen(b, budget), budget=budget)
+    else:
+        res = diff.code_diff(before, after, budget=budget)
+    if not res["too_large"]:
+        try:
+            rows = _md_rows(res, budget) if md else _code_rows(res, before, after, budget)
+            radios = "".join(
+                f"<input type='radio' name='v{n}' id='v{n}{v}' class='v{v}'{' checked' if v == 'c' else ''}>"
+                f"<label for='v{n}{v}'>{label}</label>" for v, label in VIEWS)
+            return (f"<div class='rv'>{radios}<div class='rd{'' if md else ' code'}'>"
+                    f"<div class='rs rb'{root(key, 'b', path)}><i class='rh' data-h='Before'></i>{''.join(r[0] for r in rows)}</div>"
+                    f"<div class='rs ra'{root(key, 'a', path)}><i class='rh' data-h='After'></i>{''.join(r[1] for r in rows)}</div>"
+                    "</div></div>")
+        except diff.Spent:  # the lines are matched: the plain diff is laid out from them
+            res = {"unified": diff.unified(before, after, res["line_ops"])}
+    return (f"<p class='alert alert-warning'>This file is shown as a plain unified diff: it has more "
+            f"than {diff.MAX_CHANGED_LINES:,} changed lines, or its views would take too long to "
+            "draw.</p><details class='fb'><summary>Show the unified diff</summary>"
+            f"<pre class='code-block'{root(key, 'u', path)}><code>{esc(_shown(res['unified']), False)}"
+            "</code></pre></details>")
+
+
+@functools.lru_cache(maxsize=32)
+def _new(path, after, key):
+    """A new file's text in one root: a Markdown file drawn block by block, as the
+    After view of a changed one is, on a budget of its own; any other file, or a
+    Markdown file the budget can't pay for, as plain text."""
+    notice = ""
+    if path.lower().endswith(_MARKDOWN):
+        budget, rows = diff.Budget(), []
+        try:
+            blocks = diff.parse_blocks(after, budget)
+            budget.charge(_ROW * len(blocks))
+            heads = _headers(blocks)
+            for i, b in enumerate(blocks):
+                _keep(rows, budget, "", _wrap(b, _inner(b, budget), "", i in heads))
+            return f"<div class='rd'><div class='rs ra'{root(key, 'a', path)}>{''.join(r[1] for r in rows)}</div></div>"
+        except diff.Spent:
+            notice = ("<p class='alert alert-warning'>This file is shown as plain text: its Markdown would "
+                      "take too long to draw.</p>")
+    return f"{notice}<pre class='code-block'{root(key, 'a', path)}><code>{esc(_shown(after), False)}</code></pre>"
 
 
 # ─── inline word diffs ─────────────────────────────────────────────────────────
@@ -323,22 +374,32 @@ def _mark(pieces, segs, own, other, placeholders):
     return "".join(out)
 
 
-def _text(rendered):
+def _read(rendered, budget, times=1):
+    """Charge budget for reading HTML back as text, times over: _MARK for each tag and
+    each entity, and _TEXT per character."""
+    budget.charge(times * (_MARK * (rendered.count("<") + rendered.count("&") + 4) + _TEXT * len(rendered)))
+
+
+def _text(rendered, budget):
     """The text a reader sees of inline HTML."""
+    _read(rendered, budget)
     return "".join(html.unescape(p) for p in _SPLIT.split(rendered) if p and p[0] != "<")
 
 
-def _seen(b, ink):
+def _seen(b, budget):
     """What the engine word-diffs of a text block (diff_markdown's shown): the text a
     reader sees of each cell of a table row, or of the block, after markdown."""
-    return [_text(h) for h in _html(b, ink)] if _has_text(b) else []
+    return [_text(h, budget) for h in _html(b, budget)] if _has_text(b) else []
 
 
-def _pair(before_html, after_html, segs):
+def _pair(before_html, after_html, segs, budget):
     """(before, after) HTML of one edited inline text, given segs, the engine's word
     diff of the two sides' text. Words are compared as the reader sees them, after
     markdown, so each side keeps its own formatting and its text is exactly what that
     side renders, whatever the other side holds."""
+    _read(before_html, budget, 2)  # split into its tags and text, then marked
+    _read(after_html, budget, 2)
+    budget.charge(_MARK * 2 * len(segs))
     pa = [p for p in _SPLIT.split(before_html) if p]
     pb = [p for p in _SPLIT.split(after_html) if p]
     return _mark(pa, segs, "del", "ins", False), _mark(pb, segs, "ins", "del", True)
@@ -346,29 +407,14 @@ def _pair(before_html, after_html, segs):
 
 # ─── markdown blocks ───────────────────────────────────────────────────────────
 
-# Inline parsing costs about len(text) * (count of "[" + 10) units, up to about 25 ns
-# each on Python 3.9; text with no "[", "`" or "*" is only escaped, for free. Each
-# file's views may spend INLINE_WORK units, charged before a text is parsed.
-INLINE_WORK = 12000000
-
-
-class _Ink:
-    """A file's inline-parsing budget."""
-
-    def __init__(self):
-        self.left = INLINE_WORK
-
-
-def _md(text, ink):
-    """Inline markdown as HTML, or as plain text when it is longer than the engine
-    word-diffs (diff._MAX_CHARS) or the file's budget can't pay for parsing it."""
+def _md(text, budget):
+    """Inline markdown as HTML, charged to the file's budget before it is parsed, or
+    plain text when it is longer than the engine word-diffs (diff._MAX_CHARS)."""
     if len(text) > diff._MAX_CHARS:
         return esc(text, False)
-    if "[" in text or "`" in text or "*" in text:
-        cost = len(text) * (text.count("[") + 10)
-        if cost > ink.left:
-            return esc(text, False)
-        ink.left -= cost
+    if "[" in text or "`" in text or "*" in text:  # (else it is only escaped)
+        budget.charge(_PARSE + len(esc(text)) * (_INLINE + _OPEN * text.count("["))
+                      + _SPAN * (text.count("`") + text.count("*")))
     return inline_md(text)
 
 
@@ -376,18 +422,20 @@ def _has_text(b):
     return b["type"] not in ("fence", "frontmatter", "hr") and not b.get("separator")
 
 
-def _html(b, ink=None):
+def _html(b, budget):
     """A text block's inline HTML, one string per cell of a table row or one for the
-    block. It is rendered once, charged to ink, and kept on the block: the engine
-    compares its text (_seen), then the views draw it."""
+    block. It is rendered once, charged to budget first, and kept on the block: the
+    engine compares its text (_seen), then the views draw it."""
     if "_html" not in b:
-        b["_html"] = [_md(c, ink) for c in b["cells"]] if b["type"] == "table_row" else [_inline(b, ink)]
+        row = b["type"] == "table_row"
+        budget.charge(_BLOCK + _TEXT * len(b["content"]) + (_CELL * len(b["cells"]) if row else 0))
+        b["_html"] = [_md(c, budget) for c in b["cells"]] if row else [_inline(b, budget)]
     return b["_html"]
 
 
-def _inline(b, ink):
+def _inline(b, budget):
     """A text block's content as inline HTML."""
-    rendered = _md(b["content"], ink)
+    rendered = _md(b["content"], budget)
     if b["type"] != "list_item":
         return rendered
     return _CHECKBOX.sub(lambda m: "<span class='chk chk-done'>&#9745;</span> " if m.group(1) in "xX"
@@ -404,33 +452,33 @@ def _cells(cells):
     return "".join(f"<span>{c}</span>" for c in cells)
 
 
-def _inner(b):
+def _inner(b, budget):
     """A block's inner HTML on its own (not compared with another block)."""
     t = b["type"]
     if t in ("fence", "frontmatter"):
         return esc(_shown(b["content"]), False)
     if t == "table_row":
-        return "" if b["separator"] else _cells(_html(b))
-    return "" if t == "hr" else _html(b)[0]
+        return "" if b["separator"] else _cells(_html(b, budget))
+    return "" if t == "hr" else _html(b, budget)[0]
 
 
-def _inner_pair(x, y, op):
+def _inner_pair(x, y, op, budget):
     """(before, after) inner HTML of an edited block."""
     t = x["type"]
     if t in ("fence", "frontmatter"):
-        rows = _line_rows(op["code"], x["content"], y["content"])
+        rows = _line_rows(op["code"], x["content"], y["content"], budget)
         return "".join(r[0] for r in rows), "".join(r[1] for r in rows)
     if t == "table_row":
         if x["separator"] or y["separator"]:
             return "", ""
-        ca, cb = _html(x), _html(y)
+        ca, cb = _html(x, budget), _html(y, budget)
         sides = [_pair(ca[i] if i < len(ca) else "", cb[i] if i < len(cb) else "",
-                       op["words"][i]) for i in range(max(len(ca), len(cb)))]
+                       op["words"][i], budget) for i in range(max(len(ca), len(cb)))]
         return (_cells((s[0] for i, s in enumerate(sides) if i < len(ca))),
                 _cells((s[1] for s in sides)))
     if t == "hr":
         return "", ""
-    return _pair(_html(x)[0], _html(y)[0], op["words"][0])
+    return _pair(_html(x, budget)[0], _html(y, budget)[0], op["words"][0], budget)
 
 
 def _wrap(b, inner, cls, header):
@@ -457,9 +505,10 @@ def _wrap(b, inner, cls, header):
 _TAGS = re.compile(r"<[^>]*>")
 
 
-def _gone(b, inner, cls="g"):
+def _gone(b, inner, budget, cls="g"):
     """The after root's stand-in for a block that left this place: its text is drawn
     from data-t in the Changes view and is not part of the root's text."""
+    _read(inner, budget)
     if b["type"] == "table_row":
         text = " | ".join(html.unescape(_TAGS.sub("", c)) for c in re.findall(r"<span>(.*?)</span>", inner))
     else:
@@ -477,7 +526,7 @@ def _headers(blocks):
             if blocks[i]["type"] == "table_row" and blocks[i + 1].get("separator")}
 
 
-def _md_rows(res):
+def _md_rows(res, budget):
     """[(before HTML, after HTML)], one pair per row of the Side by side view: each
     root has one element per row, so rows line up when both are shown in a grid.
     Rows come in after order, with a moved block's old place among them in before
@@ -485,13 +534,17 @@ def _md_rows(res):
     ba, bb, ops = res["before"], res["after"], res["ops"]
     head_a, head_b = _headers(ba), _headers(bb)
     moves = {o["a"]: o for o in ops if o["op"] == "move"}
+    budget.charge(_ROW * (len(ops) + len(moves)))
     sources = sorted(moves)
     edited = {}  # before index: (before inner, after inner) of an edited block
 
     def pair(o):
         if o["a"] not in edited:
-            edited[o["a"]] = _inner_pair(ba[o["a"]], bb[o["b"]], o)
+            edited[o["a"]] = _inner_pair(ba[o["a"]], bb[o["b"]], o, budget)
         return edited[o["a"]]
+
+    def inner(b):
+        return _inner(b, budget)
 
     def before(a, inner, cls):
         return _wrap(ba[a], inner, cls, a in head_a)
@@ -501,13 +554,16 @@ def _md_rows(res):
 
     rows, k = [], 0
 
+    def keep(before_html, after_html):
+        _keep(rows, budget, before_html, after_html)
+
     def flush(limit):
         nonlocal k
         while k < len(sources) and (limit is None or sources[k] < limit):
             o = moves[sources[k]]
             edit = o["score"] < 1.0
-            inner = pair(o)[0] if edit else _inner(ba[o["a"]])
-            rows.append((before(o["a"], inner, "m x" if edit else "m"), _gone(ba[o["a"]], inner, "g f")))
+            old = pair(o)[0] if edit else inner(ba[o["a"]])
+            keep(before(o["a"], old, "m x" if edit else "m"), _gone(ba[o["a"]], old, budget, "g f"))
             k += 1
 
     for o in ops:
@@ -515,18 +571,18 @@ def _md_rows(res):
         if op != "move" and a is not None:
             flush(a)
         if op == "equal":
-            rows.append((before(a, _inner(ba[a]), ""), after(b, _inner(bb[b]), "")))
+            keep(before(a, inner(ba[a]), ""), after(b, inner(bb[b]), ""))
         elif op == "replace":
             hb, ha = pair(o)
-            rows.append((before(a, hb, "x"), after(b, ha, "x")))
+            keep(before(a, hb, "x"), after(b, ha, "x"))
         elif op == "move":
             edit = o["score"] < 1.0
-            rows.append((PLACEHOLDER, after(b, pair(o)[1] if edit else _inner(bb[b]), "m x" if edit else "m")))
+            keep(PLACEHOLDER, after(b, pair(o)[1] if edit else inner(bb[b]), "m x" if edit else "m"))
         elif op == "insert":
-            rows.append((PLACEHOLDER, after(b, _inner(bb[b]), "n")))
+            keep(PLACEHOLDER, after(b, inner(bb[b]), "n"))
         else:
-            inner = _inner(ba[a])
-            rows.append((before(a, inner, "d"), _gone(ba[a], inner)))
+            old = inner(ba[a])
+            keep(before(a, old, "d"), _gone(ba[a], old, budget))
     flush(None)
     return rows
 
@@ -538,11 +594,13 @@ def _lines(text):
     return lines[:-1] if lines[-1] == "" else lines
 
 
-def _line_items(res, before, after):
+def _line_items(res, before, after, budget):
     """A code_diff result as items, hidden context included: ("hide", [(old, new,
     text)]), ("hunk", header), ("eq", old, new, text) and ("chg", old line, new line)
-    with either line None; a changed run's removed and added lines pair in order."""
+    with either line None; a changed run's removed and added lines pair in order.
+    Every line of both sides is charged to budget first, for its item and its row."""
     a, b = _lines(before), _lines(after)
+    budget.charge(_LINE * (len(a) + len(b)))
     items, i2, j2 = [], 0, 0
     for h in res["hunks"]:
         i1, j1, hid = h["old_start"] - 1, h["new_start"] - 1, h["hidden_before"]
@@ -581,11 +639,11 @@ def _eq(text):
     return esc(_shown(text[:-1] if text.endswith("\r") else text), False)
 
 
-def _line_rows(res, before, after):
+def _line_rows(res, before, after, budget):
     """[(before HTML, after HTML)] of an edited fence or frontmatter: its lines in
     order, the context expanded, a removed line drawn from data-t in the after root."""
     rows = []
-    for item in _line_items(res, before, after):
+    for item in _line_items(res, before, after, budget):
         if item[0] == "hide":
             rows += [(_eq(t) + "\n", _eq(t) + "\n") for _, _, t in item[1]]
         elif item[0] == "eq":
@@ -600,7 +658,7 @@ def _line_rows(res, before, after):
     return rows
 
 
-def _code_rows(res, before, after):
+def _code_rows(res, before, after, budget):
     """[(before HTML, after HTML)] per row of a code diff: a line, a hunk header or a
     fold of hidden lines. The after root's line holds the new line's number; in the
     Changes view the removed line it replaces is drawn above it from data-t."""
@@ -611,17 +669,17 @@ def _code_rows(res, before, after):
         return (f"<div class='cl'><i data-o='{o}'></i>{line}\n</div>",
                 f"<div class='cl'><i data-o='{o}' data-n='{n}'></i>{line}\n</div>")
 
-    for item in _line_items(res, before, after):
+    for item in _line_items(res, before, after, budget):
         if item[0] == "hide":
             folds += 1
             label = f"{len(item[1]):,} hidden line{'s' if len(item[1]) != 1 else ''}"
             inner = [eq(o, n, t) for o, n, t in item[1]]
-            rows.append(tuple(f"<details class='hid' data-g='{folds}'><summary data-h='{label}'></summary>"
-                              f"{''.join(r[side] for r in inner)}</details>" for side in (0, 1)))
+            _keep(rows, budget, *(f"<details class='hid' data-g='{folds}'><summary data-h='{label}'></summary>"
+                                  f"{''.join(r[side] for r in inner)}</details>" for side in (0, 1)))
         elif item[0] == "hunk":
-            rows.append((f"<div class='hh' data-h='{esc(item[1])}'></div>",) * 2)
+            _keep(rows, budget, *(f"<div class='hh' data-h='{esc(item[1])}'></div>",) * 2)
         elif item[0] == "eq":
-            rows.append(eq(item[1], item[2], item[3]))
+            _keep(rows, budget, *eq(item[1], item[2], item[3]))
         else:
             old, new = item[1], item[2]
             ne = lambda line: " ne" if line["noeol"] else ""
@@ -630,7 +688,7 @@ def _code_rows(res, before, after):
                      f"{_words(old, 'del')}</div>") if old else PLACEHOLDER
             a_row = (f"<div class='cl {'x' if old else 'n'}{ne(new)}'{gone or ''}><i data-n='{new['new']}'></i>"
                      f"{_words(new, 'ins')}</div>") if new else f"<div class='cl g{ne(old)}'{gone}></div>"
-            rows.append((b_row, a_row))
+            _keep(rows, budget, b_row, a_row)
     return rows
 
 
