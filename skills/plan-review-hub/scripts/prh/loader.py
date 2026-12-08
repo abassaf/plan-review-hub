@@ -11,8 +11,8 @@ import stat
 import sys
 
 from .config import CFG, REPO, _abs, read_text
-from .markdown import _within, hub_asset_file, hub_asset_refs, md_file_to_html
-from .mockups import HUB_ASSET_TYPES, resolve_mock_path
+from .markdown import _within, hub_assets_root, md_file_to_html
+from .mockups import HUB_ASSET_TYPES, shown_mock
 from .state import state_dir
 
 
@@ -332,11 +332,10 @@ def file_version(st):
     return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
 
 
-def _shown_files(pdir, folder):
-    """(label, stat) of each file the plan's page shows, found as plan.json names it,
-    through whatever hidden or linked folder: its documents, its mockups and the hub
-    images in its documents. A name no file can have, a file outside its root, and
-    anything but a regular file is left out, and never read."""
+def _shown_files(pdir, folder, key):
+    """(label, stat) of the documents and mockups plan.json names for the plan's page,
+    in whatever hidden or linked folder. A name no file can have, a file outside the
+    plan folder, and anything but a regular file is left out."""
     def found(name):
         try:
             real = os.path.realpath(os.path.join(pdir, name))
@@ -345,7 +344,7 @@ def _shown_files(pdir, folder):
             st = os.lstat(real)
         except (OSError, ValueError):  # missing, or a name with "\0" or a lone surrogate
             return None
-        return (real, st) if stat.S_ISREG(st.st_mode) else None
+        return st if stat.S_ISREG(st.st_mode) else None
 
     def listed(value):
         return value if isinstance(value, list) else []
@@ -357,37 +356,62 @@ def _shown_files(pdir, folder):
     openspec = os.path.dirname(pdir) == os.path.join(REPO, "openspec", "changes")
     docs = meta.get("docs", list(_OPENSPEC_DOCS) if openspec else [])
     for name in listed(docs):
-        hit = found(name) if isinstance(name, str) else None
-        if not hit:
-            continue
-        try:
-            text = read_text(hit[0], opener=_open_regular)
-        except OSError:  # gone, or no longer a regular file
-            continue
-        except Exception:  # not text: it counts, with no images to find
-            text = ""
-        yield "doc " + name, hit[1]
-        for ref in hub_asset_refs(text):
-            asset = hub_asset_file(ref)
-            if asset and os.path.splitext(asset)[1].lower() in HUB_ASSET_TYPES:
-                with contextlib.suppress(OSError):
-                    yield "asset " + ref, os.stat(asset)
+        st = found(name) if isinstance(name, str) else None
+        if st:
+            yield "doc " + name, st
     mocks = [m.get("file") if isinstance(m, dict) else m for m in listed(meta.get("mockups"))]
     mocks += [o.get("preview") for d in listed(meta.get("decisions")) if isinstance(d, dict)
               for o in listed(d.get("options")) if isinstance(o, dict)]
     for rel in mocks:
-        full = resolve_mock_path(pdir, rel.lstrip("/")) if isinstance(rel, str) else None
+        full = shown_mock(pdir, key, rel) if isinstance(rel, str) else None
         if full:
             with contextlib.suppress(OSError):
                 yield "mock " + rel, os.stat(full)
 
 
-def plan_version(plan_dir):
-    """Short hash of the names and file versions in a plan folder (dot files aside) and
-    of the files its page shows (_shown_files), so an open page can tell that the plan
-    changed without rendering it. No link is followed to a file the page cannot show,
-    and a folder that resolves outside the directory it is listed from counts for
-    nothing."""
+HUB_ASSETS_MAX = 2000  # entries of the hub assets folder the version poll looks at
+
+
+def _hub_asset_versions():
+    """(label, stat) of each file /hub-assets/ can serve, whether or not a page shows
+    it: whatever form a URL takes, its file is one of these, so no document has to be
+    read for URLs. A link to a folder inside counts as itself, since it says which of
+    them a URL through it serves. The walk stops after HUB_ASSETS_MAX files and folder
+    links, in name order, folder by folder."""
+    root = hub_assets_root()
+    if not root:
+        return
+    left = HUB_ASSETS_MAX
+    for folder, dirs, files in os.walk(root):
+        # os.walk goes into a Windows junction, wherever it leads
+        dirs[:] = sorted(d for d in dirs if _within(root, os.path.realpath(os.path.join(folder, d))))
+        for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(folder, d))]):
+            if not left:
+                return
+            left -= 1
+            path = real = os.path.join(folder, name)
+            try:
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode):
+                    real = os.path.realpath(path)
+                    if not _within(root, real):
+                        continue
+                    target = os.stat(real)
+                    if not stat.S_ISDIR(target.st_mode):
+                        st = target
+            except OSError:
+                continue
+            servable = stat.S_ISREG(st.st_mode) and os.path.splitext(real)[1].lower() in HUB_ASSET_TYPES
+            if servable or stat.S_ISLNK(st.st_mode):
+                yield "asset " + path[len(root) + 1:], st
+
+
+def plan_version(plan_dir, key):
+    """Short hash of the names and file versions in a plan folder (dot files aside), of
+    the documents and mockups its page shows (_shown_files, under the plan's key) and
+    of the hub assets, so an open page can tell that something changed without being
+    rendered. No link is followed to a file the page cannot show, and a folder that
+    resolves outside the directory it is listed from counts for nothing."""
     seen = []
     folder, listing = os.path.realpath(plan_dir), os.path.realpath(_listing(plan_dir))
     if _within(listing, folder):
@@ -412,7 +436,8 @@ def plan_version(plan_dir):
                     continue
                 if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):  # no FIFO, socket or device
                     seen.append(f"{rel} {file_version(st)}")
-        seen += [f"{label} {file_version(st)}" for label, st in _shown_files(plan_dir, folder)]
+        for found in (_shown_files(plan_dir, folder, key), _hub_asset_versions()):
+            seen += [f"{label} {file_version(st)}" for label, st in found]
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 

@@ -6,11 +6,9 @@ import html
 import html.entities
 import html.parser
 import os
-import posixpath
 import re
 import sys
 import unicodedata
-import urllib.parse
 import xml.etree.ElementTree as ET
 
 from .config import CFG, _abs, read_text
@@ -284,24 +282,17 @@ def contained_file(root, rel):
     return full
 
 
-def hub_asset_file(rel):
-    """File under <plansDir>/../assets, or None. The assets directory itself must
-    not be a symlink to somewhere else."""
+def hub_assets_root():
+    """<plansDir>/../assets, which /hub-assets/ serves, or None when that directory is
+    a symlink to somewhere else."""
     root = os.path.join(os.path.realpath(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep))), "assets")
-    if os.path.realpath(root) != root:
-        return None
-    return contained_file(root, rel)
+    return root if os.path.realpath(root) == root else None
 
 
-_HUB_ASSET = re.compile(r"\]\(/hub-assets/([^)\s?#]+)")  # one pass, whatever is before it
-
-
-def hub_asset_refs(text):
-    """The names of the /hub-assets/ files a document may show: each "](/hub-assets/…",
-    so that none inline_md or the inline SVG rule shows is missed. A link to one is
-    found too. Each name is as the browser, then /hub-assets/, reads the URL."""
-    found = dict.fromkeys(_HUB_ASSET.findall(text.replace("\0", "")))  # inline_md drops "\0"
-    return [posixpath.normpath(urllib.parse.unquote(ref.replace("\\", "/"))) for ref in found]
+def hub_asset_file(rel):
+    """File under hub_assets_root(), or None."""
+    root = hub_assets_root()
+    return contained_file(root, rel) if root else None
 
 
 _SVG_NS = "{http://www.w3.org/2000/svg}"

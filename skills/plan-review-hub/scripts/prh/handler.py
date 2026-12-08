@@ -20,7 +20,7 @@ from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
                      load_research_docs, plan_dir, plan_version, resolve_hub, scoped_key)
 from .markdown import hub_asset_file
-from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
+from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, mock_file
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import crumbs, load_theme_css, page_shell
 from .state import (UnreadableReview, _append_removed_event, _shallow, append_annotation,
@@ -324,13 +324,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._page(render_styleguide(load_theme_css()))
 
         if path == "/version":
+            key = params.get("plan", [""])[0]
             try:
-                folder = plan_dir(params.get("plan", [""])[0])
+                folder = plan_dir(key)
             except OSError:  # an unreadable plans folder, say
                 return self._json(500, {"ok": False, "error": "could not read the plans"})
             if not folder:
                 return self._json(404, {"ok": False, "error": "unknown plan"})
-            return self._json(200, {"version": plan_version(folder)})
+            return self._json(200, {"version": plan_version(folder, key)})
 
         if path == "/feedback":
             # sub-hubs are not reviewable: a verdict left from before a plan became
@@ -392,16 +393,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         # ── UI mockups: /mock/<scoped-plan-key>/-/<file inside the plan folder> ──
         if path.startswith("/mock/"):
-            rest = urllib.parse.unquote(path[len("/mock/"):])
-            if "/-/" not in rest:
-                return self._404("Malformed mockup URL (expected /mock/<plan>/-/<file>)")
-            key_raw, rel = rest.split("/-/", 1)
-            plan = find_plan(key_raw)
-            if not plan:
-                return self._404(f"Unknown plan '{key_raw}'")
-            full = resolve_mock_path(plan.get("_dir"), rel)
+            full, why = mock_file(path, lambda key: (find_plan(key) or {}).get("_dir"))
             if not full:
-                return self._404(f"No mockup '{rel}' in plan '{key_raw}'")
+                return self._404(why)
             with open(full, "rb") as f:
                 body = f.read()
             ext = os.path.splitext(full)[1].lower()
