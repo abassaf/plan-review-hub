@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -63,6 +64,20 @@ class StubControl(unittest.TestCase):
                 done = subprocess.run([sys.executable, os.path.join(HERE, "browser_smoke.py"), "--check-stub", log],
                                       capture_output=True)
             self.assertEqual(done.returncode, code, done.stdout)
+
+
+class MutantControl(unittest.TestCase):
+    def test_a_mutant_must_fail_each_of_its_checks_at_every_width_in_both_browsers(self):
+        with mock.patch.dict(browser_smoke.MUTANTS, {"m": ("f", "a", "b", ["cap", "text"])}):
+            expected = browser_smoke.expected_from_mutant("m")
+        self.assertEqual(len(set(expected)), 2 * len(browser_smoke.WIDTHS) * 2)
+        self.assertIn("PAGE-FAIL webkit /plan/nest@320 cap", expected)
+        self.assertEqual(browser_smoke.check_output("\n".join(expected[::-1]), expected), [])
+
+    def test_a_mutant_whose_text_is_gone_stops_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(SystemExit):
+                browser_smoke.skill_copy(os.path.join(folder, "s"), [("scripts/prh/markdown.py", "no such text", "")])
 
 
 if __name__ == "__main__":
