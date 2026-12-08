@@ -155,18 +155,27 @@ def hub_id():
     where either file will not decode."""
     sd = state_dir()
     path = os.path.join(sd, "hub-id")
+
+    def read():
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+
+    def make():
+        os.makedirs(sd, exist_ok=True)
+        _replace_file(path, uuid.uuid4().hex[:16])
+        tokens.mark_made_for(sd, "hub-id")
+        return read()  # what is on disk: another hub on this folder may have written since
+
     with _hub_id_lock:
         try:
             if os.path.isfile(path) and tokens.made_for(sd, "hub-id") == os.path.realpath(sd):
-                with open(path, encoding="utf-8") as fh:
-                    return fh.read().strip()
+                return read()
         except UnicodeDecodeError:  # either file garbled: replaced, as an id with no record is
             pass
-        os.makedirs(sd, exist_ok=True)
-        fresh = uuid.uuid4().hex[:16]
-        _replace_file(path, fresh)
-        tokens.mark_made_for(sd, "hub-id")
-        return fresh
+        try:
+            return make()
+        except UnicodeDecodeError:  # garbled again before it was read: once more, no further
+            return make()
 
 
 def get_progress():

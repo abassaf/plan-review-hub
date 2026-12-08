@@ -2232,6 +2232,51 @@ class Receipts(ProjectCase):
         first = state.hub_id()
         self.assertEqual(state.hub_id(), first)
 
+    def test_hub_id_gives_the_id_on_disk_when_another_hub_writes_over_its_own(self):
+        # two hubs on one state folder: a page must carry the id its save is checked against
+        state = sys.modules["prh.state"]
+        mark = state.tokens.mark_made_for
+
+        def mark_then_lose(sd, name):
+            mark(sd, name)
+            write(sd, "hub-id", "0123456789abcdef")  # the other hub's, written meanwhile
+
+        with mock.patch.object(state.tokens, "mark_made_for", mark_then_lose):
+            self.assertEqual(state.hub_id(), "0123456789abcdef")
+        self.assertEqual(state.hub_id(), "0123456789abcdef")
+
+    def test_a_new_hub_id_that_will_not_decode_is_made_once_more_and_no_further(self):
+        state = sys.modules["prh.state"]
+        mark, made = state.tokens.mark_made_for, []
+
+        def mark_then_garble(sd, name):
+            mark(sd, name)
+            made.append(name)
+            if len(made) <= garbled:
+                with open(os.path.join(sd, "hub-id"), "wb") as fh:
+                    fh.write(b"\x81")
+
+        with mock.patch.object(state.tokens, "mark_made_for", mark_then_garble):
+            garbled = 1
+            new = state.hub_id()
+            self.assertEqual((new, len(made)), (read(os.path.join(self.state, "hub-id")), 2))
+            shutil.rmtree(self.state)
+            made.clear()
+            garbled = 5  # more than it may try
+            with self.assertRaises(UnicodeDecodeError):
+                state.hub_id()
+            self.assertEqual(len(made), 2)
+
+    def test_a_hub_id_that_cannot_be_read_back_raises_as_before(self):
+        # the replacement keeps the file's mode, so with no record the new id is unreadable too
+        path = self.state_file("hub-id", "0123456789abcdef")
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o600)
+        if os.access(path, os.R_OK):  # root, or a filesystem without such a mode
+            self.skipTest("cannot make a file unreadable here")
+        with self.assertRaises(PermissionError):
+            sys.modules["prh.state"].hub_id()
+
     def test_a_token_record_that_will_not_decode_still_raises(self):
         # hub_id replaces its own garbled files; the token, the owner's way in, is
         # neither adopted nor replaced behind their back
