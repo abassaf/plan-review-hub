@@ -126,7 +126,11 @@ const paint = () => {
     it._why = e.on ? '' : e.why || (no ? 'Not saved: ' + no : stuck ? 'Not saved: waiting for the hub' : '');
     s += e.id + (it._sync = it._why ? 'failed' : 'saving') + it._why;
   }
-  if (s !== drawn) drawn = s, render();
+  if (s !== drawn) {
+    drawn = s; render();
+    // an editor redrawn here leaves the caret in the field in use
+    if (one(':focus')) all('.anno-edit').forEach(t => t.focus = () => {});
+  }
   banner();
 };
 const card = (...parts) => { const c = el('div', 'popover toast'); c.role = 'status'; c.append(...parts); return c; };

@@ -1014,6 +1014,12 @@ def signed_out(run):
     run.must("banner-signed-out", lambda: "Sign in again with the hub link · 1 change waiting" in tab.banner())
     probes = lambda: len(run.gate.seen)
     run.must("one-probe", probes() == 1)
+    # a reviewer types a comment beside an open editor: a retry redraws the editor, and the caret stays put
+    tab.edit("Online first.", "An edit, open.")
+    tab.select(PASSAGES[2])
+    tab.fill(".kp-comment", "Typed while signed out.")
+    typing = lambda: tab.js("() => document.activeElement.matches('.kp-comment')")
+    run.must("typing-in-the-popup", typing())
     # a storm of wake-ups sends nothing before the interval is up
     tab.js("() => T.wake(40)")
     run.quiet("storm-sends-nothing", probes)
@@ -1022,6 +1028,8 @@ def signed_out(run):
     run.quiet("still-nothing-at-15s", probes)
     run.skip(1.2)
     run.must("one-probe-per-interval", lambda: probes() == 2)
+    run.context.clock.run_for(1)
+    run.must("retry-leaves-the-caret", typing())
     tab.js("() => T.wake(40)")
     run.quiet("and-no-more", probes)
     run.must("healthz-not-asked", len(health.seen) == 0)

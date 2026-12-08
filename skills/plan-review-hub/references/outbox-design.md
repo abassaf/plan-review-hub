@@ -8,7 +8,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 13,000 B and measures 12,832 B: the first cap of 8,000 B
+research pages. It is asserted at 13,000 B and measures 12,984 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it
 rather than drop those. The index, style guide and 404 get
@@ -203,6 +203,12 @@ The banner also links to the page of an add that waits elsewhere ("Open its page
 checks at 360 px assert no sideways scroll, the stack inside the viewport and clear of the
 tab bar and of a docked popup, and every button reachable.
 
+A note's state changes as the outbox tries again, and each change redraws the tray. On
+main an editor takes focus whenever it is drawn, so an open editor would take the caret
+from a comment being typed at every retry. When the outbox redraws the tray while another
+field has focus, the editors it draws leave the caret there; an editor the reviewer opens
+takes focus as on main.
+
 ## How it fits `hub.js`
 
 `sync.js` runs after `hub.js` and uses its top-level names: `newId`, `timed`, `send`, `post`,
@@ -286,7 +292,7 @@ check moves it past a wait instead of sleeping.
 | `receipt-edit` | "✓ Saved" describes what was sent and goes at the next edit |
 | `stash-fails` | One failed slot write: the banner at once, Reload does not reload, the app cancels the leave |
 | `no-storage` | Every read, write and removal throws: the queue runs from memory, and each add is saved once |
-| `signed-out` | The token is rotated while `/healthz` stays 200: the banner, and a storm of wake-ups sends one probe per interval; saved once after sign-in |
+| `signed-out` | The token is rotated while `/healthz` stays 200: the banner, and a storm of wake-ups sends one probe per interval; a retry leaves the caret in a comment being typed beside an open editor; saved once after sign-in |
 | `other-hub` | Another hub with the same accepted cookie: 409, nothing stored, one request only, still paused after a reload, saved once on the first hub after Retry now |
 | `old-keys` | #17's localStorage keys and sessionStorage adds outside `2:` are not sent and stay byte for byte, while an add this build queued beside them is sent |
 | `bad-entry` | `2:` entries naming `/submit`, with a `cid` that is not the key's, with no page, from another hub, with a path off this origin, a cut under another id, and one that is not JSON are not sent or shown and stay byte for byte, while a valid add beside them is sent |
