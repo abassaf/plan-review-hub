@@ -943,8 +943,39 @@ def submit_409(run):
     run.must("no-script-error", not tab.errors)
 
 
-def back_draft(run):
+def back_twice(run, tab, shows):
+    """Back twice, to the plan's first page, until the script `shows` holds there. True if the page came back from the
+    history cache, which Chromium's must; Playwright's WebKit loads it again."""
     from playwright.sync_api import Error
+    for _ in range(2):
+        tab.page.go_back(wait_until="commit")
+        tab.page.wait_for_function("() => window.T && document.readyState === 'complete' && typeof loaded !== 'undefined'")
+    try:
+        tab.page.wait_for_function(shows, timeout=run.wait)
+    except Error:
+        raise Failed("the-page-back-shows-what-is-stored")
+    tab.js("() => loaded")
+    cached = "/plan/alpha" in (tab.js("() => sessionStorage.getItem('cached-pages')") or "")
+    if run.browser == "chromium" and not cached:
+        raise Failed("a-real-history-restore-in-chromium")
+    run.note("%s: the plan's first page %s" % (run.name, "came back from the history cache, and was counted" if cached
+                                               else "was loaded again, not restored"))
+    return cached
+
+
+NOTES_ARE = "t => document.querySelector('#notes')?.value === %s"
+
+
+def type_in_notes(tab, text):
+    tab.js("() => { sheet('review'); const t = document.querySelector('#notes'); t.focus(); t.setSelectionRange(t.value.length, t.value.length); }")
+    tab.page.keyboard.type(text)
+
+
+def draft_notes(tab):
+    return [json.loads(v)["v"]["notes"] for v in tab.stored(":draft:").values()]
+
+
+def back_draft(run):
     tab, newer = run.tab, "The newer draft, typed on the later page."
     run.online_add()
     tab.review("An older draft.")
@@ -953,24 +984,194 @@ def back_draft(run):
     tab.open()
     run.must("draft-on-the-later-page", lambda: tab.field("notes") == "An older draft.")
     tab.review(newer)
-    run.must("newer-draft-stored", lambda: newer in "".join(tab.stored(":draft:").values()))
+    run.must("newer-draft-stored", lambda: draft_notes(tab) == [newer])
     # Back twice, to the plan's first page: from the history cache it comes back showing the older text
-    for _ in range(2):
-        tab.page.go_back(wait_until="commit")
-        tab.page.wait_for_function("() => window.T && document.readyState === 'complete' && typeof loaded !== 'undefined'")
-    try:
-        tab.page.wait_for_function("t => document.querySelector('#notes')?.value === t", arg=newer, timeout=run.wait)
-    except Error:
-        raise Failed("back-shows-the-newer-draft")
-    tab.js("() => loaded")
-    cached = "/plan/alpha" in (tab.js("() => sessionStorage.getItem('cached-pages')") or "")
-    tab.js("() => { sheet('review'); const t = document.querySelector('#notes'); t.focus(); t.setSelectionRange(t.value.length, t.value.length); }")
-    tab.page.keyboard.type(" And more.")
-    run.must("an-edit-builds-on-the-newer-draft", lambda: newer + " And more." in "".join(tab.stored(":draft:").values()))
+    cached = back_twice(run, tab, "() => document.querySelector('#notes')?.value === %s" % json.dumps(newer))
+    type_in_notes(tab, " And more.")
+    run.must("an-edit-builds-on-the-newer-draft", lambda: draft_notes(tab) == [newer + " And more."])
+    run.must("older-text-set-aside", not cached or "[An older draft.]" in tab.banner())
+    run.must("no-script-error", not tab.errors)
+
+
+def back_memory_draft(run):
+    """The older draft was never stored, so the page holds it in memory when it comes back."""
+    tab, newer = run.tab, "The newer draft, typed on the later page."
+    run.online_add()
+    tab.js(BREAK_WRITES)
+    tab.review("An older draft.")
+    run.must("older-draft-in-memory-only", lambda: "Not saved on this device: keep this tab open" in tab.banner()
+             and not tab.stored(":draft:"))
+    tab.js(MEND_WRITES)
+    tab.open("/plan/beta")
+    tab.open()
+    tab.review(newer)
+    run.must("newer-draft-stored", lambda: draft_notes(tab) == [newer])
+    cached = back_twice(run, tab, "() => document.querySelector('#notes')?.value === %s" % json.dumps(newer))
+    type_in_notes(tab, " And more.")
+    run.must("an-edit-builds-on-the-newer-draft", lambda: draft_notes(tab) == [newer + " And more."])
+    run.must("older-text-set-aside", not cached or "[An older draft.]" in tab.banner())
+    run.must("no-script-error", not tab.errors)
+
+
+def back_memory_add(run):
+    """An add held in memory keeps the page from loading again: it shows its older text, and cannot write it."""
+    tab, newer = run.tab, "The newer draft, typed on the later page."
+    run.online_add()
+    run.gate.rest = "down"
+    tab.js(BREAK_WRITES)
+    tab.comment(PASSAGES[1], "Held in memory.")
+    tab.js(MEND_WRITES)
+    run.must("add-in-memory-only", lambda: "Not saved on this device: keep this tab open" in tab.banner() and not tab.stored(":q:"))
+    tab.review("An older draft.")
+    run.must("older-draft-stored", lambda: draft_notes(tab) == ["An older draft."])
+    tab.open("/plan/beta")
+    tab.open()
+    tab.review(newer)
+    run.must("newer-draft-stored", lambda: draft_notes(tab) == [newer])
+    cached = back_twice(run, tab, "() => ['An older draft.', %s].includes(document.querySelector('#notes')?.value)" % json.dumps(newer))
     if cached:
-        run.must("older-text-set-aside", lambda: "[An older draft.]" in tab.banner())
-    run.note("back-draft: the plan's first page %s" % ("came back from the history cache, and was counted" if cached
-                                                       else "was loaded again, not restored"))
+        run.must("the-page-kept-what-it-held", tab.field("notes") == "An older draft." and tab.waiting("Held in memory."))
+        for typed in (" And more.", " Again."):
+            type_in_notes(tab, typed)
+            run.settle(150)
+            run.must("newer-draft-not-written-over", draft_notes(tab) == [newer])
+        run.must("its-text-is-set-aside-as-typed", lambda: "Unsent text, 1 of 1" in tab.banner()
+                 and "[An older draft. And more. Again.]" in tab.banner())
+        run.must("leave-asks", tab.js("() => T.leaves()"))
+        run.gate.rest = "pass"
+        run.skip(20)
+        run.must("the-add-in-memory-is-sent", lambda: tab.saved("Held in memory."))
+    run.must("newer-draft-still-stored", draft_notes(tab) == [newer])
+    run.must("no-script-error", not tab.errors)
+
+
+def back_editor(run):
+    """With storage healthy: the page that comes back drops a settled add, and that redraw must not store its older editor text."""
+    tab, older, newer = run.tab, "An older editor draft.", "The newer editor text."
+    run.online_add()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "Queued on alpha.")
+    run.must("queued-and-stored", lambda: tab.waiting("Queued on alpha.") and len(tab.stored(":q:")) == 1)
+    tab.edit("Online first.", older)
+    run.must("older-editor-text-stored", lambda: older in "".join(tab.stored(":ed:").values()))
+    tab.open("/plan/beta")
+    run.gate.rest = "pass"
+    run.skip(20)
+    run.must("settled-on-the-later-page", lambda: not tab.stored(":q:") and len(run.hub.records("alpha")) == 2)
+    tab.open()
+    run.must("editor-reopened", lambda: tab.editors() == [older])
+    tab.fill(".anno-edit", newer)
+    run.must("newer-editor-text-stored", lambda: newer in "".join(tab.stored(":ed:").values()))
+    cached = back_twice(run, tab, "() => document.querySelector('.fb-list .anno-edit')?.value === %s" % json.dumps(newer))
+    run.settle()
+    stored = "".join(tab.stored(":ed:").values())
+    run.must("newer-editor-text-not-written-over", newer in stored and older not in stored and tab.editors() == [newer])
+    run.must("older-text-set-aside", not cached or "[%s]" % older in tab.banner())
+    run.must("no-script-error", not tab.errors)
+
+
+def slot_cas(run):
+    """A later page of the tab wrote each draft slot (done here by hand, in both engines): this page never writes
+    over one or removes one, and what it holds goes to the Unsent text card."""
+    tab = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    tab.js(BREAK_WRITES)
+    tab.comment(PASSAGES[1], "Held in memory.")  # so the page cannot simply load again
+    tab.js(MEND_WRITES)
+    run.must("add-in-memory-only", lambda: "Not saved on this device: keep this tab open" in tab.banner())
+    tab.review("An older draft.")
+    tab.edit("Online first.", "An older edit.")
+    tab.select(PASSAGES[3])
+    tab.fill(".kp-comment", "An older comment.")
+    slots = lambda: {k: v for k, v in tab.stored().items() if re.search(":(draft|ed|pop):", k)}
+    run.must("three-slots-stored", lambda: len(slots()) == 3)
+    tab.js("() => { dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true})); }")
+    newer = tab.js("""() => { const o = {}; for (const k of Object.keys(sessionStorage)) if (/:(draft|ed|pop):/.test(k)) {
+      o[k] = sessionStorage.getItem(k).replace('An older', 'A newer'); sessionStorage.setItem(k, o[k]); } return o; }""")
+    tab.js("() => { dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true})); }")
+    run.must("set-aside-at-once", lambda: "Unsent text, 1 of 3" in tab.banner() and "[An older draft.]" in tab.banner())
+    run.must("not-written-over-on-return", slots() == newer)
+    # typing in each field
+    type_in_notes(tab, " More.")
+    tab.js("() => { sheet('cut-tray'); document.querySelector('.fb-list .anno-edit').focus(); }")
+    tab.page.keyboard.type(" More.")
+    tab.js("() => document.querySelector('.kp-comment').focus()")
+    tab.page.keyboard.type(" More.")
+    run.settle(200)
+    run.must("not-written-over-by-typing", slots() == newer)
+    run.must("what-was-typed-is-set-aside", lambda: "Unsent text, 1 of 3" in tab.banner() and "[An older draft. More.]" in tab.banner()
+             and len(tab.stored(":lost:")) == 3 and "An older comment. More." in "".join(tab.stored(":lost:").values())
+             and "An older edit. More." in "".join(tab.stored(":lost:").values()))
+    # nor removed: Escape in the popup, Cancel in the editor, the form set back to what is saved
+    tab.page.keyboard.press("Escape")
+    tab.js("() => document.querySelector('.fb-list .anno-edit-cancel').click()")  # under the cards at 360 px
+    tab.review("")
+    run.settle(200)
+    run.must("not-removed", slots() == newer and tab.popup() is None and tab.editors() == [])
+    run.must("leave-asks", tab.js("() => T.leaves()"))
+    tab.reload()
+    run.must("the-later-page's-text-after-a-reload", lambda: tab.field("notes") == "A newer draft." and tab.editors() == ["A newer edit."]
+             and tab.popup() == "A newer comment." and "Unsent text, 1 of 3" in tab.banner())
+    run.must("no-script-error", not tab.errors)
+
+
+def editor_cancel(run):
+    """Editors cancelled while their slot cannot be removed: the text shows until it can be dismissed, and leaving asks."""
+    tab = run.tab
+    run.online_add()
+    tab.comment(PASSAGES[1], "A second note.")
+    run.must("second-saved", lambda: tab.saved("A second note."))
+    one, two = tab.note("Online first.")["id"], tab.note("A second note.")["id"]
+    item = lambda nid, part: '.fb-list [data-id="%s"] %s' % (nid, part)
+    slot = lambda: "".join(tab.stored(":ed:").values())
+    tab.js("() => sheet('cut-tray')")
+    for nid, text in ((one, "First cancelled text."), (two, "Second cancelled text.")):
+        tab.page.click(item(nid, ".fi-edit"))
+        tab.fill(item(nid, ".anno-edit"), text)
+    run.must("both-editors-stored", lambda: "First cancelled text." in slot() and "Second cancelled text." in slot())
+    tab.js(NO_REMOVAL)
+    # the first goes by Escape: the slot is written again with the one that is left
+    tab.page.press(item(one, ".anno-edit"), "Escape")
+    run.must("one-editor-left-in-the-slot", lambda: "First cancelled text." not in slot() and "Second cancelled text." in slot()
+             and "Unsent text" not in tab.banner())
+    # the last goes by Cancel: the slot cannot be removed
+    tab.page.click(item(two, ".anno-edit-cancel"))
+    run.must("failed-cancel-shows", lambda: tab.editors() == [] and "Unsent text, 1 of 1" in tab.banner()
+             and "[Second cancelled text.]" in tab.banner())
+    run.must("failed-cancel-asks-before-leaving", tab.js("() => T.leaves()"))
+    tab.page.click(".toasts button:has-text('Dismiss')")
+    run.must("dismiss-says-why", lambda: "Not dismissed" in tab.banner())
+    tab.js(REMOVAL)
+    tab.page.click(".toasts button:has-text('Dismiss')")
+    run.must("dismissed-once-it-can-be", lambda: "Unsent text" not in tab.banner() and not tab.stored(":ed:"))
+    run.must("leave-does-not-ask", not tab.js("() => T.leaves()"))
+    tab.reload()
+    run.must("no-editor-comes-back", lambda: tab.editors() == [] and "Unsent text" not in tab.banner())
+    run.must("no-script-error", not tab.errors)
+
+
+def draft_revert(run):
+    """A shown older draft set back by hand to what is saved is removed, and a draft begun after that is written
+    against the saved review, not the older one."""
+    tab = run.tab
+    run.online_add()
+    first = tab.field("rev")
+    tab.review("My draft notes.")
+    run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+    second = run.review_by_another(first, "Their review.")
+    tab.reload()
+    tab.review()
+    tab.page.click("#receipt button:has-text('Show my draft')")
+    run.must("draft-shown", tab.field("notes") == "My draft notes.")
+    tab.fill("#notes", "Their review.")
+    tab.js("() => document.querySelector('#fbform input[name=verdict][value=approve]').click()")
+    run.must("removed-once-it-equals-what-is-saved", lambda: not tab.stored(":draft:"))
+    tab.fill("#notes", "A fresh draft.")
+    run.must("fresh-draft-has-the-saved-review's-rev", lambda: [json.loads(v)["base"] for v in tab.stored(":draft:").values()] == [second])
+    tab.reload()
+    run.must("fresh-draft-not-offered-as-older", lambda: tab.field("notes") == "A fresh draft." and "restored" in tab.receipt()
+             and not tab.js("() => document.querySelector('#notes').disabled"))
     run.must("no-script-error", not tab.errors)
 
 
@@ -1513,7 +1714,9 @@ CHECKS = [
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
     ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
-    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("two-tab-drafts", two_tab_drafts),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-memory-draft", back_memory_draft),
+    ("back-memory-add", back_memory_add), ("back-editor", back_editor), ("slot-cas", slot_cas), ("editor-cancel", editor_cancel),
+    ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
@@ -1531,7 +1734,9 @@ STUB = {
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
-    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
+    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
+    "back-memory-add": "add-in-memory-only", "back-editor": "queued-and-stored", "slot-cas": "add-in-memory-only",
+    "editor-cancel": "both-editors-stored", "draft-revert": "draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
 MUTATIONS = [
     ("a new cid for each attempt after the first", "await post(e.u, e.b)",
@@ -1549,8 +1754,9 @@ MUTATIONS = [
     ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
     ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
     ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults"),
-    ("a pause held in memory dropped when storage is reread", "if (!mem.has(k) && !keys.includes(K + k))",
-     "if (!keys.includes(K + k))", "pause-faults"),
+    ("a pause held in memory dropped when storage is reread", "if (!mem.has(k) && !at.has(k) && !keys.includes(K + k))",
+     "if (!at.has(k) && !keys.includes(K + k))", "pause-faults"),
+    ("a draft slot written without comparing it", "const cur = at.has(k) ? raw(K + k) : at;", "const cur = at;", "slot-cas"),
     ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret"),
     ("a retry with no health probe first", "state && state !== AUTH && !await timed(", "0 && !await timed(", "backoff"),
     ("a retry every second", "wait * 2 || 1", "1", "backoff"),
@@ -1606,6 +1812,7 @@ def run_checks(p, mode, work, checks, browsers, widths, patch=None):
         for width in widths:
             for name, fn in checks:
                 run, began = Run(browser, width, work, mode, patch), time.time()
+                run.name = name
                 try:
                     fn(run)
                     print("ok", kind.name, width, name, flush=True)
