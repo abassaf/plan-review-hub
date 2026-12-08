@@ -2492,14 +2492,24 @@ class InProcess(ProjectCase):
         write(self.plans, "a/plan.json", {"docs": ["own.md", "doc.md", ".h/doc.md", "link.md"],
                                           "mockups": ["m.html"]})
         address = self.quiet_server()
-        for path in ("/version?plan=a", "/plan/a"):
-            with self.subTest(path=path):
-                self.assertEqual(self.get_status(address, path), 200)
-        serve.CFG["source"] = "openspec"
-        with mock.patch.object(loader, "REPO", self.root):
-            for path in ("/version?plan=demo", "/plan/demo"):
+        opened, real_open = [], os.open
+
+        def recording(path, *args, **kwargs):
+            opened.append(os.path.realpath(path))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(os, "open", recording):  # what the guarded opener goes through
+            for path in ("/version?plan=a", "/plan/a"):
                 with self.subTest(path=path):
                     self.assertEqual(self.get_status(address, path), 200)
+            serve.CFG["source"] = "openspec"
+            with mock.patch.object(loader, "REPO", self.root):
+                for path in ("/version?plan=demo", "/plan/demo"):
+                    with self.subTest(path=path):
+                        self.assertEqual(self.get_status(address, path), 200)
+        fifos = {os.path.realpath(os.path.join(self.root, rel)) for rel, _, _ in held}
+        self.assertIn(os.path.realpath(os.path.join(self.plans, "a", "own.md")), opened)  # it records
+        self.assertEqual(fifos.intersection(opened), set())
         for rel, fd, data in held:
             with self.subTest(read=rel):
                 self.assertEqual(os.read(fd, 100), data)
