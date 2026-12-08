@@ -328,10 +328,12 @@ def nest_hubs(work, mutant):
 
 # The frontmatter card: main's text, every character of it visible, one field a line. Notes sit
 # inside it, on a key, entering it, leaving it, crossing it, and after it on the second "repeat".
+# The notes that enter it start in a document of the card's own, so this block needs no other.
+NEST["lead.md"] = "Words just before the card.\n"
 NEST["card.md"] = ('---\ntitle: "Baton: a relay"\ndate: "2026-06-19"\ntags: ["a a", "b"]\nrepo: plan-review-hub\n'
                    "---\n# Field note\n\nA repeat, then another repeat.\n")
-NOTES += [("Baton", "relay"), ("title:", "title:"), ("after it", "date:"), ("plan-review-hub", "Field note"),
-          ("after it", "Field"), ("relay", "tags:"), ("another |repeat", "repeat")]
+NOTES += [("Baton", "relay"), ("title:", "title:"), ("before the card", "date:"), ("plan-review-hub", "Field note"),
+          ("before the card", "Field"), ("relay", "tags:"), ("another |repeat", "repeat")]
 # each key starts a line of its own at the card's left edge, below the one before
 CHECKS["card"] = """[...document.querySelectorAll('.fm')].every(p => {
   const left = p.getBoundingClientRect().left + p.clientLeft + parseFloat(getComputedStyle(p).paddingLeft);
