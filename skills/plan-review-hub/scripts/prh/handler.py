@@ -324,9 +324,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._page(render_styleguide(load_theme_css()))
 
         if path == "/version":
+            failed = False
             try:
                 folder = plan_dir(params.get("plan", [""])[0])
             except OSError:  # an unreadable plans folder, say
+                failed = True
+            if failed:  # replied to out here, as for /docs/
                 return self._json(500, {"ok": False, "error": "could not read the plans"})
             if not folder:
                 return self._json(404, {"ok": False, "error": "unknown plan"})
@@ -573,7 +576,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         raw = self._read_body()
         if raw is None:
             return self._json(408, {"ok": False, "error": "incomplete request body"})
-        status = 400
+        # Each except below only notes the reply, sent after its try: in the except, a
+        # failed write would log what was caught, with its paths or submitted fields.
+        status, refused = 400, None
         try:
             data = json.loads(raw)
             pid = data.get("planId")
@@ -597,17 +602,21 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             # sent by the plan page, and not part of the saved review
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
-            return self._json(status, {"ok": False, "error": str(e)})
+            refused = str(e)
+        if refused is not None:
+            return self._json(status, {"ok": False, "error": refused})
+        failed = None
         try:
             ours = hub in ("", hub_id())  # reads, and may write, <state>/hub-id
             if ours:
                 saved, rev = save_feedback(pid, data, rev)
         except UnreadableReview:  # replacing it would lose a review nobody has seen
-            print("  [feedback] could not read the saved review")
-            return self._json(500, {"ok": False, "error": "could not read the saved review"})
+            failed = "could not read the saved review"
         except OSError:  # the default traceback would print a path named after the plan
-            print("  [feedback] could not save")
-            return self._json(500, {"ok": False, "error": "could not save"})
+            failed = "could not save"
+        if failed:
+            print(f"  [feedback] {failed}")
+            return self._json(500, {"ok": False, "error": failed})
         if not ours:
             return self._json(409, OTHER_HUB)
         if not saved:  # rev is the stored review's: a resubmit that sends it replaces it
