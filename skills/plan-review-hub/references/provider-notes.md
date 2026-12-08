@@ -25,9 +25,11 @@ The hub has one server, `scripts/serve.py`. It needs Python 3.9 or newer and not
 - Annotation POST endpoints (`/anno-feedback-add`, etc.) take **form-encoded** bodies, not
   JSON (`400 {"error": "empty feedback"}` on JSON is a body-format miss, not a dead server).
   The smoke test, with the token, is in SKILL.md §2.
-- If the reviewer reports "Not saved: the hub is unreachable" or "could not save", run
-  `hubctl status` first, then `hubctl restart`. Nothing waits in the browser: the page keeps
-  the unsaved text, and the reviewer presses Retry or submits the form again.
+- If the reviewer reports "Offline · 2 changes waiting", "Not saved: the hub is
+  unreachable" or "could not save", run `hubctl status` first, then `hubctl restart`. New
+  comments and cuts wait in the reviewer's open tab and send themselves once the hub
+  answers; an edit or the review keeps its text, and the reviewer saves it again. A closed
+  tab loses what it held (`references/outbox-design.md`).
 - When background agent tools are available and explicitly permitted, assign one approved
   plan per worktree. If not, implement manually in the approved worktree and keep
   `.planning-hub/progress.json` current.

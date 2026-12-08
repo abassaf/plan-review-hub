@@ -1,13 +1,17 @@
 # The outbox and drafts (plan 05b): design
 
 Status: revision 3, approved with the changes of Sol's second design check, which are
-applied here. Everything is per tab: there is no state shared between tabs. Targets are
-WebKit 26 and current Chromium on a plain-HTTP LAN origin, so no secure-context API is used.
+applied here, and brought in line with the build. Everything is per tab: there is no state
+shared between tabs. Targets are WebKit 26 and current Chromium on a plain-HTTP LAN origin,
+so no secure-context API is used.
 
 ## Shape
 
-`assets/sync.js` (asserted at 8,000 B, aiming for 7,000 B) loads with `defer` after `hub.js`,
-only on pages that save: plan, audit and research pages. The index, style guide and 404 get
+`assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
+research pages. It is asserted at 13,000 B and measures 12,830 B: the first cap of 8,000 B
+was set before the design checks added the checked removals, the stored pause, the choice
+between a draft and a newer review, and the fallback card, and the conductor raised it
+rather than drop those. The index, style guide and 404 get
 no tag and no new markup, so they neither send the queue nor add a leave prompt.
 
 1. **Only adds are queued:** a comment or a cut (and a citation once #35 lands). Edits,
@@ -32,7 +36,7 @@ Everything is in **sessionStorage**, under `prh:<hub>:2:`, where `<hub>` is the 
 | `draft:<plan>` | `{"v": form values, "base": rev, "t": time}` | On a saved submit, when the form equals the saved review, or on Discard |
 | `pop:<page>` | The popup's passage and text | When its note is queued, on Escape, or when the text is emptied |
 | `ed:<page>` | Open editors' text, by note id | When each editor closes |
-| `lost:<id>` | Text whose popup or editor is gone | On Dismiss |
+| `lost:<time and a count>` | Text whose popup or editor is gone, in the order it was lost | On Dismiss |
 
 - **Every access is guarded**, reads and removals as well as writes, and each is read back.
   A write that is not there stays in memory only: the banner says so at once, and leaving
@@ -50,7 +54,7 @@ Everything is in **sessionStorage**, under `prh:<hub>:2:`, where `<hub>` is the 
 
 | State | Entered by | Shown as |
 |---|---|---|
-| queued | Add, or Retry | "Saving…" while its request is in flight; otherwise "Not saved: *why*" with Retry and Discard |
+| queued | Add, or Retry | "Saving…" while its request is in flight or about to be sent; otherwise "Not saved: *the hub's refusal*", or "Not saved: waiting for the hub" with the reason in the banner, with Retry and Discard |
 | saved | The hub's success reply to its POST | An ordinary note |
 | gone | The hub's `deleted: true` reply (saved by an earlier try, deleted since) | Leaves the page; never "saved" |
 | discarded | Discard, once the entry's removal is confirmed | Leaves the page |
@@ -129,12 +133,13 @@ control disabled until the reply.
     saved review with the form disabled, and says "You have an unsent draft from 14:02,
     written before the review shown here was saved", with **Show my draft** and **Discard
     the draft from 14:02**.
-- **Show my draft** fills the form, renames the button "Replace the saved review" and
-  sends the `rev` the page displayed. That is kept apart from the form's `rev` field, which
-  main rewrites on a conflict. If someone saved again in between, the hub answers 409 and
-  main's conflict message shows; nothing is overwritten and the draft stays.
+- **Show my draft** fills the form and renames the button "Replace the saved review". The
+  submit sends the `rev` the page displayed: the form is disabled until then, so main
+  cannot have rewritten its `rev` field on a conflict. If someone saved again in between,
+  the hub answers 409 and main's conflict message shows; nothing is overwritten and the
+  draft stays, still with its first `base`, so a reload offers the choice again.
 - **Discard** removes the slot only if it still holds the exact record the button was
-  drawn for.
+  drawn for, and then shows the saved review again without a reload.
 - **A saved submit** removes the draft. "✓ Saved" goes at the first edit after it.
 - Text for a decision the plan no longer has moves to the general notes.
 
@@ -181,19 +186,22 @@ says so.
 The banner is a `role=status` card in the toast stack, above the tab bar. `sync.js` makes
 the stack on audit and research pages, where `hub.js` does not, and bounds its height to the
 viewport, so the banner, a fallback card and the update toast fit a short 360 px screen and
-scroll inside the stack if they must.
+scroll inside the stack if they must. On a phone the comment popup is docked at the bottom,
+where on main it covers the update toast; the stack now sits above an open popup, so the
+banner and Reload stay in reach while text is being typed.
 
 | Condition | Banner |
 |---|---|
 | Unreachable | Offline · 2 changes waiting · **Retry now** |
-| The hub answered but could not save | 2 changes waiting: the hub could not save them · **Retry now** |
+| The hub answered but could not save | The hub could not save · 2 changes waiting · **Retry now** |
 | Signed out | Sign in again with the hub link · 2 changes waiting · **Retry now** |
-| Another hub | 2 changes not sent: this page is from a different hub. They stay in this tab · **Retry now** |
+| Another hub | 2 changes not sent: this page is from a different hub. Kept in this tab · **Retry now** |
 | Refused | 1 change not saved |
 | In memory only | … · Not saved on this device: keep this tab open |
 
-The checks at 360 px assert no sideways scroll, each card inside the viewport and clear of
-the tab bar, and every button reachable.
+The banner also links to the page of an add that waits elsewhere ("Open its page"). The
+checks at 360 px assert no sideways scroll, the stack inside the viewport and clear of the
+tab bar and of a docked popup, and every button reachable.
 
 ## How it fits `hub.js`
 
@@ -208,12 +216,14 @@ behaves as on main, but for the editor fix.
 | `stay`, called by `reload()` after the scroll slot is written | The checked Reload |
 | The submit handler returns its promise, resolved with why it failed | Clearing the draft only on a saved submit |
 | `say`, `values` and `saved` are `var` | The form's snapshot and receipt, reused |
+| `loaded`, the promise of the first lists, is `var` | Restoring the popup and editors once the notes are in |
 | The editor's save closes it only if the text is still what was sent | The editor fix |
 
 `sync.js` also replaces `sendAdd` and wraps `forget`, `render` and `evaluateSelection`,
 which are function declarations, so `hub.js` needs no code for those. `hidePop` is a
 `const`; no hook is needed there, as every close comes through `evaluateSelection`, Escape
-or an add. The hooks must fit the 190 B free in the shared budget; `hub.css` does not change.
+or an add. The hooks add 181 B to `hub.js`, which leaves the shared budget at 50,390 B of
+50,400 B; `hub.css` does not change.
 
 ## The server contract (already on main; no change needed)
 
@@ -248,8 +258,9 @@ Rows 1 to 7 are Sol's blockers on 17cdc77; 8 to 13 are from earlier cycles.
 ## Checks
 
 `.github/scripts/outbox_smoke.py` runs each check in Chromium and WebKit at 360 and
-1,280 px, against a real hub, through a gate that can hold a request, hold, drop or replace
-a reply, and count requests by `cid`.
+1,280 px, against a real hub of its own, through a gate that can hold a request, hold, drop
+or replace a reply, and count requests by `cid`. The page's clock is Playwright's, so a
+check moves it past a wait instead of sleeping.
 
 | Check | What it proves |
 |---|---|
@@ -262,9 +273,9 @@ a reply, and count requests by `cid`.
 | `discard` | A note with a request in flight offers no Discard. A stored waiting note discarded is gone after a reload and never sent |
 | `discard-fails` | Discard with the removal failing: the note stays, with the reason, and is still there after a reload |
 | `two-tabs` | Two tabs each queue 20 offline: 40 records, each once |
-| `duplicate-tab` | A copied tab's POSTs overlap the first tab's, for a comment and for a cut: one add in each log. With the success and the deleted replies ordered each way, neither tab shows a deleted note as saved |
+| `duplicate-tab` | A tab opened from the first copies its queue, and the two tabs' POSTs for the same `cid` overlap, for two comments and two cuts: one add of each in the log. With the success delivered before the note is deleted, and with the copy's "deleted" reply delivered before the first tab's held success, the tab that hears "deleted" never shows the note as saved. The tab whose own success was held shows it until its next load, as Limits says |
 | `cross-page` | Page B sends an add queued on page A, with A's page; B's tray does not show it; B's banner counts it and links to A |
-| `history` | A stores X and holds Y in memory. X's entry is removed as a later page would; after `pageshow`, X is not sent and Y is |
+| `history` | A stores X and holds Y in memory. X's entry is removed as a later page would; after `pageshow`, X is not sent and Y is. Then the same through a real Back, after page B sent X |
 | `submit-409` | A real 409 keeps the draft. Reload shows the saved review and the choice. Show my draft, then another reviewer's save: 409 again, nothing overwritten. Discard removes that draft |
 | `two-tab-drafts` | Two tabs on one plan each keep their own draft through a reload and a Discard in the other |
 | `reload-keeps` | A reload and the toast's Reload keep the form draft, popup text, editor text, queued notes and scroll |
@@ -277,37 +288,47 @@ a reply, and count requests by `cid`.
 | `no-storage` | Every read, write and removal throws: the queue runs from memory, and each add is saved once |
 | `signed-out` | The token is rotated while `/healthz` stays 200: the banner, and a storm of wake-ups sends one probe per interval; saved once after sign-in |
 | `other-hub` | Another hub with the same accepted cookie: 409, nothing stored, one request only, still paused after a reload, saved once on the first hub after Retry now |
-| `old-keys` | #17's localStorage keys and a sessionStorage add outside `2:` are not sent or changed, while a valid add beside them is sent |
-| `bad-entry` | A `2:` entry naming `/submit`, one with a `cid` that does not match its key and one with an empty page are not sent or removed, while a valid add beside them is sent |
+| `old-keys` | #17's localStorage keys and sessionStorage adds outside `2:` are not sent and stay byte for byte, while an add this build queued beside them is sent |
+| `bad-entry` | `2:` entries naming `/submit`, with a `cid` that is not the key's, with no page, from another hub, with a path off this origin, a cut under another id, and one that is not JSON are not sent or shown and stay byte for byte, while a valid add beside them is sent |
+| `editor-fix` | `hub.js`'s own fix, as `editor-typing` but with nothing asked of `sync.js`: it passes with `sync.js` empty too |
 
 **The leave prompt.** The checks assert that the page cancels `beforeunload` after a user
 action. Whether the browser then shows its dialog is its own choice; it is recorded, not
 asserted.
 
 **History cache.** `history` drives the reconciliation with `pagehide` and `pageshow`
-events in both engines. A run through a real back-forward restore counts only when
-`pageshow.persisted` was seen to be true.
+events in both engines. It then goes through a real Back, and counts that run only when
+`pageshow.persisted` was seen to be true. Playwright starts Chromium with its back-forward
+cache off, and its headless shell has none, so the checks run the full Chromium in the new
+headless mode with that flag left out: there the restore is seen and counted. Playwright's
+WebKit build loads the page again instead, so there the real run is not counted, and the
+check prints which it saw.
 
 **The control.** `--stub` serves an empty `sync.js`. In both runs each check first adds a
 comment online and asserts that it is saved with no script error. Each check then names the
 one outbox assertion that must fail in the stub; `--check-stub` requires exactly that
 `OUTBOX-FAIL <browser> <width> <check> <assertion>` line for every check, and no other.
+`editor-fix` names none: it must pass.
 
 **Mutations.**
 
 | Mutation | Caught by |
 |---|---|
-| A new `cid` for each attempt | `lost-reply` |
+| A new `cid` for each attempt after the first | `lost-reply` |
 | `deleted` read after success | `reply-shapes` |
 | A list may settle an add | `stale-list` |
 | The Reload read-back skipped | `stash-fails` |
 | A cached sender woken before it rereads storage | `history` |
 | `2:` dropped from the prefix | `old-keys` |
 | The entry check removed | `bad-entry` |
-| The wrong-hub pause not stored | `other-hub` |
+| The wrong-hub pause held in memory only | `other-hub` |
 
-Python: `test_css_and_js_stay_within_their_budget` lists `sync.js` at 8,000 B, the page
-script test covers both files, a new test checks that only saving pages carry the tag, and
+`--mutations` serves `sync.js` with each of these in turn and requires its check to fail in
+both browsers.
+
+Python: `test_css_and_js_stay_within_their_budget` lists `sync.js` at 13,000 B, the page
+script test covers both files, a new test checks that only saving pages carry the tag,
+another that `sync.js` names no storage shared between tabs and no key outside `2:`, and
 the editor fix has a browser check of its own that passes with `sync.js` empty.
 
 ## Limits
@@ -331,3 +352,6 @@ the editor fix has a browser check of its own that passes with `sync.js` empty.
 - **A page restored from history** drops an add that a later page settled, and shows it
   again, if the hub has it, at the next load.
 - **With no storage at all**, nothing survives a reload; the banner and the prompts say so.
+- **A waiting note says only "waiting for the hub".** Why the queue is waiting is in the
+  banner, once, not on each note.
+- **Retry on one note** does not end a wrong-hub pause; only **Retry now** does.
