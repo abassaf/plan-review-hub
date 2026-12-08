@@ -795,6 +795,17 @@ class RenderCache(ProjectCase):
         self.assertIn(">Other heading</a>", page)
         self.assertNotIn(">First heading</a>", page)
 
+    def test_a_document_that_renders_oversized_is_not_remembered(self):
+        markdown = sys.modules["prh.markdown"]
+        text = "<" * 40_000  # 40 KB of text, 160 KB of HTML
+        path = write(self.plans, "x/a.md", text)
+        self.assertLessEqual(sys.getsizeof(text), markdown.CACHE_MAX)
+        markdown._render_text.cache_clear()
+        rendered = markdown.md_file_to_html(path)
+        self.assertGreater(sys.getsizeof(rendered), markdown.CACHE_MAX)
+        self.assertEqual(rendered, markdown.md_to_html(text))
+        self.assertEqual(markdown._render_text.cache_info().currsize, 0)
+
     def test_an_oversized_document_is_outlined_but_not_remembered(self):
         pages = sys.modules["prh.pages"]
         write(self.plans, "x/plan.json", {"docs": ["a.md"]})
@@ -805,6 +816,17 @@ class RenderCache(ProjectCase):
         write(self.plans, "x/a.md", "## Small heading\n")
         self.assertIn(">Small heading</a>", self.page())
         self.assertEqual(pages._outlined.cache_info().currsize, 1)
+
+    def test_an_oversized_document_is_rendered_but_not_remembered(self):
+        markdown = sys.modules["prh.markdown"]
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        write(self.plans, "x/a.md", "Big words.\n\n" + "word " * 40000)
+        markdown._render_text.cache_clear()
+        self.assertIn("<p>Big words.</p>", self.page())
+        self.assertEqual(markdown._render_text.cache_info().currsize, 0)
+        write(self.plans, "x/a.md", "Small words.")
+        self.assertIn("<p>Small words.</p>", self.page())
+        self.assertEqual(markdown._render_text.cache_info().currsize, 1)
 
     def test_reading_makes_no_state_folder(self):
         # only a write makes the folder it writes into
@@ -2120,6 +2142,46 @@ class InProcess(ProjectCase):
                                ("/", 200), ("/plan/good", 200)):
             with self.subTest(path=path):
                 self.assertEqual(fetch(port, path)[0], expected)
+
+    def test_a_text_field_that_is_no_string_makes_plan_json_invalid(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "good/plan.json", {})
+        write(self.plans, "hub/plans/leaf/plan.json", {})
+        write(self.root, "openspec/changes/demo/proposal.md", "# Demo")
+        address = self.quiet_server()
+        fields = ("id", "num", "title", "tagline", "branch", "effort", "risk", "headline")
+        for field in fields:
+            for value in ([], {}, 5):
+                with self.subTest(field=field, value=value):
+                    # a leaf is skipped; a sub-hub and an OpenSpec change take defaults
+                    meta = {"title": "Odd one", field: value}
+                    for rel in ("plans/bad/plan.json", "plans/hub/plans/odd/plan.json",
+                                "plans/hub/plan.json", "openspec/changes/demo/plan.json"):
+                        write(self.root, rel, meta)
+                    for path, expected in (("/version?plan=bad", 404), ("/plan/bad", 404), ("/", 200),
+                                           ("/version?plan=good", 200), ("/plan/good", 200),
+                                           ("/version?plan=hub/odd", 404), ("/hub/hub", 200),
+                                           ("/hub/hub/plan/odd", 404), ("/hub/hub/plan/leaf", 200)):
+                        self.assertEqual(self.get_status(address, path), expected, path)
+                    self.assertEqual([p["id"] for p in serve.load_plans()], ["good", "hub"])
+                    # the sub-hub's id is ignored, so it alone does not spoil the title
+                    self.assertEqual(loader.hub_title(("hub",)), "Odd one" if field == "id" else "Hub")
+                    with mock.patch.dict(serve.CFG, source="openspec"), mock.patch.object(loader, "REPO", self.root):
+                        self.assertEqual([(p["id"], p["title"]) for p in serve.load_plans()], [("demo", "Demo")])
+                        for path in ("/", "/plan/demo", "/version?plan=demo"):
+                            self.assertEqual(self.get_status(address, path), 200, path)
+
+    def test_a_null_text_field_counts_as_left_out(self):
+        write(self.plans, "hub/plans/leaf/plan.json", {})
+        address = self.quiet_server()
+        for field in ("id", "num", "title", "tagline", "branch", "effort", "risk", "headline"):
+            with self.subTest(field=field):
+                write(self.plans, "nil/plan.json", {field: None})
+                write(self.plans, "hub/plans/nil/plan.json", {field: None})
+                write(self.plans, "hub/plan.json", {field: None})
+                for path in ("/", "/version?plan=nil", "/plan/nil", "/hub/hub",
+                             "/version?plan=hub/nil", "/hub/hub/plan/nil"):
+                    self.assertEqual(self.get_status(address, path), 200, path)
 
     def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
         write(self.plans, "alpha/plan.json", {})

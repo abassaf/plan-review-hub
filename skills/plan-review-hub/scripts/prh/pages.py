@@ -10,8 +10,8 @@ import sys
 from .config import CFG, _abs
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
-from .markdown import (_allowed_link, heading_ids, inline_md, md_file_to_html, sanitise_html,
-                       slugify)
+from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file_to_html,
+                       sanitise_html, slugify)
 from .mockups import render_mock_frame, render_mockups_card
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
@@ -223,9 +223,9 @@ def _doc_prefixes(docs):
 
 def _outline(rendered, prefix):
     """_outlined, remembered only when its input, the rendered document, takes up to
-    128 KiB in memory. This limits what goes into the cache, not the cache's total
+    CACHE_MAX in memory. This limits what goes into the cache, not the cache's total
     size: an outlined document is larger than its input."""
-    cached = sys.getsizeof(rendered) <= 1 << 17
+    cached = sys.getsizeof(rendered) <= CACHE_MAX
     return (_outlined if cached else _outlined.__wrapped__)(rendered, prefix)
 
 

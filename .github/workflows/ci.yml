@@ -66,11 +66,14 @@ jobs:
       # Test-only: Playwright never ships with the skill, which stays stdlib only.
       - name: Install Playwright
         run: python -m pip install playwright==1.65.3
+      - name: The control's output check, without a browser
+        run: python .github/scripts/test_browser_smoke.py
       - name: Load the hub's pages in both browsers
         run: python .github/scripts/browser_smoke.py
-      - name: The same check fails on a server that answers every page with an empty 200
+      # The control. A run that cannot start or loses a browser also exits non-zero, so the
+      # status is ignored: each page must report that it loaded and failed its check (#38).
+      - name: The same check fails every page of a server that answers with an empty 200
         run: |
-          if python .github/scripts/browser_smoke.py --stub; then
-            echo "::error::the browser smoke passed a server that renders nothing"
-            exit 1
-          fi
+          python .github/scripts/browser_smoke.py --stub > stub.log || true
+          cat stub.log
+          python .github/scripts/browser_smoke.py --check-stub stub.log
