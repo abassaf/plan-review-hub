@@ -276,7 +276,7 @@ rotate the token with a fresh start (see "Rotating the token" in `skills/plan-re
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
-├── hub-id              # random, made once: a page from another hub is refused
+├── hub-id              # random, made once (again if emptied): a page from another hub is refused
 └── progress.json
 ```
 
@@ -298,19 +298,49 @@ Update `progress.json` manually or have the implementing agent update it as plan
 
 ## Slow or unreachable hub
 
-Every save is sent straight away, and no save waits in the browser. A new highlight or
-cut shows at once, marked until the hub has it. If a save fails, the page says why (the hub
-is unreachable, you need to sign in again with the hub link, or the page came from a
-different hub) and never shows it as saved: a note that was not saved stays in the
-Notes panel with Retry and Discard, and an edit keeps its text.
+A new comment or cut shows at once, marked until the hub has it. If the hub cannot take
+it, it waits in the tab and is sent again by itself, under the same id, so the hub stores
+it once. A banner says how many changes are waiting and why (offline, the hub could not
+save, you need to sign in again with the hub link, or the page came from a different hub),
+with **Retry now**. A waiting note keeps Retry and Discard in the Notes panel and is never
+shown as saved. Only new comments and cuts wait like this: an edit, a removal and the
+review are each sent once, and say "Not saved" and keep their text if that fails.
 
-The feedback form is frozen while it is being sent, and keeps your text if the save fails.
-If a newer review of the plan was saved after the page loaded, the form links to it in a
-new tab and asks you to submit again to replace it.
+If the page came from a different hub, nothing more is sent until you choose **Retry
+now**. That pause is stored, so it holds through a reload in the same tab. If the browser
+cannot store it, the banner says so and the waiting changes stay stored: after a reload
+one of them is sent once more, the other hub refuses it, and the pause is back.
+
+What you type is kept as you type it, and comes back after a reload: the review form, the
+text in the comment popup, and the text in an open note editor. If the review was saved
+again after your draft was written, the page shows the saved review and offers **Show my
+draft** or to discard it. Text whose passage or note has gone shows in an "Unsent text"
+card until you dismiss it.
+
+If you go Back to a page after a later page in the same tab changed one of those drafts,
+the older page never writes over the later text. What the older page showed goes to the
+"Unsent text" card, and so does anything you type into that draft there. The page then
+loads again with the later text, unless it holds something the browser could not store:
+then it stays as it is, so that nothing is lost.
+
+Discard, Dismiss and Cancel remove text only once the browser confirms the removal. If it
+cannot, the note, draft or card stays and says why; a cancelled popup or editor closes,
+and its text shows in the "Unsent text" card until it can be dismissed.
+
+All of this is kept per tab, in the browser's session storage. Another tab does not see
+it, and closing the tab loses it. So the page asks before you leave or reload while a
+change is waiting, a draft is kept or unsent text is showing. The browser decides whether
+to show that prompt: it needs an earlier tap or key on the page, and a phone's browser can
+skip it. If the browser cannot store your text, the banner says "Not saved on this device:
+keep this tab open".
+
+The feedback form is frozen while it is being sent. If a newer review of the plan was
+saved after the page loaded, the form links to it in a new tab and asks you to submit
+again to replace it.
 
 An open plan checks for changes every five seconds while its tab is visible, and offers a
-reload that keeps your place. While something you typed is not saved, leaving or reloading
-the page asks first.
+reload that keeps your place and what you typed. The design is in
+`skills/plan-review-hub/references/outbox-design.md`.
 
 ## Validation
 

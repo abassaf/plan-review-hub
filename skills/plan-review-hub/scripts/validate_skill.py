@@ -174,7 +174,7 @@ def run_checked(cmd: list[str]) -> None:
 
 
 def check_hub_assets() -> None:
-    for name in ("hub.css", "hub.js", "themes/default.css"):
+    for name in ("hub.css", "hub.js", "sync.js", "themes/default.css"):
         read_text(ROOT / "assets" / name)
 
 

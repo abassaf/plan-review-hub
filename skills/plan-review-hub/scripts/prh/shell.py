@@ -227,6 +227,8 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
     menu_btn = ("<button class='btn btn-ghost btn-icon menu' type='button' data-sheet='outline' "
                 f"aria-pressed='false' aria-label='Outline'>{icon('menu')}</button>") if menu else ""
     # a narrow screen hides the label; the button is still named "Notes" and its count
+    # the outbox and drafts, only on a page that saves notes
+    sync = f'\n<script src="{asset_url("sync.js")}" defer></script>' if page_key else ""
     notes_btn = ("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
                  f"aria-pressed='false' aria-labelledby='notes-label notes-total'>{icon('message')}"
                  "<span id='notes-label'>Notes</span> <span class='anno-total' id='notes-total'>0</span></button>") if page_key else ""
@@ -259,6 +261,6 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 <a class="skip" href="#main">Skip to content</a>
 {sprite(content)}
 {content}
-<script src="{asset_url("hub.js")}" defer></script>{review_js}
+<script src="{asset_url("hub.js")}" defer></script>{sync}{review_js}
 </body>
 </html>"""

@@ -136,8 +136,9 @@ shows every component in both palettes.
 
 **Troubleshooting**
 
-- Reviewer reports **"could not save"** or a dead link: run `hubctl status`. If health is
-  not `ok`, read `hubctl logs`, then `hubctl restart`.
+- Reviewer reports **"Offline"**, **"could not save"** or a dead link: run `hubctl status`.
+  If health is not `ok`, read `hubctl logs`, then `hubctl restart`. New comments and cuts
+  wait in the reviewer's open tab and send themselves once the hub answers.
 - Reviewer sees **401**: send the link from `hubctl url` again.
 - Blank plan documents under OpenSpec: see the `plan.json` / `docs` warning in §1 — do not
   point `--plans` at `openspec/changes` unless every change has an explicit `docs` list.

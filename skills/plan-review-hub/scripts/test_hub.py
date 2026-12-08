@@ -432,12 +432,15 @@ class DesignSystem(unittest.TestCase):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         self.assertLess(sum(sizes.values()), 50400, sizes)
+        # the outbox and drafts: its own file, on the pages that save, with its own cap
+        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 16000)
         # review pages alone load review.css and review.js (test_review_page checks the links)
         review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
         self.assertLessEqual(sum(review.values()), 10000, review)
         # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
-        self.assertEqual(sorted(os.listdir(ASSETS)), ["card.css", "hub.css", "hub.js", "review.css", "review.js", "themes"])
+        self.assertEqual(sorted(os.listdir(ASSETS)),
+                         ["card.css", "hub.css", "hub.js", "review.css", "review.js", "sync.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -455,19 +458,28 @@ class DesignSystem(unittest.TestCase):
                          ["prh-read-", "prh-reload", "prh-theme", "prh-theme"])
 
     def test_the_page_script_keeps_to_plain_http_and_text(self):
-        script = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.js")), flags=re.S)
-        lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
-        self.assertGreater(len(lines), 400)
-        # dynamic text is set as text; the hub is plain http, so no secure-context APIs
-        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
-                       "navigator.clipboard", "navigator.locks", "crypto.subtle"):
-            with self.subTest(banned=banned):
-                self.assertNotIn(banned, "\n".join(lines))
-        # storage can be blocked, so every use of it is inside a try block
-        uses = [i for i, line in enumerate(lines) if "localStorage." in line or "sessionStorage." in line]
-        self.assertGreaterEqual(len(uses), 5)
-        for i in uses:
-            self.assertTrue(any("try {" in line for line in lines[max(0, i - 3):i + 1]), lines[i])
+        for name, least in (("hub.js", 400), ("sync.js", 150)):
+            script = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, name)), flags=re.S)
+            lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
+            self.assertGreater(len(lines), least, name)
+            # dynamic text is set as text; the hub is plain http, so no secure-context APIs
+            for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
+                           "navigator.clipboard", "navigator.locks", "crypto.subtle"):
+                with self.subTest(name=name, banned=banned):
+                    self.assertNotIn(banned, "\n".join(lines))
+            # storage can be blocked, so every use of it is inside a try block
+            uses = [i for i, line in enumerate(lines) if "localStorage" in line or "sessionStorage" in line]
+            self.assertGreaterEqual(len(uses), 5, name)
+            for i in uses:
+                self.assertTrue(any("try {" in line for line in lines[max(0, i - 3):i + 1]), lines[i])
+
+    def test_the_outbox_keeps_to_its_own_tab_and_its_own_keys(self):
+        script = read(os.path.join(ASSETS, "sync.js"))
+        # per tab: nothing shared between tabs, and no key of an earlier build is read
+        for shared in ("localStorage", "BroadcastChannel", "addEventListener('storage'", "indexedDB"):
+            self.assertNotIn(shared, script)
+        self.assertEqual(re.findall(r"'prh[^']*'", script), ["'prh:'"])
+        self.assertIn("const K = 'prh:' + HUB + ':2:'", script)
 
     def test_a_missing_theme_file_falls_back_to_the_built_in_palette(self):
         with mock.patch.dict(serve.CFG, themePath=os.path.join(ASSETS, "themes", "nope.css")):
@@ -963,6 +975,29 @@ class PageFrame(ProjectCase):
         used = set(re.findall(r"href='#i-([a-z]+)'", body))
         self.assertTrue(used)
         self.assertEqual(set(re.findall(r"<symbol id='i-([a-z]+)'", body)), used)
+
+    def test_only_a_page_that_saves_notes_loads_the_outbox(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        path = write(self.plans, "x/a.md", "# One\n")
+        self.state_file("audits/a.json", {"id": "a", "title": "A"})
+        plans = serve.load_plans()
+        pages = sys.modules["prh.pages"]
+        tags = lambda page: re.findall(r'<script src="/assets/([a-z]+\.js)\?v=[0-9a-f]{8}" defer></script>', page)
+        for view, page in (("plan", serve.render_plan(plans[0], plans, "")),
+                           ("audit", serve.render_audit(serve.load_audits()[0], "")),
+                           ("research", pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, ""))):
+            # after hub.js, whose names it uses
+            self.assertEqual(tags(page), ["hub.js", "sync.js"], view)
+        # a frontmatter card changes neither (#47)
+        write(self.plans, "x/a.md", FrontmatterCard.NOTE)
+        for page in (serve.render_plan(plans[0], plans, ""), pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, "")):
+            self.assertEqual((page.count(CARD), tags(page)), (1, ["hub.js", "sync.js"]))
+        for view, page in (("index", serve.render_index(plans, "")),
+                           ("style guide", sys.modules["prh.styleguide"].render_styleguide(""))):
+            self.assertEqual(tags(page), ["hub.js"], view)
+            self.assertNotIn("sync.js", page, view)
+        # nor does a page with no key, such as the 404
+        self.assertNotIn("sync.js", sys.modules["prh.shell"].page_shell("404 Not Found", "", "", ""))
 
     def test_text_that_quotes_an_icon_adds_no_symbol(self):
         # the escaped markup survives sanitising with its quotes as written; no page draws i-book
@@ -2555,6 +2590,40 @@ class Receipts(ProjectCase):
                 state.hub_id()
             self.assertEqual(len(made), 2)
 
+    def test_a_stored_hub_id_that_is_empty_or_not_an_id_is_replaced(self):
+        # a page with no id sends an empty one, which no hub could tell from "no hub named"
+        state = sys.modules["prh.state"]
+        first = state.hub_id()
+        for stored in ("", "\n", " ", "not-an-id", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0"):
+            with self.subTest(stored=stored):
+                write(self.state, "hub-id", stored)  # its record, hub-id.for, is as it was
+                new = state.hub_id()
+                self.assertRegex(new, r"\A[0-9a-f]{16}\Z")
+                self.assertNotEqual(new, first)
+                self.assertEqual((read(os.path.join(self.state, "hub-id")), state.hub_id()), (new, new))
+
+    def test_a_new_hub_id_that_is_emptied_is_made_once_more_and_no_further(self):
+        state = sys.modules["prh.state"]
+        mark, made = state.tokens.mark_made_for, []
+
+        def mark_then_empty(sd, name):
+            mark(sd, name)
+            made.append(name)
+            if len(made) <= emptied:
+                write(sd, "hub-id", "")
+
+        with mock.patch.object(state.tokens, "mark_made_for", mark_then_empty):
+            emptied = 1
+            new = state.hub_id()
+            self.assertEqual((new, len(made)), (read(os.path.join(self.state, "hub-id")), 2))
+            self.assertRegex(new, r"\A[0-9a-f]{16}\Z")
+            shutil.rmtree(self.state)
+            made.clear()
+            emptied = 5  # more than it may try: no empty id is handed out
+            with self.assertRaises(ValueError):
+                state.hub_id()
+            self.assertEqual(len(made), 2)
+
     def test_a_hub_id_that_cannot_be_read_back_raises_as_before(self):
         # the replacement keeps the file's mode, so with no record the new id is unreadable too
         path = self.state_file("hub-id", "0123456789abcdef")
@@ -4039,7 +4108,8 @@ class HttpSmoke(unittest.TestCase):
             "/hub-assets/..%2Foutside%2Fsecret.svg")
 
     def test_assets(self):
-        for name, ctype in (("hub.css", "text/css; charset=utf-8"), ("hub.js", "text/javascript; charset=utf-8")):
+        for name, ctype in (("hub.css", "text/css; charset=utf-8"), ("hub.js", "text/javascript; charset=utf-8"),
+                            ("sync.js", "text/javascript; charset=utf-8")):
             status, headers, _ = self.get(f"/assets/{name}?v=1")
             self.assertEqual((status, headers["Content-Type"]), (200, ctype), name)
         plan = self.page("/plan/alpha")
@@ -4365,7 +4435,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_assets_are_immutable_only_under_their_own_hash(self):
         urls = re.findall(r'(?:href|src)="(/assets/[a-z]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
-        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js"])
+        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js", "/assets/sync.js"])
         for url in urls:
             self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
         for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):
@@ -4575,6 +4645,21 @@ class HttpSmoke(unittest.TestCase):
         self.assertIsNone(self.get_json("/feedback")["alpha"])
         self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="x", hub=hub)[0], 200)
         self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold", "hub": hub})[0], 200)
+
+    def test_a_write_with_an_empty_hub_value_is_refused(self):
+        # a page sends its hub id with every save: an empty one came from a page with no id
+        for path, fields in (("/anno-feedback-add", dict(comment="x")),
+                             ("/anno-removed-add", dict(id="c", text="x")),
+                             ("/anno-feedback-edit", dict(id="n", text="x")),
+                             ("/anno-removed-undo", dict(id="c"))):
+            with self.subTest(path=path):
+                self.assertEqual(self.form(path, page="alpha", hub="", **fields),
+                                 (409, {"ok": False, "error": "this page is from a different hub"}))
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+        # a client that names no hub is not a page: SKILL.md's curl smoke test, an agent
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="x")[0], 200)
+        self.assertEqual(self.form("/anno-removed-add", page="alpha", id="c", text="x")[0], 200)
 
     def test_a_review_that_cannot_be_written_is_not_saved(self):
         if os.geteuid() == 0:
