@@ -86,9 +86,9 @@ def _parts(rel):
     return None if norm == os.curdir or parts[0] == os.pardir else parts
 
 
-def _read_walk(pdir, parts):
-    """The file's bytes, opened part by part from the plan folder without following
-    a link at any part, or None when it is not a regular file."""
+def _read_walk(pdir, parts, take):
+    """take(file) of the file, opened part by part from the plan folder without
+    following a link at any part, or None when it is not a regular file."""
     fd = os.open(pdir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in parts[:-1]:
@@ -99,10 +99,10 @@ def _read_walk(pdir, parts):
     finally:
         os.close(fd)
     with open(f, "rb") as fh:
-        return fh.read() if stat.S_ISREG(os.fstat(f).st_mode) else None
+        return take(fh) if stat.S_ISREG(os.fstat(f).st_mode) else None
 
 
-def _read_checked(pdir, parts):
+def _read_checked(pdir, parts, take):
     """_read_walk without dir_fd: no part may be a link (or junction), and the file
     opened must be the one checked."""
     path = pdir
@@ -115,20 +115,63 @@ def _read_checked(pdir, parts):
         return None
     with open(path, "rb") as fh:
         now = os.fstat(fh.fileno())
-        return fh.read() if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) else None
+        return take(fh) if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) else None
 
 
-def snapshot(pdir, rel):
-    """A snapshot's exact text (no newline translation), or None when rel is not a
-    regular file inside the plan folder reached without a link, or not UTF-8."""
+# A file over either limit on either side is not diffed: its section gives its line
+# counts. Its size is checked before it is read, so a huge snapshot costs one count.
+MAX_LINES = 20000
+MAX_BYTES = 2000000
+_COUNT_MAX = 64 << 20  # a count reads no more than this; past it, "more than"
+
+
+def _take(fh):
+    """A snapshot's bytes, or (line count, whether the count stopped early) when it
+    is over MAX_BYTES or MAX_LINES."""
+    small = os.fstat(fh.fileno()).st_size <= MAX_BYTES
+    head = fh.read(MAX_BYTES + 1) if small else b""
+    if small and len(head) <= MAX_BYTES:  # (a file that grew while read is counted)
+        lines = head.count(b"\n") + (bool(head) and not head.endswith(b"\n"))
+        return head if lines <= MAX_LINES else (lines, False)
+    count, read, last = head.count(b"\n"), len(head), head[-1:]
+    while read < _COUNT_MAX:
+        chunk = fh.read(min(1 << 20, _COUNT_MAX - read))
+        if not chunk:
+            return count + (last not in (b"", b"\n")), False
+        count, read, last = count + chunk.count(b"\n"), read + len(chunk), chunk[-1:]
+    return count, True
+
+
+def _load(pdir, rel):
+    """A snapshot's exact text (no newline translation), or (line count, stopped
+    early) when it is too large to diff; None when rel is not a regular file inside
+    the plan folder reached without a link, or is not UTF-8."""
     parts = _parts(rel)
     if parts is None or not pdir or not _doc_in_plan(pdir, pdir):
         return None
     try:
-        data = (_read_walk if _WALK else _read_checked)(pdir, parts)
-        return None if data is None else data.decode("utf-8")
+        data = (_read_walk if _WALK else _read_checked)(pdir, parts, _take)
+        return data.decode("utf-8") if isinstance(data, bytes) else data
     except (OSError, ValueError):  # a path the file system can't take; not UTF-8
         return None
+
+
+def snapshot(pdir, rel):
+    """A snapshot's text, or None when _load can't give it (too large included)."""
+    data = _load(pdir, rel)
+    return data if isinstance(data, str) else None
+
+
+def _lines_of(side):
+    """A side's line count for the notice, counted as _take does; 0 for no side."""
+    if isinstance(side, tuple):
+        return f"{'more than ' if side[1] else ''}{side[0]:,}"
+    return f"{side.count(chr(10)) + (bool(side) and not side.endswith(chr(10))) if side else 0:,}"
+
+
+def _too_large(before, after):
+    return (f"<p class='alert alert-warning'>Too large to review here: {_lines_of(before)} lines before, "
+            f"{_lines_of(after)} after. Review it with git.</p>")
 
 
 _SIDE = {"a": "", "b": " (before)", "u": " (diff)"}
@@ -188,16 +231,20 @@ def body(pdir, entry, key, n):
         return "<p class='muted'>A binary file or a submodule: it has no text to show.</p>"
     if s == "D":
         return "<p class='muted'>This file was deleted.</p>"
-    after = snapshot(pdir, entry.get("after"))
+    after = _load(pdir, entry.get("after"))
     if after is None:
         return MISSING
     if s == "A":
+        if isinstance(after, tuple):
+            return _too_large(None, after)
         if path.lower().endswith(_MARKDOWN):
             return f"<div class='prose'{root(key, 'a', path)}>{md_to_html(after)}</div>"
         return f"<pre class='code-block'{root(key, 'a', path)}><code>{esc(_shown(after), False)}</code></pre>"
-    before = snapshot(pdir, entry.get("before"))
+    before = _load(pdir, entry.get("before"))
     if before is None:
         return MISSING
+    if isinstance(before, tuple) or isinstance(after, tuple):
+        return _too_large(before, after)
     if before == after:
         return "<p class='muted'>No change to the text.</p>"
     if len(before) + len(after) <= 1 << 20:  # what the cache holds stays bounded
@@ -208,13 +255,18 @@ def body(pdir, entry, key, n):
 @functools.lru_cache(maxsize=32)
 def _views(path, before, after, key, n):
     md = path.lower().endswith(_MARKDOWN)
-    res = diff.diff_markdown(before, after, shown=_seen) if md else diff.code_diff(before, after)
+    ink = _Ink()
+    res = diff.diff_markdown(before, after, shown=lambda b: _seen(b, ink)) if md else diff.code_diff(before, after)
     if res["too_large"]:
         return (f"<p class='alert alert-warning'>This file is shown as a plain unified diff: it has more "
                 f"than {diff.MAX_CHANGED_LINES:,} changed lines, or its changes would take too long to "
                 "match.</p><details class='fb'><summary>Show the unified diff</summary>"
                 f"<pre class='code-block'{root(key, 'u', path)}><code>{esc(_shown(res['unified']), False)}"
                 "</code></pre></details>")
+    if md:  # the blocks the engine did not word-diff, in file order
+        for b in res["before"] + res["after"]:
+            if _has_text(b):
+                _html(b, ink)
     rows = _md_rows(res) if md else _code_rows(res, before, after)
     radios = "".join(
         f"<input type='radio' name='v{n}' id='v{n}{v}' class='v{v}'{' checked' if v == 'c' else ''}>"
@@ -261,14 +313,10 @@ def _text(rendered):
     return "".join(html.unescape(p) for p in _SPLIT.split(rendered) if p and p[0] != "<")
 
 
-def _seen(b):
+def _seen(b, ink):
     """What the engine word-diffs of a text block (diff_markdown's shown): the text a
     reader sees of each cell of a table row, or of the block, after markdown."""
-    if b["type"] == "hr" or b.get("separator"):
-        return []
-    if b["type"] == "table_row":
-        return [_text(inline_md(c)) for c in b["cells"]]
-    return [_text(_inline(b))]
+    return [_text(h) for h in _html(b, ink)] if _has_text(b) else []
 
 
 def _pair(before_html, after_html, segs):
@@ -283,9 +331,48 @@ def _pair(before_html, after_html, segs):
 
 # ─── markdown blocks ───────────────────────────────────────────────────────────
 
-def _inline(b):
+# Inline parsing costs about len(text) * (count of "[" + 10) units, up to about 25 ns
+# each on Python 3.9; text with no "[", "`" or "*" is only escaped, for free. Each
+# file's views may spend INLINE_WORK units, charged before a text is parsed.
+INLINE_WORK = 12000000
+
+
+class _Ink:
+    """A file's inline-parsing budget."""
+
+    def __init__(self):
+        self.left = INLINE_WORK
+
+
+def _md(text, ink):
+    """Inline markdown as HTML, or as plain text when it is longer than the engine
+    word-diffs (diff._MAX_CHARS) or the file's budget can't pay for parsing it."""
+    if len(text) > diff._MAX_CHARS:
+        return esc(text, False)
+    if "[" in text or "`" in text or "*" in text:
+        cost = len(text) * (text.count("[") + 10)
+        if cost > ink.left:
+            return esc(text, False)
+        ink.left -= cost
+    return inline_md(text)
+
+
+def _has_text(b):
+    return b["type"] not in ("fence", "frontmatter", "hr") and not b.get("separator")
+
+
+def _html(b, ink=None):
+    """A text block's inline HTML, one string per cell of a table row or one for the
+    block. It is rendered once, charged to ink, and kept on the block: the engine
+    compares its text (_seen), then the views draw it."""
+    if "_html" not in b:
+        b["_html"] = [_md(c, ink) for c in b["cells"]] if b["type"] == "table_row" else [_inline(b, ink)]
+    return b["_html"]
+
+
+def _inline(b, ink):
     """A text block's content as inline HTML."""
-    rendered = inline_md(b["content"])
+    rendered = _md(b["content"], ink)
     if b["type"] != "list_item":
         return rendered
     return _CHECKBOX.sub(lambda m: "<span class='chk chk-done'>&#9745;</span> " if m.group(1) in "xX"
@@ -308,8 +395,8 @@ def _inner(b):
     if t in ("fence", "frontmatter"):
         return esc(_shown(b["content"]), False)
     if t == "table_row":
-        return "" if b["separator"] else _cells((inline_md(c) for c in b["cells"]))
-    return "" if t == "hr" else _inline(b)
+        return "" if b["separator"] else _cells(_html(b))
+    return "" if t == "hr" else _html(b)[0]
 
 
 def _inner_pair(x, y, op):
@@ -321,14 +408,14 @@ def _inner_pair(x, y, op):
     if t == "table_row":
         if x["separator"] or y["separator"]:
             return "", ""
-        ca, cb = x["cells"], y["cells"]
-        sides = [_pair(inline_md(ca[i]) if i < len(ca) else "", inline_md(cb[i]) if i < len(cb) else "",
+        ca, cb = _html(x), _html(y)
+        sides = [_pair(ca[i] if i < len(ca) else "", cb[i] if i < len(cb) else "",
                        op["words"][i]) for i in range(max(len(ca), len(cb)))]
         return (_cells((s[0] for i, s in enumerate(sides) if i < len(ca))),
                 _cells((s[1] for s in sides)))
     if t == "hr":
         return "", ""
-    return _pair(_inline(x), _inline(y), op["words"][0])
+    return _pair(_html(x)[0], _html(y)[0], op["words"][0])
 
 
 def _wrap(b, inner, cls, header):

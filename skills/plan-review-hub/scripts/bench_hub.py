@@ -7,10 +7,11 @@ times are cold: the markdown and outline caches are emptied before every run. Ex
 budget is missed. Run directly or through `validate_skill.py --bench`.
 
 A second project holds one review plan: its summary and a 1,000-line resume with
-about a tenth of its lines edited. Single files at the 5,000-changed-line threshold,
-files that spend the matching meter (among them the inputs that ran for seconds in
-review cycle 1), and files past the threshold or past the meter's fallback stage,
-are timed through the review renderer.
+about a tenth of its lines edited. Single files are timed through the review
+renderer, read from snapshots on disk: files at the 5,000-changed-line threshold,
+files that spend the matching meter or the inline-parsing budget (among them inputs
+that ran for seconds in review cycles 1 and 2), files past the threshold or the
+meter's fallback stage, and files over the size limit, which get only a notice.
 """
 import gzip
 import json
@@ -155,9 +156,10 @@ def one_changed(items, at, changed):
 
 
 def single_files():
-    """{label: (path, before, after)}: files that show the views (at the threshold,
-    or spending the meter), and files past the threshold or past the meter's
-    fallback stage, which fall back."""
+    """({label: (path, before, after)}, ...) for files that show the views (at the
+    threshold, spending the meter, or costly to parse as inline markdown), files past
+    the threshold or the meter's fallback stage, which fall back, and files over the
+    size limit, which only get a notice."""
     in_runs = lambda i, l: l.replace("the", "a") + " more" if i // 50 % 2 else l
     every_other = lambda i, l: l.replace("the", "a") + " more" if i % 2 else l
     rng = random.Random(6)
@@ -174,7 +176,12 @@ def single_files():
                  "a.md", "review sample " * 2500 + "pending\n", "review sample " * 2500 + "approved\n"),
              "40 paragraphs of 650 words, each edited": (
                  "a.md", "\n\n".join(paragraphs) + "\n",
-                 "\n\n".join(p.replace(" hub ", " HUB ", 30) for p in paragraphs) + "\n")}
+                 "\n\n".join(p.replace(" hub ", " HUB ", 30) for p in paragraphs) + "\n"),
+             # inline parsing: these paragraphs are over the cap; 989 under it spend the budget
+             "two lines of 7,200 '[', a word changed in each": (
+                 "a.md", ("[" * 7200 + " old\n\n") * 2, ("[" * 7200 + " new\n\n") * 2),
+             "989 lines of 2,000 characters, nearly all '[', and one edited": ("a.md",) + one_changed(
+                 ["%s %d\n\n" % ("[" * 1990, i) for i in range(989)] + ["last old\n"], 989, "last new\n")}
     fallbacks = {"6,000 bullets rewritten": ("a.md",) + edited_lines(6000, lambda i, l: l[::-1], "- "),
                  "20,000 code lines rewritten": ("a.py",) + edited_lines(20000, lambda i, l: l[::-1]),
                  "5,000 bullets, every other edited (meter)": ("a.md",) + edited_lines(5000, every_other, "- "),
@@ -185,12 +192,18 @@ def single_files():
                  "12,000 lines of 100 kinds, reordered (meter)": (
                      "a.txt", "".join("l%d\n" % (i % 100) for i in range(12000)),
                      "".join("l%d\n" % (i * 7 % 100) for i in range(12000)))}
-    return views, fallbacks
+    notices = {"one line changed above 720,000 equal lines": ("a.txt", "old\n" + "a\n" * 720000,
+                                                               "new\n" + "a\n" * 720000),
+               "1,000,000 lines changed": ("a.txt", "old\n" * 1000000, "new\n" * 1000000)}
+    return views, fallbacks, notices
 
 
-def cold_file(path, before, after):
+def cold_file(pdir, path):
+    """A changed file's section body, read from its snapshots in pdir, caches emptied."""
     markdown._render_text.cache_clear()
-    return review._views.__wrapped__(path, before, after, "rev", 1)
+    review._views.cache_clear()
+    return review.body(pdir, {"path": path, "status": "M", "before": "before/" + path,
+                              "after": "after/" + path}, "rev", 1)
 
 
 def build_hub(root):
@@ -287,13 +300,24 @@ def main():
         ]
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    views, fallbacks = single_files()
-    for label, (path, before, after), budget, shown in (
-            [(k, v, 1000, "views") for k, v in views.items()] + [(k, v, 500, "fallback") for k, v in fallbacks.items()]):
-        fell_back = "plain unified diff" in cold_file(path, before, after)
-        assert fell_back == (shown == "fallback"), f"{label} should show the {shown}"
-        results.append((f"one file, {label} ({shown}), cold", median_ms(lambda: cold_file(path, before, after), 5),
-                        budget, "ms"))
+    views, fallbacks, notices = single_files()
+    marks = {"views": "class='rv'", "fallback": "plain unified diff", "notice": "Too large to review here"}
+    root = tempfile.mkdtemp(prefix="prh-bench-files-")
+    try:
+        CFG.update(plansDir=root)
+        for n, (label, (path, before, after), budget, shown) in enumerate(
+                [(k, v, 1000, "views") for k, v in views.items()] + [(k, v, 500, "fallback") for k, v in fallbacks.items()]
+                + [(k, v, 500, "notice") for k, v in notices.items()]):
+            pdir = os.path.join(root, str(n))
+            for side, text in (("before", before), ("after", after)):
+                os.makedirs(os.path.join(pdir, side))
+                with open(os.path.join(pdir, side, path), "w", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+            assert marks[shown] in cold_file(pdir, path), f"{label} should show the {shown}"
+            results.append((f"one file, {label} ({shown}), cold", median_ms(lambda: cold_file(pdir, path), 5),
+                            budget, "ms"))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
     print(f"Python {sys.version.split()[0]}, median of {RUNS} runs")
     missed = 0

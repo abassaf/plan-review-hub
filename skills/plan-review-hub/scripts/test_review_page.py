@@ -138,7 +138,7 @@ class ViewsTests(ReviewPageCase):
         from prh import diff, review
         before = "Keep **this** line and that one.\n\n| A | B |\n|---|---|\n| one | two |\n"
         after = "Keep **these** lines and that one.\n\n| A | B |\n|---|---|\n| one | three |\n"
-        res = diff.diff_markdown(before, after, shown=review._seen)
+        res = diff.diff_markdown(before, after, shown=lambda b: review._seen(b, review._Ink()))
         words = [o["words"] for o in res["ops"] if o["op"] == "replace"]
         self.assertEqual(words[0], [[("equal", "Keep "), ("del", "this line"), ("ins", "these lines"),
                                      ("equal", " and that one.")]])
@@ -229,6 +229,90 @@ class FileListTests(ReviewPageCase):
                                       r"<pre class='code-block'[^>]*><code>--- before\n\+\+\+ after\n@@ -1,2600 \+1,2600 @@\n-old 0\n")
             self.assertNotIn("class='rv'", section)
             shutil.rmtree(self.plans)
+
+
+class CostTests(ReviewPageCase):
+    """What a file costs to show is bounded before the work is done."""
+
+    def test_each_block_is_parsed_once(self):
+        # the engine compares a block's rendered text, and the views draw the same render
+        from prh import review
+        before = "Keep **this** line.\n\n| A | B |\n|---|---|\n| [x](/a) | two |\n\nSame *here*.\n"
+        after = "Keep **these** lines.\n\n| A | B |\n|---|---|\n| [x](/a) | three |\n\nSame *here*.\n"
+        with mock.patch.object(review, "inline_md", wraps=review.inline_md) as parse:
+            review._views.__wrapped__("o.md", before, after, "rev", 1)
+        texts = [c.args[0] for c in parse.call_args_list]
+        self.assertEqual(sorted(texts), sorted(["Keep **this** line.", "Keep **these** lines.", "A", "B", "A", "B",
+                                                "[x](/a)", "two", "[x](/a)", "three", "Same *here*.", "Same *here*."]))
+
+    def test_inline_parsing_is_bounded(self):
+        from prh import review
+        # a block over the word-diff cap is never parsed: it shows as plain text
+        long = "[" * 7200 + " **old**"
+        with mock.patch.object(review, "inline_md", wraps=review.inline_md) as parse:
+            out = review._views.__wrapped__("b.md", long + "\n", long.replace("old", "new") + "\n", "rev", 1)
+        self.assertEqual(parse.call_count, 0)
+        self.assertIn(" **old**</del>", out)  # literal: a whole replace, not parsed
+        self.assertNotIn("<strong>", out)
+        # each text is charged len * (count of "[" + 10) before it is parsed; one the
+        # file's budget can't pay for shows as plain text, and later cheaper ones still fit
+        lines = ["**a%d** [b](/c)" % i for i in range(5)]
+        cost = len(lines[0]) * (1 + 10)  # one "["
+        text = "\n\n".join(lines) + "\n\nend\n"  # "end" -> "fin": nothing to parse, so free
+        with mock.patch.object(review, "INLINE_WORK", cost * 3 + cost // 2):
+            out = review._views.__wrapped__("c.md", text, text.replace("end", "fin"), "rev", 1)
+        rb = re.search(r"<div class='rs rb'.*?(?=<div class='rs ra')", out, re.S).group(0)
+        ra = re.search(r"<div class='rs ra'.*", out, re.S).group(0)
+        # the before side is drawn first: its first three are parsed, then nothing fits
+        self.assertEqual((rb.count("<strong>"), ra.count("<strong>")), (3, 0))
+        self.assertIn("**a3** [b](/c)", rb)
+        ink = review._Ink()
+        self.assertEqual(review._md("x" * 2001, ink), "x" * 2001)
+        review._md("[a](/b) " * 10, ink)
+        self.assertEqual(ink.left, review.INLINE_WORK - 80 * 20)
+        review._md("plain words, nothing to parse", ink)
+        self.assertEqual(ink.left, review.INLINE_WORK - 80 * 20)
+
+    def test_a_file_over_the_size_limit_gets_a_notice(self):
+        from prh import diff, review
+        lines = "".join("line %d\n" % i for i in range(20001))
+        big = "x" * 2000001  # one line, over the byte limit
+        docs = [self.entry("lines.txt", lines.replace("line 0", "first"), lines),
+                self.entry("bytes.md", big, "small\n"),
+                self.entry("at-limit.txt", lines[:lines.index("line 20000")].replace("line 0", "first"),
+                           lines[:lines.index("line 20000")]),
+                {"path": "new.txt", "status": "A", "before": None, "after": "after/lines.txt"}]
+        with mock.patch.object(diff, "diff_markdown", wraps=diff.diff_markdown) as md, \
+                mock.patch.object(diff, "code_diff", wraps=diff.code_diff) as code:
+            page = self.page(docs)
+        self.assertIn("<p class='alert alert-warning'>Too large to review here: 20,001 lines before, 20,001 after. "
+                      "Review it with git.</p>", self.section(page, 1))
+        self.assertIn("Too large to review here: 1 lines before, 1 after.", self.section(page, 2))
+        self.assertIn("class='rv'", self.section(page, 3))  # 20,000 lines: diffed as before
+        self.assertIn("Too large to review here: 0 lines before, 20,001 after.", self.section(page, 4))
+        self.assertEqual((md.call_count, code.call_count), (0, 1))  # only the file at the limit was diffed
+        for n in (1, 2, 4):
+            self.assertNotIn("data-srckey", self.section(page, n))  # no root, so no note can anchor there
+        # a count reads no more than _COUNT_MAX, then says "more than"
+        with mock.patch.object(review, "_COUNT_MAX", 3000000):
+            page = self.page([self.entry("huge.txt", "ab\n" * 1000000, "ab\n" * 1000001)])
+        self.assertIn("Too large to review here: more than 1,000,000 lines before, more than 1,000,000 after.", page)
+
+    def test_a_large_snapshot_is_not_read_whole(self):
+        # over MAX_BYTES, a snapshot is read in chunks for its count, never at once
+        from prh import review
+        self.write("after/big.txt", "a\n" * 1100000)
+        reads = []
+        real = review._take
+
+        def take(fh):
+            read = fh.read
+            fh.read = lambda n=-1: reads.append(n) or read(n)  # noqa: E731
+            return real(fh)
+
+        with mock.patch.object(review, "_take", take):
+            self.assertEqual(review._load(os.path.join(self.plans, "rev"), "after/big.txt"), (1100000, False))
+        self.assertTrue(reads and all(0 < n <= 1 << 20 for n in reads), reads)
 
 
 class ContainmentTests(ReviewPageCase):
