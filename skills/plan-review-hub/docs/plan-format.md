@@ -205,21 +205,33 @@ tags: ["a a", "b"]
 ---
 ```
 
-- The first line is `---`, and the block ends at the next line that is exactly `---`.
-- Each line between is `key: value`, at the start of the line.
-- A value is one of these:
-  - quoted with `"` (no `"` or `\` inside) or with `'` (no `'` inside);
-  - a list in brackets of such values, or of plain words, with none left empty. The list is
-    split at every comma, so a quoted entry can't hold one: `tags: ["a,b"]` makes no card;
-  - plain words, which don't start with a YAML symbol such as `-`, `&` or `!`. They hold
-    no quotes, brackets, braces, `#`, `*` or backtick, and no `: `.
-- No value holds Markdown formatting, quoted or not: `title: "**bold**"`, a backtick or a
-  link makes no card.
-- The card shows the text as written, quotes and brackets included, so notes keep their
-  place.
-- Anything else renders as ordinary Markdown, as it did before #47. Each `---` line shows as
-  a rule, and the lines between show as Markdown, often one paragraph. An empty block (`---`
-  and then `---`) shows as two rules.
+A block makes a card only when all of these hold:
+
+- **Where it is.** The file's first line is exactly `---`, with nothing before it, not even a
+  space or a byte order mark. The block ends at the next line that is exactly `---`, which may
+  be the file's last line.
+- **Its lines.** At least one line comes between, and each is one field at the start of the
+  line: a key, a colon, one or more spaces and a value. A key is a letter or `_`, then any
+  letters, digits, `_` or `-`. A tab after the colon, or a space at the end of the line, means
+  no card.
+- **Its values.** Each value is one of these:
+  - quoted with `"`, with no `"` or `\` inside, or quoted with `'`, with no `'` inside;
+  - a list in brackets, split at every comma. Each entry, trimmed, is quoted as above or plain
+    with no comma, and none is empty. So a quoted entry can't hold a comma: `tags: ["a,b"]`
+    makes no card;
+  - plain. It doesn't start with any of `-?:,[]{}#&*!|>'"%@` or a backtick. It holds no quote,
+    bracket, brace, `#`, asterisk or backtick, and no colon followed by a space, and it doesn't
+    end with a colon. So `note: word:` makes no card.
+- **No inline Markdown.** The lines are read together, as one paragraph, and must format
+  nothing: bold, italics, code, a link or an image sends the block to the fallback, quoted or
+  not. So `title: "**bold**"` makes no card. One backtick inside quotes formats nothing, but
+  two quoted values that each hold one make code together, so they make no card.
+
+The card shows the text as written, quotes and brackets included, so notes keep their place.
+
+Any other block renders as ordinary Markdown, exactly as it did before #47, and what that shows
+depends on the lines. Often each `---` is a rule and the lines between are one paragraph, but a
+`---` inside a code fence is code, and an empty block (`---` and then `---`) is two rules.
 
 ### Review plans
 

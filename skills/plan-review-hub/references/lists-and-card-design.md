@@ -140,8 +140,8 @@ Sol tested `hub.js`'s real anchoring in Chromium and WebKit. Hidden characters b
 
 ### The card that fits the rule
 
-Main renders a leading `---` block as a rule, one paragraph and a rule. The card is that HTML
-with classes, spans and line breaks added:
+Main renders a leading block of fields between `---` lines as a rule, one paragraph and a rule.
+The card is that HTML with classes, spans and line breaks added (a test pins this example):
 
 ```html
 <hr class='md-hr fm-hr'>
@@ -173,18 +173,16 @@ with classes, spans and line breaks added:
     `md_to_html` and is joined on. P2 adds nothing to `md_to_html`, so either part can
     be reverted alone.
   - A prototype gave main's whole rendering this way for all 5,386 card-shaped documents tried.
-- **What makes a card.** The rules are unchanged from revision 1:
-  - the document's first line is `---`, and a later line is `---`;
-  - every line between is `key: value` at column 0;
-  - the value is double-quoted with no `"` or `\` inside; single-quoted with no `'` inside; a
-    flow list of non-empty plain or quoted entries, split at every comma (so a quoted entry
-    holding one makes no card); or plain, with no YAML indicator first and none of `"'[]{}#*`
-    or a backtick, no `: `, and not ending in `:`;
-  - main's paragraph holds no inline markup.
+- **What makes a card.** The rules are unchanged from revision 1. `docs/plan-format.md` states
+  them as the code applies them (the key, the spaces after the colon, the four kinds of value,
+  and the lines read together for inline markup), and a test renders every example it gives.
 
-  Anything else is main's bytes: ordinary Markdown, where each `---` line is a rule. Exact bytes
-  are pinned for: #47's five cases, a `---` inside a fence, a flow mapping, a value with markup,
-  quoted or not, a comma inside a quoted list entry, and the synthetic field note's card.
+  Anything else is main's bytes: ordinary Markdown, whose output depends on the lines (a `---`
+  inside a fence is code). Exact bytes are pinned for:
+  - #47's five cases;
+  - a `---` inside a fence, and a flow mapping;
+  - a value with markup, quoted or not, and a comma inside a quoted list entry;
+  - the synthetic field note's card.
 - **`assets/card.css`** holds the card's CSS (487 B, held to 600 B by a test). A plan or
   research page that shows a card links it once; any other page, fallbacks included, never
   does. The shared files gain 0 B.

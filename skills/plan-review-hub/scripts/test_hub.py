@@ -835,6 +835,55 @@ class FrontmatterCard(ProjectCase):
             with self.subTest(value=value):
                 self.assertEqual(self.render("---\ntitle: %s\n---" % value), card % value)
 
+    # each field docs/plan-format.md shows in code, and whether it makes a card
+    DOC_FIELDS = {'tags: ["a,b"]': False, "note: word:": False, 'title: "**bold**"': False}
+    # what it says in words: a phrase from it, and the sources that phrase answers for
+    DOC_WORDS = (
+        ("not even a space or a byte order mark", [(" ---\na: 1\n---\n", False), ("\ufeff---\na: 1\n---\n", False)]),
+        ("which may be the file's last line", [("---\na: 1\n---", True)]),
+        ("a colon, one or more spaces and a value", [("---\na:  1\n---\n", True)]),
+        ("A key is a letter or `_`, then any letters, digits, `_` or `-`.",
+         [("---\n_k-2: v\n---\n", True), ("---\n2k: v\n---\n", False)]),
+        ("A tab after the colon, or a space at the end of the line, means no card.",
+         [("---\na:\t1\n---\n", False), ("---\na: 1 \n---\n", False)]),
+        ("quoted with `\"`, with no `\"` or `\\` inside, or quoted with `'`, with no `'` inside",
+         [('---\na: "x: y"\n---\n', True), ('---\na: "x\\y"\n---\n', False), ("---\na: 'it''s'\n---\n", False)]),
+        ("and none is empty", [("---\ntags: [a, \"b c\"]\n---\n", True), ("---\ntags: [a,,b]\n---\n", False)]),
+        ("It doesn't start with any of `-?:,[]{}#&*!|>'\"%@` or a backtick.",
+         [("---\na: -x\n---\n", False), ("---\na: %x\n---\n", False), ("---\na: x-\n---\n", True)]),
+        ("It holds no quote, bracket, brace, `#`, asterisk or backtick, and no colon followed by a space",
+         [("---\na: x # y\n---\n", False), ("---\na: x: y\n---\n", False)]),
+        ("One backtick inside quotes formats nothing, but two quoted values that each hold one make code together",
+         [('---\na: "x ` y"\n---\n', True), ('---\na: "x ` y"\nb: "z ` w"\n---\n', False)]),
+        ("a `---` inside a code fence is code", [("---\na: 1\n```\n---\n```\n---\nx", False)]),
+        ("an empty block (`---` and then `---`) is two rules", [("---\n---\nx", False)]))
+
+    def test_every_example_the_docs_give_renders_as_they_say(self):
+        # Sol (#61, cycle 2): the docs drifted from the code twice. Every field they show in code
+        # needs a golden here, the card they show is the design note's HTML, and each rule they
+        # state in words is pinned beside the phrase that states it.
+        def read(*rel):
+            with open(os.path.join(HERE, "..", *rel), encoding="utf-8") as f:
+                return f.read()
+        docs, main = read("docs", "plan-format.md"), main_markdown()
+        section = docs[docs.index("#### Frontmatter\n"):docs.index("### Review plans\n")]
+        example = re.search(r"\n```\n(---\n.*?\n---\n)```\n", section, re.S).group(1)
+        self.assertIn("```html\n%s\n```" % self.render(example), read("references", "lists-and-card-design.md"))
+        self.assertEqual(set(re.findall(r"`([A-Za-z_][\w-]*: [^`]*)`", section)), set(self.DOC_FIELDS))
+        cases = [("---\n%s\n---\nx\n" % field, card) for field, card in self.DOC_FIELDS.items()]
+        words = " ".join(section.split())
+        for phrase, sources in self.DOC_WORDS:
+            self.assertIn(phrase, words)
+            cases += sources
+        for source, card in cases:
+            with self.subTest(source=source):
+                page = self.render(source)
+                self.assertEqual(CARD in page, card)
+                self.assertEqual(self.stripped(page) if card else page, main.md_to_html(source))
+        # the fallback's two cases show what the words say: code, and two rules
+        self.assertIn("<pre class='code-block'><code>---</code></pre>", self.render("---\na: 1\n```\n---\n```\n---\nx"))
+        self.assertEqual(self.render("---\n---\nx"), "<hr class='md-hr'>\n<hr class='md-hr'>\n<p>x</p>")
+
     def test_anything_else_is_main_s_bytes(self):
         hr, end = "<hr class='md-hr'>", "<hr class='md-hr'>\n<p>x</p>"
         for source, expected in (
