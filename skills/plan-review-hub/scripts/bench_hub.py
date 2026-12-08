@@ -14,9 +14,10 @@ and so fall back to plain text (among them every input that ran long in review),
 files past the 5,000-changed-line threshold, and files over the size limit, which
 get only a notice. A file's budget is counted in units of work, not time, so what
 each file shows is the same on every machine; the times are checked against
-budgets, and the worst of each kind is printed against its target. The slowest
-fallback and the largest page are then fetched from a server on a loopback port,
-with gzip and without: a fallback's budget is for the whole request.
+budgets, and the worst of each kind is printed against its target. The files
+whose fallbacks cost most (one that spends the whole budget, and those that make
+the largest pages) are then fetched from a server on a loopback port, with gzip
+and without: a fallback's budget is for the whole request.
 """
 import contextlib
 import gzip
@@ -247,7 +248,7 @@ def single_files():
         ("a 400 x 1,000 table, one cell changed", "a.md", wide.replace("|500|", "|x|", 1), wide),
         ("a new file of a 400 x 1,000 table", "a.md", None, wide),
         ("a 9,000-row table, one row added", "a.md", tall, tall.replace("|---|---|\n", "|---|---|\n| new | row |\n")),
-        ("19,990 bullets, one changed", "a.md") + one_changed(bullets, 9000, "- changed\n"),
+        (BULLETS, "a.md") + one_changed(bullets, 9000, "- changed\n"),
         ("15,000 lines of prose, 200 paragraphs edited", "a.md", "".join(prose),
          "".join(p.replace("\n", " more\n", 1) if i % 19 == 5 else p for i, p in enumerate(prose))),
         ("a 9,000-line fence, 300 lines edited", "a.md", "```\n" + "".join(fence) + "```\n",
@@ -278,15 +279,17 @@ def single_files():
             + [c + ("notice",) for c in notices])
 
 
-# the plain diffs that make the largest pages, rewritten (no work is done first) and
-# with the end of every eighth line edited (the lines are matched and paired, if
-# the budget allows): each is fetched from a server too
+# Files fetched from a server too: one that spends the whole budget and then sends
+# a small plain diff, and the plain diffs that make the largest pages, rewritten
+# (no work is done first) and with the end of every eighth line edited (the lines
+# are matched and paired, if the budget allows)
+BULLETS = "19,990 bullets, one changed"
 ENTITIES = "20,000 lines of 99 random '&', '<' and '>' rewritten (two files of 2,000,000 bytes)"
 CONTROLS = "20,000 lines of 99 random control characters, '&', '<' and '>' rewritten"
 EDITED_ENTITIES = "20,000 lines of 99 random '&', '<' and '>', the end of every eighth edited"
 EDITED_CONTROLS = "20,000 lines of 99 random control characters, '&', '<' and '>', the end of every eighth edited"
 LETTERS = "20,000 lines of 79 random letters, the end of every eighth edited"
-SERVED = (ENTITIES, CONTROLS, EDITED_ENTITIES, EDITED_CONTROLS, LETTERS)
+SERVED = (BULLETS, ENTITIES, CONTROLS, EDITED_ENTITIES, EDITED_CONTROLS, LETTERS)
 
 
 def cold_file(pdir, path, new=False):
@@ -448,11 +451,10 @@ def main():
             took = median_ms(lambda: cold_file(pdir, path, before is None), 5)
             results.append((f"one file, {label} ({shown}), cold", took, FILE_BUDGETS[shown][0], "ms"))
             worst[shown] = max(worst.get(shown, (0, "")), (took, label))
-            if shown == "fallback" and before is not None:
-                served[label] = took, n, path
-        # the whole request, for the slowest fallback and for the largest pages
-        for label in dict.fromkeys((max(served, key=served.get),) + SERVED):
-            _, n, path = served[label]
+            if label in SERVED:
+                served[label] = n, path
+        for label in SERVED:
+            n, path = served[label]
             for encoding, (took, sent) in requests(root, str(n), path).items():
                 results.append((f"the whole request, {encoding}: {label}", took, FILE_BUDGETS["fallback"][0], "ms"))
                 slowest = max(slowest, (took, f"{label}, {encoding}"))
