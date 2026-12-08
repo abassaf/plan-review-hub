@@ -322,13 +322,25 @@ is `a` (after), `b` (before) or `u` (a fallback's unified diff), and `<path>` is
 path URL-encoded (`/` kept). So:
 
 - A note made in Changes, After or the after column of Side by side anchors to the after
-  text. To note a deleted word, select it in Before or in the before column of Side by
-  side: it anchors to the before text. In Changes, deleted text is drawn by the
-  stylesheet, so it can't be selected there.
-- A note shows again after a reload, and after `review_branch.py` is run again for the same
-  plan id, as long as that file's text is unchanged: the key and the text it anchors to
-  stay the same. A file whose text changed keeps its notes; each one shows wherever its
+  text.
+- **A note on a deleted word is made in Before or in the before column of Side by side**,
+  and anchors to the before text. In Changes, deleted text is drawn by the stylesheet, so
+  it can't be selected there. The note's highlight shows only where the before text does:
+  in Before and Side by side. Changes and After hide the before text, and its highlights
+  with it.
+- A note shows again after a reload.
+- **Regenerating a review.** `review_branch.py` refuses a plan folder that already exists,
+  so it can't be run again over one. To regenerate, move the old folder out of the plans
+  folder (not to another name inside it: its `plan.json` still holds the same `id`), or
+  delete it. Then run `review_branch.py` again with the same `--id`. Notes are kept in the
+  hub's state folder under the plan id, not in the plan folder, and a root's key is the
+  plan id, the side and the path, so the notes attach again. A note on a file whose text
+  is unchanged shows where it was. A note on a file whose text changed shows wherever its
   quoted words are found, as on other documents.
+- **What doesn't work yet:** refreshing a plan in place, and keeping hand edits made to the
+  old `plan.json` or its snapshots. A regenerated plan is written fresh from git. Nothing
+  tells you that a file's text changed under a note. See Known limits in
+  [review-mode.md](../references/review-mode.md#known-limits).
 - The page owns the keys that start with its plan id, then `#a:`, `#b:` or `#u:`, then a
   path. Another plan's page doesn't show these notes and can't change them, and the page
   refuses a note on any other key after its id and `#`.

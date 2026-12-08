@@ -227,9 +227,13 @@ falls back, so a fallback stays under half a second.
 
 ## Known limits
 
-- **Refresh is deferred.** Re-running for an existing `--id` refuses. Plan
-  04's refresh behaviour (re-running keeps verdicts and annotations) moves
-  to a follow-up change, "04c refresh". Its design must answer every refresh
+- **Refresh is deferred.** Re-running for an existing `--id` refuses. Until
+  then, move the old folder out of the plans folder (or delete it) and run
+  again with the same `--id`: notes attach again, as their keys are the plan
+  id and each file's path (see "Notes on a review plan" in
+  [plan-format.md](../docs/plan-format.md)). Hand edits to the old folder are
+  not carried over. Plan 04's refresh behaviour (re-running keeps verdicts and
+  annotations) moves to a follow-up change, "04c refresh". Its design must answer every refresh
   finding from the 04a review:
   - files at paths a manifest or ownership list claims, which may be
     hand-written;
