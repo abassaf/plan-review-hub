@@ -1,164 +1,183 @@
 # The outbox and drafts (plan 05b): design
 
-Status: for review; no product code yet. Targets are WebKit 26 and current Chromium on a
-plain-HTTP LAN origin, so no secure-context API is used.
+Status: revision 2, for review; no product code yet. Revision 1 shared a queue and a draft
+slot between tabs. Sol's design check blocked both, and the conductor decided to drop
+cross-tab state: **everything here is per tab.** Targets are WebKit 26 and current Chromium
+on a plain-HTTP LAN origin, so no secure-context API is used.
 
 ## Shape
 
-`assets/sync.js` (under 7,000 B, `defer`, after `hub.js`) loads only on pages that save: plan,
-audit and research pages. It uses `hub.js`'s top-level helpers, and `hub.js` hands it each new
-note instead of sending it. The index, style guide and 404 get no tag and no new markup.
-
-Four rules keep it small. Each one removes a class of PR #17's findings.
+`assets/sync.js` (target 7,000 B, the conductor's cap 8,000 B) loads with `defer` after
+`hub.js`, only on pages that save: plan, audit and research pages. The index, style guide and
+404 get no tag and no new markup.
 
 1. **Only adds are queued:** a comment or a cut (and a citation once #35 lands). Edits,
    removals, undo and the review are sent once and show only when the hub has them, as on
-   main. No queued change depends on another, so order and cascades cannot go wrong.
-2. **A queued change's key is written once.** Its only later write turns it into a tombstone.
-3. **Tabs share storage and nothing else.** Each tab redraws from storage; no outcome travels
-   as an event inside one tab.
-4. **A tab removes or overwrites only text it is showing.**
+   main. No queued add depends on another.
+2. **A tab queues, sends and settles only its own adds.** There is no lease, no `storage`
+   event and no shared record. Another tab sees a note once the hub has it, at its next load.
+3. **A queued add is written once.** Every retry sends the stored endpoint, page, body and
+   client id (`cid`), made once with main's 96-bit `newId`.
+4. **Unsent text is removed only when the hub settles it or the reviewer discards it.**
 
 ## Storage
 
-Every key starts `prh:<hub>:2:`, where `<hub>` is the page's `data-hub`.
+Everything is in **sessionStorage**, under `prh:<hub>:2:`, where `<hub>` is the page's
+`data-hub`. It survives a reload of the same tab. The tab also holds each value in memory.
 
-| Key (after the prefix) | Where | Value |
+| Key (after the prefix) | Value | Removed |
 |---|---|---|
-| `q:<time, 15 digits>-<cid>` | localStorage | The add: `{"u": endpoint, "b": form fields}`. Once saved, the tombstone `ok <time>` |
-| `e:<cid>` | localStorage | Why the hub refused it |
-| `lock` | localStorage | The sender's lease: `<tab id> <expiry>` |
-| `draft:<plan>` | localStorage | `{"v": form values, "base": rev, "t": time}` |
-| `u:<page>` | sessionStorage | Popup and editor text, across one reload |
+| `q:<time, 15 digits>-<cid>` | `{"u": add endpoint, "b": form fields, "at": page path}` | When it settles, or on Discard |
+| `draft:<plan>` | `{"v": form values, "base": rev, "t": time}` | On a saved submit, when the form equals the saved review, or on Discard |
+| `pop:<page>` | The popup's passage and text | When the popup closes or its note is added |
+| `ed:<page>` | Open editors' text, by note id | When each editor closes |
 
-PR #17's branch wrote `prh:<hub>:op:…` and `prh:<hub>:draft:<plan>`, with no version. No code
-here names a key outside `prh:<hub>:2:`, so those are never read, sent or deleted: one may hold
-the only copy of someone's text, and no released build wrote them. A `2:` record that fails
-its shape check (`u` is an add endpoint and `b` an object; `v` is an object) is skipped and
-left. A later format takes `3:` and must drain or migrate `2:` first.
+- **Every access is guarded**, reads as well as writes. Each write is read back. If the
+  value is not there, it stays in memory only, the banner says so at once, and leaving and
+  the toast's Reload warn first (see "Leaving").
+- **A stored add is checked before it is used:** `u` is an add endpoint, `b.cid` is 24 hex
+  digits and matches the key, `b.hub` is this hub, `b.page` is a string, and a cut's `b.id`
+  is `r_` plus the `cid`. One that fails is not sent and not removed.
+- **PR #17's keys** are unversioned and in localStorage (`prh:<hub>:op:…`,
+  `prh:<hub>:draft:<plan>`). `sync.js` never touches localStorage, and in sessionStorage it
+  reads only keys under `2:`. A later format takes `3:` and must drain or migrate `2:`.
 
-## One queued change
+## One queued add
 
-| State | In storage | Entered by | Shown as |
-|---|---|---|---|
-| queued | `q:` holds the add | Add, or Retry | "Saving…", or "Waiting for the hub" while the queue is stopped |
-| saved | `q:` holds a tombstone | 200 with `ok` | An ordinary note |
-| gone | `q:` removed | 200 with `ok` and `deleted` (saved earlier, deleted since) | Leaves the page; never "saved" |
-| refused | `q:` and `e:` | Any other final answer: 400, `ok: false`, 500 `could not save` | "Not saved: *reason*", Retry, Discard |
-| discarded | `q:` and `e:` removed | Discard, on the note's own page | Leaves the page |
+| State | Entered by | Shown as |
+|---|---|---|
+| queued | Add, or Retry | "Saving…" while its request is in flight; otherwise "Not saved: *why*" with Retry and Discard |
+| saved | The hub's success reply, or the note's id in the page's annotation list | An ordinary note |
+| gone | `deleted: true` (saved by an earlier try, deleted since) | Leaves the page; never "saved" |
+| discarded | Discard on a note with no request in flight | Leaves the page |
 
-Three answers stop the queue and leave the key untouched:
+Saved, gone and discarded are final, and the entry is removed from sessionStorage and
+memory at once. **Settlement only moves up:** queued, then saved, then gone or discarded.
+`deleted` moves a saved note to gone. Nothing moves a gone or discarded note back: the page
+remembers those ids, drops them from an annotation list that arrives later, and ignores a
+reply for an entry that is no longer queued.
 
-- **Unreachable** (no reply, 408, another 5xx): retry after 1, 2, 4, 8, then every 16 s, each
-  time once `GET /healthz` answers 200; at once on `online`, on return to the tab and on
-  **Retry now**.
-- **Signed out** (401): the head is sent again every 16 s, as public `/healthz` cannot show
-  that the cookie is back.
-- **Another hub** (409 with no `rev`): nothing is sent again until **Retry now** or a page
-  load, so a note's text does not keep going to a hub that is not its own.
+Replies are read in this order, with main's shapes for each endpoint:
 
-"Sending" is never written: a tab that dies mid-send leaves the change queued, and the hub
-applies the resend once. After a reply, a tab acts only if the key still holds the add.
+| Reply | Meaning |
+|---|---|
+| 200, JSON, `deleted: true` | gone (checked first, for both endpoints) |
+| 200, JSON, comment: `ok: true` and `id` is `fb_<cid>`; cut: `id` is the cut's id (it has no `ok`) | saved |
+| 400 or 404, or 200 with `ok: false`, with an `error` | refused: stays queued, not retried until Retry |
+| 401 | signed out: stays queued |
+| 409 with no `rev` | another hub: stays queued |
+| Anything else: no reply, a timeout, 408, any 5xx (a 500 can follow the write), a 200 that is not JSON or has neither shape | unknown: stays queued |
 
-## Which tab sends
+Only one request for an add is in flight at a time, and a request that times out is
+aborted, so its reply cannot arrive later.
 
-A **lease key** in localStorage, with `storage` events as the wake-up. Web Locks would be
-exact, but `navigator.locks` exists only in secure contexts and the hub's usual address is
-`http://<LAN address>`; a second path for HTTPS would leave the common one untested.
-`BroadcastChannel` adds nothing that `storage` events lack.
+## When the tab sends
 
-- Before each send a tab reads `lock`. Another tab's unexpired lease means it does not send.
-- Otherwise it writes its own (30 s, longer than the 20 s request timeout) and looks again
-  150 ms later. It sends only if the lease is still its own, so of two tabs that take a free
-  lease together, the later write wins and the other stands down.
-- The holder renews before each send, sends the queue in key order for every page of the
-  hub, and removes the lease when it stops or on `pagehide`. A frozen or closed holder's lease
-  runs out.
-- Other tabs redraw on `storage`, `pageshow`, return to the tab and their own retry timer, so
-  a missed event costs time only.
+A pass sends the queued adds one at a time, oldest first, starting after the add that ended
+the previous pass, so one add that never gets an answer cannot hold the rest. A reply of
+"unknown" from the hub skips that add for the pass; no reply at all ends the pass.
 
-A lease is not atomic. Two tabs can send the same change if their writes cross for longer
-than 150 ms; the client id makes the hub apply it once, and each tab then finds the key
-settled. **Nothing rests on the lease but economy.** If the lease write is refused the tab
-sends without one: with no storage its queue is in memory, where no other tab sees it.
+- **At once** when an add is made, at page load, on `pageshow`, when the tab becomes visible,
+  on `online`, and on **Retry** or **Retry now**.
+- **Unreachable or unknown:** a timer of 1, 2, 4, 8, then 16 s for as long as anything is
+  queued. When it fires, `GET /healthz` must answer 200 before a pass starts.
+- **Signed out:** the oldest add is sent again every 16 s, with no `/healthz` check, since
+  that route is public and stays 200 when a token is rotated.
+- **Another hub:** nothing is sent again until Retry now.
 
-## Tombstones
+A page restored from the back-forward cache reloads in place (keeping scroll) and starts
+again from sessionStorage, unless it holds text only in memory.
 
-Saving replaces the add with `ok <time>` under the same key. The value is shorter, so a full
-store has room for it. Discard and "gone" remove the key.
-
-- **Never resent:** the sender reads the key just before each send and sends only an add.
-- **Never resurrected:** no path writes an add except its creation (rule 2). Retry removes
-  only `e:<cid>`.
-- **Never misreported:** a tab holding an unsaved note reads its key: an add means waiting, a
-  tombstone means saved, and no key means it is not on the hub, so the note leaves the page.
-
-Tombstones older than a day are removed at page load. A page replays queued adds for itself
-at load only.
+**The wrong-hub guarantee covers writes, not delivery.** A hub with another id refuses to
+store the add. The request, with the note's text, still reaches whatever answers at that
+address, as every save on main does. After that 409 the tab does not send it again by
+itself. At load, queued adds in this tab for a different hub id are listed in the fallback
+card (below), not sent.
 
 ## Drafts
 
 **The review is never queued** (decided at 17cdc77): `/submit` is sent once, with every
-control disabled until the reply. Its draft is what survives.
+control disabled until the reply.
 
-- **Written** on each `input` or `change` in the form, and at submit: `v` is the form,
-  `base` the `rev` of the saved review this page showed (or of this tab's last successful
-  submit). A form equal to the saved review removes the draft. A 409 does not change `base`.
-- **Restored** at load:
-  - equal to what the page shows: removed silently;
-  - `base` equals the page's `rev`: filled in, "Unsent draft restored" with **Discard draft**;
-  - otherwise the saved review changed since the draft was written (a 409, then a reload).
-    The page shows the saved review, the form is disabled, and the reviewer chooses **Show my
-    draft** (the button becomes "Replace the saved review") or **Discard draft**.
-  - Text for a decision the plan no longer has moves to the general notes.
-- **Cleared** by a 200, only if the stored draft equals what was sent. The receipt
-  describes what was sent, and "✓ Saved" goes at the first edit after it. Discard draft
-  removes the stored draft only if it equals the form (rule 4), then reloads.
-- **Two tabs on one plan** share the key; the last to type writes it. A tab whose text is no
-  longer the stored draft asks before leaving.
+- **Written** to `draft:<plan>` on each `input` and `change` in the form and at submit,
+  whenever the form differs from the saved review. `base` is the `rev` of the saved review
+  the text was written against. It is set when the draft is first written and **changes
+  only when a submit succeeds**: not on a 409, a reload or Show my draft.
+- **At load:**
+  - a draft equal to what the page shows is removed;
+  - `base` equals the page's `rev`: it is filled in, with "Unsent draft from 14:02
+    restored" and **Discard draft**;
+  - otherwise the saved review changed after the draft was written. The page shows the
+    saved review with the form disabled, and says "You have an unsent draft from 14:02,
+    written before the review shown here was saved", with **Show my draft** and **Discard
+    the draft from 14:02**.
+- **Show my draft** fills the form and renames the button "Replace the saved review". The
+  submit sends the `rev` this page showed. If someone saved again in between, the hub
+  answers 409 and main's conflict message shows; nothing is overwritten and the draft stays.
+  A reload before a successful submit shows the choice again.
+- **Discard** removes the draft it names, only if the slot still holds that one.
+- **A saved submit** removes the draft. "✓ Saved" goes at the first edit after it.
+- Text for a decision the plan no longer has moves to the general notes.
 
-**Popup and editor text** goes to `u:<page>` on `pagehide` and is restored and removed at the
-next load: the popup reopens on its passage, and an editor reopens with its text.
+**Popup and editor text** is written to `pop:<page>` and `ed:<page>` at each keystroke and
+whenever a popup or editor opens or closes. At load the popup reopens on its passage and each
+editor reopens on its note, and the slot goes on mirroring it. If the passage or the note is
+gone, the text is shown in a **fallback card** in the toast stack: the text in a read-only
+box that can be selected and copied, and **Dismiss**. The slot is kept until Dismiss.
 
-The "plan updated" toast's **Reload** keeps scroll position (as now), queued notes, the form
-draft and popup text, with no prompt.
+A queued cut or comment whose passage changed is drawn as main draws a saved one: by its
+offsets, else by its quote, else with no highlight. Its quote always shows in the tray.
 
-## No storage
+## Leaving
 
-When `setItem` throws (refused or full), the value stays in the tab's memory: #17's
-behaviour. The queue still sends and retries. The banner adds "Not saved on this device: keep
-this tab open", and no message says anything is kept.
+`hub.js`'s leave prompt is unchanged: it asks while the form differs from the saved review,
+the popup holds text, an editor is open or an add is unsaved. `sync.js` adds "an add is
+queued". A browser cannot tell a reload from a close, so both ask.
 
-Leaving asks first only when storage does not hold what the tab shows: something is in
-memory; the form differs from the saved review and from the stored draft; popup or editor
-text exists and sessionStorage is refused; or changes wait for another hub.
+The "plan updated" toast's **Reload** is the exception. It reads every slot back first. If
+each holds exactly what the tab shows, it reloads with no prompt, and the queue, the drafts
+and the scroll position return. If any does not, it does not reload: the toast says "Not
+reloaded: something you typed is held only in this tab. Send or copy it first."
 
 ## What the reviewer sees
 
-The banner is a `role=status` card in the existing toast stack, above the tab bar, so it
-needs no new layout. It counts every page of the hub and links to a refused note's page.
+The banner is a `role=status` card in the toast stack, above the tab bar. `sync.js` makes
+the stack on audit and research pages, where `hub.js` does not.
 
 | Condition | Banner |
 |---|---|
 | Unreachable | Offline · 2 changes waiting · **Retry now** |
+| The hub answered but could not save | 2 changes waiting: the hub could not write them · **Retry now** |
 | Signed out | Sign in again with the hub link · 2 changes waiting · **Retry now** |
-| Another hub | 2 changes not sent: this page is from a different hub. They stay in this browser · **Retry now** |
+| Another hub | 2 changes not sent: this page is from a different hub. They stay in this tab · **Retry now** |
 | Refused | 1 change not saved |
-| In memory | … · Not saved on this device: keep this tab open |
+| In memory only | … · Not saved on this device: keep this tab open |
 
-In the notes tray a waiting note is dashed with **Discard**; a refused one is red with "Not
-saved: *reason*", **Retry** and **Discard**, as on main. The toast's small print reads
-"Reload keeps your scroll position and drafts." unless something cannot be kept.
-
-At 360 px the stack is at most the viewport less 32 px and wraps. The checks assert no
-sideways scroll, the card inside the viewport and clear of the tab bar, and every button
+The count is this tab's queue, for every page of the hub; an add made on another page links
+to it. At 360 px the stack is at most the viewport less 32 px and wraps. The checks assert no
+sideways scroll, each card inside the viewport and clear of the tab bar, and every button
 reachable.
+
+## How it fits `hub.js`
+
+`sync.js` runs after `hub.js` and uses its top-level names: `newId`, `timed`, `send`, `post`,
+`problem`, `el`, `btn`, `notes`, `highlight`, `forget`, `render`, `sheet`, `under` and
+`reload`. It replaces `sendAdd` (so Retry reaches the queue) and wraps `forget` (so Discard
+drops the entry), and `render`, `hidePop` and `evaluateSelection` (so the popup and editor
+slots follow every open and close). A waiting add uses main's `failed` look, so the tray
+needs no change.
+
+`hub.js` changes in three places: `say`, `values` and `saved` become `var`; the submit
+handler returns its promise, resolved with why it failed; and the annotation load keeps its
+promise in `loaded`. That is about +30 B of code and +60 B of comments, and `hub.css` gains
+about 30 B for the gap between cards: roughly 120 of the 191 B free. With `sync.js` empty,
+`hub.js` behaves as main does.
 
 ## The server contract (already on main; no change needed)
 
 | Relied on | Where |
 |---|---|
-| An add with a `cid` is applied once; a retry returns the same record, with `deleted: true` if it was deleted since | `append_annotation`, `_append_removed_event` |
+| An add with a `cid` is applied once; a retry returns the same record, with `deleted: true` if it was deleted since | `append_annotation`, `_append_removed_event`, `GONE_ADD` |
 | Pages carry the hub id; a save for another hub gets 409 with no `rev` | `data-hub`, `OTHER_HUB` |
 | `/submit` takes `rev`; a stale one gets 409 with the stored `rev` | `save_feedback` |
 | `GET /healthz` is public and answers 200 | `do_GET` |
@@ -166,51 +185,87 @@ reachable.
 
 ## Findings
 
-Rows 1 to 7 are Sol's outbox and draft blockers on 17cdc77; the rest are from earlier cycles.
-Checks are browser checks unless marked (py).
+Rows 1 to 7 are Sol's blockers on 17cdc77; 8 to 13 are from earlier cycles. Sol's design
+check left 1, 3, 4, 8, 11 and 13 open.
 
 | # | Finding | Answered by | Check |
 |---|---|---|---|
-| 1 | A tombstone retry handled in another tab shows "✓ Saved"; the first tab keeps the deleted note | Rule 3; "gone" removes the key, and no key means the note leaves every tab | `gone-elsewhere` |
-| 2 | Tombstone cleanup drops an unrelated queued edit with the same id on another plan | Rule 1: no queued edits and no cascade; changes are matched by `cid` only | `two-tabs` |
-| 3 | A stale Discard draft erases another tab's newer draft | Rule 4 | `stale-discard` |
-| 4 | A memory-only draft is reported as kept, and a reload loses it | No message claims it; the banner and the leave prompt | `no-storage` |
-| 5 | Reload after a 409 overlays the draft and hides the newer review | `base`, and the choice before the form is usable | `submit-409` |
-| 6 | An earlier build's review ops are replayed as form data; Discard deletes the only copy | The `2:` prefix; adds only; old keys untouched | `old-keys` |
-| 7 | "✓ Saved" beside form text edited after the send | Controls disabled in flight; cleared only if equal; gone at the next edit | `receipt-edit` |
-| 8 | The queue reaches the wrong hub | Keys under the hub id; 409 stops the queue | `other-hub` |
-| 9 | Tabs overwrite each other's queue | One write-once key per change | `two-tabs` |
-| 10 | A refused edit shows as saved | Rule 1: an edit is never queued, and shows only once the hub has it | `offline-two` (an edit made while the banner shows says "Not saved" and the count stays at 2) |
-| 11 | A review is lost to another tab; a receipt is adopted from another tab | Reviews are never queued; a form takes `rev` only from its own reply | `submit-409` |
-| 12 | A duplicated tab copies the tab id | No tab id is stored; `u:<page>` lives across one reload | `reload-keeps` |
-| 13 | Popup text is lost on navigation | `u:<page>` | `reload-keeps` |
+| 1 | A deleted add is shown as saved | No second sender; `deleted` is read first and beats saved; a late list or reply cannot reverse gone | `reply-shapes`, `stale-list` |
+| 2 | Cleanup drops an unrelated queued edit on another plan | No queued edits; a settlement removes one entry, by `cid` | `reply-shapes` (an add queued on another page is still saved) |
+| 3 | A stale Discard erases another tab's draft | No shared slot; Discard names its draft and removes only that one | `two-tab-drafts`, `submit-409` |
+| 4 | Memory-only text is reported as kept | Written and read back at each keystroke; banner at once; Reload does not reload | `stash-fails`, `no-storage` |
+| 5 | Reload after a 409 overlays the draft and hides the newer review | `base` kept until a submit succeeds; the choice | `submit-409` |
+| 6 | An earlier build's ops are replayed; Discard deletes the only copy | localStorage untouched; the `2:` prefix; the entry check | `old-keys` |
+| 7 | "✓ Saved" beside text edited after the send | Controls disabled in flight; gone at the next edit | `receipt-edit` |
+| 8 | The queue reaches the wrong hub | Stated as a write guarantee; no resend after the 409 | `other-hub` |
+| 9 | Tabs overwrite each other's queue | No shared queue | `two-tabs` |
+| 10 | A refused edit shows as saved | Rule 1 | `offline-two` |
+| 11 | A review draft is lost to another tab | A slot per tab | `two-tab-drafts` |
+| 12 | A duplicated tab copies the tab id | No tab id; a copy resends under the same `cid` | `duplicate-tab` |
+| 13 | Popup text is lost when its passage is removed | The slot is kept until the text shows; the fallback card | `missing-target` |
 
-The bar's other checks: `offline-two` (the acceptance test), `lost-reply` (a dropped reply
-saves once), `one-sender` (a second tab's add waits while the first tab's request is in
-flight), `discard-other-tab`, `overwritten-draft` and `signed-out`. They run in
-`.github/scripts/outbox_smoke.py` in Chromium and WebKit at 360 and 1,280 px. `--stub`
-serves an empty `sync.js`, and `--check-stub` requires every check's `OUTBOX-FAIL` line.
+## Checks
+
+`.github/scripts/outbox_smoke.py` runs each check in Chromium and WebKit at 360 and
+1,280 px, through a gate that can hold a request, hold, drop or replace a reply, and count
+requests by `cid`.
+
+| Check | What it proves |
+|---|---|
+| `offline-two` | The hub process is stopped. Two comments give "Offline · 2 changes waiting", and an edit says "Not saved" with the count still 2. Restarted: each is saved once, with no reload |
+| `reply-shapes` | A queued cut settles on `200` with an `id` and no `ok`. A cut and a comment whose first try was stored and then deleted settle as gone, and never show as saved |
+| `lost-reply` | A reply dropped after the write: the retry carries the same `cid`, and one record exists |
+| `unknown-reply` | A 500 after the write and a truncated 200 leave the add queued; it is saved once |
+| `closed-after-commit` | The tab reloads after the hub stored the add and before the reply: restored, saved once |
+| `stale-list` | The first annotation list is held until an add has settled as gone: the note does not return |
+| `discard` | A note with a request in flight offers no Discard. A waiting note discarded is never sent again |
+| `two-tabs` | Two tabs each queue 20 offline: 40 records, each once |
+| `duplicate-tab` | A copied tab resends the same `cid`s: one record each |
+| `submit-409` | A real 409 keeps the draft. Reload shows the saved review and the choice. Show my draft, then another reviewer's save: 409 again, nothing overwritten. Discard removes the named draft |
+| `two-tab-drafts` | Two tabs on one plan each keep their own draft through a reload and a Discard in the other |
+| `reload-keeps` | A reload and the toast's Reload keep the form draft, popup text, editor text, queued notes and scroll |
+| `missing-target` | Popup text whose passage is gone, and editor text whose note is gone, show in the fallback card and stay stored until Dismiss |
+| `receipt-edit` | "✓ Saved" describes what was sent and goes at the next edit |
+| `stash-fails` | One failed slot write: the banner at once, Reload does not reload, leaving asks |
+| `no-storage` | Every read and write throws: the queue runs from memory, and each add is saved once |
+| `signed-out` | The token is rotated while `/healthz` stays 200: the banner, a spaced retry, saved once after sign-in |
+| `other-hub` | Another hub with the same accepted cookie: 409, nothing stored, one request only, saved once on the first hub after Retry now |
+| `old-keys` | #17's localStorage keys and a sessionStorage add outside `2:` are not sent, changed or shown |
+| `bad-entry` | A `2:` entry naming `/submit`, or with a `cid` that does not match its key, is not sent or removed |
+
+**The control.** `--stub` serves an empty `sync.js`. In both runs each check first asserts
+that `hub.js` works (the page loads, a comment can be added and shows in the tray) with no
+script error. Each check then names the one assertion that must fail in the stub;
+`--check-stub` requires exactly that `OUTBOX-FAIL <browser> <width> <check> <assertion>`
+line for every check, and no other.
+
+**Mutations.** The brief named the lock and the tombstone; neither exists now, so the
+settlement rules take their place.
 
 | Mutation | Caught by |
 |---|---|
-| The lease is always granted | `one-sender` |
-| Saving removes the key and leaves no tombstone | `two-tabs` (each tab still shows its 20 notes as saved) |
-| `2:` dropped from the prefix | `old-keys` (the seeded draft key is overwritten) |
-| A new client id for each attempt | `lost-reply` |
+| A new `cid` for each attempt | `lost-reply` |
+| `deleted` read after success | `reply-shapes` |
+| A later list or reply may reverse gone | `stale-list` |
+| `2:` dropped from the prefix | `old-keys` |
+| The entry check removed | `bad-entry` |
 
-Python: `test_css_and_js_stay_within_their_budget` lists `sync.js` under 7,000 B, the page
-script test covers both files, and a new test checks that only saving pages carry the tag.
+Python: `test_css_and_js_stay_within_their_budget` lists `sync.js` with its own limit, the
+page script test covers both files, and a new test checks that only saving pages carry the
+tag.
 
-## Limits, and decisions to confirm
+## Limits
 
-- **Adds only (rule 1).** An edit or removal made offline says "Not saved: the hub is
-  unreachable" and is retried by hand, as on main.
-- **Discard cannot recall a request already sent**, as on main. If the hub stored it, the
-  note is there at the next load and Remove deletes it.
-- **A change the hub never answers** holds those behind it until it is discarded.
-- **One draft per plan and browser.** A browser can evict site storage; Safari can after
-  seven days without a visit.
-- **The banner is a card in the toast stack**, not a bar under the top bar: `hub.css` has
-  191 B left.
-- **7,000 B is tight.** If it does not fit, editor-text restore goes first, then the link to
-  another page's refused note.
+- **A closed tab's queue and drafts are gone**, after the leave prompt. Leave prompts are
+  best effort: a browser may not show one, and iOS often does not.
+- **A duplicated tab** gets its own copy of the session text. Its drafts are sent only when
+  the reviewer submits them there. Its queued adds are resent under the same `cid`s, so the
+  hub applies each once.
+- **Storage is per origin:** a change of host or port strands the tab's queue and drafts.
+- **Applying an add once** depends on the page's logs being kept with the hub id. A hub
+  that keeps its id but loses a log stores a resent add again.
+- **Discard cannot recall a request already sent.** If an earlier try was stored, the note
+  is there at the next load, and Remove deletes it.
+- **On a page with no notes** (the index), the tab's queue waits; it resumes on the next
+  plan page.
+- **With no storage at all**, nothing survives a reload; the banner and the prompts say so.
