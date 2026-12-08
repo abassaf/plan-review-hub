@@ -201,11 +201,17 @@ def check_output(output, expected):
 # copy in testdata) and one on head's serve the same plans and one state folder. Each pass,
 # one browser at one width, reads a plan of its own, so its notes start from none.
 WIDTHS = (320, 360, 1280)
-NEST = {"plain.md": "# Plain\n\nA paragraph of words.\n\n- one\n- two\n"}  # each compared plan's documents
+NEST = {"plain.md": "# Plain\n\nA paragraph of words.\n\n- one\n- two\n\nA paragraph of words, again.\n"}  # each compared plan's documents
 NOTES = [("paragraph of", "words")]  # a note from the first `from` to the end of the first `to` after it
+LATER = [("paragraph of", "words", 1)]  # (from, to, n): a note as NOTES's, but from the nth `from`, counted from 0
 CHECKS = {}  # name: JS that holds on every load of a head page
 STEADY = {}  # name: JS whose value is the same on every load of a head page, before notes and after
 MUTANTS = {}  # name: (file in the skill, its text, the replacement, the checks it must fail)
+# a selection saved where its text first occurs: drawn where it was saved, so only the offsets the
+# test asked for show that the second "paragraph of words" note is in the wrong place
+MUTANTS["firstsave"] = ("assets/hub.js", "  const text = textOf(c).substring(a, b);\n",
+                        "  const text = textOf(c).substring(a, b);\n  a = textOf(c).indexOf(text), b = a + text.length;\n",
+                        ["notes"])
 
 READY = "!!document.querySelector('input[name=theme]').onchange"
 OPEN = "document.querySelectorAll('details').forEach(d => { d.open = true; })"
@@ -224,23 +230,26 @@ SAVE = """([from, to]) => {
   document.querySelector('#keep-pop .kp-feedback').click();
 }"""
 SAVED = "!document.querySelector('[data-sync]')"
-# each saved note is drawn where it was saved, over exactly its text, and can be seen
+# each note is drawn over exactly its saved text, at the offset the test asked for: not at another
+# place that holds the same text, as the server's own offset would allow. And it can be seen.
 RESTORED = """async ([page, asked]) => {
   const items = (await (await fetch('/anno-feedback?page=' + encodeURIComponent(page))).json()).items || [];
-  const c = document.querySelector('.anno-content'), bad = [];
+  const c = document.querySelector('.anno-content'), bad = [], want = asked.map(([at, text]) => at + ' ' + text);
   if (items.length !== asked.length) bad.push(items.length + ' notes saved, not ' + asked.length);
   for (const it of items) {
     const spans = [...document.querySelectorAll('span.anno[data-anno-id="' + CSS.escape(it.id) + '"]')];
-    const before = document.createRange();
-    if (spans.length) before.setStart(c, 0), before.setEndBefore(spans[0]);
+    const text = spans.map(s => s.textContent).join(''), before = document.createRange();
     const seen = s => getComputedStyle(s).visibility !== 'hidden'
       && [...s.getClientRects()].some(b => b.width > 0 && b.height > 0);
-    if (!spans.length || spans.map(s => s.textContent).join('') !== it.selection
-        || before.toString().length !== it.gstart) bad.push('not drawn at its offsets: ' + JSON.stringify(it.selection));
-    else if (spans.some(s => s.textContent.trim() && !seen(s))) bad.push('not seen: ' + JSON.stringify(it.selection));
-    if (!asked.includes(it.selection.trim())) bad.push('saved as other text: ' + JSON.stringify(it.selection));
+    if (!spans.length || text !== it.selection) { bad.push('not drawn over its text: ' + JSON.stringify(it.selection)); continue; }
+    if (spans.some(s => s.textContent.trim() && !seen(s))) bad.push('not seen: ' + JSON.stringify(it.selection));
+    before.setStart(c, 0), before.setEndBefore(spans[0]);
+    const drawn = (before.toString().length + text.length - text.trimStart().length) + ' ' + text.trim();
+    const k = want.indexOf(drawn);
+    if (k < 0) bad.push('drawn where none was asked for: ' + JSON.stringify(drawn));
+    else want.splice(k, 1);
   }
-  return bad;
+  return bad.concat(want.map(w => 'not drawn where asked: ' + JSON.stringify(w)));
 }"""
 
 
@@ -355,7 +364,7 @@ MUTANTS["cardmove"] = ("assets/card.css", ".fm{padding", ".fm{display:grid;grid-
 
 def compare(browser, name, main_base, head_base, say):
     """At each width: main's page and head's hold the same text; notes saved on each are drawn
-    on head's where they were saved, and seen; and the checks hold on every load of head's."""
+    on both where they were asked for, and seen; and the checks hold on every load of head's."""
     from playwright.sync_api import Error
     for width in WIDTHS:
         failed = set()
@@ -387,24 +396,34 @@ def compare(browser, name, main_base, head_base, say):
                 if steady.setdefault(check, value) != value:
                     fail(check, "moved: %s, then %s" % (steady[check], value))
 
-        def notes(page):  # saves each note of NOTES on page; the text of each
+        def save(page, text, at, to):  # selects [at, to) on page and saves it; [where its text starts, its text]
+            note = text[at:to]
+            page.evaluate(SAVE, [at, to])
+            page.wait_for_function(SAVED, timeout=5000)
+            return [at + len(note) - len(note.lstrip()), note.strip()]
+
+        def notes(page):  # saves each note of NOTES and LATER on page; what save returns for each
             text, asked = page.evaluate(TEXT)[0], []
             for start, end in NOTES:  # a "|" in start marks where the note starts, if not at its start
                 at = text.index(start.replace("|", "")) + max(start.find("|"), 0)
                 to = text.index(end, at) + len(end)
-                asked.append(text[at:to].strip())
-                page.evaluate(SAVE, [at, to])
-                page.wait_for_function(SAVED, timeout=5000)
+                asked.append(save(page, text, at, to))
+            for start, end, nth in LATER:
+                at = -1
+                for _ in range(nth + 1):
+                    at = text.index(start, at + 1)
+                asked.append(save(page, text, at, text.index(end, at) + len(end)))
             return asked
 
-        def restored(asked):
-            load(head, head.url)
-            try:
-                head.wait_for_function("n => document.querySelectorAll('span.anno').length >= n", arg=len(asked), timeout=5000)
-            except Error:
-                pass  # RESTORED says which notes were not drawn
-            for why in head.evaluate(RESTORED, [pid, asked]):
-                fail("notes", why)
+        def restored(asked):  # on both pages, main's and head's
+            for page, which in ((main, "main"), (head, "head")):
+                load(page, page.url)
+                try:
+                    page.wait_for_function("n => document.querySelectorAll('span.anno').length >= n", arg=len(asked), timeout=5000)
+                except Error:
+                    pass  # RESTORED says which notes were not drawn
+                for why in page.evaluate(RESTORED, [pid, asked]):
+                    fail("notes", "on %s's page, %s" % (which, why))
             look()
 
         try:
