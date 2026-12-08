@@ -314,7 +314,7 @@ def _load_openspec(changes_dir):
             if os.path.isfile(proposal_path) and _doc_in_plan(cdir, proposal_path):
                 try:
                     proposal_text = read_text(proposal_path)
-                except OSError:  # gone, or no longer a regular file, since the check
+                except (OSError, UnicodeDecodeError):  # gone or no longer a regular file, or undecodable
                     pass
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
@@ -414,11 +414,11 @@ def plan_doc_html(plan, filename):
     if not isinstance(filename, str):
         return None
     path = os.path.join(pdir, filename)
-    if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
-        return None
     try:
+        if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
+            return None
         return md_file_to_html(path)
-    except OSError:  # gone, or no longer a regular file, since the check: left out as missing
+    except OSError:  # gone or not a regular file since a check, or undecodable: left out as missing
         return None
 
 

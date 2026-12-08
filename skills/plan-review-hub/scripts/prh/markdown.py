@@ -694,12 +694,20 @@ def _render_text(text):
     return rendered
 
 
+class UnreadableDocument(OSError):
+    """md_file_to_html could not read or decode its file: told apart from an error
+    raised later, while the page around it is built."""
+
+
 def md_file_to_html(path, encoding=None):
     """md_to_html of a file, rendered once per distinct text, so an edit shows whatever
     it does to the file's size, times or inode. Text that uses hub assets renders every
     time: an inline SVG pulls in a file the text does not hold. So does text over
     CACHE_MAX, and text whose HTML is."""
-    text = read_text(path, encoding)
+    try:
+        text = read_text(path, encoding)
+    except (OSError, UnicodeDecodeError) as e:
+        raise UnreadableDocument(f"could not read {path}") from e
     if "/hub-assets/" in text or sys.getsizeof(text) > CACHE_MAX:
         return md_to_html(text)
     try:
