@@ -305,40 +305,61 @@ The page reads only the plan folder: it never runs git.
   diff with old and new line numbers, `@@` hunk headers and the changed characters of an
   edited line highlighted. Runs of unchanged lines fold behind "N hidden lines". Side by
   side stacks below 1,100 px wide. Code scrolls inside its own box.
-- **A new file** shows as a document (Markdown) or a code block, under a New badge. A
-  deleted or binary file is listed without its text, and a mode-only change says there is
-  no change to the text.
+- **A new file** shows as a document (Markdown) or a code block, under a New badge. A new
+  Markdown file is drawn by the review renderer, on the same budget as a changed file (see
+  below), not by the renderer of plan pages. A deleted or binary file is listed without its
+  text, and a mode-only change says there is no change to the text.
 - **A file too large to review is not diffed.** A file over 20,000 lines or 2,000,000 bytes
   on either side (a new file's one side included) shows only "Too large to review here: N
   lines before, M after. Review it with git." Its size is checked before anything is
-  diffed; a side over the byte limit is only counted, a chunk at a time, and past 64 MiB
-  the count says "more than". The section has no text root, so no note can be made on it.
-- **Big diffs fall back.** A file with more than 5,000 changed lines (removed plus added),
-  or whose line or block matching would take too long, shows a notice and a plain unified
-  diff, folded. Deciding to fall back stops matching early: on the bench, a fallback is
-  drawn in under 500 ms, and a file shown as views in under 1,000 ms (Python 3.9).
-- **The rest of a big diff is simplified, not dropped.** All of a file's matching shares
-  one budget, metered in units of work, not time, so a file shows the same way on every
-  machine. Once pairing blocks or lines has spent it, the blocks or lines left show as
-  plain deletions and insertions. An edited block or code line over 2,000 characters, or
-  one whose word diff the budget can't pay for, is struck through whole and shown again
-  whole, with no word marks.
-- **Inline Markdown is parsed once per block, within a budget.** A block's links, bold and
-  code are rendered once, and the same render is compared and drawn. A block over 2,000
-  characters is shown as plain text. Each file may also spend a fixed budget of units on
-  inline parsing, charged before a block is parsed; a block it can't pay for is shown as
-  plain text, its words still compared. Ordinary files never reach it: the largest
-  document in this repository uses under 3% of it.
+  diffed; a side over the byte limit is only counted, a chunk at a time. A count reads up
+  to 64 MiB: a file that ends by then gets its exact count (a last line with no newline
+  counts), and a longer one says "more than" the lines counted. The section has no text
+  root, so no note can be made on it.
+- **One budget bounds each file, and a file that spends it is shown plain.** Every step of
+  showing a file draws on one budget of work for that file:
+  - matching its lines, blocks and words;
+  - parsing inline Markdown (links, bold and code);
+  - drawing table rows, charged per row and per cell, short and empty cells included;
+  - drawing a new Markdown file;
+  - the HTML written for its views.
+
+  Each step is charged before it runs, in units of work, not time, so a file shows the same
+  way on every machine. When a step can't be paid for, the whole file is shown plain:
+  - a changed file as a notice and a plain unified diff, folded. A file with more than
+    5,000 changed lines (removed plus added) is shown the same way;
+  - a new Markdown file as a notice and its text, with no formatting.
+
+  A plain file is not parsed as Markdown or matched any further, so its cost depends only
+  on its size, which the size limit bounds. A file is never partly simplified: it shows all
+  four views, or it is plain. On the bench (Python 3.9) the slowest file shown as views is
+  drawn in under 700 ms and the slowest plain file in under 350 ms; the bench fails at
+  1,000 ms and 500 ms. The costliest of the bench's 64 generated resumes (4,000 lines, 15%
+  of them changed) spends under three quarters of the budget. A file near the size limit
+  can spend it all: 19,990 list items with one changed, or a table of 400 rows by 1,000
+  cells, is shown plain.
+- **In review views, a long block gets no word marks and no formatting.** An edited block
+  or code line over 2,000 characters is struck through whole and shown again whole, with
+  no word marks. A block over 2,000 characters is shown as literal text: its links, bold
+  and code are not parsed. So a side of 1,999 characters keeps its formatting and one of
+  2,001 does not, and the two sides of one edit can differ this way. The budget never
+  causes such a mix, as a file that spends it is plain as a whole. Shorter blocks have
+  their inline Markdown rendered once, and the same render is compared and drawn. This
+  rule is the review renderer's only: `summary.md` and the documents of every other plan
+  are rendered as before, whatever their length.
 - **Snapshots are read as UTF-8 bytes**, with no newline translation, so a line-ending
   change shows. A carriage return that does not end a line shows as `␍`.
 - **A snapshot must stay inside the plan folder, and no link may lead to it.** `before` and
   `after` must be relative paths. Each is normalised first: a `..` that stays inside is
   fine, but an absolute path (even one inside the plan folder), an empty one, or one that
   still starts with `..` is refused. The file is then opened one folder at a time, starting
-  from the folder the plan is listed from (the plans folder, or OpenSpec's `changes`),
-  which the hub trusts: the plan folder's own path comes first, then the snapshot's. A
-  symbolic link at any level is refused, even one that points inside the plan folder, and
-  so is a plan folder that is itself a link: its page renders, and its files say their
+  from the folder the plan is listed from: the configured plans folder (`plansDir`), or
+  OpenSpec's `changes`. That folder is the trust anchor. The hub uses it as configured, so
+  it may itself be a link. Every folder below it is opened without following a link: a
+  sub-hub's folder and its `plans` folder, the plan folder, then the snapshot's own
+  folders. A symbolic link at any of those levels is refused, even one that points inside
+  the plan folder. So a plan folder that is itself a link, or a plan in a sub-hub whose
+  folder or `plans` folder is a link, still renders its page, and its files say their
   snapshots can't be shown. Only a regular file is read, so a folder, a FIFO or a device is
   refused too, and each descriptor opened is closed on every path. The generator writes
   plan folders and snapshots as plain files, so none of this costs it anything. A refused,
@@ -347,9 +368,10 @@ The page reads only the plan folder: it never runs git.
     so a folder swapped for a link while the page is drawn, the plan folder included,
     can't redirect it.
   - Windows has no such relative open. There, each part of the path from the listing
-    folder is checked for a link or junction, the file is opened, and it must be the same
-    file (device and inode) that was checked. A folder above the file swapped for a
-    junction between the check and the open is not caught.
+    folder is checked for a link or junction, the file must resolve inside its plan folder
+    (an OpenSpec change's folder included), and the file opened must be the same file
+    (device and inode) that was checked. A folder above the file swapped for a junction
+    between the check and the open is not caught.
 - **Everything is shown as text.** Paths, titles, badges and snapshot contents are escaped
   as HTML text. A file's path (in its section title, the outline, a rename's old path and a
   note's label) is escaped as the generator escapes names in `title`: every character
@@ -371,12 +393,18 @@ path URL-encoded (`/` kept). So:
   it can't be selected there. The note's highlight shows only where the before text does:
   in Before and Side by side. Changes and After hide the before text, and its highlights
   with it.
-- A note shows again after a reload, as long as the same path and side still render a text
-  root. A note stays saved when its root is gone, but nothing on the page shows it:
-  - a file that grows past the fallback threshold (or whose matching falls back) has only
-    its `#u:` root, the unified diff, so a note made before on `#a:` or `#b:` has no root;
+- A note's highlight shows again after a reload, as long as the same path and side still
+  render a text root. When its root is gone, the note is kept and stays listed in the Notes
+  panel, under its file's label; only its highlight is hidden, as no text on the page
+  carries it:
+  - a changed file that is now shown plain (over the changed-line threshold, or its budget
+    spent) has only its `#u:` root, the unified diff, so a note made before on `#a:` or
+    `#b:` has no root;
   - a file too large to review has no root at all;
   - a file that is now deleted, binary or invalid has none either.
+
+  A new Markdown file that is shown plain keeps its `#a:` root, so its notes show wherever
+  their quoted words are found.
 - **Regenerating a review.** `review_branch.py` refuses a plan folder that already exists,
   so it can't be run again over one. To regenerate, move the old folder out of the plans
   folder (not to another name inside it: its `plan.json` still holds the same `id`), or

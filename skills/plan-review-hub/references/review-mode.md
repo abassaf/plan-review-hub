@@ -218,19 +218,34 @@ only an exact move scores 1.0. Word diffs compare the text a reader sees: the
 renderer passes `shown` to `diff_markdown` and draws the result, so it never
 diffs on its own.
 
-Every step of a file's matching is charged to one meter before it runs (see
-the comment at `_MAX_WORK`), and a step the balance can't pay for does not
-run, so no input runs unbounded matching. The units are calibrated so a file
-whose matching takes under about 600 ms on Python 3.9 is not changed by the
-meter, unless its line matching alone takes over about 400 ms; that file
-falls back, so a fallback stays under half a second.
+Showing a file draws on one budget of work: `diff.Budget`, with `MAX_WORK`
+units for each file. Every step that costs more than a pass over the text is
+charged before it runs, in one place (`Budget.charge`):
 
-The renderer (`prh/review.py`) bounds the rest. A file over 20,000 lines or
-2,000,000 bytes on either side never reaches the engine: its size is checked
-first, and it gets only a notice with its line counts. Each block's inline
-Markdown is rendered once, for both the engine's comparison and the views. A
-block over 2,000 characters, or one the file's inline-parsing budget
-(`INLINE_WORK`, charged before each block) can't pay for, shows as plain text.
+- the engine's parsing, word splitting and matching, each search step
+  included (see the comment at `MAX_WORK` in `prh/diff.py`);
+- the renderer's inline Markdown, table cells (short and empty ones
+  included), rows, word marks and the HTML it writes for the views (see the
+  comment above `_BLOCK` in `prh/review.py`).
+
+A unit is about a nanosecond of CPython 3.9 on the bench machine, and each
+charge is at least what its step was measured to take on the input that makes
+it slowest. The budget counts work, not time, so a file shows the same way on
+every machine. A charge the balance can't pay raises `diff.Spent` and takes
+nothing. Only the renderer's `_views` (a changed file) and `_new` (a new
+Markdown file) catch it, and the whole file is then shown plain: its unified
+diff, or the new file's escaped text. Nothing on that path is parsed as
+Markdown, matched or charged, so its cost is a pass over text the size limit
+bounds. A new Markdown file is drawn by the review renderer on this budget,
+never by the plan pages' `md_to_html`.
+
+The renderer (`prh/review.py`) bounds the rest by size. A file over 20,000
+lines or 2,000,000 bytes on either side never reaches the engine: its size is
+checked first, and it gets only a notice with its line counts. Each block's
+inline Markdown is rendered once, for both the engine's comparison and the
+views. In the review renderer only, a block over 2,000 characters is shown as
+literal text, so a side of 1,999 characters keeps its formatting and one of
+2,001 does not. Plan pages are rendered as before.
 
 ## Known limits
 
@@ -238,8 +253,9 @@ block over 2,000 characters, or one the file's inline-parsing budget
   then, move the old folder out of the plans folder (or delete it) and run
   again with the same `--id`: notes attach again where the same path and side
   still render a text root, as their keys are the plan id, the side and each
-  file's path. A file that now falls back, or is too large to review, has no
-  such root (see "Notes on a review plan" in
+  file's path. A changed file that is now shown plain has only its unified
+  diff's root, and one too large to review has none: a note without its root
+  stays in the Notes panel, with no highlight (see "Notes on a review plan" in
   [plan-format.md](../docs/plan-format.md)). Hand edits to the old folder are
   not carried over. Plan 04's refresh behaviour (re-running keeps verdicts and
   annotations) moves to a follow-up change, "04c refresh". Its design must answer every refresh
