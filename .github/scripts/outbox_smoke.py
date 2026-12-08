@@ -20,6 +20,7 @@ Needs Playwright for Python, which never ships with the skill."""
 import collections
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -676,6 +677,61 @@ def null_reply(run):
     run.skip(20)
     run.must("saved-once-answered", lambda: tab.saved("Answered with null."))
     run.must("each-once", sorted(run.hub.added("alpha").values()) == [1, 1, 1])
+    run.must("no-script-error", not tab.errors)
+
+
+# a value of every JSON type for a field of a reply, with ones a script could trip on. None is the add's own id,
+# and none is the wrong-hub error, so no reply here settles the add or pauses the queue
+SHAPES = [None, True, False, 0, 1, -1, 1.5, "", "x", "fb_0", "this page is from a different hub!", [], [1], ["x"], [[]],
+          {}, {"toString": None}, {"valueOf": None, "toString": None}, {"length": 1}, {"id": "x", "ok": True}]
+
+
+def reply_fuzz(run):
+    """One add gets replies of every shape while a second waits behind it: each pass sends each of them once,
+    none is skipped, and in the end both are saved once."""
+    tab, first, second = run.tab, "Gets every shape.", "Waits behind it."
+    run.online_add()
+    unknown = ("reply", 500, '{"ok": false, "error": "could not save"}')
+    run.gate.rest = unknown
+    # the page's clock stands still: no retry fires by itself
+    run.context.clock.pause_at(tab.js("() => Date.now()") / 1000 + 1)
+    tab.comment(PASSAGES[1], first)
+    run.must("banner-could-not-save", lambda: "The hub could not save · 1 change waiting" in tab.banner())
+    tab.comment(PASSAGES[2], second)
+    run.must("two-waiting", lambda: "2 changes waiting" in tab.banner())
+    cids = {json.loads(v)["b"]["comment"]: k[-24:] for k, v in tab.stored(":q:").items()}
+    a, b = cids[first], cids[second]
+    sends = lambda: [len(run.gate.sent(a)), len(run.gate.sent(b))]
+    retry = lambda: tab.page.click(".fb-item:has-text('%s') button:has-text('Retry')" % first)
+    over = lambda: tab.waiting(first) and tab.waiting(second)
+    rng, want = random.Random(59), sends()
+    replies = [(400, {"error": {"toString": None}})]  # the one that starved the queue: coercing it throws
+    for _ in range(24):
+        body = rng.choice(SHAPES) if rng.random() < 0.2 else {
+            field: rng.choice(SHAPES) for field in ("id", "ok", "deleted", "error", "rev") if rng.random() < 0.7}
+        replies.append((rng.choice([200, 200, 400, 404, 409, 500, 503]), body))
+    for n, (status, body) in enumerate(replies):
+        run.gate.cids[a] = ("reply", status, json.dumps(body))
+        retry()
+        want = [want[0] + 1, want[1] + 1]
+        try:
+            run.must("each-sent-once-in-pass", lambda: sends() == want and over())
+        except Failed:
+            raise Failed("each-sent-once-after-reply-%d-of-%d-%s" % (n, status, re.sub(r"\W+", "-", json.dumps(body))))
+        run.must("the-first-is-still-queued", len(tab.stored(":q:")) == 2)
+    # an add whose request throws in the page is not sent, and the one behind it still is
+    tab.js("cid => { const real = fetch; window.fetch = (u, o) => {"
+           " if (String(o && o.body).includes(cid)) throw new Error('thrown in the page'); return real(u, o); }; window.mend = () => { window.fetch = real; }; }", a)
+    retry()
+    want = [want[0], want[1] + 1]
+    run.must("an-add-that-throws-does-not-hold-the-next", lambda: sends() == want and over())
+    tab.js("() => mend()")
+    del run.gate.cids[a]
+    run.gate.rest = "pass"
+    retry()
+    run.must("both-saved", lambda: tab.saved(first) and tab.saved(second))
+    run.must("each-once", sorted(run.hub.added("alpha").values()) == [1, 1, 1] and not tab.stored(":q:"))
+    run.must("under-one-cid-each", {f["cid"] for f in run.gate.seen} == {a, b})
     run.must("no-script-error", not tab.errors)
 
 
@@ -1455,7 +1511,7 @@ def bad_entry(run):
 CHECKS = [
     ("offline-two", offline_two), ("reply-shapes", reply_shapes), ("lost-reply", lost_reply),
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
-    ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply),
+    ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
     ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
@@ -1474,7 +1530,7 @@ STUB = {
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "backoff": "banner-offline",
-    "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save",
+    "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
     "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
 MUTATIONS = [
@@ -1498,7 +1554,8 @@ MUTATIONS = [
     ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret"),
     ("a retry with no health probe first", "state && state !== AUTH && !await timed(", "0 && !await timed(", "backoff"),
     ("a retry every second", "wait * 2 || 1", "1", "backoff"),
-    ("a page with no hub id queues", "if (/^[0-9a-f]{16}$/.test(HUB)) {", "{", "empty-hub")]
+    ("a page with no hub id queues", "if (/^[0-9a-f]{16}$/.test(HUB)) {", "{", "empty-hub"),
+    ("an add that throws ends the pass", "      e.on = 0; bad = SAVE;", "      throw 0;", "reply-fuzz")]
 
 
 def fail_line(browser, width, check, assertion):

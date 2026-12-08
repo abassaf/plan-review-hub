@@ -109,25 +109,30 @@ const go = async now => {
   let bad = '';
   for (let e; ep === epoch && (e = es().find(e => e.p !== pass && can(e)));) {
     e.p = pass; e.on = 1; paint();
-    // a reply that is no object is unknown
-    const [s, got] = await post(e.u, e.b), r = got || {}, it = notes.find(x => x.id === e.id);
-    // a reload, a pagehide or a later attempt took the entry
-    if (ep !== epoch) return;
-    e.on = 0;
-    if (s === 200 && r.id === e.id && (r.deleted === true || r.ok !== false && (e.cut || r.ok === true))) {
-      q.delete(e.k); done.add(e.id); del(e.k);
-      // read first: saved by an earlier try, deleted since
-      if (r.deleted === true) forget0(e.id);
-      else if (it) delete it._sync, delete it._why;
-    } else if (s === 401) return rest(AUTH, 16);
-    else if (s === 409 && r.error === OTHER) {
-      put('pause', '1');
-      return rest('');
+    try {
+      // a reply that is no object, or a field of the wrong type, is unknown
+      const [s, got] = await post(e.u, e.b), r = got || {}, it = notes.find(x => x.id === e.id);
+      // a reload, a pagehide or a later attempt took the entry
+      if (ep !== epoch) return;
+      e.on = 0;
+      if (s === 200 && r.id === e.id && (r.deleted === true || r.ok !== false && (e.cut || r.ok === true))) {
+        q.delete(e.k); done.add(e.id); del(e.k);
+        // read first: saved by an earlier try, deleted since
+        if (r.deleted === true) forget0(e.id);
+        else if (it) delete it._sync, delete it._why;
+      } else if (s === 401) return rest(AUTH, 16);
+      else if (s === 409 && r.error === OTHER) {
+        put('pause', '1');
+        return rest('');
+      }
+      else if (r.error && typeof r.error == 'string' && (s === 400 || s === 404 || s === 200 && r.ok === false)) put('e:' + e.cid, r.error);
+      else if (s) bad = SAVE;
+      // no reply: to the back, so it cannot hold the rest
+      else return q.delete(e.k), q.set(e.k, e), rest('Offline');
+    } catch {
+      // an add that throws is unknown too, and the adds after it are still sent
+      e.on = 0; bad = SAVE;
     }
-    else if (r.error && r.error === r.error + '' && (s === 400 || s === 404 || s === 200 && r.ok === false)) put('e:' + e.cid, r.error);
-    else if (s) bad = SAVE;
-    // no reply: to the back, so it cannot hold the rest
-    else return q.delete(e.k), q.set(e.k, e), rest('Offline');
   }
   if (ep === epoch) rest(bad);
 };
