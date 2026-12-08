@@ -19,7 +19,7 @@ from . import VERSION, cookie_value
 from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
                      load_research_docs, plan_dir, plan_version, resolve_hub, scoped_key)
-from .markdown import hub_asset_file
+from .markdown import UnreadableDocument, hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import crumbs, load_theme_css, page_shell
@@ -366,8 +366,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             theme_css = load_theme_css()
             try:
                 page = render_doc(doc, theme_css)
-            # gone, no longer a regular file, or undecodable since it was listed
-            except (OSError, UnicodeDecodeError):
+            except UnreadableDocument:  # gone, not a regular file or undecodable since it was listed
                 return self._404(f"Unknown research doc '{did}'")
             return self._page(page)
 

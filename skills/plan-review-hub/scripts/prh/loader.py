@@ -414,8 +414,7 @@ def plan_doc_html(plan, filename):
         if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
             return None
         return md_file_to_html(path)
-    # gone or no longer a regular file since a check, or undecodable: left out as missing
-    except (OSError, UnicodeDecodeError):
+    except OSError:  # gone or not a regular file since a check, or undecodable: left out as missing
         return None
 
 

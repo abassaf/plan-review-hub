@@ -2593,6 +2593,32 @@ class InProcess(ProjectCase):
         self.assertIn("Unknown research doc", page)
         self.assertEqual(self.get_status(address, "/docs/real"), 404)  # still garbled, so not listed
 
+    def test_a_stylesheet_error_on_a_research_page_is_not_a_missing_document(self):
+        shell = sys.modules["prh.shell"]
+        write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        logged = []
+        address = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}),
+                                        lambda *args: logged.append(sys.exc_info()[1]))
+        url = shell.asset_url
+        for error in (OSError(errno.EIO, "I/O error"), UnicodeDecodeError("utf-8", b"\x81", 0, 1, "bad")):
+            with self.subTest(error=type(error).__name__):
+                once = [error]
+
+                def fail_once(name):
+                    if once:
+                        raise once.pop()
+                    return url(name)
+
+                # no reply, and logged, as for any page that fails to render: not a 404
+                with mock.patch.object(shell, "asset_url", fail_once), \
+                        self.assertRaises(http.client.RemoteDisconnected):
+                    self.get_status(address, "/docs/real")
+                self.assertEqual(logged, [error])  # the server logs before it closes
+                del logged[:]
+        status, page = self.get_page(address, "/docs/real")
+        self.assertEqual(status, 200)
+        self.assertIn("Doc words.", page)
+
     def test_an_undecodable_openspec_proposal_takes_the_defaults(self):
         loader = sys.modules["prh.loader"]
         self.garble(write(self.root, "openspec/changes/demo/proposal.md", ""))
@@ -2685,9 +2711,9 @@ class InProcess(ProjectCase):
         self.assertEqual(out.getvalue(), "  [feedback] could not save\n")
         self.assertIsNone(serve.get_feedback("alpha"))
 
-    def serve_in_process(self, handler):
+    def serve_in_process(self, handler, handle_error=lambda *args: None):
         server = serve.HubServer(("127.0.0.1", 0), handler)
-        server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
+        server.handle_error = handle_error  # not the stdlib's traceback for an unanswered request
         self.addCleanup(server.server_close)
         # shutdown() waits for the next poll, which is half a second away by default
         loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)

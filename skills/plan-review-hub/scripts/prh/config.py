@@ -94,8 +94,8 @@ def read_text(path, encoding=None):
     file that is not, the locale's encoding, which older builds read every file
     with. For files people and agents write (config, plans, documents, audits,
     progress), so one that loaded before on Windows still does; the hub's own
-    state is ASCII or UTF-8. A FIFO, device or socket is never waited on: it
-    raises OSError (see _regular_file)."""
+    state is ASCII or UTF-8. Anything but a regular file raises OSError, and a
+    FIFO's open returns at once instead of waiting for a writer (see _regular_file)."""
     if encoding:
         with open(path, encoding=encoding, opener=_regular_file) as f:
             return f.read()
