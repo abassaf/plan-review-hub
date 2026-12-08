@@ -2168,7 +2168,8 @@ class Encoding(ProjectCase):
             self.assertEqual([a["title"] for a in serve.load_audits()], ["Ünïcode"])
             self.assertEqual(serve.get_progress()["old"]["label"], "Prêt")
             with self.assertRaises(UnicodeDecodeError):  # never decoded lossily
-                sys.modules["prh.loader"].plan_doc_html(plan, "neither.md")
+                sys.modules["prh.config"].read_text(os.path.join(plan["_dir"], "neither.md"))
+            self.assertIsNone(sys.modules["prh.loader"].plan_doc_html(plan, "neither.md"))  # so left out
 
 
 class Receipts(ProjectCase):
@@ -2522,6 +2523,92 @@ class InProcess(ProjectCase):
                     self.assertEqual(status, 200)
                     self.assertIn("Untitled plan", index)
             self.assertIn("Demo title", self.get_page(address, "/")[1])
+
+    # 0x81 is no UTF-8, and cp1252, the usual fallback on Windows, leaves it undefined
+    UNDECODABLE = b"# Doc\n\nDoc words. \x81\n"
+    FALLBACKS = ("utf-8", "cp1252")
+
+    def garble(self, path):
+        with open(path, "wb") as fh:
+            fh.write(self.UNDECODABLE)
+
+    def falling_back_to(self, encoding):
+        """read_text with encoding as the locale's."""
+        return mock.patch.object(sys.modules["prh.config"].locale, "getpreferredencoding", lambda *args: encoding)
+
+    def test_a_plan_document_removed_before_its_size_is_read_is_left_out(self):
+        write(self.plans, "a/plan.json", {"docs": ["doc.md", "other.md"]})
+        doc = write(self.plans, "a/doc.md", "# Doc\n\nDoc words.\n")
+        write(self.plans, "a/other.md", "# Other\n\nOther words.\n")
+        address = self.quiet_server()
+        getsize, removed = os.path.getsize, []
+
+        def remove_then_size(path):
+            if path == doc:
+                os.unlink(path)
+                removed.append(path)
+            return getsize(path)
+
+        with mock.patch.object(os.path, "getsize", remove_then_size):
+            status, page = self.get_page(address, "/plan/a")
+        self.assertEqual((status, removed), (200, [doc]))
+        self.assertIn("Other words.", page)
+        self.assertNotIn("Doc words.", page)
+
+    def test_an_undecodable_plan_document_is_left_out(self):
+        write(self.plans, "a/plan.json", {"docs": ["doc.md", "other.md"]})
+        self.garble(write(self.plans, "a/doc.md", ""))
+        write(self.plans, "a/other.md", "# Other\n\nOther words.\n")
+        address = self.quiet_server()
+        for fallback in self.FALLBACKS:
+            with self.subTest(fallback=fallback), self.falling_back_to(fallback):
+                status, page = self.get_page(address, "/plan/a")
+                self.assertEqual(status, 200)
+                self.assertIn("Other words.", page)
+                self.assertNotIn("Doc words.", page)
+
+    def test_a_research_document_renders_and_a_missing_one_is_not_found(self):
+        write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        address = self.quiet_server()
+        status, page = self.get_page(address, "/docs/real")
+        self.assertEqual(status, 200)
+        self.assertIn("Doc words.", page)
+        status, page = self.get_page(address, "/docs/missing")
+        self.assertEqual(status, 404)
+        self.assertIn("Unknown research doc", page)
+
+    def test_a_research_document_garbled_after_it_is_listed_is_not_found(self):
+        pages = sys.modules["prh.pages"]
+        write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        address = self.quiet_server()
+        render = pages.md_file_to_html
+
+        def garble_then_render(path, *args):
+            self.garble(path)
+            return render(path, *args)
+
+        with mock.patch.object(pages, "md_file_to_html", garble_then_render):
+            status, page = self.get_page(address, "/docs/real")
+        self.assertEqual(status, 404)
+        self.assertIn("Unknown research doc", page)
+        self.assertEqual(self.get_status(address, "/docs/real"), 404)  # still garbled, so not listed
+
+    def test_an_undecodable_openspec_proposal_takes_the_defaults(self):
+        loader = sys.modules["prh.loader"]
+        self.garble(write(self.root, "openspec/changes/demo/proposal.md", ""))
+        write(self.root, "openspec/changes/demo/design.md", "# Design\n\nDesign words.\n")
+        serve.CFG["source"] = "openspec"
+        address = self.quiet_server()
+        with mock.patch.object(loader, "REPO", self.root):
+            for fallback in self.FALLBACKS:
+                with self.subTest(fallback=fallback), self.falling_back_to(fallback):
+                    status, index = self.get_page(address, "/")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Untitled plan", index)
+                    status, page = self.get_page(address, "/plan/demo")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Design words.", page)
+                    self.assertNotIn("Doc words.", page)
 
     @unittest.skipUnless(os.path.isdir("/dev/fd"), "needs /dev/fd")
     def test_a_failed_fstat_leaks_no_descriptor(self):

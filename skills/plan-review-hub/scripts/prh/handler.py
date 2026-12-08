@@ -366,7 +366,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             theme_css = load_theme_css()
             try:
                 page = render_doc(doc, theme_css)
-            except OSError:  # gone, or no longer a regular file, since it was listed
+            # gone, no longer a regular file, or undecodable since it was listed
+            except (OSError, UnicodeDecodeError):
                 return self._404(f"Unknown research doc '{did}'")
             return self._page(page)
 
