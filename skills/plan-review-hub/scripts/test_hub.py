@@ -496,6 +496,24 @@ class MarkdownGoldens(ProjectCase):
                 attr = "" if start is None else f" start='{start}'"
                 self.check(f"{number}. x", f"<ol class='md-ol'{attr}>\n<li>x</li>\n</ol>")
 
+    def test_a_start_stays_only_while_the_last_number_is_at_most_99(self):
+        # its last marker is cut off too: 99 then 100 lost two pixels in WebKit at 320 px
+        ol = lambda source: re.findall(r"<ol class='md-ol'[^>]*>", serve.md_to_html(source))
+        for source, starts in (("99. first\n1. second", ["<ol class='md-ol'>"]),
+                               ("98. first\n1. second", ["<ol class='md-ol' start='98'>"]),
+                               ("0. a\n" + "1. b\n" * 99, ["<ol class='md-ol' start='0'>"]),
+                               ("0. a\n" + "1. b\n" * 100, ["<ol class='md-ol'>"]),
+                               # only its own items count: not a sub-list's, nor the next list's
+                               ("99. a\n   1. b\n   2. c\n- d\n1. e", ["<ol class='md-ol' start='99'>", "<ol class='md-ol'>",
+                                                                        "<ol class='md-ol'>"]),
+                               ("97. a\n   - b\n98. c\n   5. d\n   6. e\n99. f", ["<ol class='md-ol' start='97'>",
+                                                                              "<ol class='md-ol' start='5'>"]),
+                               # items held at the eighth level are its items too
+                               ("\n".join("  " * k + "- l" for k in range(7)) + "\n" + "\n".join(
+                                   "  " * k + "98. x" for k in range(7, 10)), ["<ol class='md-ol'>"])):
+            with self.subTest(source=source[:24]):
+                self.assertEqual(ol(source), starts)
+
     def test_a_sub_item_is_measured_from_the_item_above_it(self):
         self.lists("- A\n   - B\n  - C\n    - D", "<ul>\n<li>A<ul>\n<li>B</li>\n<li>C<ul>\n<li>D</li></ul></li></ul></li>\n</ul>")
         self.lists("- a\n - b\n  - c", "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ul>")
@@ -557,9 +575,10 @@ class MarkdownGoldens(ProjectCase):
         self.assertEqual(deepest(stairs(4) + "\n" + "  " * 4 + "> " + stairs(9).replace("\n", "\n" + "  " * 4 + "> ")), 8)
         self.assertEqual(deepest(stairs(8) + "\n" + "  " * 8 + "> " + stairs(3).replace("\n", "\n" + "  " * 8 + "> ")), 9)
 
-    def test_a_list_nests_only_within_nest_depth_lists_and_quotes(self):
+    def test_a_list_nests_only_if_its_nesting_stays_within_nest_depth(self):
         # under a deep quote, the levels a nested list adds took Chromium's parser past its
-        # limit, which moved a saved note
+        # limit, which moved a saved note. A list whose nesting, quotes moved into its items
+        # and all they hold included, would pass 64 lists and quotes renders as before.
         def deepest(source):
             level = deepest = 0
             for closing in re.findall(r"<(/?)(?:ul|ol)\b", serve.md_to_html(source)):
@@ -570,22 +589,34 @@ class MarkdownGoldens(ProjectCase):
         self.assertEqual(sys.modules["prh.markdown"].NEST_DEPTH, 64)
         quoted = lambda quotes, source: "\n".join("> " * quotes + row for row in source.split("\n"))
         rows = "\n".join(["  " * k + f"- node {k}" for k in range(15)] + ["  " * k + f"- tail {k}" for k in range(13, -1, -1)])
-        # a list may be the 64th list or quote, so 63 quotes leave a list one level
-        self.assertEqual([deepest(quoted(q, rows)) for q in (0, 56, 62, 63, 64, 491)], [8, 8, 2, 1, 1, 1])
-        # past that its block is as flat as when no list nested: no start, and a quote ends the list
+        # 56 quotes and 8 levels reach 64; 57 would pass it
+        self.assertEqual([deepest(quoted(q, rows)) for q in (0, 56, 57, 64, 491)], [8, 8, 1, 1, 1])
+        # as before: no start, and a quote or fence under an item ends the list
         source = "3. three\n   - sub\n   > q\n4. four"
         self.assertIn("<ol class='md-ol' start='3'>\n<li>three\n\n<ul class='md-ul'>", serve.md_to_html(quoted(62, source)))
-        self.assertIn("<ol class='md-ol' start='3'>\n<li>three</li>\n</ol>", serve.md_to_html(quoted(63, source)))
-        self.assertEqual(serve.md_to_html(quoted(64, source)), "<blockquote class='md-quote'>" * 64
+        self.assertEqual(serve.md_to_html(quoted(63, source)), "<blockquote class='md-quote'>" * 63
                          + "<ol class='md-ol'>\n<li>three</li>\n</ol>\n<ul class='md-ul'>\n<li>sub</li>\n</ul>\n"
                          "<blockquote class='md-quote'><p>q</p></blockquote>\n<ol class='md-ol'>\n<li>four</li>\n</ol>"
-                         + "</blockquote>" * 64)
-        # a quote in an item counts the lists around it as well as itself
-        stairs = "\n".join("  " * k + f"- l{k}" for k in range(4))
-        for quotes, starts in ((59, True), (60, False)):
+                         + "</blockquote>" * 63)
+        # a quote that would move into an item counts, with all it holds: 2 lists, 60 quotes
+        # and 2 lists in the last reach 64, and with 61 quotes the whole list is as before
+        for quotes, nests in ((60, True), (61, False)):
             with self.subTest(quotes=quotes):
-                inner = "\n".join(" " * 8 + row for row in quoted(quotes, "3. a").split("\n"))
-                self.assertEqual("start='3'" in serve.md_to_html(stairs + "\n" + inner), starts)
+                source = "3. a\n   - b\n     " + quoted(quotes, "- c\n  - d").replace("\n", "\n     ") + "\n4. e"
+                rendered = serve.md_to_html(source)
+                self.assertEqual(rendered.startswith("<ol class='md-ol' start='3'>\n<li>a\n\n<ul"), nests)
+                if not nests:
+                    self.assertEqual(rendered, "<ol class='md-ol'>\n<li>a</li>\n</ol>\n<ul class='md-ul'>\n<li>b</li>\n</ul>\n"
+                                     + "<blockquote class='md-quote'>" * 61 + "<ul class='md-ul'>\n<li>c</li>\n<li>d</li>\n</ul>"
+                                     + "</blockquote>" * 61 + "\n<ol class='md-ol'>\n<li>e</li>\n</ol>")
+        # the cycle 2 case: an eighth-level item holding 489 quotes and a list, which Chromium
+        # read as "leafinneroutertail"; the quote stays out of the list, which stays flat
+        source = "\n".join(["  " * k + f"- item {k}" for k in range(8)] + [
+            " " * 16 + "> " * 489 + row for row in ("- leaf", "  - inner", "- outer", "- tail")] + ["- after"])
+        self.assertEqual(serve.md_to_html(source), "<ul class='md-ul'>\n" + "".join(f"<li>item {k}</li>\n" for k in range(8))
+                         + "</ul>\n" + "<blockquote class='md-quote'>" * 489 + "<ul class='md-ul'>\n<li>leaf</li>\n"
+                         "<li>inner</li>\n<li>outer</li>\n<li>tail</li>\n</ul>" + "</blockquote>" * 489
+                         + "\n<ul class='md-ul'>\n<li>after</li>\n</ul>")
 
     def test_a_lists_text_is_what_it_was_when_every_list_was_flat(self):
         def anchored(rendered):  # what hub.js anchors notes to: every text node, in order

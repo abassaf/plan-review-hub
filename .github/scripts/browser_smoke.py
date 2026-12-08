@@ -115,44 +115,67 @@ LISTED = " && document.querySelector('#doc-1>div').textContent === " + json.dump
 
 
 # Lists under 491 quotes stay flat, as their nesting took Chromium's parser past its limit,
-# which moved a note saved across two items. Its comment holds where it was saved.
+# which moved a note saved across two items.
 DEEP = "\n".join("> " * 491 + row for row in ["  " * k + f"- deep {k}" for k in range(15)]
                  + ["  " * k + f"- back {k}" for k in range(13, -1, -1)]) + "\n"
-NOTE = "deep 7\ndeep 8"
-NOTED = """ && (c => (s => s.length && s.map(e => e.textContent).join('') === %s
-  && (([a, b]) => c.textContent.slice(a, b) === %s)(s[0].dataset.annoNote.split(' ')))(
-  [...c.querySelectorAll('#doc-2 span.anno')]))(document.querySelector('[data-srckey]'))""" % ((json.dumps(NOTE),) * 2)
+# So does a list whose eighth-level item holds 489 quotes and a list: once the quote moved
+# into the item, Chromium read "leaf", "inner", "outer" and "tail" with no newlines between.
+LEAF = "\n".join(["  " * k + f"- item {k}" for k in range(8)] + [
+    " " * 16 + "> " * 489 + row for row in ("- leaf", "  - inner", "- outer", "- tail")] + ["- after"]) + "\n"
+# a start whose last number is 99, and one that would reach 100 and so counts from 1
+STARTS = "98. first\n1. last, at 99\n\n99. first\n1. would be 100\n"
+# Notes saved across two items, where fd4a3fe's rendering of this page had them: each
+# browser must still have that text there, and highlight just it.
+NOTES = (("deep 7\ndeep 8", 4698, "#doc-2"), ("leaf\ninner", 4924, "#doc-3"))
+NOTED = "".join(""" && (c => c.textContent.slice(%d, %d) === %s
+  && [...c.querySelectorAll('%s span.anno')].map(e => e.textContent).join('') === %s)(
+  document.querySelector('[data-srckey]'))"""
+                % (start, start + len(note), json.dumps(note), doc, json.dumps(note)) for note, start, doc in NOTES)
 
 
-# On a 320 px screen, as the same page in a frame that wide, every start number's marker is
-# in view, the widest, 99, among them: a wider one would be cut off at the document's edge.
-WIDE = """ && (f => (d => d?.querySelector('ol[start="99"]') && [...d.querySelectorAll('ol[start]')].every(ol => {
-  const v = d.defaultView, li = ol.firstElementChild, probe = d.body.appendChild(d.createElement('span'));
-  ol.closest('details').open = true;
-  probe.style = 'position:absolute;white-space:pre;font:' + v.getComputedStyle(li).font;
-  probe.textContent = ol.start + '. ';
-  let left = li.getBoundingClientRect().left - probe.getBoundingClientRect().width, clip = 0;
-  probe.remove();
-  for (let e = ol; (e = e.parentElement);) {
-    const s = v.getComputedStyle(e);
-    if (s.overflowX != 'visible' || s.contentVisibility == 'auto') clip = Math.max(clip, e.getBoundingClientRect().left);
-  }
-  return v.innerWidth == 320 && left >= clip;
-}))(f.contentDocument))(window.narrow ||= Object.assign(document.body.appendChild(document.createElement('iframe')),
+# On a 320 px screen, as the same page in a frame that wide, every marker of a list with a
+# start number is in view, 99 among them: a wider one is cut off at the document's edge. A
+# probe of the marker's text can be 1.3 px narrower than its ink, and fonts differ: "99. "
+# leaves 12 px here and "100. " 5, so 8 must be left. The check must also find a copy of the
+# 99 list that goes on to 100 cut off.
+WIDE = """ && (f => (d => {
+  const v = d?.defaultView, at99 = d?.querySelector('ol[start="99"]');
+  if (!at99 || v.innerWidth != 320) return false;
+  const fits = ol => {
+    let clip = 0;
+    ol.closest('details').open = true;
+    for (let e = ol; (e = e.parentElement);) {
+      const s = v.getComputedStyle(e);
+      if (s.overflowX != 'visible' || s.contentVisibility == 'auto') clip = Math.max(clip, e.getBoundingClientRect().left);
+    }
+    return [...ol.children].every((li, k) => {
+      const probe = d.body.appendChild(d.createElement('span'));
+      probe.style = 'position:absolute;white-space:pre;font:' + v.getComputedStyle(li).font;
+      probe.textContent = ol.start + k + '. ';
+      const left = li.getBoundingClientRect().left - probe.getBoundingClientRect().width;
+      probe.remove();
+      return left >= clip + 8;
+    });
+  };
+  const to100 = at99.parentNode.insertBefore(at99.cloneNode(true), at99);
+  to100.append(to100.firstElementChild.cloneNode(true));
+  const cut = !fits(to100);
+  to100.remove();
+  return cut && [...d.querySelectorAll('ol[start]')].every(fits);
+})(f.contentDocument))(window.narrow ||= Object.assign(document.body.appendChild(document.createElement('iframe')),
   {src: location.href, style: 'border:0;width:320px;height:400px'}))"""
 
 
-def save_note(url):
-    """Saves NOTE on the page at url, where the server's text has it, as a reviewer would
-    have before this run."""
+def save_notes(url):
+    """Saves NOTES on the page at url, as a reviewer would have before this run."""
     with urllib.request.urlopen(url) as reply:
         page = reply.read().decode("utf-8")
-    key = re.search(r"<div class='anno-content' data-srckey='([^']*)'", page)
-    start = text_of(page[page.index(">", key.end()) + 1:]).index(NOTE)
-    form = {"page": re.search(r'<body data-page="([^"]*)"', page).group(1), "srckey": key.group(1),
-            "text": NOTE, "comment": "%d %d" % (start, start + len(NOTE)), "gstart": start, "gend": start + len(NOTE)}
-    with urllib.request.urlopen(urllib.parse.urljoin(url, "/anno-feedback-add"), urllib.parse.urlencode(form).encode()):
-        pass
+    key = re.search(r"<div class='anno-content' data-srckey='([^']*)'", page).group(1)
+    for note, start, _ in NOTES:
+        form = {"page": re.search(r'<body data-page="([^"]*)"', page).group(1), "srckey": key, "text": note,
+                "comment": "saved before this run", "gstart": start, "gend": start + len(note)}
+        with urllib.request.urlopen(urllib.parse.urljoin(url, "/anno-feedback-add"), urllib.parse.urlencode(form).encode()):
+            pass
 
 
 def _again(then):
@@ -230,15 +253,16 @@ def main():
         bench_hub.build_hub(os.path.join(work, "bench"))
         plan = os.path.join(work, "bench", "plans", "diffs")
         os.mkdir(plan)
-        for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md", "lists.md", "deep.md"]}'),
-                           ("a.md", DIFFS), ("lists.md", LISTS), ("deep.md", DEEP)):
+        docs = '"a.md", "lists.md", "deep.md", "leaf.md", "starts.md"'
+        for name, text in (("plan.json", '{"title": "Diff cases", "docs": [%s]}' % docs), ("a.md", DIFFS),
+                           ("lists.md", LISTS), ("deep.md", DEEP), ("leaf.md", LEAF), ("starts.md", STARTS)):
             with open(os.path.join(plan, name), "w") as f:
                 f.write(text)
         hubs = [serve(os.path.join(examples, "plans"), os.path.join(work, "state"),
                       "--audits=" + os.path.join(examples, "audits")),
                 serve(os.path.join(work, "bench", "plans"), os.path.join(work, "bench", "state"))]
         (_, base), (_, bench) = hubs
-        save_note(bench + "/plan/diffs")
+        save_notes(bench + "/plan/diffs")
     pages = pages_for(base, bench)
     problems = []
     with sync_playwright() as p:

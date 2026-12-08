@@ -456,8 +456,9 @@ _LIST_ITEM = re.compile(r"^\s*(?:[-*]|(\d+)\.)\s+(.*)$")  # an ordered item's nu
 # very deep nesting, which moves the newlines between items and so a saved note, and at
 # 360 px 8 levels still leave the text room.
 LIST_DEPTH = 8
-# The most lists and quotes a list may sit in, itself included, so that under a deep quote
-# the levels nesting adds never take Chromium's parser past its limit of 512.
+# The most lists and quotes a list's nesting may reach, those around it included. A list
+# whose nesting would go deeper renders as it did before lists nested, so that under a deep
+# quote the levels nesting adds never take Chromium's parser past its limit of 512.
 NEST_DEPTH = 64
 _TABLE_SEP = re.compile(r"^\s*\|[\s\|\-:]+\|\s*$")
 _HR = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
@@ -466,11 +467,10 @@ _INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)
 
 
 def _list_start(number):
-    """ start='n' for an ordered list whose first item has this number (digits of any
-    script), unless it is 1, or past 99: a wider marker is cut off on a narrow screen."""
+    """The value of an ordered list's first number (digits of any script), or 1 past 99,
+    as a marker over 99 is cut off on a narrow screen."""
     digits = number.lstrip("".join(c for c in set(number) if not int(c)))  # zeroes of any script
-    first = int(digits or 0) if len(digits) <= 2 else 1
-    return f" start='{first}'" if first != 1 else ""
+    return int(digits or 0) if len(digits) <= 2 else 1
 
 
 def _spaced(tags, k):
@@ -490,13 +490,14 @@ def _indent(line, rest):
     return len(line[:at].expandtabs(4)) if line.find("\t", 0, at) >= 0 else at
 
 
-def md_to_html(text, depth=0, nesting=0):
+def md_to_html(text, depth=0, nesting=0, deep=None):
     """
     Minimal Markdown → HTML.
     Block-level: ATX headings (#–####), bullet lists (- / *) and numbered ones with
     wrapped continuation lines and nested items, blockquotes (>), fenced code blocks,
     and paragraphs. depth is how many list levels hold the text, when it is a quote in
-    a list item, and nesting how many lists and quotes do.
+    a list item, and nesting how many lists and quotes do. deep, when given, is a list
+    whose nesting is being measured: deep[0] is the most lists and quotes it reached.
     Soft-wrapped source lines within a block are reflowed into one element, so
     hard-wrapped Markdown renders as continuous prose instead of one <p> per
     source line.
@@ -514,6 +515,9 @@ def md_to_html(text, depth=0, nesting=0):
     n = len(lines)
     out = []
     i = 0
+    if deep is not None and nesting > deep[0]:
+        deep[0] = nesting
+    legacy = 0  # the lines before it render as before lists nested: a list there was too deep
 
     is_heading = _HEADING_START.match
     is_bullet = _BULLET.match
@@ -590,26 +594,32 @@ def md_to_html(text, depth=0, nesting=0):
         # reflows correctly because the recursive paragraph handler reflows
         # soft-wrapped lines the same way.
         if is_quote(line):
+            before = i < legacy
             inner, i = quoted(i)
-            out.append(f"<blockquote class='md-quote'>{md_to_html(inner, depth, nesting + 1)}</blockquote>")
+            inner = md_to_html(inner, depth, NEST_DEPTH) if before else md_to_html(inner, depth, nesting + 1, deep)
+            out.append(f"<blockquote class='md-quote'>{inner}</blockquote>")
             continue
 
         # bullet or ordered ("1. ") list. Each item may wrap across continuation lines, a
         # bullet item may start with a checkbox, and a numbered list starts from its first
         # number. An item indented two or more past the item above it opens a list inside
         # that one, and an indented quote or code fence goes inside it too. A blank line
-        # ends the list, unless one of those follows it. Past LIST_DEPTH levels, or NEST_DEPTH
-        # lists and quotes, items stay at the last level, and a list itself past NEST_DEPTH
-        # is as flat as when no list nested.
+        # ends the list, unless one of those follows it. Past LIST_DEPTH levels, items stay
+        # at the last level. A list whose nesting, with what moves into it, would go past
+        # NEST_DEPTH lists and quotes renders, with all it would hold, as before lists nested.
         # Notes are anchored to the page's text, so it stays what it was when every list was
         # flat: only the tags move, and the newlines between two pieces of a list's text
         # are as many as a flat list's tags had between them.
         if is_bullet(line) or is_olist(line):
-            lists = []  # [indent, tag] of each open list, outermost first; each has an open <li>
+            first = i
+            # in a list being measured, a list nests: the measure is of their nesting together
+            nest = deep is not None or i >= legacy and nesting < NEST_DEPTH
+            reached = deep if deep is not None else [nesting]
+            lists = []  # [indent, tag, its starts entry] of each open list, outermost first; each has an open <li>
             markup = []
+            starts = []  # [start, items, markup index] of each numbered list with a start
             flat = None  # the kind of list a flat rendering has open: none after a quote or fence
-            levels = min(LIST_DEPTH - depth, NEST_DEPTH - nesting)  # the most lists this one holds
-            nest = nesting < NEST_DEPTH  # or its lists are as flat as when none nested
+            levels = LIST_DEPTH - depth if nest else 0  # the most lists this one holds
             while i < n:
                 cur, gap = lines[i], False
                 rest = cur.lstrip()
@@ -635,7 +645,7 @@ def md_to_html(text, depth=0, nesting=0):
                         block, i = fence(i)
                     else:
                         inner, i = quoted(i)
-                        inner = md_to_html(inner, depth + len(lists), nesting + len(lists) + 1)
+                        inner = md_to_html(inner, depth + len(lists), nesting + len(lists) + 1, reached)
                         block = f"<blockquote class='md-quote'>{inner}</blockquote>"
                     tags.append(block)
                     markup.append(_spaced(tags, 2 if flat else 1))
@@ -652,8 +662,15 @@ def md_to_html(text, depth=0, nesting=0):
                 else:
                     if level:  # the other kind of list takes this one's place
                         tags += ["</li>", f"</{lists.pop()[1]}>"]
-                    tags.append(f"<{tag} class='md-{tag}'{_list_start(number) if number and nest else ''}>")
-                    lists.append([at, tag])
+                    start = _list_start(number) if nest and number else 1
+                    if start != 1:
+                        starts.append([start, 0, len(markup)])
+                    tags.append(f"<{tag} class='md-{tag}'" + (f" start='{start}'>" if start != 1 else ">"))
+                    lists.append([at, tag, starts[-1] if start != 1 else None])
+                    if nest and nesting + len(lists) > reached[0]:
+                        reached[0] = nesting + len(lists)
+                if lists[-1][2]:  # an item of a list with a start
+                    lists[-1][2][1] += 1
                 # a flat rendering's newlines: one between two items in a list, and one
                 # either side of each list tag
                 k = 1 if not markup or flat == tag and not gap else (3 if flat else 2)
@@ -666,7 +683,13 @@ def md_to_html(text, depth=0, nesting=0):
                 text = inline(" ".join(parts))
                 tags.append("<li>")
                 markup.append(_spaced(tags, k) + (text if number else checkbox(text)))
-            ends = [t for _, tag in reversed(lists) for t in ("</li>", f"</{tag}>")]
+            if nest and deep is None and reached[0] > NEST_DEPTH:  # too deep: again from its start, flat
+                legacy, i = i, first
+                continue
+            for start, items, piece in starts:  # its last number, like its first, at most 99
+                if start + items > 100:
+                    markup[piece] = markup[piece].replace(f" start='{start}'>", ">", 1)
+            ends = [t for _, tag, _ in reversed(lists) for t in ("</li>", f"</{tag}>")]
             out.append("".join(markup) + _spaced(ends, 1 if flat else 0))
             continue
 
