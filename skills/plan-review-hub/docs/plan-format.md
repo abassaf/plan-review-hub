@@ -64,10 +64,8 @@ Location: `<plansDir>/<id>/plan.json`
 ```
 
 A review plan (`"kind": "review"`, one per branch under review) adds a `review`
-object and `docs` entries that are objects with `before` and `after` snapshots.
-`scripts/review_branch.py` writes it, and
-[references/review-mode.md](../references/review-mode.md) defines the contract,
-including the hand-written `before`/`after` entry.
+object and `docs` entries that are objects with `before` and `after` snapshots. See
+[Review plans](#review-plans) below.
 
 ### Wrong-shaped fields
 
@@ -182,6 +180,292 @@ twice repeats its ids, and a link goes to the first. Two names that share both t
 above and the six characters of the hash are told apart by `-2` on the later one, so
 adding or removing one can move the other's links. Renaming a heading or a file changes
 its ids.
+
+### Review plans
+
+A review plan shows one branch's changes for review: the changed files are its documents,
+shown as diffs, and it takes a verdict, decisions and notes like any plan.
+`scripts/review_branch.py` writes one per branch;
+[references/review-mode.md](../references/review-mode.md) covers what the generator reads,
+what it refuses and how it writes the folder. This section is what the hub reads.
+
+```
+<plans>/<id>/
+├── plan.json         the plan
+├── summary.md        commits and per-file line counts
+├── before/<path>     each changed text file at the merge-base
+└── after/<path>      each changed text file at the head
+```
+
+```jsonc
+{
+  "id": "t3-refresh-site",              // the head ref, slugged, or --id
+  "kind": "review",
+  "title": "Review: t3/refresh-site",   // edit it by hand if you like; names are escaped (below)
+  "tagline": "11 files changed, +103 −51, t3/refresh-site against origin/main.",
+  "branch": "t3/refresh-site",
+  "generatedAt": "2026-12-06T09:30:00Z",
+  "review": {
+    "repo": "/Users/me/code/site",      // the repository's top level, symlinks resolved
+    "base": "origin/main",              // the refs as given
+    "baseSha": "…40 hex…",
+    "head": "t3/refresh-site",
+    "headSha": "…40 hex…",
+    "mergeBase": "…40 hex…",            // the diff runs mergeBase → headSha
+    "pr": "https://github.com/o/site/pull/17"   // or null
+  },
+  "docs": [
+    "summary.md",
+    // a modified file
+    {"path": "content/about.md", "status": "M",
+     "before": "before/content/about.md",
+     "after": "after/content/about.md",
+     "added": 12, "removed": 4, "oldMode": "100644", "newMode": "100644", "generated": true},
+    // an added file: no before
+    {"path": "content/new.md", "status": "A",
+     "before": null, "after": "after/content/new.md", "added": 30, "removed": 0,
+     "oldMode": null, "newMode": "100644", "generated": true},
+    // a deleted file: no after
+    {"path": "content/old.md", "status": "D",
+     "before": "before/content/old.md", "after": null, "added": 0, "removed": 9,
+     "oldMode": "100644", "newMode": null, "generated": true},
+    // a rename (git diff -M): before uses the old path, after the new one
+    {"path": "notes/name.md", "status": "R", "old": "docs/name.md",
+     "before": "before/docs/name.md",
+     "after": "after/notes/name.md",
+     "added": 1, "removed": 1, "oldMode": "100644", "newMode": "100644", "generated": true},
+    // a script made executable: only the mode changed, the snapshots match
+    {"path": "bin/run.sh", "status": "M",
+     "before": "before/bin/run.sh",
+     "after": "after/bin/run.sh", "added": 0, "removed": 0,
+     "oldMode": "100644", "newMode": "100755", "generated": true},
+    // a binary file or submodule: listed, never snapshotted; change is A, M, D or R
+    {"path": "public/resume.pdf", "status": "binary", "change": "M",
+     "before": null, "after": null, "oldMode": "100644", "newMode": "100644", "generated": true}
+  ],
+  "decisions": []
+}
+```
+
+- `title`, `tagline` and `branch` name the head and base escaped as in
+  `summary.md`: every character outside printable ASCII, and every space, is
+  written as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. That's because the hub shows
+  them as HTML text. `review.head` and `review.base` keep the refs exactly
+  as given.
+- `status` is one of `A`, `M`, `D`, `R` or `binary`. Type changes (for example
+  a file that became a symbolic link) are reported as `M`.
+- `path` is the file's path in the repository.
+- `before` and `after` are paths relative to the plan folder, or `null`.
+- `added` and `removed` are line counts from `git diff --numstat`. Binary
+  entries leave them out.
+- `oldMode` and `newMode` are git's file modes: `100644` a file, `100755` an
+  executable, `120000` a symbolic link, `160000` a submodule. A side the file
+  does not exist on is `null`. When only the mode changed, the entry is `M`
+  and the two snapshots are the same.
+- `generated: true` marks an entry the generator wrote. A future refresh (see
+  [Known limits](../references/review-mode.md#known-limits)) will use it to tell
+  generated entries from yours.
+- `review` records where the review came from. Nothing reads it back yet; a
+  future refresh will need it.
+- A hand-written entry needs only `path`, `before` and `after`:
+  `{"path": "content/about.md", "before": "before/content/about.md", "after": "after/content/about.md"}`.
+  A missing `status` is read as `M`, or as `A` or `D` when one side is `null`.
+- Plain string entries are ordinary markdown documents, as in any plan.
+- An object entry with a field of the wrong type (a `change` of `[]`, a `before` of `3`, a
+  negative count), or a `status` or `change` not listed above, shows as an Invalid section
+  that names the field. `null` counts as left out. An object without a non-empty string
+  `path` is skipped.
+
+#### How the hub shows a review plan
+
+The page reads only the plan folder: it never runs git.
+
+- **Verdicts** use pull request wording: Approve, Approve with changes, Request changes and
+  Close. They are stored as `approve`, `approve_with_changes`, `hold` and `reject`, as on
+  any plan, so feedback and `progress.json` read the same.
+- **Each object entry is a section**, titled by its path, with badges: New, Deleted,
+  Renamed (with the old path), Binary (with its change), a mode change such as
+  `mode 100644 → 100755`, and the `added` and `removed` counts. Sections for `A`, `M` and
+  `R` entries start open. String entries, such as `summary.md`, show as documents.
+- **A changed Markdown file** (`.md` or `.markdown`) has four views. Changes is the default;
+  the others are a tap away, and switching needs no script.
+  - **Changes**: the after text, with deleted words struck through and inserted words
+    marked where they changed. A changed block has a bar beside it; a moved block says
+    "moved", and its old place shows struck through.
+  - **Side by side**: before and after in two columns, block by block. Below 640 px wide
+    the columns stack.
+  - **After**: the after text, with a bar beside each changed block.
+  - **Before**: the before text, with deleted words marked.
+
+  The diff compares blocks: headings, paragraphs, list items, table rows, fenced code,
+  quotes, rules and frontmatter. An edited block is paired with its old version when at
+  least half their words match (list items pair this way, in order), and then its words
+  are compared. An edited fence or frontmatter block shows its lines instead.
+- **Any other text file** has the same four views of a line diff. Changes is a unified
+  diff with old and new line numbers, `@@` hunk headers and the changed characters of an
+  edited line highlighted. Runs of unchanged lines fold behind "N hidden lines". Side by
+  side stacks below 1,100 px wide. Code scrolls inside its own box.
+- **A new file** shows as a document (Markdown) or a code block, under a New badge. A new
+  Markdown file is drawn by the review renderer, on the same budget as a changed file (see
+  below), not by the renderer of plan pages.
+- **A deleted file shows only its badge.** Its section has the Deleted badge and the line
+  "This file was deleted."; its old text is not shown, for Markdown or any other file. A
+  binary file is listed without text too, and a mode-only change says there is no change
+  to the text.
+- **A file too large to review is not diffed.** A file over 20,000 lines or 2,000,000 bytes
+  on either side (a new file's one side included) shows only "Too large to review here: N
+  lines before, M after. Review it with git." Its size is checked before anything is
+  diffed; a side over the byte limit is only counted, a chunk at a time. A count reads up
+  to 64 MiB: a file that ends by then gets its exact count (a last line with no newline
+  counts), and a longer one says "more than" the lines counted. The section has no text
+  root, so no note can be made on it.
+- **One budget bounds each file, and a file that spends it is shown plain.** Every step of
+  showing a file draws on one budget of work for that file:
+  - matching its lines, blocks and words (equal ones are first made one object, so a
+    long line or word costs its length once, not once for each one it is compared with);
+  - parsing inline Markdown (links, bold and code);
+  - drawing table rows, charged per row and per cell, short and empty cells included;
+  - drawing a new Markdown file;
+  - the HTML written for its views.
+
+  Each step is charged before it runs, in units of work, not time, so a file shows the same
+  way on every machine. When a step can't be paid for, the whole file is shown plain:
+  - a changed file as a notice and a plain unified diff, folded. A file with more than
+    5,000 changed lines (removed plus added) is shown the same way;
+  - a new Markdown file as a notice and its text, with no formatting.
+
+  A plain file is not parsed as Markdown or matched any further, so its cost depends only
+  on its size, which the size limit bounds. A file is never partly simplified: it shows all
+  four views, or it is plain.
+
+  A large plain diff takes time too: text that is mostly `&`, `<`, `>` or control
+  characters can make 20 MB of HTML. So that cost is estimated from the size of the two
+  snapshots, once escaped, and set aside from the file's budget first. It is an estimate:
+  the page holds a little more than the snapshots' text, and compression time varies with
+  the text. A file whose two texts make over 3.3 MB of HTML gets a smaller budget for its
+  views, and one that makes over 7.7 MB is shown plain at once. Other files are not
+  affected. The hub compresses a reply over 1 MiB lightly (gzip level 1), so a large
+  plain diff is not held up by compression.
+
+  On the bench (Python 3.9) the slowest file shown as views is drawn in under 700 ms.
+  The slowest plain file takes about 355 ms as a whole request (drawn, compressed and
+  sent), just over the 350 ms target. The bench fails at 1,000 ms and 500 ms. The
+  costliest of the bench's 64 generated resumes (4,000 lines, 15% of them changed)
+  spends about five sixths of the budget. A file near the size limit can spend it all:
+  19,990 list items with one changed, or a table of 400 rows by 1,000 cells, is shown plain.
+- **In review views, a long text gets no word marks and no formatting.** The limit is 2,000
+  characters, and it applies to each text that is drawn: a block's content, a code line,
+  or each cell of a table row.
+  - An edited text over the limit is struck through whole and shown again whole, with no
+    word marks.
+  - A text over the limit is shown as literal text: its links, bold and code are not
+    parsed. So a paragraph of 1,999 characters keeps its formatting and one of 2,001
+    does not, and the two sides of one edit can differ this way.
+  - A table row is judged cell by cell. A row of 2,401 characters in 400 short cells
+    keeps the formatting and the word marks of every cell.
+
+  The budget never causes such a mix, as a file that spends it is plain as a whole.
+  Shorter texts have their inline Markdown rendered once, and the same render is compared
+  and drawn. This rule is the review renderer's only: `summary.md` and the documents of
+  every other plan are rendered as before, whatever their length.
+- **Snapshots are read as UTF-8 bytes**, with no newline translation, so a line-ending
+  change shows.
+- **Control characters show as symbols.** Every control character except TAB and LF shows
+  as its Unicode control picture, in every view and in a plain file: `␀` for NUL, `␛` for
+  ESC, `␡` for DEL. A browser would drop a NUL and draw nothing for most of the others.
+  - **Carriage returns.** Only the CR of a CR LF is a line ending. Any other CR shows as
+    `␍`: one inside a line, one before a CR LF, and one that ends a file with no final
+    newline (before the "No newline at end of file" marker of a plain diff). The CR of a
+    CR LF is not shown in Markdown text, in a plain file or on an unchanged code line. A
+    removed, added or edited code line does show it, on both sides when both lines end in
+    CR LF, so that a change of line ending is visible.
+  - **Markdown.** A control character at the start or end of a line, or alone on a line,
+    is text: only spaces and tabs are trimmed. A line with a control character is never
+    a fence's opening line, a table's delimiter row or the line that closes the
+    frontmatter, because those lines are not drawn; it is drawn as text.
+  - **What is still not shown:** the destination of a link, and the destination and
+    alternative text of an image (they are in the element's attributes, not text on the
+    page); and, in a plain diff, lines away from every change (it holds the changed
+    lines and three lines around them).
+- **A snapshot must stay inside the plan folder, and no link may lead to it.** `before` and
+  `after` must be relative paths. Each is normalised first: a `..` that stays inside is
+  fine, but an absolute path (even one inside the plan folder), an empty one, or one that
+  still starts with `..` is refused. The file is then opened one folder at a time, starting
+  from the folder the plan is listed from: the configured plans folder (`plansDir`), or
+  OpenSpec's `changes`. That folder is the trust anchor. The hub uses it as configured, so
+  it may itself be a link. Every folder below it is opened without following a link: a
+  sub-hub's folder and its `plans` folder, the plan folder, then the snapshot's own
+  folders. A symbolic link at any of those levels is refused, even one that points inside
+  the plan folder. So a plan folder that is itself a link, or a plan in a sub-hub whose
+  folder or `plans` folder is a link, still renders its page, and its files say their
+  snapshots can't be shown. Only a regular file is read, so a folder, a FIFO or a device is
+  refused too, and each descriptor opened is closed on every path. The generator writes
+  plan folders and snapshots as plain files, so none of this costs it anything. A refused,
+  missing or non-UTF-8 snapshot is not shown: the section says why.
+  - On POSIX the walk opens each folder with `O_NOFOLLOW` relative to the one before it,
+    so a folder swapped for a link while the page is drawn, the plan folder included,
+    can't redirect it.
+  - Windows has no such relative open. There, each part of the path from the listing
+    folder is checked for a link or junction, the file must resolve inside its plan folder
+    (an OpenSpec change's folder included), and the file opened must be the same file
+    (device and inode) that was checked. A folder above the file swapped for a junction
+    between the check and the open is not caught.
+- **Everything is shown as text.** Paths, titles, badges and snapshot contents are escaped
+  as HTML text. A file's path (in its section title, the outline, a rename's old path and a
+  note's label) is escaped as the generator escapes names in `title`: every character
+  outside printable ASCII, and every space, as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. So a
+  leading, trailing or doubled space, a zero-width space or a right-to-left mark shows, and
+  two different paths never look the same. Note keys keep the exact path.
+
+#### Notes on a review plan
+
+Notes work as on any page: select text, then leave feedback or mark it removed. Each side of
+a changed file is its own text root, with the key `<plan id>#<side>:<path>`, where `<side>`
+is `a` (after), `b` (before) or `u` (a fallback's unified diff), and `<path>` is the file's
+path URL-encoded (`/` kept). So:
+
+- A note made in Changes, After or the after column of Side by side anchors to the after
+  text.
+- **A note on a deleted word is made in Before or in the before column of Side by side**,
+  and anchors to the before text. In Changes, deleted text is drawn by the stylesheet, so
+  it can't be selected there. The note's highlight shows only where the before text does:
+  in Before and Side by side. Changes and After hide the before text, and its highlights
+  with it.
+- A note's highlight shows again after a reload, as long as the same path and side still
+  render a text root. When its root is gone, the note is kept and stays listed in the Notes
+  panel, under its file's label; only its highlight is hidden, as no text on the page
+  carries it:
+  - a changed file that is now shown plain (over the changed-line threshold, or its budget
+    spent) has only its `#u:` root, the unified diff, so a note made before on `#a:` or
+    `#b:` has no root;
+  - a file too large to review has no root at all;
+  - a file that is now deleted, binary or invalid has none either.
+
+  A new Markdown file that is shown plain keeps its `#a:` root, so its notes show wherever
+  their quoted words are found.
+- **Regenerating a review.** `review_branch.py` refuses a plan folder that already exists,
+  so it can't be run again over one. To regenerate, move the old folder out of the plans
+  folder (not to another name inside it: its `plan.json` still holds the same `id`), or
+  delete it. Then run `review_branch.py` again with the same `--id`. Notes are kept in the
+  hub's state folder under the plan id, not in the plan folder, and a root's key is the
+  plan id, the side and the path, so the notes attach again. A note on a file whose text
+  is unchanged shows where it was. A note on a file whose text changed shows wherever its
+  quoted words are found, as on other documents. Either way only while its root still
+  renders (see above).
+- **What doesn't work yet:** refreshing a plan in place, and keeping hand edits made to the
+  old `plan.json` or its snapshots. A regenerated plan is written fresh from git. Nothing
+  tells you that a file's text changed under a note. See Known limits in
+  [review-mode.md](../references/review-mode.md#known-limits).
+- The page owns the keys that start with its plan id, then `#a:`, `#b:` or `#u:`, then a
+  path. In a log shared with other pages (a top-level plan whose id is a plain name keeps
+  its notes in one shared file), another plan's page doesn't show these notes and can't
+  change them, and the page refuses a note on any other key after its id and `#`. A page
+  with a log of its own (a plan in a sub-hub, such as `team/rev`, or an id with other
+  characters) accepts any source key into that log, as it did before review pages; only
+  that page reads it.
+
+`assets/review.css` and `assets/review.js` load only on review pages. The script only keeps
+the two copies of a fold of hidden lines open or closed together.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 

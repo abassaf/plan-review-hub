@@ -1,14 +1,11 @@
 # Review mode
 
 Review mode lets a reviewer read a branch's changes in the hub the way they read
-a plan: one plan folder per branch, the changed files as documents, and the
-usual verdict, decisions and annotations. This file defines the folder that
-`scripts/review_branch.py` writes.
-A later change folds the contract into `docs/plan-format.md`.
-
-For now the hub shows a review plan's `summary.md` and takes its verdict and
-feedback. The changed files (the object entries in `docs`) render from the
-next change (plan 04b) onwards.
+a plan: one plan folder per branch, the changed files as documents shown as
+diffs, and the usual verdict, decisions and notes. This file covers how
+`scripts/review_branch.py` writes that folder. The folder's contract, and how
+the hub shows it, is in
+[docs/plan-format.md](../docs/plan-format.md#review-plans).
 
 ## Generating a review
 
@@ -126,80 +123,9 @@ refused (see [Path safety](#path-safety)).
 
 ## plan.json
 
-```jsonc
-{
-  "id": "t3-refresh-site",              // the head ref, slugged, or --id
-  "kind": "review",
-  "title": "Review: t3/refresh-site",   // edit it by hand if you like; names are escaped (below)
-  "tagline": "11 files changed, +103 −51, t3/refresh-site against origin/main.",
-  "branch": "t3/refresh-site",
-  "generatedAt": "2026-12-06T09:30:00Z",
-  "review": {
-    "repo": "/Users/me/code/site",      // the repository's top level, symlinks resolved
-    "base": "origin/main",              // the refs as given
-    "baseSha": "…40 hex…",
-    "head": "t3/refresh-site",
-    "headSha": "…40 hex…",
-    "mergeBase": "…40 hex…",            // the diff runs mergeBase → headSha
-    "pr": "https://github.com/o/site/pull/17"   // or null
-  },
-  "docs": [
-    "summary.md",
-    // a modified file
-    {"path": "content/about.md", "status": "M",
-     "before": "before/content/about.md",
-     "after": "after/content/about.md",
-     "added": 12, "removed": 4, "oldMode": "100644", "newMode": "100644", "generated": true},
-    // an added file: no before
-    {"path": "content/new.md", "status": "A",
-     "before": null, "after": "after/content/new.md", "added": 30, "removed": 0,
-     "oldMode": null, "newMode": "100644", "generated": true},
-    // a deleted file: no after
-    {"path": "content/old.md", "status": "D",
-     "before": "before/content/old.md", "after": null, "added": 0, "removed": 9,
-     "oldMode": "100644", "newMode": null, "generated": true},
-    // a rename (git diff -M): before uses the old path, after the new one
-    {"path": "notes/name.md", "status": "R", "old": "docs/name.md",
-     "before": "before/docs/name.md",
-     "after": "after/notes/name.md",
-     "added": 1, "removed": 1, "oldMode": "100644", "newMode": "100644", "generated": true},
-    // a script made executable: only the mode changed, the snapshots match
-    {"path": "bin/run.sh", "status": "M",
-     "before": "before/bin/run.sh",
-     "after": "after/bin/run.sh", "added": 0, "removed": 0,
-     "oldMode": "100644", "newMode": "100755", "generated": true},
-    // a binary file or submodule: listed, never snapshotted; change is A, M, D or R
-    {"path": "public/resume.pdf", "status": "binary", "change": "M",
-     "before": null, "after": null, "oldMode": "100644", "newMode": "100644", "generated": true}
-  ],
-  "decisions": []
-}
-```
-
-- `title`, `tagline` and `branch` name the head and base escaped as in
-  `summary.md`: every character outside printable ASCII, and every space, is
-  written as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. That's because the hub shows
-  them as HTML text. `review.head` and `review.base` keep the refs exactly
-  as given.
-- `status` is one of `A`, `M`, `D`, `R` or `binary`. Type changes (for example
-  a file that became a symbolic link) are reported as `M`.
-- `path` is the file's path in the repository.
-- `before` and `after` are paths relative to the plan folder, or `null`.
-- `added` and `removed` are line counts from `git diff --numstat`. Binary
-  entries leave them out.
-- `oldMode` and `newMode` are git's file modes: `100644` a file, `100755` an
-  executable, `120000` a symbolic link, `160000` a submodule. A side the file
-  does not exist on is `null`. When only the mode changed, the entry is `M`
-  and the two snapshots are the same.
-- `generated: true` marks an entry the generator wrote. A future refresh
-  (see [Known limits](#known-limits)) will use it to tell generated entries
-  from yours.
-- `review` records where the review came from. Nothing reads it back yet; a
-  future refresh will need it.
-- A hand-written entry needs only `path`, `before` and `after`:
-  `{"path": "content/about.md", "before": "before/content/about.md", "after": "after/content/about.md"}`.
-  A missing `status` is read as `M`, or as `A` or `D` when one side is `null`.
-- Plain string entries are ordinary markdown documents, as in any plan.
+`plan.json` and its `docs` entries, including the hand-written
+`before`/`after` entry, are defined in
+[docs/plan-format.md](../docs/plan-format.md#review-plans).
 
 ### First run only
 
@@ -280,22 +206,152 @@ backslash-escaped. Other characters are written as `\xNN`, `\uNNNN` or
 
 So no value can start a new line. Commit records are split on LF only.
 
-## Diff engine (plan 04b)
+## Diff engine
 
-The diff engine that turns a `before`/`after` pair into the Changes, Side by
-side, After and Before views comes with the review page in plan 04b. Its
-draft, `scripts/prh/diff.py` with its tests, is in this change's history at
-commit `57c671b`. Before it ships, it must fix one open review finding: a
-fenced block that is both moved and edited (a line ending or an inner
-blank line) is reported as a move with score 1.0 and no code diff, so the
-edit is lost. A score of 1.0 must be kept for moves whose exact key
-matches.
+`scripts/prh/diff.py` turns a `before`/`after` pair into the blocks and line
+diffs the review page shows (see
+[How the hub shows a review plan](../docs/plan-format.md#how-the-hub-shows-a-review-plan)).
+It is pure: no HTML and no file or git access. A block that is moved and
+edited, including a fence whose only change is a line ending, a blank line or
+its fence marker (` ``` ` to `~~~`), scores below 1.0 and carries its diff;
+only an exact move scores 1.0. Word diffs compare the text a reader sees: the
+renderer passes `shown` to `diff_markdown` and draws the result, so it never
+diffs on its own.
+
+Showing a file draws on one budget of work: `diff.Budget`, with `MAX_WORK`
+units for each file. Every step that costs more than a pass over the text is
+charged before it runs, in one place (`Budget.charge`):
+
+- the engine's parsing, word splitting and matching, each search step
+  included, and making a file's equal lines and words one object (see the
+  comment at `MAX_WORK` in `prh/diff.py`);
+- the renderer's inline Markdown, table cells (short and empty ones
+  included), rows, word marks and the HTML it writes for the views (see the
+  comment above `_BLOCK` in `prh/review.py`).
+
+A unit is about a nanosecond of CPython 3.9 on the bench machine, and each
+charge is at least what its step was measured to take on the input that makes
+it slowest. The budget counts work, not time, so a file shows the same way on
+every machine. A charge the balance can't pay raises `diff.Spent` and takes
+nothing.
+
+The charges for matching are per item, so no step's cost may follow an
+item's length. Two equal strings that are different objects are compared by
+reading both, and a long word or line that was weighed against many
+candidates was read again for each one. So every list a matcher is given
+goes through `diff._shared` first: each distinct line, word, block text and
+block key becomes one object for the file. That pass reads each item once and
+is charged by length before it runs (`_EACH` an item, `_SAME` a character).
+After it, two equal items are the same object, and comparing them or looking
+one up costs the same whatever their length. A line that is weighed by its
+characters is not shared: its items are single characters, and it is charged
+for each.
+
+`Spent` is caught in five places, and each ends with the whole file shown
+plain: its unified diff, or a new file's escaped text. No catch leaves part of
+a file drawn as views.
+
+| Where | What ran out | What it gives |
+|---|---|---|
+| `diff._opcodes` | matching two sequences | one coarse replace for the part that differs, and `coarse` set. For a file's lines, `code_diff` and `diff_markdown` then give the plain diff with that one replace. For a file's blocks (`align`) or a fence's lines, the caller raises `Spent` again, so nothing is paired or drawn against a guess |
+| `diff.code_diff` | a code file's hunks: stripping, pairing or word marks | `too_large` and the plain diff of the lines as matched |
+| `diff.diff_markdown` | parsing, aligning, or an edited block's words or lines | `too_large` and the plain diff of the lines as matched |
+| `review._views` | drawing a changed file's rows or writing its HTML | the plain diff, laid out from the lines the engine matched (`diff.unified`) |
+| `review._new` | parsing or drawing a new Markdown file | a notice and the file's text |
+
+Nothing on the plain path is parsed as Markdown, matched or charged, so its
+cost is a pass over text the size limit bounds. The same holds for work that
+no charge names, on either path: a text's line scans and counts, putting
+opcodes together, looking up a moved block, escaping text, joining rows and a
+root's attributes, the outline, assembling the page, its ETag and the socket
+writes. Each is a pass or two over the file's text or its HTML, so the size
+limits bound it, not the budget. A new Markdown file is drawn by the review
+renderer on this budget, never by the plan pages' `md_to_html`.
+
+A fallback is not free when it is large: a file of 2,000,000 bytes of `&` on
+each side makes 20 MB of HTML to draw, compress and send. So a file's work and
+its fallback share one allowance (`_WHOLE` in `prh/review.py`, 350,000,000
+units). The fallback's cost follows from its size, so it is estimated and
+set aside before any work is done: `_PLAIN` units for each byte the two
+snapshots' text takes once escaped (an `&` is five bytes, a control
+character's picture three). It is an estimate, made from the snapshots
+alone: the page also carries the unified diff's own lines (its headers and
+signs) and the page around it, and what compression costs varies with the
+text. `_PLAIN` is the most a byte was measured to cost over a whole request.
+The views get what is left, `MAX_WORK` at most. Only a file whose texts make over
+3.3 MB of HTML gets less than `MAX_WORK`; one that makes over 7.7 MB gets
+nothing, and is shown plain without its lines being matched. The server
+compresses a reply over 1 MiB at gzip level 1 (`_gzipped` in
+`prh/handler.py`; smaller replies stay at level 6 and are cached): level 6
+took four to ten times as long on a large plain diff. On the bench the
+slowest whole request for a fallback, gzip included, takes about 355 ms on
+Python 3.9: two files of 2,000,000 bytes, nearly all `&`, `<` and `>`, with
+one emoji (Python then keeps every character of the text in four bytes). That
+is just over the 350 ms target; the bench fails at 500 ms.
+
+The renderer (`prh/review.py`) bounds the rest by size. A file over 20,000
+lines or 2,000,000 bytes on either side never reaches the engine: its size is
+checked first, and it gets only a notice with its line counts. Each block's
+inline Markdown is rendered once, for both the engine's comparison and the
+views. In the review renderer only, a text over 2,000 characters is shown as
+literal text and gets no word marks. The rule applies to each string that is
+rendered: a block's content, or each cell of a table row. So a paragraph of
+1,999 characters keeps its formatting and one of 2,001 does not, while a
+table row of 2,401 characters in 400 short cells keeps the formatting of
+every cell. (An edited block over 2,000 characters, a table row included, is
+still paired with its old version by its word counts alone.) Plan pages are
+rendered as before.
+
+Every control character except TAB and LF is shown as its Unicode control
+picture (U+2400 plus its code, and U+2421 for DEL), by one helper
+(`_pictures`) that the views and both fallbacks share: a browser drops a NUL,
+reads a CR as a line break and draws nothing for the rest.
+
+Only the CR of a CR LF is a line ending. Any other CR is text and shows as
+`␍`: one inside a line, one before a CR LF, and one that ends a file with no
+final newline (before the "No newline at end of file" marker in a plain
+diff). Where the CR of a CR LF itself shows:
+
+| Where | The CR of a CR LF |
+|---|---|
+| A plain diff, and a file shown as plain text | not shown |
+| A Markdown file's blocks | not shown |
+| A code file's unchanged and hidden lines, and an unchanged line of an edited fence or frontmatter | not shown |
+| A code file's removed, added and edited lines, and those of an edited fence or frontmatter | shown as `␍`, on both sides when both lines end in CR LF, so that a change of line ending shows |
+
+In a Markdown file the parser (`parse_blocks`) trims spaces and tabs from a
+line and nothing else, and a line of control characters alone is not blank:
+it is a paragraph. A line that is not drawn can't hold a control character.
+With one, a line is not a fence's opening line, a table's delimiter row or
+the line that closes the frontmatter, and it is drawn as text. So each root
+shows every control character of its side, in every view. What is not shown:
+
+- the CR of a CR LF, as in the table above;
+- the destination of a link, and the destination and alternative text of an
+  image: they go into the element's attributes (as pictures), and are not text
+  that is drawn;
+- in a plain diff, a line away from every change: a unified diff holds the
+  changed lines and three lines around them.
+
+Blocks are compared with their white space normalised, and VT, FF, CR and FS
+to US count as white space there. Two blocks that differ only in white space
+are unchanged, and each root draws its own side's text.
 
 ## Known limits
 
-- **Refresh is deferred.** Re-running for an existing `--id` refuses. Plan
-  04's refresh behaviour (re-running keeps verdicts and annotations) moves
-  to a follow-up change, "04c refresh". Its design must answer every refresh
+- **A deleted file's text is not shown.** Its section has the Deleted badge
+  and the line "This file was deleted.", whatever the file's type. Showing the
+  deleted text is left to a later change (04c).
+- **Refresh is deferred.** Re-running for an existing `--id` refuses. Until
+  then, move the old folder out of the plans folder (or delete it) and run
+  again with the same `--id`: notes attach again where the same path and side
+  still render a text root, as their keys are the plan id, the side and each
+  file's path. A changed file that is now shown plain has only its unified
+  diff's root, and one too large to review has none: a note without its root
+  stays in the Notes panel, with no highlight (see "Notes on a review plan" in
+  [plan-format.md](../docs/plan-format.md)). Hand edits to the old folder are
+  not carried over. Plan 04's refresh behaviour (re-running keeps verdicts and
+  annotations) moves to a follow-up change, "04c refresh". Its design must answer every refresh
   finding from the 04a review:
   - files at paths a manifest or ownership list claims, which may be
     hand-written;

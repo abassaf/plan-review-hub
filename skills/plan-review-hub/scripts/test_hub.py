@@ -415,7 +415,10 @@ class DesignSystem(unittest.TestCase):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         self.assertLess(sum(sizes.values()), 50400, sizes)
-        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
+        # review pages alone load review.css and review.js (test_review_page checks the links)
+        review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
+        self.assertLessEqual(sum(review.values()), 10000, review)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "review.css", "review.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -4025,6 +4028,20 @@ class HttpSmoke(unittest.TestCase):
                 self.assertEqual(gzip.decompress(packed[2]), plain)
         for path, accept in (("/plan/alpha", "gzip;q=0"), ("/hub-assets/dot.png", "gzip")):
             self.assertNotIn("Content-Encoding", self.fetch(path, {"Accept-Encoding": accept})[1], path)
+
+    def test_a_body_over_a_mebibyte_is_packed_fast_and_not_kept(self):
+        handler = sys.modules["prh.handler"]
+        rng = random.Random(56)
+        small = "".join(rng.choices("&><", k=1 << 20)).encode()
+        big = small + b"&"
+        handler._gzipped_page.cache_clear()
+        with mock.patch.object(handler.gzip, "compress", wraps=gzip.compress) as packed:
+            for body in (small, small, big, big):
+                self.assertEqual(gzip.decompress(handler._gzipped(body)), body)
+        # the page of 1 MiB at level 6, once (it is kept); the larger body at level 1, each time
+        self.assertEqual(packed.call_args_list, [mock.call(small, 6), mock.call(big, 1), mock.call(big, 1)])
+        self.assertEqual(handler._gzipped_page.cache_info().currsize, 1)
+        handler._gzipped_page.cache_clear()
 
     def test_a_gzipped_page_follows_an_edit_that_keeps_its_size(self):
         # gzip output is cached by the page it compresses

@@ -168,8 +168,11 @@ def _accepts_gzip(header):
 
 def _gzipped(body):
     """body gzipped. A page fetched again unchanged, as each open tab does, costs a
-    lookup instead of compressing it again; a big file (a mockup, say) is not kept."""
-    return _gzipped_page(body) if len(body) <= 1 << 20 else gzip.compress(body, 6)
+    lookup instead of compressing it again. A body over 1 MiB (a mockup, or a review
+    page with a large plain diff) is not kept, and is packed at level 1: level 6
+    takes four to ten times as long on one, which a reply can't wait for, to send
+    it a fifth to two fifths smaller."""
+    return _gzipped_page(body) if len(body) <= 1 << 20 else gzip.compress(body, 1)
 
 
 @functools.lru_cache(maxsize=32)  # 32 MiB of pages at most, and what they compress to

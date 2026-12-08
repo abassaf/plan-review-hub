@@ -19,7 +19,8 @@ inside the repository's git storage are refused before anything is written.
 First run only: an existing <plans>/<id>/ is refused, whatever it holds.
 Refreshing a plan is not supported yet.
 
-The contract is documented in references/review-mode.md.
+The folder's contract is in docs/plan-format.md (Review plans); the generator is
+documented in references/review-mode.md.
 """
 
 import argparse
@@ -31,6 +32,8 @@ import re
 import subprocess
 import sys
 import unicodedata
+
+from prh.names import label, quote
 
 # Git runs with every inherited GIT_* variable removed (GIT_DIR,
 # GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG*, GIT_TRACE*
@@ -112,34 +115,6 @@ def alias_key(path):
     """Paths with equal keys name one file on a case-insensitive or
     normalising file system such as APFS."""
     return unicodedata.normalize("NFC", path).casefold()
-
-
-def quote(text, prose=False):
-    """Branch-controlled text for summary.md, in double quotes, on one line.
-    Backslash and double quote are backslash-escaped; other characters are
-    written as \\xNN, \\uNNNN or \\UNNNNNNNN. For a name (a ref, path or link)
-    that is every character outside printable ASCII, as git shows paths by
-    default (core.quotepath), so two different names never look the same.
-    For prose (a commit subject) it is only control and format characters,
-    line and paragraph separators and spaces other than U+0020, so the text
-    stays readable."""
-    out = []
-    for c in text:
-        if c in '\\"':
-            out.append("\\" + c)
-        elif " " <= c <= "~" or prose and unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp", "Zs"):
-            out.append(c)
-        else:
-            n = ord(c)
-            out.append("\\x%02x" % n if n < 0x100 else "\\u%04x" % n if n < 0x10000 else "\\U%08x" % n)
-    return '"%s"' % "".join(out)
-
-
-def label(ref):
-    """A ref for the hub's title, tagline and branch fields, which are shown
-    as HTML text: escaped as a name, and spaces too, since HTML merges a run
-    of them. The exact ref is kept in the plan's review object."""
-    return quote(ref)[1:-1].replace(" ", "\\x20")
 
 
 def parse_head(spec):
