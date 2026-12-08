@@ -416,7 +416,7 @@ class DesignSystem(unittest.TestCase):
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         self.assertLess(sum(sizes.values()), 50400, sizes)
         # the outbox and drafts: its own file, on the pages that save, with its own cap
-        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 15000)
+        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 16000)
         # review pages alone load review.css and review.js (test_review_page checks the links)
         review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
         self.assertLessEqual(sum(review.values()), 10000, review)
@@ -2298,6 +2298,40 @@ class Receipts(ProjectCase):
             made.clear()
             garbled = 5  # more than it may try
             with self.assertRaises(UnicodeDecodeError):
+                state.hub_id()
+            self.assertEqual(len(made), 2)
+
+    def test_a_stored_hub_id_that_is_empty_or_not_an_id_is_replaced(self):
+        # a page with no id sends an empty one, which no hub could tell from "no hub named"
+        state = sys.modules["prh.state"]
+        first = state.hub_id()
+        for stored in ("", "\n", " ", "not-an-id", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0"):
+            with self.subTest(stored=stored):
+                write(self.state, "hub-id", stored)  # its record, hub-id.for, is as it was
+                new = state.hub_id()
+                self.assertRegex(new, r"\A[0-9a-f]{16}\Z")
+                self.assertNotEqual(new, first)
+                self.assertEqual((read(os.path.join(self.state, "hub-id")), state.hub_id()), (new, new))
+
+    def test_a_new_hub_id_that_is_emptied_is_made_once_more_and_no_further(self):
+        state = sys.modules["prh.state"]
+        mark, made = state.tokens.mark_made_for, []
+
+        def mark_then_empty(sd, name):
+            mark(sd, name)
+            made.append(name)
+            if len(made) <= emptied:
+                write(sd, "hub-id", "")
+
+        with mock.patch.object(state.tokens, "mark_made_for", mark_then_empty):
+            emptied = 1
+            new = state.hub_id()
+            self.assertEqual((new, len(made)), (read(os.path.join(self.state, "hub-id")), 2))
+            self.assertRegex(new, r"\A[0-9a-f]{16}\Z")
+            shutil.rmtree(self.state)
+            made.clear()
+            emptied = 5  # more than it may try: no empty id is handed out
+            with self.assertRaises(ValueError):
                 state.hub_id()
             self.assertEqual(len(made), 2)
 
@@ -4322,6 +4356,21 @@ class HttpSmoke(unittest.TestCase):
         self.assertIsNone(self.get_json("/feedback")["alpha"])
         self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="x", hub=hub)[0], 200)
         self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold", "hub": hub})[0], 200)
+
+    def test_a_write_with_an_empty_hub_value_is_refused(self):
+        # a page sends its hub id with every save: an empty one came from a page with no id
+        for path, fields in (("/anno-feedback-add", dict(comment="x")),
+                             ("/anno-removed-add", dict(id="c", text="x")),
+                             ("/anno-feedback-edit", dict(id="n", text="x")),
+                             ("/anno-removed-undo", dict(id="c"))):
+            with self.subTest(path=path):
+                self.assertEqual(self.form(path, page="alpha", hub="", **fields),
+                                 (409, {"ok": False, "error": "this page is from a different hub"}))
+        self.assertEqual(self.get_json("/anno-feedback?page=alpha"), {"items": []})
+        self.assertEqual(self.get_json("/anno-removed?page=alpha"), {"items": []})
+        # a client that names no hub is not a page: SKILL.md's curl smoke test, an agent
+        self.assertEqual(self.form("/anno-feedback-add", page="alpha", comment="x")[0], 200)
+        self.assertEqual(self.form("/anno-removed-add", page="alpha", id="c", text="x")[0], 200)
 
     def test_a_review_that_cannot_be_written_is_not_saved(self):
         if os.geteuid() == 0:

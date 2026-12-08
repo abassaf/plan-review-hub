@@ -503,7 +503,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(408, {"ok": False, "error": "incomplete request body"})
             form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
             f = lambda name: form.get(name, [""])[0]
-            if f("hub") not in ("", _stored(hub_id)):
+            # a page always sends its hub id, so an empty one is refused as another hub's is;
+            # a client that names no hub (curl, an agent) is not a page of any hub
+            if form.get("hub", [None])[0] not in (None, _stored(hub_id)):
                 return self._json(409, OTHER_HUB)
             page, rid, cid = f("page").strip(), f("id").strip(), f("cid")
             if path == "/anno-removed-add" and not (rid and f("text").strip()):

@@ -1,5 +1,6 @@
 /* The outbox and drafts, per tab: references/outbox-design.md. Runs after hub.js. */
-{
+// a page with no hub id has nothing another hub could refuse: it queues and keeps nothing
+if (/^[0-9a-f]{16}$/.test(HUB)) {
 const K = 'prh:' + HUB + ':2:', P = 'pop:' + PAGE, E = 'ed:' + PAGE, D = form && 'draft:' + form.planId.value, ADD = '/anno-feedback-add', CUT = '/anno-removed-add';
 const OTHER = 'this page is from a different hub', CANT = 'this browser could not remove it', AUTH = 'Sign in again with the hub link', SAVE = 'The hub could not save';
 // kept: the tab's text; mem: keys not read back (1: storage may hold one); done: ids no list speaks for

@@ -25,8 +25,8 @@ class StubControl(unittest.TestCase):
     def test_every_check_but_the_editor_fix_names_the_assertion_an_empty_script_fails(self):
         names = [name for name, _ in outbox_smoke.CHECKS]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(sorted(outbox_smoke.STUB), sorted(set(names) - {"editor-fix"}))
-        self.assertEqual(len(self.expected), 2 * 2 * (len(names) - 1))
+        self.assertEqual(sorted(outbox_smoke.STUB), sorted(set(names) - {"editor-fix", "empty-hub"}))
+        self.assertEqual(len(self.expected), 2 * 2 * (len(names) - 2))
         self.assertEqual(len(set(self.expected)), len(self.expected))
         self.assertEqual(self.expected[0], "OUTBOX-FAIL chromium 360 offline-two banner-offline-1")
         self.assertEqual(self.expected[-1], LAST)
@@ -45,8 +45,9 @@ class StubControl(unittest.TestCase):
         self.assertEqual(self.wrong(self.expected + [extra]), ["not expected: " + extra])
 
     def test_the_editor_fix_must_pass_in_each_browser_at_each_width(self):
-        self.assertEqual(self.passes, ["ok %s %s editor-fix" % (b, w) for b in ("chromium", "webkit") for w in (360, 1280)])
-        self.assertEqual(self.wrong(self.expected, self.passes[:-1]), ["missing: ok webkit 1280 editor-fix"])
+        self.assertEqual(self.passes, ["ok %s %s %s" % (b, w, check) for b in ("chromium", "webkit") for w in (360, 1280)
+                                       for check in ("editor-fix", "empty-hub")])
+        self.assertEqual(self.wrong(self.expected, self.passes[:-1]), ["missing: ok webkit 1280 empty-hub"])
         self.assertEqual(self.wrong(self.expected, []), ["missing: " + line for line in self.passes])
 
     def test_a_check_that_passes_with_no_script_fails(self):  # it would not be checking the script
@@ -85,7 +86,7 @@ class Mutations(unittest.TestCase):
         with open(os.path.join(outbox_smoke.SKILL, "assets", "sync.js"), encoding="utf-8") as f:
             source = f.read()
         names = [name for name, _ in outbox_smoke.CHECKS]
-        self.assertEqual(len(outbox_smoke.MUTATIONS), 15)
+        self.assertEqual(len(outbox_smoke.MUTATIONS), 16)
         for rule, old, new, check in outbox_smoke.MUTATIONS:
             with self.subTest(rule=rule):
                 changed = outbox_smoke.mutated(source, old, new)

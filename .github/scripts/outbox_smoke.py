@@ -1265,6 +1265,38 @@ def backoff(run):
     run.must("no-script-error", not tab.errors)
 
 
+def empty_hub(run):
+    """A page with no hub id, as a hub whose id file was emptied once served: the outbox queues nothing,
+    each add is sent once as on main, and another hub refuses it."""
+    tab = run.tab
+    run.online_add()
+    first = tab.js("() => HUB")
+    # the hub mends an emptied id file, so its pages carry an id
+    run.hub.stop()
+    with open(os.path.join(run.hub.state, "hub-id"), "w"):
+        pass
+    run.hub.start()
+    tab.reload()
+    run.must("an-emptied-id-is-made-again", re.fullmatch("[0-9a-f]{16}", tab.js("() => HUB")) and tab.js("() => HUB") != first)
+    # a page that has none all the same
+    run.context.route(re.compile(r"/plan/alpha$"), lambda route: (lambda reply: route.fulfill(
+        response=reply, body=re.sub(r'data-hub="[^"]*"', 'data-hub=""', reply.text())))(route.fetch()))
+    tab.reload()
+    run.must("page-with-no-hub-id", tab.js("() => HUB") == "")
+    other = run.new_hub()
+    run.gate.rest = ("to", other.base)
+    tab.comment(PASSAGES[1], "From a page with no id.")
+    tab.cut(PASSAGES[2], "Cut from a page with no id.")
+    run.must("both-refused-and-shown-as-not-saved", lambda: tab.waiting("From a page with no id.") and tab.waiting(PASSAGES[2]))
+    run.must("nothing-stored-on-the-other-hub", other.records("alpha") == [] and other.records("alpha", cut=True) == [])
+    run.must("nothing-queued-or-kept", not tab.stored() and tab.banner() == "")
+    tab.js("() => T.wake(40)")
+    run.skip(60)
+    run.quiet("each-sent-once-as-on-main", lambda: len(run.gate.seen))
+    run.must("two-requests", [f.get("hub") for f in run.gate.seen] == ["", ""])
+    run.must("no-script-error", not tab.errors)
+
+
 def other_hub(run):
     tab = run.tab
     run.online_add()
@@ -1429,8 +1461,9 @@ CHECKS = [
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
-    ("signed-out", signed_out), ("retry-caret", retry_caret), ("backoff", backoff), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
-# with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none
+    ("signed-out", signed_out), ("retry-caret", retry_caret), ("backoff", backoff), ("empty-hub", empty_hub), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
+# with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none,
+# nor has a page with no hub id, where sync.js does nothing
 STUB = {
     "offline-two": "banner-offline-1", "reply-shapes": "comment-replayed", "lost-reply": "replayed",
     "unknown-reply": "500-after-write-banner", "closed-after-commit": "replayed-with-the-cid",
@@ -1464,7 +1497,8 @@ MUTATIONS = [
      "if (!keys.includes(K + k))", "pause-faults"),
     ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret"),
     ("a retry with no health probe first", "state && state !== AUTH && !await timed(", "0 && !await timed(", "backoff"),
-    ("a retry every second", "wait * 2 || 1", "1", "backoff")]
+    ("a retry every second", "wait * 2 || 1", "1", "backoff"),
+    ("a page with no hub id queues", "if (/^[0-9a-f]{16}$/.test(HUB)) {", "{", "empty-hub")]
 
 
 def fail_line(browser, width, check, assertion):

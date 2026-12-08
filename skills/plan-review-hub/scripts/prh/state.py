@@ -152,13 +152,17 @@ def hub_id():
     it with each save, so another hub later at the same address refuses them. Like
     the token, the id is bound to the state directory's canonical path (hub-id.for):
     a copy elsewhere, or an id with no record, gets a fresh one, and so does one
-    where either file will not decode."""
+    where either file will not decode, or whose file is empty or holds anything but
+    an id: a page with no id would have nothing for the other hub to refuse."""
     sd = state_dir()
     path = os.path.join(sd, "hub-id")
 
     def read():
         with open(path, encoding="utf-8") as fh:
-            return fh.read().strip()
+            got = fh.read().strip()
+        if not re.fullmatch("[0-9a-f]{16}", got):
+            raise ValueError("not a hub id")  # replaced, as one that will not decode is
+        return got
 
     def make():
         os.makedirs(sd, exist_ok=True)
@@ -170,11 +174,11 @@ def hub_id():
         try:
             if os.path.isfile(path) and tokens.made_for(sd, "hub-id") == os.path.realpath(sd):
                 return read()
-        except UnicodeDecodeError:  # either file garbled: replaced, as an id with no record is
+        except ValueError:  # either file garbled, or no id in it: replaced, as an id with no record is
             pass
         try:
             return make()
-        except UnicodeDecodeError:  # garbled again before it was read: once more, no further
+        except ValueError:  # garbled or emptied again before it was read: once more, no further
             return make()
 
 
