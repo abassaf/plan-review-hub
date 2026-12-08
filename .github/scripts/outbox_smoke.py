@@ -1294,33 +1294,62 @@ def other_hub(run):
 
 def pause_faults(run):
     tab = run.tab
+    # while the page says so, the pause cannot be written, in this page or after a reload
+    tab.page.add_init_script("{ const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) {"
+                             " if (k.endsWith(':pause') && localStorage.noPause) throw new DOMException('full'); set.call(this, k, v); }; }")
     run.online_add()
     other = run.new_hub()
     run.gate.rest = ("to", other.base)
     sent = lambda: len(run.gate.seen)
     paused = lambda: "not sent: this page is from a different hub" in tab.banner()
-    # the pause cannot be written: the add leaves storage with it, so a reload has nothing to send
-    tab.js("() => { const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) {"
-           " if (k.endsWith(':pause')) throw new DOMException('full'); set.call(this, k, v); }; }")
+    retry = lambda: tab.page.click(".toasts button:has-text('Retry now')")
+    memory = "Not saved on this device: keep this tab open"
+
+    def storm(name):
+        tab.js("() => T.wake(40)")
+        run.skip(60)
+        tab.js("() => T.wake(40)")
+        run.quiet(name, sent)
+
+    # the pause cannot be written: it holds in memory for this page, and the add stays stored
+    tab.js("() => { localStorage.noPause = 1; }")
     tab.comment(PASSAGES[1], "Pause not stored.")
-    run.must("paused-and-says-memory-only", lambda: paused() and "Not saved on this device: keep this tab open" in tab.banner())
-    run.must("the-add-left-storage", not tab.stored(":q:") and not tab.stored(":pause"))
+    run.must("paused-and-says-memory-only", lambda: paused() and memory in tab.banner())
+    cid = run.gate.seen[0]["cid"]
+    run.must("the-add-stays-stored", len(tab.stored(":q:")) == 1 and not tab.stored(":pause"))
     run.must("leave-asks", tab.js("() => T.leaves()"))
-    tab.reload()
-    tab.js("() => T.wake(40)")
-    run.skip(60)
-    run.quiet("nothing-sent-after-the-reload", sent)
+    storm("held-in-memory-for-this-page")
     run.must("one-request", sent() == 1)
-    # a stored pause that cannot be read at the next load still holds the stored add
+    # a reload: one request goes out, is refused, and sets the pause again
+    tab.reload()
+    run.must("one-request-after-the-reload-and-paused-again", lambda: sent() == 2 and paused() and memory in tab.banner())
+    run.must("the-add-is-still-stored", len(tab.stored(":q:")) == 1 and not tab.stored(":pause"))
+    storm("no-second-request-without-retry-now")
+    run.must("two-requests", sent() == 2)
+    retry()
+    run.must("retry-now-resends", lambda: sent() == 3 and paused())
+    run.must("under-the-same-cid", [f["cid"] for f in run.gate.seen] == [cid] * 3)
+    run.must("nothing-stored-there", other.records("alpha") == [])
+    tab.js("() => { delete localStorage.noPause; }")
+    run.gate.rest = "pass"
+    retry()
+    run.must("saved-on-the-first-hub", lambda: tab.saved("Pause not stored.") and sent() == 4)
+    run.must("once", sorted(run.hub.added("alpha").values()) == [1, 1])
+    # a stored pause whose key cannot be removed: Retry now says so, and sends nothing
+    run.gate.rest = ("to", other.base)
     tab.comment(PASSAGES[2], "Pause unreadable.")
     run.must("paused-and-stored", lambda: paused() and len(tab.stored(":pause")) == 1 and len(tab.stored(":q:")) == 1)
+    tab.js(NO_REMOVAL)
+    retry()
+    run.must("retry-now-says-it-is-still-paused", lambda: "Still paused: this browser could not remove it" in tab.banner())
+    run.quiet("and-sends-nothing", sent)
+    tab.js(REMOVAL)
+    # a stored pause that cannot be read at the next load still holds the stored add
     tab.page.add_init_script("{ const get = Storage.prototype.getItem; Storage.prototype.getItem = function (k) {"
                              " if (k.endsWith(':pause')) throw new DOMException('unreadable'); return get.call(this, k); }; }")
     tab.reload()
-    tab.js("() => T.wake(40)")
-    run.skip(60)
-    run.quiet("held-while-the-pause-is-unreadable", sent)
-    run.must("still-two-requests", sent() == 2 and paused())
+    storm("held-while-the-pause-is-unreadable")
+    run.must("still-five-requests", sent() == 5 and paused())
     run.must("nothing-stored-there", other.records("alpha") == [])
     run.must("no-script-error", not tab.errors)
 
@@ -1431,6 +1460,8 @@ MUTATIONS = [
     ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
     ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
     ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults"),
+    ("a pause held in memory dropped when storage is reread", "if (!mem.has(k) && !keys.includes(K + k))",
+     "if (!keys.includes(K + k))", "pause-faults"),
     ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret"),
     ("a retry with no health probe first", "state && state !== AUTH && !await timed(", "0 && !await timed(", "backoff"),
     ("a retry every second", "wait * 2 || 1", "1", "backoff")]

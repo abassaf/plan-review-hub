@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 15,000 B and measures 14,923 B: the first cap of 8,000 B
+research pages. It is asserted at 15,000 B and measures 14,833 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -105,12 +105,18 @@ first; every wake-up below then asks the one drain loop, which has one timer.
 - **Signed out:** one add is sent as a probe every 16 s, with no `/healthz` check, since
   that route is public and stays 200 when a token is rotated.
 - **Another hub:** nothing is sent. The pause is stored, so it holds across reloads and
-  navigation, and ends only through **Retry now**, once the pause's removal is confirmed.
-  This covers writes, not delivery: the one request that got the 409 reached whatever
-  answers at that address, as every save on main does. Two storage faults are covered:
-  - *The pause cannot be written.* The stored adds are taken out of storage and held in
-    memory only, so a reload has none to send. The banner says "Not saved on this device:
-    keep this tab open", and leaving asks first.
+  navigation, and ends only through **Retry now**, once the pause's removal is confirmed;
+  if it is not, the banner adds "Still paused: this browser could not remove it" and
+  nothing is sent. This covers writes, not delivery: the one request that got the 409
+  reached whatever answers at that address, as every save on main does, and that hub
+  refuses it. So the pause guards against noise, not against a note in the wrong place.
+  Two storage faults are covered:
+  - *The pause cannot be written.* It holds in memory for the open page, with the banner's
+    "Not saved on this device: keep this tab open". The adds stay in storage: dropping
+    them at a reload would lose text, and a phone's browser can skip the leave prompt.
+    After a reload one add is sent once more, under the same `cid`; the other hub refuses
+    it with the same 409, which sets the pause again, and nothing else is sent until
+    **Retry now**.
   - *The pause is stored but cannot be read at a later load.* A `pause` key that is listed
     counts as a pause whether or not its value can be read. If the keys cannot be listed
     at all, the stored adds wait until they can, as below.
@@ -306,7 +312,7 @@ Rows 14 to 24 are from Sol's first code review, at c0b25cf.
 |---|---|---|---|
 | 14 | A JSON `null` reply stalls the whole queue | A reply that is no object is unknown; the loop always lets go | `null-reply` |
 | 15 | Discard can drop the row and still send after a reload | A removal counts only when confirmed; "cannot say" keeps the note, with the reason | `discard-unsure`, `discard-fails` |
-| 16 | The wrong-hub pause can be bypassed by a reload | An unreadable pause still pauses; a pause that cannot be written takes the adds out of storage | `pause-faults` |
+| 16 | The wrong-hub pause can be bypassed by a reload | An unreadable pause still pauses; a pause that cannot be written holds in memory, and after a reload one refused request sets it again | `pause-faults` |
 | 17 | Back can overwrite a newer draft | A page restored behind a later page sets its own text aside and loads again | `back-draft` |
 | 18 | Hidden and cancelled drafts skip the safeguards | A kept draft asks before leaving; a failed cancel shows as a fallback card | `submit-409`, `popup-reset` |
 | 19 | A retry moves the caret inside the note editor | The focused editor gets its selection back after the redraw | `retry-caret`, `signed-out` |
@@ -355,7 +361,7 @@ check moves it past a wait instead of sleeping.
 | `retry-caret` | The caret is put in the middle of an open editor's text with the keyboard. A retry redraws the editor: the next key, typed with no help from the harness, lands at the caret, and so does one after the editor's own focus timer. A selection made backward is the same after another retry, and a key replaces it |
 | `backoff` | With the page's clock stopped: after an add gets no reply, `/healthz` is asked after exactly 1, 2, 4, 8, 16 and 16 s and not a millisecond sooner. The probe gets no reply or a 503 each time, and no add is sent. Once it answers 200, the add is sent and saved once |
 | `other-hub` | Another hub with the same accepted cookie: 409, nothing stored, one request only, still paused after a reload, saved once on the first hub after Retry now |
-| `pause-faults` | The pause cannot be written: the banner says memory only, the add has left storage, leaving asks, and after a reload nothing is sent. Then a stored pause that cannot be read at the next load: the stored add is held, and nothing reaches the other hub |
+| `pause-faults` | The pause cannot be written, in the page or after a reload: the banner says memory only, the add stays stored, leaving asks, and a storm of wake-ups sends nothing. After a reload exactly one request goes out and is refused, the pause is back, the add is still stored, and nothing more is sent until Retry now, which resends under the same `cid`. With storage mended, Retry now saves it once on the first hub. Then a stored pause whose key cannot be removed: Retry now says "Still paused" and sends nothing. Then a stored pause that cannot be read at the next load: the stored add is held, and nothing reaches the other hub |
 | `old-keys` | #17's localStorage keys and sessionStorage adds outside `2:` are not sent and stay byte for byte, while an add this build queued beside them is sent |
 | `bad-entry` | `2:` entries naming `/submit`, with a `cid` that is not the key's, with no page, from another hub, with a path off this origin, a cut under another id, and one that is not JSON are not sent or shown and stay byte for byte, while a valid add beside them is sent |
 | `editor-fix` | `hub.js`'s own fix, as `editor-typing` but with nothing asked of `sync.js`: it passes with `sync.js` empty too |
@@ -399,6 +405,7 @@ redraw without that helper.
 | A `null` reply read as an object | `null-reply` |
 | A discard taken as done when storage cannot say | `discard-unsure` |
 | A pause that cannot be read ignored | `pause-faults` |
+| A pause held in memory dropped when storage is reread | `pause-faults` |
 | A redrawn editor not given its caret back | `retry-caret` |
 | A retry with no health probe first | `backoff` |
 | A retry every second | `backoff` |
@@ -434,11 +441,11 @@ the editor fix has a browser check of its own that passes with `sync.js` empty.
 - **A page restored from history behind a later page is not loaded again while any text is
   held in memory only.** It then still shows its older text, and an edit there is written
   over the later page's. Text it sets aside carries no quote of its passage.
-- **A wrong-hub pause that the browser could not store** holds for the open page only: the
-  adds left storage with it, so a reload drops them, after the leave prompt. If the browser
-  could not remove them either, a reload finds them with no pause and sends them.
+- **A wrong-hub pause that the browser could not store** holds for the open page only.
+  Each reload sends one stored add once more, which the other hub refuses, before the
+  pause holds again.
 - **Retry now cannot end a pause whose key the browser will not remove.** Nothing is sent,
-  and the banner stays as it is.
+  and the banner says so.
 - **A removal that fails is not tried again by itself.** The reviewer presses Discard or
   Dismiss again; an add the hub saved is cleared at the next load.
 - **With no storage at all**, nothing survives a reload; the banner and the prompts say so.

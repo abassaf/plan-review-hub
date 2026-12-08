@@ -121,8 +121,6 @@ const go = async now => {
     } else if (s === 401) return rest(AUTH, 16);
     else if (s === 409 && r.error === OTHER) {
       put('pause', '1');
-      // not stored: the adds leave storage too, so a reload has none to send
-      for (const x of es()) if (mem.has('pause') && out(x.k) === null) mem.set(x.k, 0);
       return rest('');
     }
     else if (r.error && r.error === r.error + '' && (s === 400 || s === 404 || s === 200 && r.ok === false)) put('e:' + e.cid, r.error);
@@ -165,7 +163,7 @@ const banner = () => {
   sig = now;
   says.textContent = text; live.hidden = !text;
   live.replaceChildren(says, far ? Object.assign(el('a', '', 'Open its page'), {href: far.at}) : '',
-    n && (stop || state) ? btn('Retry now', 'btn btn-sm', () => { del('pause'); drain(1); }) : '');
+    n && (stop || state) ? btn('Retry now', 'btn btn-sm', () => { del('pause'); kept.has('pause') ? says.textContent = text + ' · Still paused: ' + CANT : drain(1); }) : '');
   fall?.remove();
   if (gone[0]) {
     const d = parse(gone[0]) || {}, ta = el('textarea'), why = el('small');

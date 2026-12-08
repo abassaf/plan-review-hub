@@ -308,8 +308,8 @@ review are each sent once, and say "Not saved" and keep their text if that fails
 
 If the page came from a different hub, nothing more is sent until you choose **Retry
 now**. That pause is stored, so it holds through a reload in the same tab. If the browser
-cannot store it, the waiting changes are held in memory only and the banner says so: a
-reload then drops them rather than send them.
+cannot store it, the banner says so and the waiting changes stay stored: after a reload
+one of them is sent once more, the other hub refuses it, and the pause is back.
 
 What you type is kept as you type it, and comes back after a reload: the review form, the
 text in the comment popup, and the text in an open note editor. If the review was saved
