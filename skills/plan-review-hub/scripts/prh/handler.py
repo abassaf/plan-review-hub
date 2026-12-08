@@ -368,6 +368,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 page = render_doc(doc, theme_css)
             except UnreadableDocument:  # gone, not a regular file or undecodable since it was listed
                 return self._404(f"Unknown research doc '{did}'")
+            except OSError:  # building the page around it: the default traceback would print a path
+                print("  [docs] could not render")
+                return self._send(500, "500 Internal Server Error", "text/plain")
             return self._page(page)
 
         if path.startswith("/audit/"):

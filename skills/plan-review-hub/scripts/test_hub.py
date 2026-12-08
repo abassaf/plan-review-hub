@@ -2593,31 +2593,52 @@ class InProcess(ProjectCase):
         self.assertIn("Unknown research doc", page)
         self.assertEqual(self.get_status(address, "/docs/real"), 404)  # still garbled, so not listed
 
-    def test_a_stylesheet_error_on_a_research_page_is_not_a_missing_document(self):
+    @contextlib.contextmanager
+    def stylesheet_failing_once(self, error):
+        """A research document on a server that logs as a real one does, whose next read
+        of hub.css raises error. Yields the server's address and its log."""
         shell = sys.modules["prh.shell"]
         write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
-        logged = []
-        address = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}),
-                                        lambda *args: logged.append(sys.exc_info()[1]))
-        url = shell.asset_url
-        for error in (OSError(errno.EIO, "I/O error"), UnicodeDecodeError("utf-8", b"\x81", 0, 1, "bad")):
-            with self.subTest(error=type(error).__name__):
-                once = [error]
+        css, failures, log = os.path.join(shell.REPO, "assets", "hub.css"), [error], io.StringIO()
 
-                def fail_once(name):
-                    if once:
-                        raise once.pop()
-                    return url(name)
+        def fail_once(path, *args, **kwargs):
+            if path == css and failures:
+                raise failures.pop()
+            return open(path, *args, **kwargs)
 
-                # no reply, and logged, as for any page that fails to render: not a 404
-                with mock.patch.object(shell, "asset_url", fail_once), \
-                        self.assertRaises(http.client.RemoteDisconnected):
-                    self.get_status(address, "/docs/real")
-                self.assertEqual(logged, [error])  # the server logs before it closes
-                del logged[:]
-        status, page = self.get_page(address, "/docs/real")
-        self.assertEqual(status, 200)
-        self.assertIn("Doc words.", page)
+        address = self.serve_in_process(serve.HubHandler, quiet_errors=False)
+        with mock.patch.object(shell, "open", fail_once, create=True), \
+                contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            yield address, log
+        self.assertEqual(failures, [])
+
+    def test_an_error_after_a_research_document_is_read_is_a_500_that_logs_no_path(self):
+        shell = sys.modules["prh.shell"]
+        css = os.path.join(shell.REPO, "assets", "hub.css")
+        with self.stylesheet_failing_once(OSError(errno.EIO, "I/O error", css)) as (address, log):
+            conn = http.client.HTTPConnection(*address, timeout=2)
+            with contextlib.closing(conn):
+                conn.request("GET", "/docs/real")
+                resp = conn.getresponse()
+                body, sock = resp.read(), conn.sock
+                self.assertEqual((resp.status, resp.getheader("Content-Length"), body),
+                                 (500, str(len(body)), b"500 Internal Server Error"))
+                conn.request("GET", "/docs/real")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"Doc words.", resp.read())
+                self.assertIs(conn.sock, sock)  # kept open, as after a failed save
+        self.assertIn("  [docs] could not render\n", log.getvalue())
+        self.assertNotIn(shell.REPO, log.getvalue())
+        self.assertNotIn("Traceback", log.getvalue())
+
+    def test_another_error_after_a_research_document_is_read_is_the_servers_to_log(self):
+        error = UnicodeDecodeError("utf-8", b"\x81", 0, 1, "bad")
+        with self.stylesheet_failing_once(error) as (address, log):
+            with self.assertRaises(http.client.RemoteDisconnected):
+                self.get_status(address, "/docs/real")
+            self.assertIn("UnicodeDecodeError", log.getvalue())  # logged before the close
+            self.assertEqual(self.get_status(address, "/docs/real"), 200)
 
     def test_an_undecodable_openspec_proposal_takes_the_defaults(self):
         loader = sys.modules["prh.loader"]
@@ -2711,9 +2732,10 @@ class InProcess(ProjectCase):
         self.assertEqual(out.getvalue(), "  [feedback] could not save\n")
         self.assertIsNone(serve.get_feedback("alpha"))
 
-    def serve_in_process(self, handler, handle_error=lambda *args: None):
+    def serve_in_process(self, handler, quiet_errors=True):
         server = serve.HubServer(("127.0.0.1", 0), handler)
-        server.handle_error = handle_error  # not the stdlib's traceback for an unanswered request
+        if quiet_errors:
+            server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
         self.addCleanup(server.server_close)
         # shutdown() waits for the next poll, which is half a second away by default
         loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
