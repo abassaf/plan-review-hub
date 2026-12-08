@@ -1485,6 +1485,57 @@ def retry_caret(run):
     run.must("no-script-error", not tab.errors)
 
 
+def redraw_caret(run):
+    """Every redraw the outbox makes by itself leaves an editor's selection where it is: an add that settles, one
+    deleted meanwhile, one a later page settled, and the pause. (A retry: retry-caret.)"""
+    tab = run.tab
+    run.online_add()
+    tab.edit("Online first.", "abcdef")
+    caret = lambda: tab.js("() => { const a = document.activeElement;"
+                           " return a.matches('.fb-list .anno-edit') && [a.value, a.selectionStart, a.selectionEnd, a.selectionDirection]; }")
+
+    def add(action, text):
+        """An add whose reply is held, then offsets 1 to 4 of the editor selected backward, by the keyboard."""
+        run.gate.plan = [action]
+        tab.comment(PASSAGES[1], text)
+        run.must("add-waiting", lambda: len(tab.stored(":q:")) == 1)
+        tab.js("() => sheet('cut-tray')")
+        tab.fill(".fb-list .anno-edit", "abcdef")
+        for key, times in (("ArrowLeft", 2), ("Shift+ArrowLeft", 3)):
+            for _ in range(times):
+                tab.page.keyboard.press(key)
+        tab.js("() => { window.was = document.querySelector('.fb-list .anno-edit'); }")
+        run.must("selected-backward", caret() == ["abcdef", 1, 4, "backward"])
+
+    def kept(name):
+        run.must(name + "-redraws-the-editor", lambda: tab.js("() => !was.isConnected") and not tab.stored(":q:"))
+        run.must(name + "-keeps-the-selection", caret() == ["abcdef", 1, 4, "backward"])
+        tab.page.keyboard.type("X")  # typed with no help: nothing fires the page's due timers first
+        run.must(name + "-typed-over-the-selection", (caret() or [""])[0] == "aXef")
+        run.context.clock.run_for(1)
+        tab.page.keyboard.type("Y")
+        run.must(name + "-typed-there-after-the-editor's-own-timer", (caret() or [""])[0] == "aXYef")
+
+    add("hold", "Settles.")
+    run.gate.release()
+    kept("a-settlement")
+    add("hold", "Deleted meanwhile.")
+    run.gate.release(("reply", 200, json.dumps({"ok": True, "id": "fb_" + run.gate.held_cids()[0], "deleted": True})))
+    kept("a-deletion")
+    # signed out: the next try is 16 s away, and a later page of the tab settles the add first
+    add(("reply", 401, "{}"), "Settled by a later page.")
+    tab.js("""() => { for (const k of Object.keys(sessionStorage)) if (k.includes(':q:')) sessionStorage.removeItem(k);
+      dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true})); }""")
+    kept("a-later-page's-settlement")
+    add("hold", "For another hub.")
+    run.gate.release(("reply", 409, json.dumps({"ok": False, "error": "this page is from a different hub"})))
+    run.must("the-pause-redraws-the-editor", lambda: tab.js("() => !was.isConnected") and len(tab.stored(":pause")) == 1)
+    run.must("the-pause-keeps-the-selection", caret() == ["abcdef", 1, 4, "backward"])
+    tab.page.keyboard.type("X")
+    run.must("the-pause-typed-over-the-selection", (caret() or [""])[0] == "aXef")
+    run.must("no-script-error", not tab.errors)
+
+
 # every request of the page: when it was made by the page's clock, and how many are over
 RECORD = ("() => { const real = fetch; window.calls = []; window.over = 0; window.fetch = (u, o) => {"
           " calls.push([Date.now(), u.split('?')[0]]); return real(u, o).finally(() => { over++; }); }; }")
@@ -1720,7 +1771,7 @@ CHECKS = [
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
-    ("signed-out", signed_out), ("retry-caret", retry_caret), ("backoff", backoff), ("empty-hub", empty_hub), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
+    ("signed-out", signed_out), ("retry-caret", retry_caret), ("redraw-caret", redraw_caret), ("backoff", backoff), ("empty-hub", empty_hub), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
 # with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none,
 # nor has a page with no hub id, where sync.js does nothing
 STUB = {
@@ -1732,7 +1783,7 @@ STUB = {
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
-    "retry-caret": "banner-signed-out", "backoff": "banner-offline",
+    "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
     "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
     "back-memory-add": "add-in-memory-only", "back-editor": "queued-and-stored", "slot-cas": "add-in-memory-only",
@@ -1741,7 +1792,7 @@ STUB = {
 MUTATIONS = [
     ("a new cid for each attempt after the first", "await post(e.u, e.b)",
      "await post(e.u, e.tried ? {...e.b, cid: newId()} : (e.tried = 1, e.b))", "lost-reply"),
-    ("deleted read after success", "if (r.deleted === true) forget0(e.id);", "if (0) forget0(e.id);", "reply-shapes"),
+    ("deleted read after success", "if (r.deleted === true) still(forget0, e.id);", "if (0) forget0(e.id);", "reply-shapes"),
     ("a list may settle an add", "skip = x => done.has(x.id) || es().some(e => e.id === x.id);",
      "skip = x => done.has(x.id);", "stale-list"),
     ("the Reload read-back skipped", "for (const [k, v] of kept) ok &&= raw(K + k) === v;", "", "stash-fails"),
@@ -1749,8 +1800,8 @@ MUTATIONS = [
      "epoch || sync(); clearTimeout(timer);", "history"),
     ("2: dropped from the prefix", "HUB + ':2:'", "HUB + ':'", "old-keys"),
     ("the entry check removed", re.compile(r"if \(/\^q:.*?\) return \{k,", re.S), "return {k,", "bad-entry"),
-    ("the wrong-hub pause held in memory only", "put('pause', '1');",
-     "kept.set('pause', '1'), mem.set('pause', 0);", "other-hub"),
+    ("the wrong-hub pause held in memory only", "put('pause', '1')",
+     "(kept.set('pause', '1'), mem.set('pause', 0))", "other-hub"),
     ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
     ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
     ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults"),
@@ -1758,6 +1809,10 @@ MUTATIONS = [
      "if (!at.has(k) && !keys.includes(K + k))", "pause-faults"),
     ("a draft slot written without comparing it", "const cur = at.has(k) ? raw(K + k) : at;", "const cur = at;", "slot-cas"),
     ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret"),
+    ("a settled add's redraw moves the caret", "drawn = s, still(render);", "drawn = s, render();", "redraw-caret"),
+    ("a deleted add's redraw moves the caret", "if (r.deleted === true) still(forget0, e.id);",
+     "if (r.deleted === true) forget0(e.id);", "redraw-caret"),
+    ("a later page's settlement moves the caret", "done.add(e.id), still(forget0, e.id);", "done.add(e.id), forget0(e.id);", "redraw-caret"),
     ("a retry with no health probe first", "state && state !== AUTH && !await timed(", "0 && !await timed(", "backoff"),
     ("a retry every second", "wait * 2 || 1", "1", "backoff"),
     ("a page with no hub id queues", "if (/^[0-9a-f]{16}$/.test(HUB)) {", "{", "empty-hub"),

@@ -13,8 +13,8 @@ let hold, going, ready, stale, fall, sig, drawn, timer, keep, epoch = 0, pass = 
 const raw = k => { try { return sessionStorage.getItem(k); } catch {} };
 const parse = k => { try { return JSON.parse(kept.get(k)); } catch {} };
 const stamp = () => Date.now() * 100 + lostN++;  // in the order lost
-// a draft slot may be written while storage holds what this page last saw there (1). Unread: no (0).
-// Changed by a later page: never again, and this page's text is set aside
+// a draft slot is written only while storage holds what this page last saw there (1); unread: 0.
+// A later page's: never again, and this page's text is set aside
 const own = (k, v) => {
   const cur = at.has(k) ? raw(K + k) : at;
   if (cur === undefined) return 0;
@@ -48,6 +48,14 @@ const lose = (quote, t) => put('lost:' + stamp(), JSON.stringify({q: quote, t}))
 const lost = () => [...kept.keys()].filter(k => k.startsWith('lost:')
   || ready && (k === P && POP.hidden || k === E && !one('.anno-edit'))).sort();
 
+// the outbox's own redraws leave the caret where it is
+const still = (f, x) => {
+  const a = doc.activeElement, id = a.matches('.anno-edit') && a.closest('[data-id]').dataset.id;
+  f(x);
+  const t = id && one(`[data-id="${id}"] .anno-edit`);
+  if (t) t.focus(), t.setSelectionRange(a.selectionStart, a.selectionEnd, a.selectionDirection);
+  if (one(':focus')) all('.anno-edit').forEach(x => x.focus = x.setSelectionRange = () => {});
+};
 const entry = (k, v) => {
   try {
     const {u, b, at} = JSON.parse(v), cid = k.slice(18), cut = u === CUT;
@@ -66,7 +74,7 @@ const sync = () => {
     const k = key.slice(K.length), v = key.startsWith(K) && !mem.has(k) && !at.has(k) && (raw(key) ?? k === 'pause');
     if (v) kept.set(k, v);
   }
-  for (const [k, e] of q) if (!kept.has(k)) q.delete(k), done.add(e.id), forget0(e.id);
+  for (const [k, e] of q) if (!kept.has(k)) q.delete(k), done.add(e.id), still(forget0, e.id);
   for (const [k, v] of kept) {
     const e = !q.has(k) && entry(k, v);
     if (!e || done.has(e.id)) continue;
@@ -105,7 +113,8 @@ forget = id => {
 
 const rest = (s, secs) => {
   going = 0; state = s; wait = s ? secs || Math.min(16, wait * 2 || 1) : 0;
-  if (s) next = Date.now() + wait * 1e3, timer = setTimeout(drain, wait * 1e3);
+  // nothing waiting: no wait is left over
+  if (next = s && Date.now() + wait * 1e3) timer = setTimeout(drain, wait * 1e3);
   paint();
 };
 // whatever goes wrong, the loop is let go
@@ -132,13 +141,10 @@ const go = async now => {
       if (s === 200 && r.id === e.id && (r.deleted === true || r.ok !== false && (e.cut || r.ok === true))) {
         q.delete(e.k); done.add(e.id); del(e.k);
         // read first: saved by an earlier try, deleted since
-        if (r.deleted === true) forget0(e.id);
+        if (r.deleted === true) still(forget0, e.id);
         else if (it) delete it._sync, delete it._why;
       } else if (s === 401) return rest(AUTH, 16);
-      else if (s === 409 && r.error === OTHER) {
-        put('pause', '1');
-        return rest('');
-      }
+      else if (s === 409 && r.error === OTHER) return put('pause', '1'), rest('');
       else if (r.error && typeof r.error == 'string' && (s === 400 || s === 404 || s === 200 && r.ok === false)) put('e:' + e.cid, r.error);
       else if (s) bad = SAVE;
       // no reply: to the back, so it cannot hold the rest
@@ -160,14 +166,7 @@ const paint = () => {
     it._why = e.on ? '' : e.why || (no ? 'Not saved: ' + no : stuck ? 'Not saved: waiting for the hub' : '');
     s += e.id + (it._sync = it._why ? 'failed' : 'saving') + it._why;
   }
-  if (s !== drawn) {
-    // a redraw here leaves the caret where it is
-    const a = doc.activeElement, id = a.matches('.anno-edit') && a.closest('[data-id]').dataset.id;
-    drawn = s; render();
-    const t = id && one(`[data-id="${id}"] .anno-edit`);
-    if (t) t.focus(), t.setSelectionRange(a.selectionStart, a.selectionEnd, a.selectionDirection);
-    if (one(':focus')) all('.anno-edit').forEach(x => x.focus = x.setSelectionRange = () => {});
-  }
+  if (s !== drawn) drawn = s, still(render);
   banner();
 };
 const card = (...parts) => { const c = el('div', 'popover toast'); c.role = 'status'; c.append(...parts); return c; };
