@@ -839,6 +839,8 @@ class FrontmatterCard(ProjectCase):
     DOC_FIELDS = {'tags: ["a,b"]': False, "note: word:": False, 'title: "**bold**"': False}
     # what it says in words: a phrase from it, and the sources that phrase answers for
     DOC_WORDS = (
+        ("The file's first line is exactly `---`",
+         [("---x\na: 1\n---\nx\n", False), ("----\na: 1\n---\nx\n", False), ("--- \na: 1\n---\nx\n", False)]),
         ("not even a space or a byte order mark", [(" ---\na: 1\n---\n", False), ("\ufeff---\na: 1\n---\n", False)]),
         ("which may be the file's last line", [("---\na: 1\n---", True)]),
         ("a colon, one or more spaces and a value", [("---\na:  1\n---\n", True)]),
