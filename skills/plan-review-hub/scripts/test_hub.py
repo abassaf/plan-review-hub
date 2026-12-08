@@ -2691,11 +2691,11 @@ class InProcess(ProjectCase):
 
         return mock.patch.object(serve.HubHandler, "end_headers", write_then_fail)
 
-    def cut_off_status(self, address, path):
+    def cut_off_status(self, address, path, method="GET", body=None):
         """The status of a reply whose body never comes."""
         conn = http.client.HTTPConnection(*address, timeout=2)
         with contextlib.closing(conn):
-            conn.request("GET", path)
+            conn.request(method, path, body)
             resp = conn.getresponse()
             with self.assertRaises(http.client.IncompleteRead):
                 resp.read()
@@ -2902,6 +2902,81 @@ class InProcess(ProjectCase):
         self.assertEqual((status, json.loads(body)), (500, {"ok": False, "error": "could not save"}))
         self.assertEqual(out.getvalue(), "  [feedback] could not save\n")
         self.assertIsNone(serve.get_feedback("alpha"))
+
+    @contextlib.contextmanager
+    def failing_once(self, name, error):
+        """The handler's next call of name raises error."""
+        handler = sys.modules["prh.handler"]
+        real, failures = getattr(handler, name), [error]
+
+        def fail_once(*args, **kwargs):
+            if failures:
+                raise failures.pop()
+            return real(*args, **kwargs)
+
+        with mock.patch.object(handler, name, fail_once):
+            yield
+        self.assertEqual(failures, [])
+
+    SUBMIT = ("/submit", "POST", json.dumps({"planId": "alpha"}))
+    VERSION = ("/version?plan=alpha", "GET", None)
+
+    def first_faults(self):
+        """(request, call that fails, its error, the status, the reply, the log line) for
+        every reply /version and /submit give from an except."""
+        write(self.plans, "alpha/plan.json", {})
+        named = os.path.join(self.state, "feedback", "alpha-marker.json")
+        eio = OSError(errno.EIO, "I/O error", named)
+        denied = PermissionError(errno.EACCES, "Permission denied", named)
+        unread = sys.modules["prh.state"].UnreadableReview()
+        return (
+            (self.VERSION, "plan_dir", eio, 500, "could not read the plans", ""),
+            (self.SUBMIT, "load_plans", denied, 400, str(denied), ""),
+            (self.SUBMIT, "save_feedback", unread, 500, "could not read the saved review",
+             "  [feedback] could not read the saved review\n"),
+            (self.SUBMIT, "save_feedback", eio, 500, "could not save", "  [feedback] could not save\n"),
+        )
+
+    def test_a_failed_version_or_submit_is_answered_on_a_kept_connection(self):
+        faults = self.first_faults()
+        address = self.quiet_server()
+        for (path, method, sent), call, error, status, reply, line in faults:
+            with self.subTest(call=call, error=type(error).__name__):
+                conn = http.client.HTTPConnection(*address, timeout=2)
+                with contextlib.closing(conn), contextlib.redirect_stdout(io.StringIO()) as out:
+                    with self.failing_once(call, error):
+                        conn.request(method, path, sent)
+                        resp = conn.getresponse()
+                        body, sock = resp.read(), conn.sock
+                    self.assertEqual((resp.status, json.loads(body)), (status, {"ok": False, "error": reply}))
+                    self.assertEqual(out.getvalue(), line)
+                    conn.request(method, path, sent)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertIs(conn.sock, sock)
+
+    def assert_a_failed_reply_logs_no_first_error(self, route):
+        faults = [fault for fault in self.first_faults() if fault[0] == route]
+        address = self.serve_in_process(serve.HubHandler, quiet_errors=False)
+        for (path, method, sent), call, error, status, _, line in faults:
+            with self.subTest(call=call, error=type(error).__name__):
+                log = io.StringIO()
+                with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                    with self.failing_once(call, error), self.failing_reply_once():
+                        self.assertEqual(self.cut_off_status(address, path, method, sent), status)
+                    self.assert_only_the_write_is_logged(log.getvalue(), self.root)
+                    if line:
+                        self.assertEqual(log.getvalue().count(line), 1)
+                    else:
+                        self.assertNotIn("[feedback]", log.getvalue())
+                    self.assertEqual(fetch(address[1], path, method, body=sent)[0], 200)
+
+    def test_a_version_500_that_cannot_be_written_logs_no_read_error(self):
+        self.assert_a_failed_reply_logs_no_first_error(self.VERSION)
+
+    def test_a_submit_error_that_cannot_be_written_logs_no_first_error(self):
+        self.assert_a_failed_reply_logs_no_first_error(self.SUBMIT)
 
     def serve_in_process(self, handler, quiet_errors=True):
         server = serve.HubServer(("127.0.0.1", 0), handler)
