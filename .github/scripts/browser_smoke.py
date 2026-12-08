@@ -367,6 +367,13 @@ NEST["later.md"] = "same needle\n"
 LATER += [("same needle", "needle", 1)]
 MUTANTS["cardjoin"] = ("scripts/prh/markdown.py", "text[len(frontmatter):])", '"\\n".join(lines[end + 1:]))',
                        ["text", "notes"])
+# the same two, rendered uncached as text with hub assets is (Sol, #61 cycle 2), and a control
+# that rejoins the text after the card on that branch alone
+NEST["assets.md"] = "---\ntitle: /hub-assets/name\n---\n```\nsame needle\n\n"
+NEST["after.md"] = "same needle\n"
+LATER += [("same needle", "needle", 3)]
+MUTANTS["cardjoinassets"] = ("scripts/prh/markdown.py", "        return _with_card(card, md_to_html(rest))\n",
+                             '        return _with_card(card, md_to_html("\\n".join(rest.splitlines())))\n', ["text", "notes"])
 
 
 def compare(browser, name, main_base, head_base, say):

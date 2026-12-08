@@ -805,6 +805,36 @@ class FrontmatterCard(ProjectCase):
             with self.subTest(text=text):
                 self.assertEqual(self.stripped(markdown._render_text(text)), main_markdown().md_to_html(text))
 
+    def test_every_branch_of_the_file_entry_point_keeps_the_text_after_the_card(self):
+        # md_file_to_html renders text with hub assets, or over CACHE_MAX, on its own, and other
+        # text through _render_text's cache, which misses, hits or renders past CACHE_MAX. Sol
+        # (#61, cycle 2) put the rejoin back on one branch and only the browser noticed, so the
+        # cycle 1 tail goes through the file on each, and the cache's counts show which one ran.
+        markdown, main = sys.modules["prh.markdown"], main_markdown()
+        tail, code = "```\nsame needle\n\n", "<pre class='code-block'><code>same needle\n</code></pre>"
+        cases = (  # branch, value, what comes before the tail, change in (misses, hits, cached)
+            ("hub assets", "/hub-assets/name", "", (0, 0, 0)), ("text over CACHE_MAX", "x", "words\n" * 30000, (0, 0, 0)),
+            ("a cache miss", "x", "", (1, 0, 1)), ("a cache hit", "x", "", (0, 1, 0)),
+            ("HTML over CACHE_MAX", "x", "&" * 30000 + "\n", (1, 0, 0)))
+        markdown._render_text.cache_clear()
+        for branch, value, body, change in cases:
+            source = "---\ntitle: %s\n---\n%s%s" % (value, body, tail)
+            with self.subTest(branch=branch):
+                path, before = write(self.root, "doc.md", source), markdown._render_text.cache_info()
+                page = markdown.md_file_to_html(path)  # as a plan's document is read
+                after = markdown._render_text.cache_info()
+                self.assertEqual((after.misses - before.misses, after.hits - before.hits,
+                                  after.currsize - before.currsize), change)
+                self.assertTrue(CARD in page and page.endswith(code), page[-200:])
+                self.assertEqual(self.stripped(page), main.md_to_html(source))
+                self.assertEqual(markdown.md_file_to_html(path, "utf-8"), page)  # as a research document is
+        # a card whose closing line ends the file, on the cached branch and the uncached one
+        card = ("<hr class='md-hr fm-hr'>\n<p class='fm'><span class='fm-k'>title:</span> "
+                "<span class='fm-v fm-title'>%s</span></p>\n<hr class='md-hr fm-hr'>")
+        for value in ("x", "/hub-assets/name"):
+            with self.subTest(value=value):
+                self.assertEqual(self.render("---\ntitle: %s\n---" % value), card % value)
+
     def test_anything_else_is_main_s_bytes(self):
         hr, end = "<hr class='md-hr'>", "<hr class='md-hr'>\n<p>x</p>"
         for source, expected in (
