@@ -1,6 +1,7 @@
 """What the hub shows: plans (generic and OpenSpec), nested hubs, findings audits
 and research docs, read from disk on every call."""
 import contextlib
+import errno
 import functools
 import hashlib
 import json
@@ -8,10 +9,9 @@ import os
 import re
 import stat
 import sys
-import urllib.parse
 
 from .config import CFG, REPO, _abs, read_text
-from .markdown import _within, hub_asset_file, md_file_to_html
+from .markdown import _within, hub_asset_file, hub_asset_refs, md_file_to_html
 from .mockups import HUB_ASSET_TYPES, resolve_mock_path
 from .state import state_dir
 
@@ -70,6 +70,28 @@ def _metadata(p, is_hub=False):
     if not all(isinstance(p.get(k, ""), str) for k in _TEXT_FIELDS):
         raise ValueError("a text field of plan.json is not a string")
     return p
+
+
+def _open_regular(path, flags):
+    """An opener for a resolved path that gives only a regular file: whatever has taken
+    its place since it was checked is not waited for, followed or read."""
+    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a regular file", path)
+    return fd
+
+
+def _read_plan_json(pdir, is_hub=False):
+    """pdir's plan.json, wherever it links, as the plans are loaded and the version poll
+    reads it: checked (_metadata), or {} when there is no such file. Raises when it
+    cannot be read or is not valid."""
+    path = os.path.join(pdir, "plan.json")
+    if not os.path.isfile(path):
+        return {}
+    if os.path.islink(path):  # O_NOFOLLOW would refuse it; resolving every path is slow
+        path = os.path.realpath(path)
+    return _metadata(json.loads(read_text(path, opener=_open_regular)), is_hub)
 
 
 def hub_plans_dir(segments):
@@ -202,17 +224,14 @@ def _load_generic(plans_dir):
     metadata for it. Leaf loading is unchanged."""
     plans = []
     for name, pdir, is_hub in _entries(plans_dir):
-        pjson = os.path.join(pdir, "plan.json")
-        p = {}
-        if os.path.isfile(pjson):
-            try:
-                p = _metadata(json.loads(read_text(pjson)), is_hub)
-            except Exception:
-                # a leaf with unreadable plan.json is skipped (as before); a sub-hub
-                # still renders using defaults so the level stays navigable
-                if not is_hub:
-                    continue
-                p = {}
+        try:
+            p = _read_plan_json(pdir, is_hub)
+        except Exception:
+            # a leaf with unreadable plan.json is skipped (as before); a sub-hub
+            # still renders using defaults so the level stays navigable
+            if not is_hub:
+                continue
+            p = {}
         if is_hub:
             p["id"] = name
         for k, v in (("id", name), ("num", f"{len(plans)+1:02d}"), ("title", name.replace("-", " ").title()),
@@ -245,13 +264,10 @@ def _load_openspec(changes_dir):
         if not os.path.isdir(cdir):
             continue
         # optional plan.json inside the change dir
-        pjson_path = os.path.join(cdir, "plan.json")
-        p = {}
-        if os.path.isfile(pjson_path):
-            try:
-                p = _metadata(json.loads(read_text(pjson_path)))
-            except Exception:
-                p = {}
+        try:
+            p = _read_plan_json(cdir)
+        except Exception:
+            p = {}
         # infer title/tagline from proposal.md if not set
         proposal_path = os.path.join(cdir, "proposal.md")
         if "title" not in p or "tagline" not in p:
@@ -316,55 +332,42 @@ def file_version(st):
     return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
 
 
-# a Markdown image from the hub's assets, as inline_md and the inline SVG rule read
-# one. No "[" in its text, so a document full of "![" is still searched in one pass
-_HUB_IMAGE = re.compile(r"!\[[^\[\]]*\]\(/hub-assets/([^)\s?#]+)")
-
-
-def _nonblocking(path, flags):
-    # should a FIFO take a file's place after it is checked, opening it still returns
-    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
-
-
-def _shown_files(pdir, folder, listing):
+def _shown_files(pdir, folder):
     """(label, stat) of each file the plan's page shows, found as plan.json names it,
     through whatever hidden or linked folder: its documents, its mockups and the hub
     images in its documents. A name no file can have, a file outside its root, and
-    anything but a regular file is left out, and never opened."""
-    def found(name, root):
+    anything but a regular file is left out, and never read."""
+    def found(name):
         try:
             real = os.path.realpath(os.path.join(pdir, name))
-            if not _within(root, real):
+            if not _within(folder, real):
                 return None
             st = os.lstat(real)
         except (OSError, ValueError):  # missing, or a name with "\0" or a lone surrogate
             return None
         return (real, st) if stat.S_ISREG(st.st_mode) else None
 
-    def text(real):
-        try:
-            return read_text(real, opener=_nonblocking)
-        except Exception:
-            return ""
-
     def listed(value):
         return value if isinstance(value, list) else []
 
-    meta, hit = {}, found("plan.json", listing)
-    if hit:
-        try:
-            meta = _metadata(json.loads(text(hit[0])))
-        except Exception:  # the page takes defaults too, or is not shown
-            pass
+    try:
+        meta = _read_plan_json(pdir)
+    except Exception:  # the page takes defaults too, or is not shown
+        meta = {}
     openspec = os.path.dirname(pdir) == os.path.join(REPO, "openspec", "changes")
     docs = meta.get("docs", list(_OPENSPEC_DOCS) if openspec else [])
     for name in listed(docs):
-        hit = found(name, folder) if isinstance(name, str) else None
+        hit = found(name) if isinstance(name, str) else None
         if not hit:
             continue
+        try:
+            text = read_text(hit[0], opener=_open_regular)
+        except OSError:  # gone, or no longer a regular file
+            continue
+        except Exception:  # not text: it counts, with no images to find
+            text = ""
         yield "doc " + name, hit[1]
-        for ref in dict.fromkeys(_HUB_IMAGE.findall(text(hit[0]))):  # each once
-            ref = urllib.parse.unquote(ref)  # as /hub-assets/ reads its URL
+        for ref in hub_asset_refs(text):
             asset = hub_asset_file(ref)
             if asset and os.path.splitext(asset)[1].lower() in HUB_ASSET_TYPES:
                 with contextlib.suppress(OSError):
@@ -407,8 +410,9 @@ def plan_version(plan_dir):
                             st = os.stat(target)
                 except OSError:
                     continue
-                seen.append(f"{rel} {file_version(st)}")
-        seen += [f"{label} {file_version(st)}" for label, st in _shown_files(plan_dir, folder, listing)]
+                if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):  # no FIFO, socket or device
+                    seen.append(f"{rel} {file_version(st)}")
+        seen += [f"{label} {file_version(st)}" for label, st in _shown_files(plan_dir, folder)]
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 

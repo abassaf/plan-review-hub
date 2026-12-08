@@ -1054,11 +1054,63 @@ class PlanVersion(ProjectCase):
                 with self.subTest(rel=rel):
                     self.assertTrue(self.changed_by(rel, "demo"))
 
+    def test_a_hub_image_counts_whatever_its_alt_text_or_address_looks_like(self):
+        loader = sys.modules["prh.loader"]
+        images = {  # the asset: the Markdown that names it
+            "assets/draft.svg": "![Comparison [draft](/hub-assets/draft.svg)",
+            "assets/open.png": "![a [ b](/hub-assets/open.png)",
+            "assets/shut.png": "![a ] b](/hub-assets/shut.png)",  # not shown: found all the same
+            "assets/nest.png": "![[a [b] c]](/hub-assets/nest.png)",
+            "assets/nul.png": "![n](/hub-\0assets/nul.png)",
+            "assets/dots.png": "![d](/hub-assets/x/../dots.png)",
+            "assets/sub/back.png": "![b](/hub-assets/sub\\back.png)",
+            "assets/linked.png": "[only a link](/hub-assets/linked.png)",  # counted too
+        }
+        for rel in images:
+            write(self.root, rel, SVG if rel.endswith(".svg") else "png")
+        write(self.plans, "a/a.md", "\n\n".join(images.values()))
+        write(self.plans, "a/plan.json", {"docs": ["a.md"]})
+        shown = loader.plan_doc_html(loader.find_plan("a"), "a.md")
+        self.assertIn("md-svg", shown)
+        for src in ("open.png", "nul.png", "x/../dots.png"):
+            self.assertIn(f'src="/hub-assets/{src}"', shown)
+        for rel in images:
+            with self.subTest(rel=rel):
+                self.assertTrue(self.changed_by(rel))
+
+    def test_a_document_of_brackets_is_searched_in_one_pass(self):
+        cases = ["![" * 64000, "[" * 128000, "](/hub-assets/" * 9000, "![](/hub-assets/" * 8000]
+        self.assertEqual(render_in_child(cases, "hub_asset_refs"), [])
+
+    def test_a_plan_json_linked_from_outside_still_names_what_the_page_shows(self):
+        write(self.root, "outside/plan.json", {
+            "docs": [".hidden/a.md"], "mockups": [".hidden/m.html"],
+            "decisions": [{"id": "d", "options": [{"v": "x", "label": "X", "preview": ".hidden/p.html"}]}]})
+        shown = ["plans/a/.hidden/a.md", "plans/a/.hidden/m.html", "plans/a/.hidden/p.html", "assets/.i.png"]
+        for rel in shown:
+            write(self.root, rel, "words\n")
+        write(self.plans, "a/.hidden/a.md", "![i](/hub-assets/.i.png)\n")
+        self.link("outside/plan.json", "plans/a/plan.json")
+        for rel in shown:
+            with self.subTest(rel=rel):
+                self.assertTrue(self.changed_by(rel))
+        self.assertFalse(self.changed_by("outside/plan.json"))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_special_file_in_the_folder_counts_for_nothing(self):
+        write(self.plans, "a/plan.json", {})
+        bare = self.version()
+        fifo = os.path.join(self.plans, "a", "pipe")
+        os.mkfifo(fifo, 0o644)
+        self.link("plans/a/pipe", "plans/a/to-pipe")
+        self.assertEqual(self.version(), bare)
+        os.chmod(fifo, 0o600)
+        self.assertEqual(self.version(), bare)
+
     def test_files_the_page_does_not_show_are_left_alone(self):
         write(self.plans, "a/plan.json", {"docs": ["a.md"]})
-        write(self.plans, "a/a.md", "[a link](/hub-assets/linked.png)\n\n![page](/hub-assets/page.html)\n")
-        for rel in ("plans/a/.drafts/other.md", "plans/a/.other.md", "assets/linked.png",
-                    "assets/page.html", "assets/unused.png"):
+        write(self.plans, "a/a.md", "![page](/hub-assets/page.html)\n")  # a type never served
+        for rel in ("plans/a/.drafts/other.md", "plans/a/.other.md", "assets/page.html", "assets/unused.png"):
             write(self.root, rel, "words\n")
             with self.subTest(rel=rel):
                 self.assertFalse(self.changed_by(rel))
@@ -2451,6 +2503,62 @@ class InProcess(ProjectCase):
         for rel, fd, data in held:
             with self.subTest(read=rel):
                 self.assertEqual(os.read(fd, 100), data)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_what_takes_a_files_place_after_its_check_is_not_read(self):
+        write(self.plans, "a/plan.json", {"docs": [".h/doc.md"]})  # hidden: the walk skips it
+        outside = write(self.root, "outside/o.md", "words")
+        doc = os.path.join(self.plans, "a", ".h", "doc.md")
+        meta = os.path.join(self.plans, "a", "plan.json")
+        _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {
+            "timeout": 5, "log_message": lambda *args: None}))
+
+        def version():
+            status, _, body = fetch(port, "/version?plan=a")
+            self.assertEqual(status, 200)
+            return json.loads(body)["version"]
+
+        os.makedirs(os.path.dirname(doc))
+        absent = version()
+        real_open = os.open
+
+        def after_the_check(path, kind):
+            """version(), with path replaced by kind just before it is opened."""
+            held, target = [], os.path.realpath(path)
+
+            def swapped(name, flags, *args, **kwargs):
+                if name in (path, target) and not held:
+                    if kind == "device":
+                        held.append(None)
+                        return real_open(os.devnull, flags)
+                    os.unlink(target)
+                    if kind == "link":
+                        held.append(None)
+                        os.symlink(outside, target)
+                    else:  # holding both ends: whoever reads it takes the data
+                        os.mkfifo(target)
+                        held.append(real_open(target, os.O_RDWR | os.O_NONBLOCK))
+                        self.addCleanup(os.close, held[0])
+                        os.write(held[0], b"words")
+                return real_open(name, flags, *args, **kwargs)
+
+            with mock.patch.object(os, "open", swapped):
+                result = version()
+            self.assertEqual(len(held), 1, "it was never opened")
+            if held[0] is not None:
+                self.assertEqual(os.read(held[0], 100), b"words")
+            return result
+
+        for kind in ("fifo", "device", "link"):
+            with self.subTest(kind=kind):
+                if kind == "link" and not hasattr(os, "O_NOFOLLOW"):
+                    continue
+                if os.path.lexists(doc):
+                    os.unlink(doc)
+                write(self.plans, "a/.h/doc.md", "words")
+                self.assertEqual(after_the_check(doc, kind), absent)
+        with self.subTest(kind="plan.json"):
+            after_the_check(meta, "fifo")
 
     def test_the_version_answers_for_links_that_lead_out_or_nowhere(self):
         write(self.root, "outside/o.md", "words")
