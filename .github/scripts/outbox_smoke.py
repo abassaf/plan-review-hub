@@ -175,13 +175,13 @@ class Gate:
 HELPERS = """
 window.T = {
   seen: new Set(),
-  select(text) {
+  select(text, nth = 0) {
     document.activeElement?.blur();
     document.querySelectorAll('details').forEach(d => { d.open = true; });
     const w = document.createTreeWalker(document.querySelector('main'), NodeFilter.SHOW_TEXT);
     for (let n; n = w.nextNode();) {
       const i = n.nodeValue.indexOf(text);
-      if (i < 0 || !n.parentNode.closest('[data-srckey]')) continue;
+      if (i < 0 || !n.parentNode.closest('[data-srckey]') || nth--) continue;
       const r = document.createRange(), s = getSelection();
       r.setStart(n, i); r.setEnd(n, i + text.length);
       s.removeAllRanges(); s.addRange(r);
@@ -233,7 +233,11 @@ window.T = {
 new MutationObserver(() => {
   for (const e of document.querySelectorAll('.fb-item:not([data-sync]), .cut-item:not([data-sync])')) T.seen.add(e.textContent);
 }).observe(document, {childList: true, subtree: true});
-addEventListener('pageshow', e => { (window.shows ||= []).push(e.persisted); });
+addEventListener('pageshow', e => {
+  (window.shows ||= []).push(e.persisted);
+  // which pages came back from the history cache, kept past a reload
+  if (e.persisted) sessionStorage.setItem('cached-pages', (sessionStorage.getItem('cached-pages') || '') + location.pathname + ' ');
+});
 """
 NO_STORAGE = """Object.defineProperty(window, 'sessionStorage', {get() { throw new DOMException('blocked', 'SecurityError'); }});"""
 
@@ -274,8 +278,8 @@ class Tab:
         self.run.context.clock.run_for(1)
         self.page.fill(selector, text)
 
-    def select(self, passage):
-        if not self.js("t => T.select(t)", passage):
+    def select(self, passage, nth=0):
+        if not self.js("([t, nth]) => T.select(t, nth)", [passage, nth]):
             raise Failed("select")
         self.page.wait_for_selector("#keep-pop:not([hidden])", timeout=self.run.wait)
 
@@ -852,6 +856,7 @@ def submit_409(run):
     run.must("shows-the-saved-review", tab.field("notes") == "Their first review." and tab.field("rev") == second)
     run.must("the-choice", "You have an unsent draft from" in tab.receipt()
              and tab.js("() => document.querySelector('#notes').disabled"))
+    run.must("the-choice-asks-before-leaving", tab.js("() => T.leaves()"))
     tab.review()
     tab.page.click("#receipt button:has-text('Show my draft')")
     run.must("draft-shown", tab.field("notes") == "My draft notes."
@@ -867,6 +872,43 @@ def submit_409(run):
     tab.page.click("#receipt button:has-text('Discard the draft')")
     run.must("draft-removed", lambda: not tab.stored(":draft:") and tab.field("notes") == "Their second review."
              and not tab.js("() => document.querySelector('#notes').disabled"))
+    # a draft begun now is written against the review shown now
+    tab.review("A fresh draft.")
+    run.must("fresh-draft-has-the-rev-shown", lambda: [json.loads(v)["base"] for v in tab.stored(":draft:").values()] == [tab.field("rev")])
+    tab.reload()
+    run.must("fresh-draft-not-offered-as-older", lambda: tab.field("notes") == "A fresh draft." and "restored" in tab.receipt()
+             and not tab.js("() => document.querySelector('#notes').disabled"))
+    run.must("no-script-error", not tab.errors)
+
+
+def back_draft(run):
+    from playwright.sync_api import Error
+    tab, newer = run.tab, "The newer draft, typed on the later page."
+    run.online_add()
+    tab.review("An older draft.")
+    run.must("older-draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+    tab.open("/plan/beta")
+    tab.open()
+    run.must("draft-on-the-later-page", lambda: tab.field("notes") == "An older draft.")
+    tab.review(newer)
+    run.must("newer-draft-stored", lambda: newer in "".join(tab.stored(":draft:").values()))
+    # Back twice, to the plan's first page: from the history cache it comes back showing the older text
+    for _ in range(2):
+        tab.page.go_back(wait_until="commit")
+        tab.page.wait_for_function("() => window.T && document.readyState === 'complete' && typeof loaded !== 'undefined'")
+    try:
+        tab.page.wait_for_function("t => document.querySelector('#notes')?.value === t", arg=newer, timeout=run.wait)
+    except Error:
+        raise Failed("back-shows-the-newer-draft")
+    tab.js("() => loaded")
+    cached = "/plan/alpha" in (tab.js("() => sessionStorage.getItem('cached-pages')") or "")
+    tab.js("() => { sheet('review'); const t = document.querySelector('#notes'); t.focus(); t.setSelectionRange(t.value.length, t.value.length); }")
+    tab.page.keyboard.type(" And more.")
+    run.must("an-edit-builds-on-the-newer-draft", lambda: newer + " And more." in "".join(tab.stored(":draft:").values()))
+    if cached:
+        run.must("older-text-set-aside", lambda: "[An older draft.]" in tab.banner())
+    run.note("back-draft: the plan's first page %s" % ("came back from the history cache, and was counted" if cached
+                                                       else "was loaded again, not restored"))
     run.must("no-script-error", not tab.errors)
 
 
@@ -938,6 +980,24 @@ def popup_reset(run):
     run.must("kept-through-callbacks", tab.popup() == "Typed, not added.")
     tab.page.click(".kp-feedback")
     run.must("added-with-the-text", lambda: tab.saved("Typed, not added.") and not tab.stored(":pop:"))
+    # the same words elsewhere in the source are another passage: the text is set aside, not carried over
+    tab.select("stays as written")
+    tab.fill(".kp-comment", "For the first place.")
+    tab.select("stays as written", 1)
+    run.must("not-carried-to-the-same-words-elsewhere", lambda: tab.popup() == "" and "[For the first place.]" in tab.banner())
+    tab.page.click(".toasts button:has-text('Dismiss')")
+    # Escape while the slot cannot be removed: the popup closes, and its text shows until it can be dismissed
+    tab.fill(".kp-comment", "Cancel fails.")
+    tab.js(NO_REMOVAL)
+    tab.page.keyboard.press("Escape")
+    run.must("failed-cancel-shows", lambda: tab.popup() is None and "Unsent text, 1 of 1" in tab.banner()
+             and "[Cancel fails.]" in tab.banner())
+    run.must("failed-cancel-asks-before-leaving", tab.js("() => T.leaves()"))
+    tab.page.click(".toasts button:has-text('Dismiss')")
+    run.must("dismiss-says-why", lambda: "Not dismissed" in tab.banner())
+    tab.js(REMOVAL)
+    tab.page.click(".toasts button:has-text('Dismiss')")
+    run.must("dismissed-once-it-can-be", lambda: "Unsent text" not in tab.banner() and not tab.stored(":pop:"))
     run.must("no-script-error", not tab.errors)
 
 
@@ -1253,7 +1313,7 @@ CHECKS = [
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
     ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
-    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("two-tab-drafts", two_tab_drafts),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
@@ -1269,7 +1329,7 @@ STUB = {
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save",
-    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
+    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
 MUTATIONS = [
     ("a new cid for each attempt after the first", "await post(e.u, e.b)",

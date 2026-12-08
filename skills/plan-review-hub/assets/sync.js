@@ -1,13 +1,13 @@
 /* The outbox and drafts, per tab: references/outbox-design.md. Runs after hub.js and uses its names. */
 {
-const K = 'prh:' + HUB + ':2:', P = 'pop:' + PAGE, E = 'ed:' + PAGE, ADD = '/anno-feedback-add', CUT = '/anno-removed-add';
+const K = 'prh:' + HUB + ':2:', P = 'pop:' + PAGE, E = 'ed:' + PAGE, D = form && 'draft:' + form.planId.value, ADD = '/anno-feedback-add', CUT = '/anno-removed-add';
 const OTHER = 'this page is from a different hub', CANT = 'this browser could not remove it', AUTH = 'Sign in again with the hub link';
 const SAVE = 'The hub could not save';
-// kept: what the tab holds; mem: its keys that did not read back, 1 if storage may hold one; done: ids no list speaks for
+// kept: the tab's text; mem: keys not read back (1: storage may hold one); done: ids no list speaks for
 const kept = new Map(), mem = new Map(), q = new Map(), done = new Set(), es = () => [...q.values()];
 const tiny = one('.toast small'), stack = one('.toasts') || BODY.appendChild(el('div', 'toasts')), box = el('div');
 const forget0 = forget, draw = render, evaluate = evaluateSelection;
-let hold, going, ready, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
+let hold, going, ready, stale, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
 
 // every access is guarded and read back
 const raw = k => { try { return sessionStorage.getItem(k); } catch {} };
@@ -28,7 +28,9 @@ const del = k => {
   return ok;
 };
 const lose = (quote, t) => put('lost:' + (Date.now() * 100 + lostN++), JSON.stringify({q: quote, t}));  // in the order lost
-const lost = () => [...kept.keys()].filter(k => k.startsWith('lost:')).sort();
+// and a closed popup's slot that could not be removed
+const lost = () => [...kept.keys()].filter(k => k.startsWith('lost:') || k === P && ready && POP.hidden).sort();
+const slots = () => '' + [D, P, E].map(k => kept.get(k));
 
 // a stored add is checked before it is used
 const entry = (k, v) => {
@@ -38,17 +40,20 @@ const entry = (k, v) => {
         && /^\/(?![/\\])/.test(at) && (!cut || b.id === 'r_' + cid)) return {k, u, b, at, cut, cid, id: cut ? b.id : 'fb_' + cid};
   } catch {}
 };
-// storage again: an add no longer there was settled or discarded by a later page in this tab
+// storage again: a later page of this tab settled or discarded an add that is gone
 const sync = () => {
   let keys;
   try { keys = Object.keys(sessionStorage).sort(); } catch {}
   if (hold = !keys) return;
+  const was = slots();
   for (const k of kept.keys()) if (!mem.has(k) && !keys.includes(K + k)) kept.delete(k);
   for (const key of keys) {
     // a pause that cannot be read is still a pause
     const k = key.slice(K.length), v = key.startsWith(K) && !mem.has(k) && (raw(key) ?? k === 'pause');
     if (v) kept.set(k, v);
   }
+  // only a later page of this tab does that
+  stale ||= ready && was !== slots();
   for (const [k, e] of q) if (!kept.has(k)) q.delete(k), done.add(e.id), forget0(e.id);
   for (const [k, v] of kept) {
     const e = !q.has(k) && entry(k, v);
@@ -92,7 +97,7 @@ const rest = (s, secs) => {
   if (s) next = Date.now() + wait * 1e3, timer = setTimeout(drain, wait * 1e3);
   paint();
 };
-// whatever goes wrong, the loop is let go and tries again
+// whatever goes wrong, the loop is let go
 const drain = now => go(now).catch(() => rest(SAVE));
 const go = async now => {
   if (now) next = 0;
@@ -114,7 +119,7 @@ const go = async now => {
     e.on = 0;
     if (s === 200 && r.id === e.id && (r.deleted === true || r.ok !== false && (e.cut || r.ok === true))) {
       q.delete(e.k); done.add(e.id); del(e.k);
-      // deleted is read first: saved by an earlier try, deleted since
+      // read first: saved by an earlier try, deleted since
       if (r.deleted === true) forget0(e.id);
       else if (it) delete it._sync, delete it._why;
     } else if (s === 401) return rest(AUTH, 16);
@@ -166,20 +171,20 @@ const banner = () => {
     const d = parse(gone[0]) || {}, ta = el('textarea'), why = el('small');
     ta.readOnly = true; ta.value = d.t;
     cards.push(card(el('span', '', 'Unsent text, 1 of ' + gone.length), btn('Dismiss', 'btn btn-sm btn-outline',
-      () => del(gone[0]) || (why.textContent = 'Not dismissed: ' + CANT)), el('small', '', d.q), ta, why));
+      () => del(gone[0]) || (why.textContent = 'Not dismissed: ' + CANT)), el('small', '', d.q ?? d.s?.text), ta, why));
   }
   box.replaceChildren(...cards);
 };
 box.style.display = 'contents'; stack.prepend(box);
-// the stack scrolls within the viewport, above the tab bar and above a popup docked on a phone
+// the stack scrolls inside the viewport, above the tab bar and a docked popup
 const lift = () => {
   const up = POP.hidden || POP.style.top ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
   stack.style.cssText = `display:grid;gap:8px;overflow:auto;bottom:calc(${up});max-height:calc(100dvh - (${up}) - 16px)`;
-  // a sheet as wide as the screen ends above the stack, clear of its buttons
+  // a full-width sheet ends above the stack, clear of its buttons
   const h = innerWidth > 900 ? 0 : stack.offsetHeight;
   all('.sheet').forEach(s => s.style.paddingBottom = (h && h + 24) + 'px');
 };
-new MutationObserver(lift).observe(POP, {attributes: true});
+new MutationObserver(() => { lift(); banner(); }).observe(POP, {attributes: true});
 new ResizeObserver(lift).observe(stack);
 
 // the popup's text outlives main's resets of its box
@@ -187,9 +192,10 @@ COMMENT.addEventListener('input', () => COMMENT.value && snap ? put(P, JSON.stri
 evaluateSelection = t => {
   evaluate(t);
   const d = parse(P);
-  if (!d) return;
-  if (snap && !POP.hidden && snap.srckey === d.s.srckey && snap.text === d.s.text) COMMENT.value ||= d.t;
-  else lose(d.s.text, d.t), del(P);
+  if (!d || t?.closest?.('.toasts')) return;
+  if (snap && !POP.hidden && snap.srckey === d.s.srckey && snap.text === d.s.text && snap.gstart === d.s.gstart) COMMENT.value ||= d.t;
+  // set aside; a closed popup's slot that cannot be removed is its own card
+  else if (del(P) || !POP.hidden) lose(d.s.text, d.t);
 };
 on('keydown', e => { if (e.key === 'Escape' && !POP.hidden) del(P); }, true);
 // editors' text, as typed and as they open and close
@@ -210,15 +216,23 @@ stay = () => {
   tiny.textContent = 'Not reloaded: this browser could not keep your unsent text.';
   return 1;
 };
-unsent.push(() => q.size || lost()[0]);
+unsent.push(() => q.size || lost()[0] || kept.has(D));
 addEventListener('pagehide', () => { epoch++; going = 0; clearTimeout(timer); for (const e of q.values()) e.on = 0; });
-addEventListener('pageshow', () => drain());
+// back from the history cache behind a later page: its text wins, this page's is set aside, and the page loads again
+const back = () => {
+  const has = saved + slots(), aside = t => t && !has.includes(JSON.stringify(t).slice(1, -1)) && lose('', t);
+  if (form) [values().notes, ...Object.values(values().decisionNotes)].map(aside);
+  POP.hidden || aside(COMMENT.value);
+  notes.map(x => aside(x._draft));
+  if (!mem.size) unsent.length = 0, location.reload();
+};
+addEventListener('pageshow', () => { drain(); stale && back(); });
 addEventListener('online', () => drain());
 on('visibilitychange', () => doc.hidden || drain());
 drain();
 
 if (form) {
-  const D = 'draft:' + form.planId.value, shown = form.rev.value, submit = form.onsubmit, rec = kept.get(D), d = parse(D);
+  const shown = form.rev.value, submit = form.onsubmit, rec = kept.get(D), d = parse(D);
   const receipt = byId('receipt'), lock = off => { for (const f of form.elements) f.disabled = off; };
   let base = d ? d.base : shown;
   const fill = v => {
@@ -232,7 +246,7 @@ if (form) {
     for (const k in v.decisionNotes) if (!form['decnote__' + k]) form.notes.value += '\n' + v.decisionNotes[k];
     form.onchange?.();
   };
-  // base: the saved review the text was written against; only a saved submit changes it
+  // base: the saved review the text was written against
   keep = () => {
     if (form.notes.disabled) return;
     if (!receipt.matches('.err')) say('');
@@ -247,7 +261,7 @@ if (form) {
   try {
     const at = new Date(d.t).toTimeString().slice(0, 5);
     // only the record the button was drawn for
-    const drop = () => kept.get(D) === rec && del(D) ? (lock(false), fill(JSON.parse(saved)), say('')) : receipt.append(' Not discarded: ' + CANT);
+    const drop = () => kept.get(D) === rec && del(D) ? (base = form.rev.value, lock(false), fill(JSON.parse(saved)), say('')) : receipt.append(' Not discarded: ' + CANT);
     if (JSON.stringify(d.v) === saved) del(D);
     else if (base === shown) fill(d.v), say('', 'Unsent draft from ' + at + ' restored. ', btn('Discard draft', 'btn btn-sm btn-outline', drop));
     else {
@@ -267,6 +281,7 @@ loaded.then(() => {
   try {
     const c = one('[data-srckey="' + CSS.escape(d.s.srckey) + '"]'), len = d.s.text.length, txt = textOf(c), r = doc.createRange();
     const a = txt.substr(d.s.gstart, len) === d.s.text ? d.s.gstart : txt.indexOf(d.s.text);
+    if (a !== d.s.gstart) d.s.gstart = a, put(P, JSON.stringify(d));
     const at = n => { const w = doc.createTreeWalker(c, 4); let node; while ((node = w.nextNode()).length < n) n -= node.length; return [node, n]; };
     r.setStart(...at(a)); r.setEnd(...at(a + len));
     for (let p = c; p = p.parentElement?.closest('details');) p.open = true;
