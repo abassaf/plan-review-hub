@@ -598,6 +598,46 @@ class CostTests(ReviewPageCase):
         # 5 modified, 5 renamed and 2 new Markdown files drew on a budget, and none spent a unit
         self.assertEqual([(b.left, b.spent) for b in spy.budgets], [(0, 0)] * 12)
 
+    def test_nested_lists_starts_and_frontmatter_never_reach_the_plan_renderer(self):
+        # a changed file's views draw each item and the frontmatter as blocks of their own (#47):
+        # the plan renderer never runs, and the HTML and the units charged are main's (c4d3993)
+        from prh import loader, markdown, pages, review
+        before = "---\ntitle: \"Old\"\ntags: [a, b]\n---\n# T\n\n- one\n  - two\n    3. three\n1. x\n\n7. seven\n8. eight\n"
+        after = before.replace("Old", "New").replace("two", "deux").replace("8. eight", "9. nine")
+        fail = mock.Mock(side_effect=AssertionError("the plan renderer ran"))
+        patches = [mock.patch.object(markdown, "md_to_html", fail), mock.patch.object(markdown, "md_file_to_html", fail),
+                   mock.patch.object(loader, "md_file_to_html", fail), mock.patch.object(pages, "md_file_to_html", fail)]
+        li = "<div class='li d%s' data-m='%s'>%s</div>"
+        side = ("<div class='rs r{0}' data-srckey='rev#{0}:{1}' data-srclabel='{1}{2}'>")
+        changed = (VIEWS.format(n=1) + "<div class='rd'>" + side.format("b", "n.md", " (before)")
+                   + "<i class='rh' data-h='Before'></i><pre class='code-block x'><code><del class='l'>title: "
+                   "\"<b>Old</b>\"\n</del>tags: [a, b]\n</code></pre><h3 class='md-h'>T</h3>"
+                   + li % (0, "&bull;", "one") + "<div class='ph'></div>" + li % ("1 d", "&bull;", "two")
+                   + li % (2, "3.", "three") + li % (0, "1.", "x") + li % (0, "7.", "seven") + "<div class='ph'></div>"
+                   + li % ("0 d", "8.", "eight") + "</div>"
+                   + side.format("a", "n.md", "") + "<i class='rh' data-h='After'></i>"
+                   "<pre class='code-block x'><code><del class='l' data-t='title: &quot;Old&quot;'></del><ins class='l'>"
+                   "title: \"<b>New</b>\"\n</ins>tags: [a, b]\n</code></pre><h3 class='md-h'>T</h3>"
+                   + li % (0, "&bull;", "one") + li % ("1 n", "&bull;", "deux") + "<div class='g' data-t='two'></div>"
+                   + li % (2, "3.", "three") + li % (0, "1.", "x") + li % (0, "7.", "seven")
+                   + li % ("0 n", "9.", "nine") + "<div class='g' data-t='eight'></div></div></div></div>")
+        new = ("<div class='rd'>" + side.format("a", "new.md", "") + "<pre class='code-block'><code>title: \"New\"\n"
+               "tags: [a, b]\n</code></pre><h3 class='md-h'>T</h3>" + li % (0, "&bull;", "one")
+               + li % (1, "&bull;", "deux") + li % (2, "3.", "three") + li % (0, "1.", "x") + li % (0, "7.", "seven")
+               + li % (0, "9.", "nine") + "</div></div>")
+        for entry, golden, spent in ((self.entry("n.md", before, after), changed, 418542),
+                                     (dict(self.entry("new.md", None, after), status="A"), new, 97828)):
+            with self.subTest(path=entry["path"]), Spy() as spy:
+                for p in patches:
+                    p.start()
+                try:
+                    self.assertEqual(self.body(entry), golden)  # body() draws afresh: a cold view
+                finally:
+                    for p in reversed(patches):
+                        p.stop()
+                self.assertEqual([b.spent for b in spy.budgets], [spent])
+        self.assertEqual(fail.call_count, 0)
+
     def boundaries(self, draw):
         """(the output, [(units spent once a step was charged, the step)]) of draw()
         with nothing to stop it."""

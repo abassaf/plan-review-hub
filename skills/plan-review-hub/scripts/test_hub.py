@@ -55,6 +55,22 @@ serve = load_serve()
 import hubctl  # noqa: E402  (load_serve put this folder on the path)
 from prh import tokens  # noqa: E402
 
+# a byte copy of prh/markdown.py at c4d3993: the renderer notes saved before #47 were
+# anchored to, kept to compare with and never under test
+MAIN_MARKDOWN = os.path.join(HERE, "testdata", "markdown_c4d3993.py")
+MAIN_BLOB = "0a088efd480054abb5b62981ff8cb7d3af7fd049"  # its git blob id at c4d3993
+
+
+def main_markdown():
+    """The pinned renderer, loaded once as prh.markdown_c4d3993 (it imports prh.config)."""
+    name = "prh.markdown_c4d3993"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, MAIN_MARKDOWN)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
 
 def write(root, rel, content):
     path = os.path.join(root, rel)
@@ -460,6 +476,12 @@ class DesignSystem(unittest.TestCase):
 class MarkdownGoldens(ProjectCase):
     def check(self, source, expected):
         self.assertEqual(serve.md_to_html(source), expected)
+
+    def test_the_pinned_main_renderer_is_c4d3993s(self):
+        with open(MAIN_MARKDOWN, "rb") as f:
+            data = f.read()
+        self.assertEqual(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest(), MAIN_BLOB)
+        self.assertEqual(main_markdown().md_to_html("- a\n  - b"), "<ul class='md-ul'>\n<li>a</li>\n<li>b</li>\n</ul>")
 
     def test_headings(self):
         self.check("# One\n## Two\n### Three\n#### Four\n##### Five", "\n".join([

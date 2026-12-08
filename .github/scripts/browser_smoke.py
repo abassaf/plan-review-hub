@@ -8,12 +8,17 @@ A page that loads with a 200, still reads and fails one of those content checks 
 run's output holds that line, once, for every page in both browsers. The run's exit status
 says nothing there, as a browser that cannot start or dies on the way fails too.
 
+Then the same plans are read from a hub on main's renderer and one on head's, at three widths
+(#47). --mutant NAME makes one of MUTANTS in head's copy and runs only that comparison;
+--check-mutant NAME FILE passes only when its output fails each check the mutant targets.
+
 Needs Playwright for Python, which never ships with the skill."""
 import collections
 import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,12 +32,12 @@ sys.path.insert(0, SCRIPTS)
 import bench_hub  # noqa: E402  (builds the synthetic bench project)
 
 
-def serve(plans, state, *extra):
+def serve(plans, state, *extra, scripts=SCRIPTS, log=None):
     """A hub on 127.0.0.1 and a free port; (process, base URL)."""
-    log = state + ".log"
+    log = log or state + ".log"
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
     with open(log, "w") as out:  # the child's own handle: reading never moves its offset
-        proc = subprocess.Popen([sys.executable, "-u", os.path.join(SCRIPTS, "serve.py"),
+        proc = subprocess.Popen([sys.executable, "-u", os.path.join(scripts, "serve.py"),
                                  "--host=127.0.0.1", "--port=0", "--plans=" + plans,
                                  "--state=" + state, *extra], stdout=out, stderr=subprocess.STDOUT, env=env)
     deadline = time.time() + 10
@@ -191,16 +196,187 @@ def check_output(output, expected):
             + ["not expected: " + line for line in (got - want).elements()])
 
 
+# ─── #47: a page from head keeps main's text ─────────────────────────────────
+# Notes are anchored to a document's text. A hub on main's renderer (c4d3993's, from its byte
+# copy in testdata) and one on head's serve the same plans and one state folder. Each pass,
+# one browser at one width, reads a plan of its own, so its notes start from none.
+WIDTHS = (320, 360, 1280)
+NEST = {"plain.md": "# Plain\n\nA paragraph of words.\n\n- one\n- two\n"}  # each compared plan's documents
+NOTES = [("paragraph of", "words")]  # a note from the first `from` to the end of the first `to` after it
+CHECKS = {}  # name: JS that holds on every load of a head page
+STEADY = {}  # name: JS whose value is the same on every load of a head page, before notes and after
+MUTANTS = {}  # name: (file in the skill, its text, the replacement, the checks it must fail)
+
+READY = "!!document.querySelector('input[name=theme]').onchange"
+OPEN = "document.querySelectorAll('details').forEach(d => { d.open = true; })"
+TEXT = "[...document.querySelectorAll('[data-srckey]')].map(e => e.textContent)"
+# selects [from, to) of the documents' text, with a range as a reader's would be, and saves it
+SAVE = """([from, to]) => {
+  const c = document.querySelector('.anno-content'), walk = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+  const r = document.createRange();
+  for (let pos = 0, n, started = false; (n = walk.nextNode()); pos += n.nodeValue.length) {
+    if (!started && from < pos + n.nodeValue.length) r.setStart(n, from - pos), started = true;
+    if (to <= pos + n.nodeValue.length) { r.setEnd(n, to - pos); break; }
+  }
+  getSelection().removeAllRanges();
+  getSelection().addRange(r);
+  document.body.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+  document.querySelector('#keep-pop .kp-feedback').click();
+}"""
+SAVED = "!document.querySelector('[data-sync]')"
+# each saved note is drawn where it was saved, over exactly its text, and can be seen
+RESTORED = """async ([page, asked]) => {
+  const items = (await (await fetch('/anno-feedback?page=' + encodeURIComponent(page))).json()).items || [];
+  const c = document.querySelector('.anno-content'), bad = [];
+  if (items.length !== asked.length) bad.push(items.length + ' notes saved, not ' + asked.length);
+  for (const it of items) {
+    const spans = [...document.querySelectorAll('span.anno[data-anno-id="' + CSS.escape(it.id) + '"]')];
+    const before = document.createRange();
+    if (spans.length) before.setStart(c, 0), before.setEndBefore(spans[0]);
+    const seen = s => getComputedStyle(s).visibility !== 'hidden'
+      && [...s.getClientRects()].some(b => b.width > 0 && b.height > 0);
+    if (!spans.length || spans.map(s => s.textContent).join('') !== it.selection
+        || before.toString().length !== it.gstart) bad.push('not drawn at its offsets: ' + JSON.stringify(it.selection));
+    else if (spans.some(s => s.textContent.trim() && !seen(s))) bad.push('not seen: ' + JSON.stringify(it.selection));
+    if (!asked.includes(it.selection.trim())) bad.push('saved as other text: ' + JSON.stringify(it.selection));
+  }
+  return bad;
+}"""
+
+
+def nest_fail(browser, width, check):
+    return "PAGE-FAIL %s /plan/nest@%d %s" % (browser, width, check)
+
+
+def expected_from_mutant(name):
+    """What a --mutant run must report: each check it targets fails at every width, in both browsers."""
+    return [nest_fail(b, w, c) for b in BROWSERS for w in WIDTHS for c in MUTANTS[name][3]]
+
+
+def skill_copy(dest, edits):
+    """A copy of the skill, with each (file, text, replacement) made; its scripts folder. A text
+    that is not there exactly once stops the run, so a mutant can never quietly test nothing."""
+    shutil.copytree(SKILL, dest, ignore=shutil.ignore_patterns("__pycache__", "examples"))
+    for rel, old, new in edits:
+        with open(os.path.join(dest, rel), encoding="utf-8") as f:
+            text = f.read()
+        if text.count(old) != 1:
+            sys.exit("%s holds %r %d times, not once" % (rel, old, text.count(old)))
+        with open(os.path.join(dest, rel), "w", encoding="utf-8") as f:
+            f.write(text.replace(old, new))
+    return os.path.join(dest, "scripts")
+
+
+def nest_hubs(work, mutant):
+    """Main's hub and head's (with the mutant made, if any), over one plan per pass."""
+    plans = os.path.join(work, "nest", "plans")
+    for browser in BROWSERS:
+        for width in WIDTHS:
+            docs = dict(NEST, **{"plan.json": json.dumps({"title": "Nest", "docs": list(NEST)})})
+            for name, text in docs.items():
+                os.makedirs(os.path.join(plans, "nest-%s-%d" % (browser, width)), exist_ok=True)
+                with open(os.path.join(plans, "nest-%s-%d" % (browser, width), name), "w", encoding="utf-8") as f:
+                    f.write(text)
+    main = skill_copy(os.path.join(work, "main-skill"), [])
+    shutil.copyfile(os.path.join(SCRIPTS, "testdata", "markdown_c4d3993.py"), os.path.join(main, "prh", "markdown.py"))
+    head = skill_copy(os.path.join(work, "head-skill"), [MUTANTS[mutant][:3]]) if mutant else SCRIPTS
+    state = os.path.join(work, "nest", "state")
+    return [serve(plans, state, scripts=s, log=os.path.join(work, n + ".log")) for n, s in (("main", main), ("head", head))]
+
+
+def compare(browser, name, main_base, head_base, say):
+    """At each width: main's page and head's hold the same text; notes saved on each are drawn
+    on head's where they were saved, and seen; and the checks hold on every load of head's."""
+    from playwright.sync_api import Error
+    for width in WIDTHS:
+        failed = set()
+
+        def fail(check, why, width=width, failed=failed):
+            say("%s at %d px: %s" % (check, width, why))
+            if check not in failed:
+                failed.add(check)
+                print(nest_fail(name, width, check), flush=True)
+
+        pid = "nest-%s-%d" % (name, width)
+        main, head = (browser.new_page(viewport={"width": width, "height": 800}) for _ in "mh")
+        for page in (main, head):
+            page.on("pageerror", lambda e: say("page error: %s" % e))
+            page.on("console", lambda m: m.type == "error" and say("console error: " + m.text))
+        steady = {}
+
+        def load(page, url):
+            page.goto(url)
+            page.wait_for_function(READY, timeout=5000)
+            page.evaluate(OPEN)
+
+        def look():  # the checks, on head's page as it now is
+            for check, script in CHECKS.items():
+                if not head.evaluate(script):
+                    fail(check, "does not hold")
+            for check, script in STEADY.items():
+                value = head.evaluate(script)
+                if steady.setdefault(check, value) != value:
+                    fail(check, "moved: %s, then %s" % (steady[check], value))
+
+        def notes(page):  # saves each note of NOTES on page; the text of each
+            text, asked = page.evaluate(TEXT)[0], []
+            for start, end in NOTES:
+                at = text.index(start)
+                to = text.index(end, at) + len(end)
+                asked.append(text[at:to].strip())
+                page.evaluate(SAVE, [at, to])
+                page.wait_for_function(SAVED, timeout=5000)
+            return asked
+
+        def restored(asked):
+            load(head, head.url)
+            try:
+                head.wait_for_function("n => document.querySelectorAll('span.anno').length >= n", arg=len(asked), timeout=5000)
+            except Error:
+                pass  # RESTORED says which notes were not drawn
+            for why in head.evaluate(RESTORED, [pid, asked]):
+                fail("notes", why)
+            look()
+
+        try:
+            load(head, head_base + "/plan/" + pid)
+            look()
+            load(main, main_base + "/plan/" + pid)
+            if main.evaluate(TEXT) != head.evaluate(TEXT):
+                fail("text", "head's text is not main's")
+            asked = notes(main)  # offsets from main's page
+            restored(asked)
+            asked += notes(head)
+            look()
+            restored(asked)
+        except (Error, ValueError) as exc:
+            fail("run", str(exc).splitlines()[0])
+        print("FAIL" if failed else "ok", "%s /plan/nest@%d" % (name, width), flush=True)
+        main.close()
+        head.close()
+
+
 def main():
     if sys.argv[1:2] == ["--check-stub"]:
         with open(sys.argv[2], encoding="utf-8") as f:
             wrong = check_output(f.read(), expected_from_stub())
         print("\n".join(wrong) or "the control holds: every stub page failed its heading check in both browsers")
         return 1 if wrong else 0
+    if sys.argv[1:2] == ["--list-mutants"]:
+        print(" ".join(MUTANTS))
+        return 0
+    if sys.argv[1:2] == ["--check-mutant"]:
+        with open(sys.argv[3], encoding="utf-8") as f:
+            wrong = check_output(f.read(), expected_from_mutant(sys.argv[2]))
+        print("\n".join(wrong) or "the control holds: mutant %s failed its checks at every width" % sys.argv[2])
+        return 1 if wrong else 0
     from playwright.sync_api import Error, TimeoutError as WaitedTooLong, sync_playwright
     work = tempfile.mkdtemp(prefix="prh-browser-")
     examples = os.path.join(SKILL, "examples")
-    if "--stub" in sys.argv:
+    mutant = sys.argv[2] if sys.argv[1:2] == ["--mutant"] else None
+    if mutant:
+        hubs, base, bench = [], None, None
+    elif "--stub" in sys.argv:
         hubs, base = stub()
         bench = base + STUB_BENCH
     else:
@@ -216,11 +392,16 @@ def main():
                       "--audits=" + os.path.join(examples, "audits")),
                 serve(os.path.join(work, "bench", "plans"), os.path.join(work, "bench", "state"))]
         (_, base), (_, bench) = hubs
-    pages = pages_for(base, bench)
+    pages = pages_for(base, bench) if not mutant else []
+    nest = nest_hubs(work, mutant) if "--stub" not in sys.argv else []
+    hubs += nest
     problems = []
     with sync_playwright() as p:
         for kind in (getattr(p, name) for name in BROWSERS):
             browser = kind.launch()
+            if nest:
+                compare(browser, kind.name, nest[0][1], nest[1][1],
+                        lambda what, w=kind.name + " /plan/nest": problems.append("%s: %s" % (w, what)))
             for url, heading, script in pages:
                 page = browser.new_page(**({"viewport": PHONE} if url.endswith("/plan/wrap") else {}))
                 where = "%s %s" % (kind.name, url)
