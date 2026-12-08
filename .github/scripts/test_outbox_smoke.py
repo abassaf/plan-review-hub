@@ -11,15 +11,16 @@ sys.path.insert(0, HERE)
 import outbox_smoke  # noqa: E402
 
 LAST = "OUTBOX-FAIL webkit 1280 bad-entry valid-add-sent"
+DONE = ["OUTBOX-DONE chromium", "OUTBOX-DONE webkit"]
 
 
 class StubControl(unittest.TestCase):
     def setUp(self):
         self.expected, self.passes = outbox_smoke.expected_from_stub(), outbox_smoke.passes_from_stub()
 
-    def wrong(self, lines, passes=None):
+    def wrong(self, lines, passes=None, done=DONE):
         output = "\n".join((self.passes if passes is None else passes) + lines
-                           + ["note webkit 1280 history: not seen", "136 assertions failed"])
+                           + ["note webkit 1280 history: not seen", "136 assertions failed"] + done)
         return outbox_smoke.check_output(output, self.expected, self.passes)
 
     def test_every_check_but_the_editor_fix_names_the_assertion_an_empty_script_fails(self):
@@ -58,6 +59,17 @@ class StubControl(unittest.TestCase):
         error = "ERROR webkit 360 history: Page.click: Timeout 30000ms exceeded."
         self.assertEqual(self.wrong(self.expected + [error]), ["browser error: " + error])
 
+    def test_a_browser_that_did_not_run_to_the_end_fails(self):  # the record comes after Playwright's shutdown
+        self.assertEqual(self.wrong(self.expected, done=DONE[:1]), ["missing: OUTBOX-DONE webkit"])
+        self.assertEqual(self.wrong(self.expected, done=[]), ["missing: " + line for line in DONE])
+        self.assertEqual(self.wrong(self.expected, done=DONE + DONE[:1]), ["not expected: OUTBOX-DONE chromium"])
+
+    def test_a_traceback_after_every_expected_line_fails(self):
+        error = "Traceback (most recent call last):"
+        self.assertEqual(self.wrong(self.expected, done=DONE[:1] + [error, "IndexError: pop from empty list"]),
+                         ["missing: OUTBOX-DONE webkit", "browser error: " + error])
+        self.assertEqual(self.wrong(self.expected + [error]), ["browser error: " + error])
+
     def test_another_assertion_of_the_same_check_fails(self):
         other = LAST.replace("valid-add-sent", "online-add")
         self.assertEqual(self.wrong(self.expected[:-1] + [other]), ["missing: " + LAST, "not expected: " + other])
@@ -70,8 +82,9 @@ class StubControl(unittest.TestCase):
         self.assertEqual(self.wrong(self.expected + [LAST]), ["not expected: " + LAST])
 
     def test_the_command_exits_1_unless_the_output_is_right(self):
-        for lines, code in ((self.expected + self.passes, 0), (self.expected[1:] + self.passes, 1), (self.expected, 1),
-                            (self.expected + self.passes + ["ERROR chromium 360 discard: closed"], 1)):
+        whole = self.expected + self.passes
+        for lines, code in ((whole + DONE, 0), (whole[1:] + DONE, 1), (self.expected + DONE, 1), (whole, 1), (whole + DONE[1:], 1),
+                            (whole + DONE + ["ERROR chromium 360 discard: closed"], 1)):
             with tempfile.TemporaryDirectory() as folder:
                 log = os.path.join(folder, "stub.log")
                 with open(log, "w", encoding="utf-8") as f:
@@ -86,7 +99,7 @@ class Mutations(unittest.TestCase):
         with open(os.path.join(outbox_smoke.SKILL, "assets", "sync.js"), encoding="utf-8") as f:
             source = f.read()
         names = [name for name, _ in outbox_smoke.CHECKS]
-        self.assertEqual(len(outbox_smoke.MUTATIONS), 23)
+        self.assertEqual(len(outbox_smoke.MUTATIONS), 24)
         for rule, old, new, check in outbox_smoke.MUTATIONS:
             with self.subTest(rule=rule):
                 changed = outbox_smoke.mutated(source, old, new)

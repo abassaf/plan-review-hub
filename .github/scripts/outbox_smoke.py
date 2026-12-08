@@ -8,7 +8,8 @@ error, sync.js or not.
 
 --stub serves an empty sync.js, the control: --check-stub FILE passes only when that run's
 output holds, once each and no other, the line of the one assertion each check names in
-STUB, and no browser error. The editor fix is in hub.js, so "editor-fix" has no line there:
+STUB, no browser error or traceback, and each browser's "OUTBOX-DONE <browser>", which is
+printed only after Playwright has shut down. The editor fix is in hub.js, so "editor-fix" has no line there:
 it must pass, in each browser at each width.
 
 --mutations serves sync.js with one rule broken at a time; each must fail its named check.
@@ -909,7 +910,7 @@ def history(run):
     run.must("settled-add-not-sent", len(run.gate.sent(cid)) == tries)
     run.must("its-note-left", not tab.note("Stored one."))
     run.must("no-script-error", not tab.errors)
-    # the same through a real back and forward, counted only if the page did come from the cache
+    # the same through a real back and forward: Chromium must bring the page back from its cache
     run.gate.rest = "down"
     tab.reload()
     tab.comment(PASSAGES[3], "Stored two.")
@@ -926,6 +927,8 @@ def history(run):
     tab.page.go_back(wait_until="commit")  # a page from the cache fires no load event
     tab.page.wait_for_function("() => window.shows && document.readyState === 'complete' && typeof loaded !== 'undefined'")
     cached = tab.js("() => window.shows.at(-1)")
+    if run.browser == "chromium" and not cached:
+        raise Failed("a-real-history-restore-in-chromium")
     if cached:
         run.skip(20)
         run.must("restored-memory-add-sent", lambda: tab.saved("Memory two."))
@@ -1662,6 +1665,40 @@ def other_hub(run):
     run.must("no-script-error", not tab.errors)
 
 
+def pause_backlog(run):
+    """Two adds are waiting when the hub turns out to be another: one is refused, and the other is never sent."""
+    tab = run.tab
+    run.online_add()
+    other = run.new_hub()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "First in line.")
+    tab.comment(PASSAGES[2], "Second in line.")
+    run.must("two-waiting", lambda: "Offline · 2 changes waiting" in tab.banner() and len(tab.stored(":q:")) == 2)
+    before = len(run.gate.seen)
+    run.gate.rest = ("to", other.base)
+    paused = lambda: "2 changes not sent: this page is from a different hub. Kept in this tab" in tab.banner()
+    after = lambda: len(run.gate.seen) - before
+
+    def storm(name):
+        tab.js("() => T.wake(40)")
+        run.skip(60)
+        tab.js("() => T.wake(40)")
+        run.quiet(name, after)
+
+    run.skip(20)
+    run.must("paused-with-both-kept", lambda: paused() and len(tab.stored(":q:")) == 2 and len(tab.stored(":pause")) == 1)
+    storm("nothing-after-the-refusal")
+    run.must("one-request-and-the-other-add-never-sent", after() == 1 and other.records("alpha") == [])
+    tab.reload()
+    storm("nothing-after-a-reload")
+    run.must("still-one-request", after() == 1 and paused())
+    run.gate.rest = "pass"
+    tab.page.click(".toasts button:has-text('Retry now')")
+    run.must("both-saved-on-the-first-hub", lambda: tab.saved("First in line.") and tab.saved("Second in line."))
+    run.must("once-each", sorted(run.hub.added("alpha").values()) == [1, 1, 1] and other.records("alpha") == [] and after() == 3)
+    run.must("no-script-error", not tab.errors)
+
+
 def pause_faults(run):
     tab = run.tab
     # while the page says so, the pause cannot be written, in this page or after a reload
@@ -1801,7 +1838,7 @@ CHECKS = [
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
-    ("signed-out", signed_out), ("retry-caret", retry_caret), ("redraw-caret", redraw_caret), ("backoff", backoff), ("empty-hub", empty_hub), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
+    ("signed-out", signed_out), ("retry-caret", retry_caret), ("redraw-caret", redraw_caret), ("backoff", backoff), ("empty-hub", empty_hub), ("other-hub", other_hub), ("pause-backlog", pause_backlog), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
 # with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none,
 # nor has a page with no hub id, where sync.js does nothing
 STUB = {
@@ -1814,7 +1851,7 @@ STUB = {
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
-    "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
+    "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
     "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
     "back-memory-add": "add-in-memory-only", "back-editor": "queued-and-stored", "slot-cas": "add-in-memory-only",
     "editor-cancel": "both-editors-stored", "draft-revert": "draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
@@ -1832,6 +1869,7 @@ MUTATIONS = [
     ("the entry check removed", re.compile(r"if \(/\^q:.*?\) return \{k,", re.S), "return {k,", "bad-entry"),
     ("the wrong-hub pause held in memory only", "put('pause', '1')",
      "(kept.set('pause', '1'), mem.set('pause', 0))", "other-hub"),
+    ("the adds behind a wrong-hub refusal still sent", "return put('pause', '1'), rest('');", "put('pause', '1');", "pause-backlog"),
     ("a refused add sent again by itself", "put('e:' + e.cid, r.error);", "bad = SAVE;", "refusal"),
     ("a Retry that cannot clear the refusal says nothing", "e.why = del('e:' + cid) ? 0 : 'Not retried: ' + CANT;",
      "e.why = (del('e:' + cid), 0);", "refusal"),
@@ -1864,15 +1902,20 @@ def passes_from_stub():
     return ["ok %s %s %s" % (b, w, check) for b in BROWSERS for w in WIDTHS for check, _ in CHECKS if check not in STUB]
 
 
+def done_line(browser):
+    return "OUTBOX-DONE " + browser
+
+
 def check_output(output, expected, passes):
     """What is wrong with a control run's output: each expected OUTBOX-FAIL line and each expected
-    pass once, no other of either, and no browser error."""
+    pass once, no other of either, no browser error or traceback, and each browser's record that
+    it ran to the end."""
     lines = output.splitlines()
-    got = collections.Counter(line for line in lines if line.startswith(("OUTBOX-FAIL ", "ok ")))
-    want = collections.Counter(expected + passes)
+    got = collections.Counter(line for line in lines if line.startswith(("OUTBOX-FAIL ", "ok ", "OUTBOX-DONE ")))
+    want = collections.Counter(expected + passes + [done_line(b) for b in BROWSERS])
     return (["missing: " + line for line in (want - got).elements()]
             + ["not expected: " + line for line in (got - want).elements()]
-            + ["browser error: " + line for line in lines if line.startswith("ERROR ")])
+            + ["browser error: " + line for line in lines if line.startswith(("ERROR ", "Traceback "))])
 
 
 TIMES = collections.Counter()  # seconds in each check, over a run
@@ -1960,10 +2003,13 @@ def main():
                 print("%s: %s, by %s" % ("MUTATION-CAUGHT" if caught else "MUTATION-MISSED", rule, check), flush=True)
                 missed += [] if caught else [rule]
             print("every mutation was caught by its check" if not missed else "%d mutations missed" % len(missed))
-            return 1 if missed else 0
-        lines, problems = run_checks(p, "stub" if "--stub" in sys.argv else "real", work, checks, browsers, widths)
-    print("slowest: " + ", ".join("%s %.0fs" % t for t in TIMES.most_common(6)))
-    print("\n".join(problems) or ("%d assertions failed" % len(lines) if lines else "every outbox check passed"))
+            lines, problems = missed, []
+        else:
+            lines, problems = run_checks(p, "stub" if "--stub" in sys.argv else "real", work, checks, browsers, widths)
+            print("slowest: " + ", ".join("%s %.0fs" % t for t in TIMES.most_common(6)))
+            print("\n".join(problems) or ("%d assertions failed" % len(lines) if lines else "every outbox check passed"))
+    # only here has Playwright shut down: an error in a check, or in the shutdown, never reaches this line
+    print(done_line(browsers[0]), flush=True)
     return 1 if lines or problems else 0
 
 
