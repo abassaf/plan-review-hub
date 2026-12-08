@@ -50,7 +50,7 @@ all('pre.diff code').forEach(code => {
   code.parentNode.classList.add('lines');
 });
 
-let opener;
+let opener, skip, stay;  // set by sync.js
 function sheet(id) {
   let open = null;
   all('.sheet').forEach(s => { if (s.classList.toggle('open', !!id && s.id === id)) open = s; });
@@ -141,8 +141,8 @@ if (ticks.length) {
 const form = byId('fbform');
 if (form) {
   const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
-  const say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
-  const values = () => {
+  var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
+  var values = () => {
     const v = {verdict: form.verdict.value || null, decisions: {},
                decisionNotes: {}, notes: form.notes.value, priority: form.priority.value, assignee: form.assignee.value};
     form.querySelectorAll('input[name^="dec__"]:checked').forEach(r => { v.decisions[r.name.slice(5)] = r.value; });
@@ -159,7 +159,7 @@ if (form) {
     warn.textContent = n + ' decision' + (n > 1 ? 's' : '') + ' unanswered. You can still submit.';
   };
   if (decs.length) form.onchange = tally, tally();
-  let saved = JSON.stringify(values()), busy = false;
+  var saved = JSON.stringify(values()), busy = false;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
   const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; };
   form.onsubmit = e => {
@@ -167,7 +167,7 @@ if (form) {
     if (busy) return;
     const v = values();
     freeze(true); say('', 'Saving…');
-    send('/submit', 'application/json', JSON.stringify({planId: form.planId.value, title: form.title.value,
+    return send('/submit', 'application/json', JSON.stringify({planId: form.planId.value, title: form.title.value,
       rev: form.rev.value, hub: HUB, ...v, submittedAt: new Date().toISOString(), ua: navigator.userAgent})
     ).then(([status, reply]) => {
       freeze(false);
@@ -191,6 +191,7 @@ if (form) {
           : status === 401 ? 'you are signed out. Sign in again with the hub link, then submit again. Your text is still here.'
           : why + '. Your text is still here; submit again' + (why === 'the hub is unreachable' ? ' when it\'s back.' : '.')));
       }
+      return why;
     });
   };
   // shipped disabled, so a native submit cannot run first
@@ -215,7 +216,7 @@ function reload() {
       open: sections().map(d => [d.firstElementChild.textContent, d.open])}));
     history.scrollRestoration = 'manual';
   } catch {}
-  location.reload();
+  if (!stay?.()) location.reload();
 }
 addEventListener('load', () => {
   let saved;
@@ -371,7 +372,9 @@ function editor(item, current) {
   const save = () => {
     const val = ta.value;
     change(item, cut ? '/anno-removed-edit' : '/anno-feedback-edit', cut ? {reason: val} : {text: val}, () => {
-      item[cut ? 'reason' : 'text'] = val; stopEditing(item);
+      item[cut ? 'reason' : 'text'] = val;
+      // text typed since then stays
+      if ((item._draft ?? val) === val) stopEditing(item);
       spans(item.id).forEach(sp => { sp.dataset.annoNote = val; });
     });
   };
@@ -478,8 +481,8 @@ if (POP) {
     tip(e);
   });
   // the hub's notes, then any made here while they loaded
-  Promise.all([load('/anno-feedback'), load('/anno-removed', true)]).then(([feedback, removed]) => {
-    const theirs = feedback.concat(removed);
+  var loaded = Promise.all([load('/anno-feedback'), load('/anno-removed', true)]).then(([feedback, removed]) => {
+    const theirs = feedback.concat(removed).filter(x => !skip?.(x));
     notes = theirs.concat(notes.filter(x => !theirs.some(y => y.id === x.id)));
     theirs.forEach(highlight); render();
   });
