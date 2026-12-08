@@ -19,7 +19,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from prh import loader, pages  # noqa: E402
+from prh import loader, pages, state  # noqa: E402
 
 SMALL_BEFORE = "# T\n\nThe **quick** fox.\n\n- one\n- two\n\nGone.\n"
 SMALL_AFTER = "# T\n\nThe **slow** fox.\n\n- two\n- one\n\n| A |\n|---|\n"
@@ -185,7 +185,8 @@ class FileListTests(ReviewPageCase):
         self.assertIn("new.md <span class='badge badge-success'>New</span>", new)
         self.assertIn("<h3 class='md-h'>Fresh</h3>", new)
         self.assertNotIn("class='rv'", new)
-        self.assertIn("<pre class='code-block'><code>echo &lt;hi&gt;\n</code></pre>", self.section(page, 2))
+        self.assertIn("<pre class='code-block' data-srckey='rev#a:new.sh' data-srclabel='new.sh'><code>echo &lt;hi&gt;\n</code></pre>",
+                      self.section(page, 2))
         self.assertIn("<span class='badge badge-destructive'>Deleted</span>", self.section(page, 3))
         self.assertIn("<span class='badge badge'>Binary</span> <span class='badge'>modified</span>", self.section(page, 4))
         self.assertIn("<span class='badge badge-info'>Renamed</span> <span class='xs muted'>from a/name.md</span>",
@@ -272,6 +273,71 @@ class PageTests(ReviewPageCase):
         page = self.page([self.entry("a.md", "x\n", "y\n")], kind=None)
         self.assertNotIn("class='rv'", page)
         self.assertNotIn("review.css", page)
+
+
+class NoteRootTests(ReviewPageCase):
+    def roots(self, page, path):
+        """{side: (srckey, srclabel, text)} of path's roots."""
+        out, quoted = {}, re.escape(html.escape(path))
+        for side in ("rb", "ra"):
+            m = re.search(r"<div class='rs %s' data-srckey='([^']*)' data-srclabel='([^']*)'>" % side, page)
+            out[side] = m and (html.unescape(m.group(1)), html.unescape(m.group(2)))
+        texts = Roots(page).texts
+        return {side: out[side] + (texts[side][0],) for side in out if out[side]}
+
+    def test_each_side_is_a_root_keyed_by_page_side_and_path(self):
+        page = self.page([self.entry("docs/a b#c.md", "Old words.\n", "New words.\n")])
+        roots = self.roots(page, "docs/a b#c.md")
+        self.assertEqual(roots["rb"], ("rev#b:docs/a%20b%23c.md", "docs/a b#c.md (before)", "Old words."))
+        self.assertEqual(roots["ra"], ("rev#a:docs/a%20b%23c.md", "docs/a b#c.md", "New words."))
+
+    def test_a_files_roots_do_not_depend_on_other_files(self):
+        alone = self.page([self.entry("b.md", "- x\n- y\n", "- y\n- x\n- z\n")])
+        shutil.rmtree(self.plans)
+        crowded = self.page([self.entry("a.md", "one\n", "two\n"), self.entry("b.md", "- x\n- y\n", "- y\n- x\n- z\n")])
+        b = lambda page: re.search(r"(<div class='rd'><div class='rs rb' data-srckey='rev#b:b\.md'.*?)</details>", page, re.S).group(1)
+        self.assertEqual(re.sub(r"\bv\d", "v", b(alone)), re.sub(r"\bv\d", "v", b(crowded)))
+
+    def test_new_files_and_fallbacks_are_roots_too(self):
+        self.write("after/new.md", "# Fresh\n")
+        big = self.entry("big.txt", "".join("a%d\n" % i for i in range(2600)), "".join("b%d\n" % i for i in range(2600)))
+        page = self.page([{"path": "new.md", "before": None, "after": "after/new.md"}, big])
+        self.assertIn("<div class='prose' data-srckey='rev#a:new.md' data-srclabel='new.md'>", page)
+        self.assertIn("<pre class='code-block' data-srckey='rev#u:big.txt' data-srclabel='big.txt (diff)'>", page)
+
+
+class NoteOwnershipTests(ReviewPageCase):
+    """A review page's notes carry their root's key, "<page>#<side>:<path>": the page
+    owns them, and no other page does."""
+
+    def note(self, srckey):
+        return {"id": "fb_" + srckey.replace("#", "-"), "kind": "selection", "srckey": srckey,
+                "selection": "words", "text": "a note", "gstart": 0, "gend": 5}
+
+    def test_a_page_saves_and_lists_notes_on_its_own_roots(self):
+        for page in ("rev", "sub/rev"):
+            saved = state.append_annotation(page, self.note(page + "#a:x.md"))
+            self.assertIsNotNone(saved, page)
+            self.assertEqual([n["srckey"] for n in state.load_annotations(page)], [page + "#a:x.md"])
+            self.assertEqual(state.remove_annotation(page, saved["id"]), 1)
+            cut = state._append_removed_event(page, {"op": "add", "id": "r_1", "srckey": page + "#b:x.md",
+                                                     "text": "gone words", "gstart": 0, "gend": 4})
+            self.assertIsNotNone(cut, page)
+            self.assertEqual([c["srckey"] for c in state.load_removed(page)], [page + "#b:x.md"])
+
+    def test_a_page_refuses_another_pages_roots(self):
+        for srckey in ("other#a:x.md", "rev2#a:x.md", "re#a:x.md", "revx.md"):
+            self.assertIsNone(state.append_annotation("rev", self.note(srckey)), srckey)
+            self.assertIsNone(state._append_removed_event("rev", {"op": "add", "id": "r_" + srckey, "srckey": srckey,
+                                                                  "text": "t"}), srckey)
+        self.assertEqual(state.load_annotations("rev"), [])
+
+    def test_a_shared_legacy_log_keeps_each_pages_roots_apart(self):
+        # a bare key's file can hold other keys' records from the old flattened naming
+        os.makedirs(os.path.join(self.root, "state", "annotations"))
+        with open(state.annotation_path("rev"), "w") as f:
+            f.write("".join(json.dumps(self.note(k)) + "\n" for k in ("rev#a:x.md", "rev2#a:x.md", "rev")))
+        self.assertEqual([n["srckey"] for n in state.load_annotations("rev")], ["rev#a:x.md", "rev"])
 
 
 if __name__ == "__main__":

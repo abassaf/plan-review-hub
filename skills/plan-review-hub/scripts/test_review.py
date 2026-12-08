@@ -851,6 +851,28 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(page.count("class='spec-section card rf'"), len(files))
         self.assertIn("class='rv'", page)
 
+    def test_a_rerun_that_leaves_a_file_unchanged_keeps_its_note_roots(self):
+        # a note anchors to its root's key and text: a re-run that changes another file keeps both
+        def files():
+            with mock.patch.dict(loader.CFG, {"plansDir": self.plans, "stateDir": os.path.join(self.tmp, "state")}):
+                plans = loader._load_generic(self.plans)
+                page = pages.render_plan(plans[0], plans, "")
+            return {path: re.search(r"<summary>%s .*?</details>" % re.escape(path), page, re.S).group(0)
+                    for path in ("edit.md", "added.md")}
+        self.build(plan_id="rev")
+        first = files()
+        self.assertIn("data-srckey='rev#b:edit.md'", first["edit.md"])
+        self.assertIn("data-srckey='rev#a:edit.md'", first["edit.md"])
+        shutil.move(os.path.join(self.plans, "rev"), os.path.join(self.tmp, "rev-old"))
+        run_git(self.repo, "checkout", "-q", "t3/feature")
+        self.write("added.md", "new file, edited again\n")
+        self.commit("more work")
+        run_git(self.repo, "checkout", "-q", "main")
+        self.build(plan_id="rev")
+        second = files()
+        self.assertEqual(second["edit.md"], first["edit.md"])
+        self.assertNotEqual(second["added.md"], first["added.md"])
+
     def test_quote_is_one_unambiguous_line(self):
         q = review_branch.quote
         self.assertEqual(q('a"b\\c d'), '"a\\"b\\\\c d"')

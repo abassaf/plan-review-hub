@@ -12,6 +12,7 @@ import functools
 import html
 import os
 import re
+import urllib.parse
 
 from . import diff
 from .loader import _doc_in_plan
@@ -61,9 +62,15 @@ def snapshot(pdir, rel):
         return None
 
 
+_SIDE = {"a": "", "b": " (before)", "u": " (diff)"}
+
+
 def root(key, side, path):
-    """The attributes that make an element a text root: notes anchor to its text."""
-    return ""
+    """The attributes that make an element a text root: notes anchor to its text. Its
+    key is the page's, then "#", the side (a after, b before, u a fallback's diff) and
+    the file's path, so a note stays with its file and side whatever else changes."""
+    srckey = f"{key}#{side}:{urllib.parse.quote(path, safe='/')}"
+    return f" data-srckey='{esc(srckey)}' data-srclabel='{esc(path + _SIDE[side])}'"
 
 
 def _count(value):
