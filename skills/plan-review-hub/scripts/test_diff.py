@@ -452,6 +452,50 @@ class DiffCycle3Tests(unittest.TestCase):
         self.assertTrue(all(l["words"] is None for l in lines if "keep" not in l["text"]))
 
 
+
+class MovedAndEditedTests(unittest.TestCase):
+    """The finding left open in #15: a block that moved and changed only in what
+    its words do not see (a line ending, a blank line, spacing) was a move with
+    score 1.0 and no diff, so the edit was lost. 1.0 is now for exact keys only."""
+
+    def ops(self, before, after):
+        return [(o["op"], o.get("score"), "code" in o, "words" in o)
+                for o in diff.diff_markdown(before, after)["ops"] if o["op"] != "equal"]
+
+    def test_a_moved_fence_with_an_edited_blank_line_carries_its_code_diff(self):
+        before = "# A\n\nIntro one here.\n\n```sh\nmake build\n\nmake test\n```\n\n# B\n\nOther words.\n"
+        after = "# A\n\nIntro one here.\n\n# B\n\nOther words.\n\n```sh\nmake build\nmake test\n```\n"
+        [(op, score, code, words)] = self.ops(before, after)
+        self.assertEqual((op, code, words), ("move", True, False))
+        self.assertLess(score, 1.0)
+        res = diff.diff_markdown(before, after)
+        rows = [l for o in res["ops"] if "code" in o for h in o["code"]["hunks"] for l in h["lines"]]
+        self.assertEqual([(l["tag"], l["text"]) for l in rows if l["tag"] != " "], [("-", "")])
+
+    def test_a_moved_fence_with_an_edited_line_ending_carries_its_code_diff(self):
+        before = "Para one.\n\n```\r\nx = 1\r\ny = 2\r\n```\n\n# H\n"
+        after = "Para one.\n\n# H\n\n```\r\nx = 1\ny = 2\r\n```\n"
+        [(op, score, code, _)] = self.ops(before, after)
+        self.assertEqual((op, code), ("move", True))
+        self.assertLess(score, 1.0)
+
+    def test_a_moved_paragraph_with_edited_spacing_carries_its_word_diff(self):
+        [(op, score, _, words)] = self.ops("Top a , b here.\n\n# H\n", "# H\n\nTop a, b here.\n")
+        self.assertEqual((op, words), ("move", True))
+        self.assertLess(score, 1.0)
+
+    def test_an_edited_frontmatter_scores_below_one(self):
+        [(op, score, code, _)] = self.ops("---\ntitle: x\r\n---\n# T\n", "---\ntitle: x\n---\n# T\n")
+        self.assertEqual((op, code), ("replace", True))
+        self.assertLess(score, 1.0)
+
+    def test_an_exact_move_keeps_score_one_and_no_diff(self):
+        fence = "```sh\nmake build\n\nmake test\n```"
+        before = "# A\n\nIntro one here.\n\n%s\n\n# B\n\nOther words.\n" % fence
+        after = "# A\n\nIntro one here.\n\n# B\n\nOther words.\n\n%s\n" % fence
+        self.assertEqual(self.ops(before, after), [("move", 1.0, False, False)])
+
+
 # ─── performance ──────────────────────────────────────────────────────────────
 
 def check_unified(test, unified, before, after):

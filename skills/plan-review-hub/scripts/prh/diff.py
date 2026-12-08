@@ -511,6 +511,10 @@ def align(before_blocks, after_blocks):
                with a pointing at where it was. "score" is 1.0 for an exact
                move and the similarity for a moved and edited block.
 
+    A score is 1.0 only when the two blocks' exact keys match. Blocks whose
+    words match but whose keys differ (a fence's line ending or blank line,
+    the spacing of punctuation, frontmatter) score 0.9999, so they are edits.
+
     Ops come in after order; deletes sit where the removed block used to be.
     Matching runs in three passes: exact LCS (difflib, no autojunk); exact
     twins left over across regions become moves; then within each changed
@@ -583,6 +587,10 @@ def align(before_blocks, after_blocks):
                 used_a.add(i)
                 used_b.add(j)
 
+    def score(i, j, s):
+        # an edit the words cannot see is still an edit: 1.0 needs the exact key
+        return 1.0 if keys_a[i] == keys_b[j] else min(round(s, 4), 0.9999)
+
     pair_of_b = {j: i for i, (j, _) in replaced.items()}
     ops = []
     for tag, i1, i2, j1, j2 in opcodes:
@@ -599,10 +607,10 @@ def align(before_blocks, after_blocks):
                         ops.append({"op": "delete", "a": i, "b": None})
                     i += 1
                 i = pi + 1
-                ops.append({"op": "replace", "a": pi, "b": j, "score": round(replaced[pi][1], 4)})
+                ops.append({"op": "replace", "a": pi, "b": j, "score": score(pi, j, replaced[pi][1])})
             elif j in moved_to:
                 src, s = moved_to[j]
-                ops.append({"op": "move", "a": src, "b": j, "score": round(s, 4)})
+                ops.append({"op": "move", "a": src, "b": j, "score": score(src, j, s)})
             else:
                 ops.append({"op": "insert", "a": None, "b": j})
         while i < i2:
