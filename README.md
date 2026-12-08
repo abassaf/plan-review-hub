@@ -276,7 +276,7 @@ rotate the token with a fresh start (see "Rotating the token" in `skills/plan-re
 ├── feedback/
 │   ├── api-versioning.json
 │   └── dark-mode.json
-├── hub-id              # random, made once: a page from another hub is refused
+├── hub-id              # random, made once (again if emptied): a page from another hub is refused
 └── progress.json
 ```
 
@@ -315,11 +315,17 @@ What you type is kept as you type it, and comes back after a reload: the review 
 text in the comment popup, and the text in an open note editor. If the review was saved
 again after your draft was written, the page shows the saved review and offers **Show my
 draft** or to discard it. Text whose passage or note has gone shows in an "Unsent text"
-card until you dismiss it. So does text on a page you went Back to, if a later page in the
-tab has changed that draft since: the page loads again with the later text.
+card until you dismiss it.
 
-Discard and Dismiss remove text only once the browser confirms the removal. If it cannot,
-the note, draft or card stays and says why.
+If you go Back to a page after a later page in the same tab changed one of those drafts,
+the older page never writes over the later text. What the older page showed goes to the
+"Unsent text" card, and so does anything you type into that draft there. The page then
+loads again with the later text, unless it holds something the browser could not store:
+then it stays as it is, so that nothing is lost.
+
+Discard, Dismiss and Cancel remove text only once the browser confirms the removal. If it
+cannot, the note, draft or card stays and says why; a cancelled popup or editor closes,
+and its text shows in the "Unsent text" card until it can be dismissed.
 
 All of this is kept per tab, in the browser's session storage. Another tab does not see
 it, and closing the tab loses it. So the page asks before you leave or reload while a
