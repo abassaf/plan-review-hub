@@ -267,6 +267,12 @@ class Tab:
     def js(self, source, arg=None):
         return self.page.evaluate(source, arg)
 
+    def fill(self, selector, text):
+        """Types into a field. Playwright focuses it, then inserts the text as a second step, and an
+        editor drawn just before takes focus on a timer of its own: the timers that are due fire first."""
+        self.run.context.clock.run_for(1)
+        self.page.fill(selector, text)
+
     def select(self, passage):
         if not self.js("t => T.select(t)", passage):
             raise Failed("select")
@@ -274,19 +280,19 @@ class Tab:
 
     def comment(self, passage, text="A comment."):
         self.select(passage)
-        self.page.fill(".kp-comment", text)
+        self.fill(".kp-comment", text)
         self.page.click(".kp-feedback")
 
     def cut(self, passage, reason="A reason."):
         self.select(passage)
-        self.page.fill(".kp-comment", reason)
+        self.fill(".kp-comment", reason)
         self.page.click(".kp-remove")
 
     def edit(self, text, new):
         """Opens the note's editor and types; nothing is saved."""
         self.js("() => sheet('cut-tray')")
         self.page.click(".fb-item:has-text('%s') .fi-edit" % text)
-        self.page.fill(".anno-edit", new)
+        self.fill(".anno-edit", new)
 
     def notes(self):
         return self.js("() => T.notes()")
@@ -327,7 +333,7 @@ class Tab:
         """Opens the review form; types the notes, if given."""
         self.js("() => sheet('review')")
         if notes is not None:
-            self.page.fill("#notes", notes)
+            self.fill("#notes", notes)
 
     def toast(self):
         """Waits for "This plan was updated", after the plan's file changed."""
@@ -810,7 +816,7 @@ def reload_keeps(run):
     tab.review("Form draft.")
     tab.edit("Online first.", "Editor text.")
     tab.select(PASSAGES[4])
-    tab.page.fill(".kp-comment", "Popup text.")
+    tab.fill(".kp-comment", "Popup text.")
 
     def kept(name):
         run.must(name + "-form-draft", lambda: tab.field("notes") == "Form draft.")
@@ -838,7 +844,7 @@ def popup_reset(run):
     tab = run.tab
     run.online_add()
     tab.select(PASSAGES[2])
-    tab.page.fill(".kp-comment", "Typed, not added.")
+    tab.fill(".kp-comment", "Typed, not added.")
     run.must("slot-written", lambda: len(tab.stored(":pop:")) == 1)
     tab.reload()
     run.must("popup-restored", lambda: tab.popup() == "Typed, not added.")
@@ -862,7 +868,7 @@ def editor_fix(run, slot=False):
     tab.edit("Online first.", "Sent text.")
     tab.page.click(".anno-edit-save")
     run.must("save-in-flight", lambda: len(edits.held) == 1)
-    tab.page.fill(".anno-edit", "Sent text, and more typed since.")
+    tab.fill(".anno-edit", "Sent text, and more typed since.")
     edits.release()
     run.must("hub-has-what-was-sent", lambda: run.hub.records("alpha")[0]["text"] == "Sent text.")
     run.settle(200)
@@ -886,7 +892,7 @@ def missing_target(run):
     gone = tab.note("A second note.")["id"]
     tab.edit("A second note.", "Editor orphan.")
     tab.select(PASSAGES[5])
-    tab.page.fill(".kp-comment", "Popup orphan.")
+    tab.fill(".kp-comment", "Popup orphan.")
     run.must("slots-written", lambda: len(tab.stored(":pop:")) == 1 and len(tab.stored(":ed:")) == 1)
     # the passage and the note go
     write_doc(run.root, "alpha", [p for p in PASSAGES if p != PASSAGES[5]])
@@ -912,7 +918,7 @@ def fallback_stack(run):
     run.online_add()
     for n in range(3):
         tab.select(PASSAGES[1 + n])
-        tab.page.fill(".kp-comment", "Abandoned %d." % n)
+        tab.fill(".kp-comment", "Abandoned %d." % n)
         tab.js("() => T.away()")
         if not n:
             run.must("first-fallback", lambda: "Unsent text, 1 of 1" in tab.banner() and "[Abandoned 0.]" in tab.banner())
@@ -958,7 +964,7 @@ def stash_fails(run):
     tab.js("() => { const set = Storage.prototype.setItem;"
            " Storage.prototype.setItem = function (k, v) { if (k.includes(':pop:')) throw new DOMException('full'); set.call(this, k, v); }; }")
     tab.select(PASSAGES[2])
-    tab.page.fill(".kp-comment", "Not stored.")
+    tab.fill(".kp-comment", "Not stored.")
     run.must("says-so-at-once", lambda: "Not saved on this device: keep this tab open" in tab.banner())
     write_doc(run.root, "alpha", PASSAGES + ["A passage the agent added."])
     tab.toast()
