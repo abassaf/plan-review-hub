@@ -223,7 +223,8 @@ units for each file. Every step that costs more than a pass over the text is
 charged before it runs, in one place (`Budget.charge`):
 
 - the engine's parsing, word splitting and matching, each search step
-  included (see the comment at `MAX_WORK` in `prh/diff.py`);
+  included, and making a file's equal lines and words one object (see the
+  comment at `MAX_WORK` in `prh/diff.py`);
 - the renderer's inline Markdown, table cells (short and empty ones
   included), rows, word marks and the HTML it writes for the views (see the
   comment above `_BLOCK` in `prh/review.py`).
@@ -233,6 +234,18 @@ charge is at least what its step was measured to take on the input that makes
 it slowest. The budget counts work, not time, so a file shows the same way on
 every machine. A charge the balance can't pay raises `diff.Spent` and takes
 nothing.
+
+The charges for matching are per item, so no step's cost may follow an
+item's length. Two equal strings that are different objects are compared by
+reading both, and a long word or line that was weighed against many
+candidates was read again for each one. So every list a matcher is given
+goes through `diff._shared` first: each distinct line, word, block text and
+block key becomes one object for the file. That pass reads each item once and
+is charged by length before it runs (`_EACH` an item, `_SAME` a character).
+After it, two equal items are the same object, and comparing them or looking
+one up costs the same whatever their length. A line that is weighed by its
+characters is not shared: its items are single characters, and it is charged
+for each.
 
 `Spent` is caught in five places, and each ends with the whole file shown
 plain: its unified diff, or a new file's escaped text. No catch leaves part of
@@ -258,17 +271,23 @@ renderer on this budget, never by the plan pages' `md_to_html`.
 A fallback is not free when it is large: a file of 2,000,000 bytes of `&` on
 each side makes 20 MB of HTML to draw, compress and send. So a file's work and
 its fallback share one allowance (`_WHOLE` in `prh/review.py`, 350,000,000
-units). The fallback's cost depends on its size alone, so it is set aside
-before any work is done: `_PLAIN` units for each byte the two texts take as
-HTML (an `&` is five bytes, a control character's picture three). The views
-get what is left, `MAX_WORK` at most. Only a file whose texts make over
+units). The fallback's cost follows from its size, so it is estimated and
+set aside before any work is done: `_PLAIN` units for each byte the two
+snapshots' text takes once escaped (an `&` is five bytes, a control
+character's picture three). It is an estimate, made from the snapshots
+alone: the page also carries the unified diff's own lines (its headers and
+signs) and the page around it, and what compression costs varies with the
+text. `_PLAIN` is the most a byte was measured to cost over a whole request.
+The views get what is left, `MAX_WORK` at most. Only a file whose texts make over
 3.3 MB of HTML gets less than `MAX_WORK`; one that makes over 7.7 MB gets
 nothing, and is shown plain without its lines being matched. The server
 compresses a reply over 1 MiB at gzip level 1 (`_gzipped` in
 `prh/handler.py`; smaller replies stay at level 6 and are cached): level 6
 took four to ten times as long on a large plain diff. On the bench the
-slowest whole request for a fallback, gzip included, takes about 330 ms on
-Python 3.9; the target is 350 ms and the bench fails at 500 ms.
+slowest whole request for a fallback, gzip included, takes about 355 ms on
+Python 3.9: two files of 2,000,000 bytes, nearly all `&`, `<` and `>`, with
+one emoji (Python then keeps every character of the text in four bytes). That
+is just over the 350 ms target; the bench fails at 500 ms.
 
 The renderer (`prh/review.py`) bounds the rest by size. A file over 20,000
 lines or 2,000,000 bytes on either side never reaches the engine: its size is
@@ -286,10 +305,36 @@ rendered as before.
 Every control character except TAB and LF is shown as its Unicode control
 picture (U+2400 plus its code, and U+2421 for DEL), by one helper
 (`_pictures`) that the views and both fallbacks share: a browser drops a NUL,
-reads a CR as a line break and draws nothing for the rest. A line's CR before
-its LF is its line ending, and is shown only where it changes. A CR that ends
-a file with no final newline is not a line ending, so it is shown as `␍`,
-before the "No newline at end of file" marker in a plain diff.
+reads a CR as a line break and draws nothing for the rest.
+
+Only the CR of a CR LF is a line ending. Any other CR is text and shows as
+`␍`: one inside a line, one before a CR LF, and one that ends a file with no
+final newline (before the "No newline at end of file" marker in a plain
+diff). Where the CR of a CR LF itself shows:
+
+| Where | The CR of a CR LF |
+|---|---|
+| A plain diff, and a file shown as plain text | not shown |
+| A Markdown file's blocks | not shown |
+| A code file's unchanged and hidden lines, and an unchanged line of an edited fence or frontmatter | not shown |
+| A code file's removed, added and edited lines, and those of an edited fence or frontmatter | shown as `␍`, on both sides when both lines end in CR LF, so that a change of line ending shows |
+
+In a Markdown file the parser (`parse_blocks`) trims spaces and tabs from a
+line and nothing else, and a line of control characters alone is not blank:
+it is a paragraph. A line that is not drawn can't hold a control character.
+With one, a line is not a fence's opening line, a table's delimiter row or
+the line that closes the frontmatter, and it is drawn as text. So each root
+shows every control character of its side, in every view. What is not shown:
+
+- the CR of a CR LF, as in the table above;
+- the destination of a link or an image, which is not drawn, whatever
+  characters it holds;
+- in a plain diff, a line away from every change: a unified diff holds the
+  changed lines and three lines around them.
+
+Blocks are compared with their white space normalised, and VT, FF, CR and FS
+to US count as white space there. Two blocks that differ only in white space
+are unchanged, and each root draws its own side's text.
 
 ## Known limits
 

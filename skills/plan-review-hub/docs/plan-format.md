@@ -321,7 +321,8 @@ The page reads only the plan folder: it never runs git.
   root, so no note can be made on it.
 - **One budget bounds each file, and a file that spends it is shown plain.** Every step of
   showing a file draws on one budget of work for that file:
-  - matching its lines, blocks and words;
+  - matching its lines, blocks and words (equal ones are first made one object, so a
+    long line or word costs its length once, not once for each one it is compared with);
   - parsing inline Markdown (links, bold and code);
   - drawing table rows, charged per row and per cell, short and empty cells included;
   - drawing a new Markdown file;
@@ -338,18 +339,20 @@ The page reads only the plan folder: it never runs git.
   four views, or it is plain.
 
   A large plain diff takes time too: text that is mostly `&`, `<`, `>` or control
-  characters can make 20 MB of HTML. So that cost is set aside from the file's budget
-  first. A file whose two texts make over 3.3 MB of HTML gets a smaller budget for its
+  characters can make 20 MB of HTML. So that cost is estimated from the size of the two
+  snapshots, once escaped, and set aside from the file's budget first. It is an estimate:
+  the page holds a little more than the snapshots' text, and compression time varies with
+  the text. A file whose two texts make over 3.3 MB of HTML gets a smaller budget for its
   views, and one that makes over 7.7 MB is shown plain at once. Other files are not
   affected. The hub compresses a reply over 1 MiB lightly (gzip level 1), so a large
   plain diff is not held up by compression.
 
   On the bench (Python 3.9) the slowest file shown as views is drawn in under 700 ms.
-  The slowest plain file takes under 350 ms as a whole request: drawn, compressed and
-  sent. The bench fails at 1,000 ms and 500 ms. The costliest of the bench's 64
-  generated resumes (4,000 lines, 15% of them changed) spends under four fifths of the
-  budget. A file near the size limit can spend it all: 19,990 list items with one
-  changed, or a table of 400 rows by 1,000 cells, is shown plain.
+  The slowest plain file takes about 355 ms as a whole request (drawn, compressed and
+  sent), just over the 350 ms target. The bench fails at 1,000 ms and 500 ms. The
+  costliest of the bench's 64 generated resumes (4,000 lines, 15% of them changed)
+  spends about five sixths of the budget. A file near the size limit can spend it all:
+  19,990 list items with one changed, or a table of 400 rows by 1,000 cells, is shown plain.
 - **In review views, a long text gets no word marks and no formatting.** The limit is 2,000
   characters, and it applies to each text that is drawn: a block's content, a code line,
   or each cell of a table row.
@@ -369,9 +372,20 @@ The page reads only the plan folder: it never runs git.
   change shows.
 - **Control characters show as symbols.** Every control character except TAB and LF shows
   as its Unicode control picture, in every view and in a plain file: `␀` for NUL, `␛` for
-  ESC, `␡` for DEL. A browser would drop a NUL and draw nothing for most of the others. A
-  carriage return that does not end a line shows as `␍`, and so does one that ends a file
-  with no final newline, before the "No newline at end of file" marker of a plain diff.
+  ESC, `␡` for DEL. A browser would drop a NUL and draw nothing for most of the others.
+  - **Carriage returns.** Only the CR of a CR LF is a line ending. Any other CR shows as
+    `␍`: one inside a line, one before a CR LF, and one that ends a file with no final
+    newline (before the "No newline at end of file" marker of a plain diff). The CR of a
+    CR LF is not shown in Markdown text, in a plain file or on an unchanged code line. A
+    removed, added or edited code line does show it, on both sides when both lines end in
+    CR LF, so that a change of line ending is visible.
+  - **Markdown.** A control character at the start or end of a line, or alone on a line,
+    is text: only spaces and tabs are trimmed. A line with a control character is never
+    a fence's opening line, a table's delimiter row or the line that closes the
+    frontmatter, because those lines are not drawn; it is drawn as text.
+  - **What is still not shown:** the destination of a link or an image; and, in a plain
+    diff, lines away from every change (it holds the changed lines and three lines
+    around them).
 - **A snapshot must stay inside the plan folder, and no link may lead to it.** `before` and
   `after` must be relative paths. Each is normalised first: a `..` that stays inside is
   fine, but an absolute path (even one inside the plan folder), an empty one, or one that
