@@ -282,31 +282,48 @@ The page reads only the plan folder: it never runs git.
 - **A new file** shows as a document (Markdown) or a code block, under a New badge. A
   deleted or binary file is listed without its text, and a mode-only change says there is
   no change to the text.
+- **A file too large to review is not diffed.** A file over 20,000 lines or 2,000,000 bytes
+  on either side (a new file's one side included) shows only "Too large to review here: N
+  lines before, M after. Review it with git." Its size is checked before anything is
+  diffed; a side over the byte limit is only counted, a chunk at a time, and past 64 MiB
+  the count says "more than". The section has no text root, so no note can be made on it.
 - **Big diffs fall back.** A file with more than 5,000 changed lines (removed plus added),
   or whose line or block matching would take too long, shows a notice and a plain unified
-  diff, folded.
+  diff, folded. Deciding to fall back stops matching early: on the bench, a fallback is
+  drawn in under 500 ms, and a file shown as views in under 1,000 ms (Python 3.9).
 - **The rest of a big diff is simplified, not dropped.** All of a file's matching shares
   one budget, metered in units of work, not time, so a file shows the same way on every
   machine. Once pairing blocks or lines has spent it, the blocks or lines left show as
   plain deletions and insertions. An edited block or code line over 2,000 characters, or
   one whose word diff the budget can't pay for, is struck through whole and shown again
   whole, with no word marks.
+- **Inline Markdown is parsed once per block, within a budget.** A block's links, bold and
+  code are rendered once, and the same render is compared and drawn. A block over 2,000
+  characters is shown as plain text. Each file may also spend a fixed budget of units on
+  inline parsing, charged before a block is parsed; a block it can't pay for is shown as
+  plain text, its words still compared. Ordinary files never reach it: the largest
+  document in this repository uses under 3% of it.
 - **Snapshots are read as UTF-8 bytes**, with no newline translation, so a line-ending
   change shows. A carriage return that does not end a line shows as `␍`.
 - **A snapshot must stay inside the plan folder, and no link may lead to it.** `before` and
   `after` must be relative paths. Each is normalised first: a `..` that stays inside is
   fine, but an absolute path (even one inside the plan folder), an empty one, or one that
-  still starts with `..` is refused. The file is then opened one folder at a time from the
-  plan folder, and a symbolic link at any level is refused, even one that points inside the
-  folder. Only a regular file is read, so a FIFO or a device is refused too. The generator
-  writes snapshots as plain files, so this costs it nothing. A refused, missing or non-UTF-8
-  snapshot is not shown: the section says why.
+  still starts with `..` is refused. The file is then opened one folder at a time, starting
+  from the folder the plan is listed from (the plans folder, or OpenSpec's `changes`),
+  which the hub trusts: the plan folder's own path comes first, then the snapshot's. A
+  symbolic link at any level is refused, even one that points inside the plan folder, and
+  so is a plan folder that is itself a link: its page renders, and its files say their
+  snapshots can't be shown. Only a regular file is read, so a folder, a FIFO or a device is
+  refused too, and each descriptor opened is closed on every path. The generator writes
+  plan folders and snapshots as plain files, so none of this costs it anything. A refused,
+  missing or non-UTF-8 snapshot is not shown: the section says why.
   - On POSIX the walk opens each folder with `O_NOFOLLOW` relative to the one before it,
-    so a folder swapped for a link while the page is drawn can't redirect it.
-  - Windows has no such relative open. There, each part of the path is checked for a link
-    or junction, the file is opened, and it must be the same file (device and inode) that
-    was checked. A folder above the file swapped for a junction between the check and the
-    open is not caught.
+    so a folder swapped for a link while the page is drawn, the plan folder included,
+    can't redirect it.
+  - Windows has no such relative open. There, each part of the path from the listing
+    folder is checked for a link or junction, the file is opened, and it must be the same
+    file (device and inode) that was checked. A folder above the file swapped for a
+    junction between the check and the open is not caught.
 - **Everything is shown as text.** Paths, titles, badges and snapshot contents are escaped
   as HTML text. A file's path (in its section title, the outline, a rename's old path and a
   note's label) is escaped as the generator escapes names in `title`: every character
@@ -328,7 +345,12 @@ path URL-encoded (`/` kept). So:
   it can't be selected there. The note's highlight shows only where the before text does:
   in Before and Side by side. Changes and After hide the before text, and its highlights
   with it.
-- A note shows again after a reload.
+- A note shows again after a reload, as long as the same path and side still render a text
+  root. A note stays saved when its root is gone, but nothing on the page shows it:
+  - a file that grows past the fallback threshold (or whose matching falls back) has only
+    its `#u:` root, the unified diff, so a note made before on `#a:` or `#b:` has no root;
+  - a file too large to review has no root at all;
+  - a file that is now deleted, binary or invalid has none either.
 - **Regenerating a review.** `review_branch.py` refuses a plan folder that already exists,
   so it can't be run again over one. To regenerate, move the old folder out of the plans
   folder (not to another name inside it: its `plan.json` still holds the same `id`), or
@@ -336,14 +358,19 @@ path URL-encoded (`/` kept). So:
   hub's state folder under the plan id, not in the plan folder, and a root's key is the
   plan id, the side and the path, so the notes attach again. A note on a file whose text
   is unchanged shows where it was. A note on a file whose text changed shows wherever its
-  quoted words are found, as on other documents.
+  quoted words are found, as on other documents. Either way only while its root still
+  renders (see above).
 - **What doesn't work yet:** refreshing a plan in place, and keeping hand edits made to the
   old `plan.json` or its snapshots. A regenerated plan is written fresh from git. Nothing
   tells you that a file's text changed under a note. See Known limits in
   [review-mode.md](../references/review-mode.md#known-limits).
 - The page owns the keys that start with its plan id, then `#a:`, `#b:` or `#u:`, then a
-  path. Another plan's page doesn't show these notes and can't change them, and the page
-  refuses a note on any other key after its id and `#`.
+  path. In a log shared with other pages (a top-level plan whose id is a plain name keeps
+  its notes in one shared file), another plan's page doesn't show these notes and can't
+  change them, and the page refuses a note on any other key after its id and `#`. A page
+  with a log of its own (a plan in a sub-hub, such as `team/rev`, or an id with other
+  characters) accepts any source key into that log, as it did before review pages; only
+  that page reads it.
 
 `assets/review.css` and `assets/review.js` load only on review pages. The script only keeps
 the two copies of a fold of hidden lines open or closed together.

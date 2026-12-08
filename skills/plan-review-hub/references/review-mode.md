@@ -225,12 +225,21 @@ whose matching takes under about 600 ms on Python 3.9 is not changed by the
 meter, unless its line matching alone takes over about 400 ms; that file
 falls back, so a fallback stays under half a second.
 
+The renderer (`prh/review.py`) bounds the rest. A file over 20,000 lines or
+2,000,000 bytes on either side never reaches the engine: its size is checked
+first, and it gets only a notice with its line counts. Each block's inline
+Markdown is rendered once, for both the engine's comparison and the views. A
+block over 2,000 characters, or one the file's inline-parsing budget
+(`INLINE_WORK`, charged before each block) can't pay for, shows as plain text.
+
 ## Known limits
 
 - **Refresh is deferred.** Re-running for an existing `--id` refuses. Until
   then, move the old folder out of the plans folder (or delete it) and run
-  again with the same `--id`: notes attach again, as their keys are the plan
-  id and each file's path (see "Notes on a review plan" in
+  again with the same `--id`: notes attach again where the same path and side
+  still render a text root, as their keys are the plan id, the side and each
+  file's path. A file that now falls back, or is too large to review, has no
+  such root (see "Notes on a review plan" in
   [plan-format.md](../docs/plan-format.md)). Hand edits to the old folder are
   not carried over. Plan 04's refresh behaviour (re-running keeps verdicts and
   annotations) moves to a follow-up change, "04c refresh". Its design must answer every refresh
