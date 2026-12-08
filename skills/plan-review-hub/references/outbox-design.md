@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,000 B and measures 15,987 B: the first cap of 8,000 B
+research pages. It is asserted at 16,000 B and measures 15,981 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -110,7 +110,8 @@ of any other type makes the reply unknown:
 | Anything else: no reply, a timeout, 408, any other 409, any 5xx (a 500 can follow the write), a 200 with no matching `id`, a body that is JSON but no object (`null`), a field of the wrong type (an `error` that is an object, a `deleted` that is `1`) | unknown: stays queued under the same `cid` |
 
 **The loop always lets go.** An add whose attempt throws is unknown, like a reply of the
-wrong shape, and the pass goes on to the next add. Whatever else a pass throws, the sender
+wrong shape, and the pass goes on to the next add. A reply that is no object at all
+(`null`) is one that throws, so it needs no rule of its own. Whatever else a pass throws, the sender
 is released, the banner says "The hub could not save", and the next pass follows the usual
 wait. One reply can never stall the adds behind it, and none is skipped or sent twice in
 a pass.
@@ -480,7 +481,6 @@ redraw without that helper.
 | The wrong-hub pause held in memory only | `other-hub` |
 | A refused add sent again by itself | `refusal` |
 | A Retry that cannot clear the refusal says nothing | `refusal` |
-| A `null` reply read as an object | `null-reply` |
 | A discard taken as done when storage cannot say | `discard-unsure` |
 | A pause that cannot be read ignored | `pause-faults` |
 | A pause held in memory dropped when storage is reread | `pause-faults` |

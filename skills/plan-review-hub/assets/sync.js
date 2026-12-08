@@ -134,8 +134,8 @@ const go = async now => {
   for (let e; ep === epoch && (e = es().find(e => e.p !== pass && can(e)));) {
     e.p = pass; e.on = 1; paint();
     try {
-      // no object, or a field of the wrong type: unknown
-      const [s, got] = await post(e.u, e.b), r = got || {}, it = notes.find(x => x.id === e.id);
+      // a field of the wrong type: unknown
+      const [s, r] = await post(e.u, e.b), it = notes.find(x => x.id === e.id);
       // a reload, a pagehide or a later attempt took the entry
       if (ep !== epoch) return;
       e.on = 0;
@@ -151,7 +151,7 @@ const go = async now => {
       // no reply: to the back, so it cannot hold the rest
       else return q.delete(e.k), q.set(e.k, e), rest('Offline');
     } catch {
-      // an add that throws is unknown: on to the next
+      // so is an add that throws, or a reply that is no object: on to the next
       e.on = 0; bad = SAVE;
     }
   }

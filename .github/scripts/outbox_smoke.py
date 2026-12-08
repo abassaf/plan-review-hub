@@ -1873,7 +1873,6 @@ MUTATIONS = [
     ("a refused add sent again by itself", "put('e:' + e.cid, r.error);", "bad = SAVE;", "refusal"),
     ("a Retry that cannot clear the refusal says nothing", "e.why = del('e:' + cid) ? 0 : 'Not retried: ' + CANT;",
      "e.why = (del('e:' + cid), 0);", "refusal"),
-    ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
     ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
     ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults"),
     ("a pause held in memory dropped when storage is reread", "if (!mem.has(k) && !at.has(k) && !keys.includes(K + k))",
