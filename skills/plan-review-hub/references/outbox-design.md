@@ -8,7 +8,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 13,000 B and measures 12,830 B: the first cap of 8,000 B
+research pages. It is asserted at 13,000 B and measures 12,832 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it
 rather than drop those. The index, style guide and 404 get
@@ -282,7 +282,7 @@ check moves it past a wait instead of sleeping.
 | `popup-reset` | A restored popup keeps its text through delayed selection callbacks |
 | `editor-typing` | Text typed after an editor's save has started is still in the open editor after the reply |
 | `missing-target` | Popup text whose passage is gone, and editor text whose note is gone, show in the fallback card, survive a new editor opening, and stay stored until Dismiss |
-| `fallback-stack` | Three fallback records, the banner and the update toast on a short 360 px viewport: one card, "1 of 3", inside the viewport |
+| `fallback-stack` | Three fallback records, the banner and the update toast on a screen 260 px high, too short for the cards whatever the fonts: one card, "1 of 3", and a stack that scrolls inside the viewport |
 | `receipt-edit` | "✓ Saved" describes what was sent and goes at the next edit |
 | `stash-fails` | One failed slot write: the banner at once, Reload does not reload, the app cancels the leave |
 | `no-storage` | Every read, write and removal throws: the queue runs from memory, and each add is saved once |
