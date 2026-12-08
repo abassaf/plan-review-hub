@@ -363,7 +363,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             doc = next((d for d in load_research_docs() if d["id"] == did), None)
             if not doc:
                 return self._404(f"Unknown research doc '{did}'")
-            return self._page(render_doc(doc, load_theme_css()))
+            theme_css = load_theme_css()
+            try:
+                page = render_doc(doc, theme_css)
+            except OSError:  # gone, or no longer a regular file, since it was listed
+                return self._404(f"Unknown research doc '{did}'")
+            return self._page(page)
 
         if path.startswith("/audit/"):
             aid = path[len("/audit/"):].strip("/")

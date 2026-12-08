@@ -9,6 +9,7 @@ listen on all interfaces for a moment, to check the bind default.
 """
 import concurrent.futures
 import contextlib
+import errno
 import glob
 import gzip
 import hashlib
@@ -68,6 +69,33 @@ def write(root, rel, content):
 def read(path):
     with open(path, encoding="utf-8") as fh:
         return fh.read()
+
+
+def open_fds():
+    """How many descriptors this process has open."""
+    return len(os.listdir("/dev/fd"))
+
+
+def within(seconds, fn, *args):
+    """fn(*args)'s result, or what it raised, from a thread given seconds to finish;
+    AssertionError if it is still waiting then, as a read of a FIFO would be."""
+    out = []
+
+    def run():
+        try:
+            out.append((True, fn(*args)))
+        except BaseException as e:
+            out.append((False, e))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise AssertionError(f"{getattr(fn, '__name__', fn)} still waiting after {seconds} s")
+    ok, value = out[0]
+    if not ok:
+        raise value
+    return value
 
 
 def jsonl(*records):
@@ -1086,6 +1114,30 @@ class LinkedFiles(ProjectCase):
         serve.CFG["auditsDir"] = self.link(os.path.join(self.root, "shared"), "audits")
         self.assertEqual([a["id"] for a in serve.load_audits()], ["real"])
 
+    def test_a_linked_plan_json_loads_from_inside_or_outside(self):
+        # plan.json only describes a plan, so it is read through any link; its documents must stay inside
+        loader = sys.modules["prh.loader"]
+        self.link(write(self.plans, "a/meta/plan.json", {"title": "Linked inside"}), "plans/a/plan.json")
+        self.link(write(self.root, "outside/plan.json", {"title": "Linked outside"}), "plans/b/plan.json")
+        plans = serve.load_plans()
+        self.assertEqual([p["title"] for p in plans], ["Linked inside", "Linked outside"])
+        self.assertEqual((loader.plan_dir("a"), loader.plan_dir("b")),
+                         (os.path.join(self.plans, "a"), os.path.join(self.plans, "b")))
+        for plan in plans:
+            self.assertIn(plan["title"], serve.render_plan(plan, plans, ""))
+        self.assertIn("Linked outside", serve.render_index(plans, ""))
+
+    def test_a_research_document_linked_within_the_folder_renders(self):
+        loader = sys.modules["prh.loader"]
+        self.link(write(self.root, "research/real.md", "# Real notes\n\nOwn words.\n"), "research/same.md")
+        self.link(write(self.root, "outside/leak.md", "# Leak\n\nExternal words.\n"), "research/leak.md")
+        docs = {d["id"]: d for d in loader.load_research_docs()}
+        self.assertEqual(sorted(docs), ["real", "same"])
+        self.assertEqual(docs["same"]["title"], "Real notes")
+        page = sys.modules["prh.pages"].render_doc(docs["same"], "")
+        self.assertIn("Own words.", page)
+        self.assertNotIn("External words.", page)
+
 
 class OtherSpellings(ProjectCase):
     """Where the volume ignores case or accent form, as macOS does by default, a link
@@ -1929,7 +1981,8 @@ class StateRoundTrips(ProjectCase):
             for p in (path, review):
                 with self.subTest(mode=oct(mode), path=p):
                     self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), mode)
-            self.assertEqual([c[0][2] for c in made.call_args_list], [mode, mode])
+            made = [c[0] for c in made.call_args_list if c[0][1] & os.O_CREAT]  # not read_text's reads
+            self.assertEqual([c[2] if len(c) > 2 else None for c in made], [mode, mode])
 
     def test_on_windows_a_rewrite_leaves_the_read_only_flag_behind(self):
         # Windows has no mode but a read-only flag: on the temporary file it would stop
@@ -2123,6 +2176,11 @@ class Receipts(ProjectCase):
 class InProcess(ProjectCase):
     """What needs a server or a writer paused in a set place."""
 
+    def setUp(self):
+        super().setUp()
+        # the threads that never read a test's FIFO: those from before it, and its servers' loops
+        self.not_readers = set(threading.enumerate())
+
     def test_a_stalled_body_gets_408(self):
         address = self.serve_in_process(type("Quick", (serve.HubHandler,), {
             "timeout": 0.3, "log_message": lambda *args: None}))
@@ -2183,6 +2241,322 @@ class InProcess(ProjectCase):
                              "/version?plan=hub/nil", "/hub/hub/plan/nil"):
                     self.assertEqual(self.get_status(address, path), 200, path)
 
+    def get_page(self, address, path):
+        conn = http.client.HTTPConnection(*address, timeout=2)
+        with contextlib.closing(conn):
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode("utf-8")
+
+    # what each container field of SHAPED shows on the plan page
+    SHAPED = {"title": "Shaped plan", "docs": ["doc.md"], "mockups": ["a.html"],
+              "decisions": [{"id": "d1", "q": "Pick a layout", "options": [{"v": "x", "label": "Layout X"}]}]}
+    SHOWN = {"docs": "Doc words.", "mockups": "Proposed UI", "decisions": "name='dec__d1'"}
+    # a number, a string, an object, null and a list of nothing but wrong items
+    WRONG = (5, "a.html", {"doc.md": 1, "a.html": 1, "id": "d1"}, None, [5, None, [], 2.5, True])
+
+    def shaped_plan(self):
+        write(self.plans, "a/doc.md", "# Doc\n\nDoc words.\n")
+        write(self.plans, "a/a.html", "<p>A</p>")
+        write(self.plans, "a/b.html", "<p>B</p>")
+        return self.quiet_server()
+
+    def test_a_container_field_of_the_wrong_type_counts_as_left_out(self):
+        address = self.shaped_plan()
+        for field in self.SHOWN:
+            for value in self.WRONG:
+                with self.subTest(field=field, value=value):
+                    write(self.plans, "a/plan.json", dict(self.SHAPED, **{field: value}))
+                    status, page = self.get_page(address, "/plan/a")
+                    self.assertEqual(status, 200)
+                    for other, marker in self.SHOWN.items():  # the rest of the plan still shows
+                        (self.assertNotIn if other == field else self.assertIn)(marker, page)
+                    self.assertEqual(self.get_status(address, "/version?plan=a"), 200)
+                    status, index = self.get_page(address, "/")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Shaped plan", index)
+
+    def test_an_item_of_the_wrong_type_is_skipped_on_its_own(self):
+        address = self.shaped_plan()
+        write(self.plans, "a/plan.json", {
+            "docs": [5, None, ["doc.md"], {"doc.md": 1}, "doc.md", True],
+            "mockups": [5, None, ["b.html"], {"file": "b.html", "title": 5}, {"file": 5}, "a.html",
+                        {"file": "b.html", "title": None, "caption": "Caption B"}],
+            "decisions": [5, "d0", None, ["d0"], {"q": "No id"}, {"id": 5, "q": "Number id"},
+                          {"id": "d0", "q": 7}, {"id": "d0", "q": "Help list", "help": []},
+                          {"id": "d1", "q": "Pick a layout", "help": None, "options": [
+                              5, "x", None, {"v": "y"}, {"v": 1, "label": "Number v"},
+                              {"v": "z", "label": "Layout Z", "preview": 5},
+                              {"v": "x", "label": "Layout X", "preview": None}]},
+                          {"id": "d2", "q": "Options a number", "options": 5}]})
+        status, page = self.get_page(address, "/plan/a")
+        self.assertEqual(status, 200)
+        self.assertEqual(page.count("Doc words."), 1)
+        # each frame names its file twice: in the iframe and in its "Open full" link
+        self.assertEqual((page.count("<iframe"), page.count("/-/a.html'"), page.count("/-/b.html'")), (2, 2, 2))
+        self.assertIn("Caption B", page)
+        self.assertEqual(re.findall(r"name='dec__(\w+)'", page), ["d1"])  # its one good option
+        self.assertEqual(re.findall(r"<legend class='q'>([^<]*)</legend>", page)[1:],
+                         ["Pick a layout", "Options a number"])
+        self.assertIn("Layout X", page)
+        for gone in ("No id", "Number id", "Help list", "Number v", "Layout Z"):
+            self.assertNotIn(gone, page)
+        self.assertIn("0 of 2 decisions answered", page)
+        self.assertEqual(self.get_status(address, "/version?plan=a"), 200)
+        self.assertEqual(self.get_status(address, "/"), 200)
+
+    def test_a_decision_options_field_of_the_wrong_type_counts_as_left_out(self):
+        address = self.shaped_plan()
+        for value in self.WRONG:
+            with self.subTest(value=value):
+                write(self.plans, "a/plan.json", {"decisions": [
+                    {"id": "d1", "q": "Pick a layout", "options": value},
+                    {"id": "d2", "q": "Another", "options": [{"v": "x", "label": "Layout X"}]}]})
+                status, page = self.get_page(address, "/plan/a")
+                self.assertEqual(status, 200)
+                self.assertEqual(re.findall(r"<input type='radio' name='dec__(\w+)'", page), ["d2"])
+                self.assertIn("Pick a layout", page)
+
+    def test_openspec_docs_of_the_wrong_type_are_found_as_when_left_out(self):
+        loader = sys.modules["prh.loader"]
+        # the first paragraph is the inferred tagline; only the document shows the second
+        write(self.root, "openspec/changes/demo/proposal.md", "# Demo\n\nTagline words.\n\nBody-only words.\n")
+        serve.CFG["source"] = "openspec"
+        address = self.quiet_server()
+        with mock.patch.object(loader, "REPO", self.root):
+            for value in self.WRONG:
+                with self.subTest(value=value):
+                    write(self.root, "openspec/changes/demo/plan.json", {"docs": value, "decisions": value})
+                    status, page = self.get_page(address, "/plan/demo")
+                    self.assertEqual(status, 200)
+                    # a list of nothing but wrong items is still a list: an empty one, as written
+                    (self.assertNotIn if isinstance(value, list) else self.assertIn)("Body-only words.", page)
+                    for path in ("/", "/version?plan=demo"):
+                        self.assertEqual(self.get_status(address, path), 200, path)
+
+    def test_an_audit_shaped_wrong_lists_the_rest(self):
+        address = self.quiet_server()
+        write(self.plans, "a/plan.json", {})
+        good = {"title": "Good audit", "planId": "a", "pattern": {"buggy": "x", "correct": "y"}, "findings": [
+            {"file": "kept.py", "before": ["old line"], "after": ["new line"]}]}
+        self.state_file("audits/good.json", good)
+        mixed = {"findings": [5, None, "x", {"file": 5}, {"file": "f.py", "status": ["fixed"]},
+                              {"file": "kept.py", "status": "fixed", "after": "new line",
+                               "before": [5, {"text": 5}, "old line", {"text": "stale words", "kind": []}]}]}
+        cases = [{field: value} for field in ("findings", "pattern") for value in self.WRONG]
+        cases += [mixed, {"pattern": {"buggy": 5, "correct": "y"}}, {"findings": [{"file": "kept.py", "before": 5}]}]
+        for case in cases:
+            with self.subTest(case=case):
+                self.state_file("audits/odd.json", dict(good, title="Odd audit", **case))
+                status, page = self.get_page(address, "/audit/odd")
+                self.assertEqual(status, 200)
+                for path in ("/", "/plan/a"):
+                    status, listed = self.get_page(address, path)
+                    self.assertEqual(status, 200, path)
+                    self.assertIn("Odd audit", listed, path)
+                if case is mixed:  # one finding kept, with only its good lines; an After that is a string has none
+                    self.assertEqual((page.count("kept.py"), page.count("f.py")), (1, 0))
+                    self.assertIn("old line", page)
+                    self.assertNotIn("stale words", page)
+                    self.assertNotIn("new line", page)
+        for field in ("id", "title", "planId", "why", "summary"):
+            for value in ([], {}, 5):
+                with self.subTest(field=field, value=value):
+                    self.state_file("audits/odd.json", dict(good, **{field: value}))
+                    self.assertEqual([a["id"] for a in serve.load_audits()], ["good"])
+                    self.assertEqual(self.get_status(address, "/"), 200)
+                    self.assertEqual(self.get_status(address, "/audit/odd"), 404)
+
+    def fifo(self, path):
+        """A FIFO made at path. Should a read wait on it, which get_page's two-second
+        limit turns into a failure, the cleanup releases the reader and removes the
+        FIFO, so the reader cannot go on to wait on it, or on another test FIFO, again.
+        Make it after the server, so that runs before the server stops."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.mkfifo(path)
+        self.addCleanup(self.release_fifo, path)
+        return path
+
+    def release_fifo(self, path):
+        """Lets every thread of this test that waits on the FIFO at path go on, then
+        removes it, so no later read can wait on it. Anything else at path is left alone.
+
+        Opened to read and write, the FIFO never makes this wait, and it is the writer
+        a reader's open waits for; closing it ends a reader's read. A reader woken
+        only after the close may wait in its read for the next writer (as macOS does),
+        so this opens and closes it again until those threads have finished, for two
+        seconds at most."""
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                if not stat.S_ISFIFO(os.lstat(path).st_mode):
+                    return
+                os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
+            except FileNotFoundError:
+                return
+            waiting = [t for t in threading.enumerate() if t not in self.not_readers and t.is_alive()]
+            if not waiting or time.monotonic() > deadline:
+                break
+            waiting[0].join(0.05)
+        os.unlink(path)
+
+    SWAPS = ("a directory", "a FIFO", "a link to the null device")
+
+    @contextlib.contextmanager
+    def swapped_after_check(self, module, name, path, kind):
+        """module.name patched so that, as it is first called for path, the regular
+        file there becomes kind: what the hub checked is not what it then reads.
+        The file is put back afterwards."""
+        real, text = getattr(module, name), read(path)
+
+        def swap_then_call(p, *args):
+            if p == path and stat.S_ISREG(os.lstat(path).st_mode):
+                os.unlink(path)
+                if kind == "a directory":
+                    os.mkdir(path)
+                elif kind == "a FIFO":
+                    self.fifo(path)
+                else:
+                    os.symlink(os.devnull, path)
+            return real(p, *args)
+
+        try:
+            with mock.patch.object(module, name, swap_then_call):
+                yield
+        finally:
+            self.release_fifo(path)
+            if os.path.isdir(path) and not os.path.islink(path):
+                os.rmdir(path)
+            elif os.path.lexists(path):
+                os.unlink(path)
+            write(os.path.dirname(path), os.path.basename(path), text)
+
+    def swaps(self):
+        if not os.path.isdir("/dev/fd") or not hasattr(os, "mkfifo"):
+            self.skipTest("needs /dev/fd and FIFOs")
+        return self.SWAPS
+
+    def test_a_plan_document_swapped_after_its_check_is_left_out(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "a/plan.json", {"title": "Steady plan", "docs": ["doc.md", "other.md"]})
+        doc = write(self.plans, "a/doc.md", "# Doc\n\nDoc words.\n")
+        write(self.plans, "a/other.md", "# Other\n\nOther words.\n")
+        address = self.quiet_server()
+        kinds = self.swaps()
+        for kind in kinds:  # before any request, so no connection's descriptor comes or goes
+            with self.subTest(kind=kind), self.swapped_after_check(loader, "md_file_to_html", doc, kind):
+                before = open_fds()
+                self.assertIsNone(within(2, loader.plan_doc_html, loader.find_plan("a"), "doc.md"))
+                self.assertEqual(open_fds(), before)
+        for kind in kinds:
+            with self.subTest(kind=kind), self.swapped_after_check(loader, "md_file_to_html", doc, kind):
+                status, page = self.get_page(address, "/plan/a")
+                self.assertEqual(status, 200)
+                self.assertIn("Other words.", page)
+                self.assertNotIn("Doc words.", page)
+
+    def test_a_research_document_swapped_after_it_is_listed_is_not_found(self):
+        pages = sys.modules["prh.pages"]
+        doc = write(self.root, "research/real.md", "# Real notes\n\nWords.\n")
+        address = self.quiet_server()
+        kinds = self.swaps()
+        for kind in kinds:
+            with self.subTest(kind=kind), self.swapped_after_check(pages, "md_file_to_html", doc, kind):
+                listed = sys.modules["prh.loader"].load_research_docs()[0]
+                before = open_fds()
+                with self.assertRaises(OSError):
+                    within(2, pages.render_doc, listed, "")
+                self.assertEqual(open_fds(), before)
+        for kind in kinds:
+            with self.subTest(kind=kind), self.swapped_after_check(pages, "md_file_to_html", doc, kind):
+                self.assertEqual(self.get_status(address, "/docs/real"), 404)
+        self.assertEqual(self.get_status(address, "/docs/real"), 200)
+
+    def test_an_openspec_proposal_swapped_after_its_check_takes_the_defaults(self):
+        loader = sys.modules["prh.loader"]
+        proposal = write(self.root, "openspec/changes/demo/proposal.md", "# Demo title\n\nDemo tagline.\n")
+        serve.CFG["source"] = "openspec"
+        address = self.quiet_server()
+        kinds = self.swaps()
+        with mock.patch.object(loader, "REPO", self.root):
+            for kind in kinds:
+                with self.subTest(kind=kind), self.swapped_after_check(loader, "read_text", proposal, kind):
+                    before = open_fds()
+                    plans = within(2, serve.load_plans)
+                    self.assertEqual(open_fds(), before)
+                    self.assertEqual([(p["id"], p["title"], p["tagline"]) for p in plans],
+                                     [("demo", "Untitled plan", "")])
+            for kind in kinds:
+                with self.subTest(kind=kind), self.swapped_after_check(loader, "read_text", proposal, kind):
+                    status, index = self.get_page(address, "/")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Untitled plan", index)
+            self.assertIn("Demo title", self.get_page(address, "/")[1])
+
+    @unittest.skipUnless(os.path.isdir("/dev/fd"), "needs /dev/fd")
+    def test_a_failed_fstat_leaks_no_descriptor(self):
+        config = sys.modules["prh.config"]
+        real = write(self.root, "real.md", "words")
+        before = open_fds()
+        with mock.patch.object(config.os, "fstat", side_effect=OSError(errno.EIO, "I/O error")), \
+                self.assertRaises(OSError) as raised:
+            config.read_text(real)
+        self.assertEqual(raised.exception.errno, errno.EIO)
+        self.assertEqual(open_fds(), before)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_fifo_in_the_audits_or_research_folder_is_not_listed(self):
+        address = self.quiet_server()
+        write(self.plans, "a/plan.json", {})
+        self.state_file("audits/real.json", {"title": "Real audit", "planId": "a"})
+        write(self.root, "research/real.md", "# Real notes\n\nWords.\n")
+        self.fifo(os.path.join(self.state, "audits", "fifo.json"))
+        self.fifo(os.path.join(self.root, "research", "fifo.md"))
+        for path, shown in (("/", ("Real audit", "Real notes")), ("/plan/a", ("Real audit",)),
+                            ("/docs/real", ("Words.",)), ("/audit/real", ("Real audit",))):
+            with self.subTest(path=path):
+                status, page = self.get_page(address, path)
+                self.assertEqual(status, 200)
+                for text in shown:
+                    self.assertIn(text, page)
+                self.assertNotIn("/audit/fifo", page)
+                self.assertNotIn("/docs/fifo", page)
+        for path in ("/audit/fifo", "/docs/fifo"):
+            self.assertEqual(self.get_status(address, path), 404, path)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_plan_json_swapped_for_a_fifo_after_its_check_is_skipped(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "b/plan.json", {"title": "Steady plan"})
+        address = self.quiet_server()
+        pjson = self.fifo(os.path.join(self.plans, "a", "plan.json"))
+        # the check still sees the regular file a FIFO is then renamed over
+        isfile, read, opened = os.path.isfile, loader.read_text, []
+        spy = lambda path, *args: opened.append(path) or read(path, *args)
+        with mock.patch.object(loader.os.path, "isfile", lambda p: p == pjson or isfile(p)), \
+                mock.patch.object(loader, "read_text", spy):
+            for path, expected in (("/version?plan=a", 404), ("/plan/a", 404),
+                                   ("/version?plan=b", 200), ("/plan/b", 200)):
+                self.assertEqual(self.get_status(address, path), expected, path)
+            status, index = self.get_page(address, "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Steady plan", index)
+        self.assertEqual(opened.count(pjson), 5)  # each request read it
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_read_text_reads_only_a_regular_file(self):
+        config = sys.modules["prh.config"]
+        real = write(self.root, "real.md", "a\r\nb\n")
+        os.symlink(real, os.path.join(self.root, "link.md"))
+        fifo = self.fifo(os.path.join(self.root, "fifo.md"))
+        for path in (real, os.path.join(self.root, "link.md")):  # a link is followed, as before
+            self.assertEqual(config.read_text(path), "a\nb\n")
+            self.assertEqual(config.read_text(path, "utf-8"), "a\nb\n")
+        for path in (fifo, self.root, os.devnull):
+            for encoding in (None, "utf-8"):
+                with self.subTest(path=path, encoding=encoding), self.assertRaises(OSError):
+                    within(2, config.read_text, path, encoding)
+
     def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
         write(self.plans, "alpha/plan.json", {})
         _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
@@ -2199,7 +2573,9 @@ class InProcess(ProjectCase):
         server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
         self.addCleanup(server.server_close)
         # shutdown() waits for the next poll, which is half a second away by default
-        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        self.not_readers.add(loop)
+        loop.start()
         self.addCleanup(server.shutdown)
         return server.server_address
 
