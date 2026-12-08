@@ -1086,6 +1086,30 @@ class LinkedFiles(ProjectCase):
         serve.CFG["auditsDir"] = self.link(os.path.join(self.root, "shared"), "audits")
         self.assertEqual([a["id"] for a in serve.load_audits()], ["real"])
 
+    def test_a_linked_plan_json_loads_from_inside_or_outside(self):
+        # plan.json only describes a plan, so it is read through any link; its documents must stay inside
+        loader = sys.modules["prh.loader"]
+        self.link(write(self.plans, "a/meta/plan.json", {"title": "Linked inside"}), "plans/a/plan.json")
+        self.link(write(self.root, "outside/plan.json", {"title": "Linked outside"}), "plans/b/plan.json")
+        plans = serve.load_plans()
+        self.assertEqual([p["title"] for p in plans], ["Linked inside", "Linked outside"])
+        self.assertEqual((loader.plan_dir("a"), loader.plan_dir("b")),
+                         (os.path.join(self.plans, "a"), os.path.join(self.plans, "b")))
+        for plan in plans:
+            self.assertIn(plan["title"], serve.render_plan(plan, plans, ""))
+        self.assertIn("Linked outside", serve.render_index(plans, ""))
+
+    def test_a_research_document_linked_within_the_folder_renders(self):
+        loader = sys.modules["prh.loader"]
+        self.link(write(self.root, "research/real.md", "# Real notes\n\nOwn words.\n"), "research/same.md")
+        self.link(write(self.root, "outside/leak.md", "# Leak\n\nExternal words.\n"), "research/leak.md")
+        docs = {d["id"]: d for d in loader.load_research_docs()}
+        self.assertEqual(sorted(docs), ["real", "same"])
+        self.assertEqual(docs["same"]["title"], "Real notes")
+        page = sys.modules["prh.pages"].render_doc(docs["same"], "")
+        self.assertIn("Own words.", page)
+        self.assertNotIn("External words.", page)
+
 
 class OtherSpellings(ProjectCase):
     """Where the volume ignores case or accent form, as macOS does by default, a link
@@ -1929,7 +1953,8 @@ class StateRoundTrips(ProjectCase):
             for p in (path, review):
                 with self.subTest(mode=oct(mode), path=p):
                     self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), mode)
-            self.assertEqual([c[0][2] for c in made.call_args_list], [mode, mode])
+            made = [c[0] for c in made.call_args_list if c[0][1] & os.O_CREAT]  # not read_text's reads
+            self.assertEqual([c[2] if len(c) > 2 else None for c in made], [mode, mode])
 
     def test_on_windows_a_rewrite_leaves_the_read_only_flag_behind(self):
         # Windows has no mode but a read-only flag: on the temporary file it would stop
@@ -2306,6 +2331,88 @@ class InProcess(ProjectCase):
                     self.assertEqual([a["id"] for a in serve.load_audits()], ["good"])
                     self.assertEqual(self.get_status(address, "/"), 200)
                     self.assertEqual(self.get_status(address, "/audit/odd"), 404)
+
+    def fifo(self, path):
+        """A FIFO made at path. Should a read wait on it, which get_page's two-second
+        limit turns into a failure, the cleanup opens its write end so the reader
+        stops waiting. Make it after the server, so that runs before the server stops."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.mkfifo(path)
+
+        def unblock():
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:  # nobody is waiting on it
+                return
+            os.close(fd)
+
+        self.addCleanup(unblock)
+        return path
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_fifo_in_the_audits_or_research_folder_is_not_listed(self):
+        address = self.quiet_server()
+        write(self.plans, "a/plan.json", {})
+        self.state_file("audits/real.json", {"title": "Real audit", "planId": "a"})
+        write(self.root, "research/real.md", "# Real notes\n\nWords.\n")
+        self.fifo(os.path.join(self.state, "audits", "fifo.json"))
+        self.fifo(os.path.join(self.root, "research", "fifo.md"))
+        for path, shown in (("/", ("Real audit", "Real notes")), ("/plan/a", ("Real audit",)),
+                            ("/docs/real", ("Words.",)), ("/audit/real", ("Real audit",))):
+            with self.subTest(path=path):
+                status, page = self.get_page(address, path)
+                self.assertEqual(status, 200)
+                for text in shown:
+                    self.assertIn(text, page)
+                self.assertNotIn("/audit/fifo", page)
+                self.assertNotIn("/docs/fifo", page)
+        for path in ("/audit/fifo", "/docs/fifo"):
+            self.assertEqual(self.get_status(address, path), 404, path)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_plan_json_swapped_for_a_fifo_after_its_check_is_skipped(self):
+        loader = sys.modules["prh.loader"]
+        write(self.plans, "b/plan.json", {"title": "Steady plan"})
+        address = self.quiet_server()
+        pjson = self.fifo(os.path.join(self.plans, "a", "plan.json"))
+        # the check still sees the regular file a FIFO is then renamed over
+        isfile, read, opened = os.path.isfile, loader.read_text, []
+        spy = lambda path, *args: opened.append(path) or read(path, *args)
+        with mock.patch.object(loader.os.path, "isfile", lambda p: p == pjson or isfile(p)), \
+                mock.patch.object(loader, "read_text", spy):
+            for path, expected in (("/version?plan=a", 404), ("/plan/a", 404),
+                                   ("/version?plan=b", 200), ("/plan/b", 200)):
+                self.assertEqual(self.get_status(address, path), expected, path)
+            status, index = self.get_page(address, "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Steady plan", index)
+        self.assertEqual(opened.count(pjson), 5)  # each request read it
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_read_text_reads_only_a_regular_file(self):
+        config = sys.modules["prh.config"]
+        real = write(self.root, "real.md", "a\r\nb\n")
+        os.symlink(real, os.path.join(self.root, "link.md"))
+        fifo = self.fifo(os.path.join(self.root, "fifo.md"))
+        for path in (real, os.path.join(self.root, "link.md")):  # a link is followed, as before
+            self.assertEqual(config.read_text(path), "a\nb\n")
+            self.assertEqual(config.read_text(path, "utf-8"), "a\nb\n")
+        for path in (fifo, self.root, os.devnull):
+            for encoding in (None, "utf-8"):
+                with self.subTest(path=path, encoding=encoding):
+                    got = []
+
+                    def read():
+                        try:
+                            got.append(config.read_text(path, encoding))
+                        except OSError as e:
+                            got.append(e)
+
+                    reader = threading.Thread(target=read, daemon=True)
+                    reader.start()
+                    reader.join(2)
+                    self.assertFalse(reader.is_alive(), "read_text waited on it")
+                    self.assertIsInstance(got[0], OSError)
 
     def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
         write(self.plans, "alpha/plan.json", {})
