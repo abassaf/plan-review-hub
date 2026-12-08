@@ -485,13 +485,13 @@ class MarkdownGoldens(ProjectCase):
                    "\n<li>four after</li>\n</ol>")
         self.check("0. zero", "<ol class='md-ol' start='0'>\n<li>zero</li>\n</ol>")
 
-    def test_a_start_number_is_its_value_up_to_what_a_browser_counts_from(self):
+    def test_a_start_number_is_its_value_up_to_99(self):
+        # a wider marker is cut off at 320 px: 999 has 2 px to spare, too few for other fonts
         for number, start in (("1", None), ("01", None), ("0000000000", 0), ("0000000007", 7), ("0" * 5000 + "2", 2),
-                              ("1000000000", 1000000000), ("2147483647", 2147483647), ("2147483648", None),
-                              ("9" * 5000, None),
+                              ("99", 99), ("0099", 99), ("100", None), ("2147483647", None), ("9" * 5000, None),
                               # any script's digits and zeroes, as "\\d" takes them
                               ("\u0660" * 10 + "\u0667", 7), ("\uff10\uff10\uff17", 7), ("\u0661", None),
-                              ("\u0661\u0660", 10), ("\u0660", 0), ("\uff12" * 11, None), ("\u0663\u0966\u0e51", 301)):
+                              ("\u0661\u0660", 10), ("\u0660", 0), ("\uff19\uff19", 99), ("\u0663\u0966\u0e51", None)):
             with self.subTest(number=number[:12]):
                 attr = "" if start is None else f" start='{start}'"
                 self.check(f"{number}. x", f"<ol class='md-ol'{attr}>\n<li>x</li>\n</ol>")
@@ -556,6 +556,36 @@ class MarkdownGoldens(ProjectCase):
         # lists around a quote count, and a list in a quote in an eighth-level item stays flat
         self.assertEqual(deepest(stairs(4) + "\n" + "  " * 4 + "> " + stairs(9).replace("\n", "\n" + "  " * 4 + "> ")), 8)
         self.assertEqual(deepest(stairs(8) + "\n" + "  " * 8 + "> " + stairs(3).replace("\n", "\n" + "  " * 8 + "> ")), 9)
+
+    def test_a_list_nests_only_within_nest_depth_lists_and_quotes(self):
+        # under a deep quote, the levels a nested list adds took Chromium's parser past its
+        # limit, which moved a saved note
+        def deepest(source):
+            level = deepest = 0
+            for closing in re.findall(r"<(/?)(?:ul|ol)\b", serve.md_to_html(source)):
+                level += -1 if closing else 1
+                deepest = max(deepest, level)
+            return deepest
+
+        self.assertEqual(sys.modules["prh.markdown"].NEST_DEPTH, 64)
+        quoted = lambda quotes, source: "\n".join("> " * quotes + row for row in source.split("\n"))
+        rows = "\n".join(["  " * k + f"- node {k}" for k in range(15)] + ["  " * k + f"- tail {k}" for k in range(13, -1, -1)])
+        # a list may be the 64th list or quote, so 63 quotes leave a list one level
+        self.assertEqual([deepest(quoted(q, rows)) for q in (0, 56, 62, 63, 64, 491)], [8, 8, 2, 1, 1, 1])
+        # past that its block is as flat as when no list nested: no start, and a quote ends the list
+        source = "3. three\n   - sub\n   > q\n4. four"
+        self.assertIn("<ol class='md-ol' start='3'>\n<li>three\n\n<ul class='md-ul'>", serve.md_to_html(quoted(62, source)))
+        self.assertIn("<ol class='md-ol' start='3'>\n<li>three</li>\n</ol>", serve.md_to_html(quoted(63, source)))
+        self.assertEqual(serve.md_to_html(quoted(64, source)), "<blockquote class='md-quote'>" * 64
+                         + "<ol class='md-ol'>\n<li>three</li>\n</ol>\n<ul class='md-ul'>\n<li>sub</li>\n</ul>\n"
+                         "<blockquote class='md-quote'><p>q</p></blockquote>\n<ol class='md-ol'>\n<li>four</li>\n</ol>"
+                         + "</blockquote>" * 64)
+        # a quote in an item counts the lists around it as well as itself
+        stairs = "\n".join("  " * k + f"- l{k}" for k in range(4))
+        for quotes, starts in ((59, True), (60, False)):
+            with self.subTest(quotes=quotes):
+                inner = "\n".join(" " * 8 + row for row in quoted(quotes, "3. a").split("\n"))
+                self.assertEqual("start='3'" in serve.md_to_html(stairs + "\n" + inner), starts)
 
     def test_a_lists_text_is_what_it_was_when_every_list_was_flat(self):
         def anchored(rendered):  # what hub.js anchors notes to: every text node, in order

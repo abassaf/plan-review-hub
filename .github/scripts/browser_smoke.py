@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 
 SKILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "skills", "plan-review-hub")
 SCRIPTS = os.path.join(SKILL, "scripts")
@@ -96,7 +97,7 @@ SIGNS = """ && [...document.querySelectorAll('pre.diff code>*')].map(
 # deep and moves the newlines between the items coming back up, so lists stop at 8 levels.
 LISTS = ("\n".join("  " * k + f"- node {k}" for k in range(260)) + "\n"
          + "\n".join("  " * k + f"- tail {k}" for k in range(258, -1, -1))
-         + "\n\n3. three\n   > quoted\n\n   ```\n   code\n   ```\n4. four\n")
+         + "\n\n3. three\n   > quoted\n\n   ```\n   code\n   ```\n4. four\n\n99. widest start\n\n2147483647. too wide\n")
 
 
 def text_of(rendered):
@@ -111,6 +112,47 @@ def text_of(rendered):
 
 LISTED = " && document.querySelector('#doc-1>div').textContent === " + json.dumps(
     text_of(bench_hub.markdown.md_to_html(LISTS)))
+
+
+# Lists under 491 quotes stay flat, as their nesting took Chromium's parser past its limit,
+# which moved a note saved across two items. Its comment holds where it was saved.
+DEEP = "\n".join("> " * 491 + row for row in ["  " * k + f"- deep {k}" for k in range(15)]
+                 + ["  " * k + f"- back {k}" for k in range(13, -1, -1)]) + "\n"
+NOTE = "deep 7\ndeep 8"
+NOTED = """ && (c => (s => s.length && s.map(e => e.textContent).join('') === %s
+  && (([a, b]) => c.textContent.slice(a, b) === %s)(s[0].dataset.annoNote.split(' ')))(
+  [...c.querySelectorAll('#doc-2 span.anno')]))(document.querySelector('[data-srckey]'))""" % ((json.dumps(NOTE),) * 2)
+
+
+# On a 320 px screen, as the same page in a frame that wide, every start number's marker is
+# in view, the widest, 99, among them: a wider one would be cut off at the document's edge.
+WIDE = """ && (f => (d => d?.querySelector('ol[start="99"]') && [...d.querySelectorAll('ol[start]')].every(ol => {
+  const v = d.defaultView, li = ol.firstElementChild, probe = d.body.appendChild(d.createElement('span'));
+  ol.closest('details').open = true;
+  probe.style = 'position:absolute;white-space:pre;font:' + v.getComputedStyle(li).font;
+  probe.textContent = ol.start + '. ';
+  let left = li.getBoundingClientRect().left - probe.getBoundingClientRect().width, clip = 0;
+  probe.remove();
+  for (let e = ol; (e = e.parentElement);) {
+    const s = v.getComputedStyle(e);
+    if (s.overflowX != 'visible' || s.contentVisibility == 'auto') clip = Math.max(clip, e.getBoundingClientRect().left);
+  }
+  return v.innerWidth == 320 && left >= clip;
+}))(f.contentDocument))(window.narrow ||= Object.assign(document.body.appendChild(document.createElement('iframe')),
+  {src: location.href, style: 'border:0;width:320px;height:400px'}))"""
+
+
+def save_note(url):
+    """Saves NOTE on the page at url, where the server's text has it, as a reviewer would
+    have before this run."""
+    with urllib.request.urlopen(url) as reply:
+        page = reply.read().decode("utf-8")
+    key = re.search(r"<div class='anno-content' data-srckey='([^']*)'", page)
+    start = text_of(page[page.index(">", key.end()) + 1:]).index(NOTE)
+    form = {"page": re.search(r'<body data-page="([^"]*)"', page).group(1), "srckey": key.group(1),
+            "text": NOTE, "comment": "%d %d" % (start, start + len(NOTE)), "gstart": start, "gend": start + len(NOTE)}
+    with urllib.request.urlopen(urllib.parse.urljoin(url, "/anno-feedback-add"), urllib.parse.urlencode(form).encode()):
+        pass
 
 
 def _again(then):
@@ -148,7 +190,7 @@ def pages_for(base, bench):
             (base + "/_styleguide", "Style guide", ran + coloured),
             (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
-            (bench + "/plan/diffs", "Diff cases", read + SIGNS + LISTED)]
+            (bench + "/plan/diffs", "Diff cases", read + SIGNS + LISTED + NOTED + WIDE)]
 
 
 STUB_BENCH = "/bench"  # one stub stands in for both hubs, so each page keeps its own path
@@ -188,14 +230,15 @@ def main():
         bench_hub.build_hub(os.path.join(work, "bench"))
         plan = os.path.join(work, "bench", "plans", "diffs")
         os.mkdir(plan)
-        for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md", "lists.md"]}'), ("a.md", DIFFS),
-                           ("lists.md", LISTS)):
+        for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md", "lists.md", "deep.md"]}'),
+                           ("a.md", DIFFS), ("lists.md", LISTS), ("deep.md", DEEP)):
             with open(os.path.join(plan, name), "w") as f:
                 f.write(text)
         hubs = [serve(os.path.join(examples, "plans"), os.path.join(work, "state"),
                       "--audits=" + os.path.join(examples, "audits")),
                 serve(os.path.join(work, "bench", "plans"), os.path.join(work, "bench", "state"))]
         (_, base), (_, bench) = hubs
+        save_note(bench + "/plan/diffs")
     pages = pages_for(base, bench)
     problems = []
     with sync_playwright() as p:

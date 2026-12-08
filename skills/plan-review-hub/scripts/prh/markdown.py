@@ -456,6 +456,9 @@ _LIST_ITEM = re.compile(r"^\s*(?:[-*]|(\d+)\.)\s+(.*)$")  # an ordered item's nu
 # very deep nesting, which moves the newlines between items and so a saved note, and at
 # 360 px 8 levels still leave the text room.
 LIST_DEPTH = 8
+# The most lists and quotes a list may sit in, itself included, so that under a deep quote
+# the levels nesting adds never take Chromium's parser past its limit of 512.
+NEST_DEPTH = 64
 _TABLE_SEP = re.compile(r"^\s*\|[\s\|\-:]+\|\s*$")
 _HR = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
 _QUOTE_MARK = re.compile(r"^\s*>\s?")
@@ -464,10 +467,10 @@ _INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)
 
 def _list_start(number):
     """ start='n' for an ordered list whose first item has this number (digits of any
-    script), unless it is 1, or past what a browser counts from."""
+    script), unless it is 1, or past 99: a wider marker is cut off on a narrow screen."""
     digits = number.lstrip("".join(c for c in set(number) if not int(c)))  # zeroes of any script
-    first = int(digits or 0) if len(digits) <= 10 else 1  # int() refuses thousands of digits
-    return f" start='{first}'" if first != 1 and first < 2 ** 31 else ""
+    first = int(digits or 0) if len(digits) <= 2 else 1
+    return f" start='{first}'" if first != 1 else ""
 
 
 def _spaced(tags, k):
@@ -487,13 +490,13 @@ def _indent(line, rest):
     return len(line[:at].expandtabs(4)) if line.find("\t", 0, at) >= 0 else at
 
 
-def md_to_html(text, depth=0):
+def md_to_html(text, depth=0, nesting=0):
     """
     Minimal Markdown → HTML.
     Block-level: ATX headings (#–####), bullet lists (- / *) and numbered ones with
     wrapped continuation lines and nested items, blockquotes (>), fenced code blocks,
     and paragraphs. depth is how many list levels hold the text, when it is a quote in
-    a list item.
+    a list item, and nesting how many lists and quotes do.
     Soft-wrapped source lines within a block are reflowed into one element, so
     hard-wrapped Markdown renders as continuous prose instead of one <p> per
     source line.
@@ -588,15 +591,16 @@ def md_to_html(text, depth=0):
         # soft-wrapped lines the same way.
         if is_quote(line):
             inner, i = quoted(i)
-            out.append(f"<blockquote class='md-quote'>{md_to_html(inner, depth)}</blockquote>")
+            out.append(f"<blockquote class='md-quote'>{md_to_html(inner, depth, nesting + 1)}</blockquote>")
             continue
 
         # bullet or ordered ("1. ") list. Each item may wrap across continuation lines, a
         # bullet item may start with a checkbox, and a numbered list starts from its first
         # number. An item indented two or more past the item above it opens a list inside
         # that one, and an indented quote or code fence goes inside it too. A blank line
-        # ends the list, unless one of those follows it. Past LIST_DEPTH levels, items stay
-        # at the last level.
+        # ends the list, unless one of those follows it. Past LIST_DEPTH levels, or NEST_DEPTH
+        # lists and quotes, items stay at the last level, and a list itself past NEST_DEPTH
+        # is as flat as when no list nested.
         # Notes are anchored to the page's text, so it stays what it was when every list was
         # flat: only the tags move, and the newlines between two pieces of a list's text
         # are as many as a flat list's tags had between them.
@@ -604,6 +608,8 @@ def md_to_html(text, depth=0):
             lists = []  # [indent, tag] of each open list, outermost first; each has an open <li>
             markup = []
             flat = None  # the kind of list a flat rendering has open: none after a quote or fence
+            levels = min(LIST_DEPTH - depth, NEST_DEPTH - nesting)  # the most lists this one holds
+            nest = nesting < NEST_DEPTH  # or its lists are as flat as when none nested
             while i < n:
                 cur, gap = lines[i], False
                 rest = cur.lstrip()
@@ -617,7 +623,7 @@ def md_to_html(text, depth=0):
                     rest = cur.lstrip()
                 mm, at, tags = _LIST_ITEM.match(cur), _indent(cur, rest), []
                 # past a blank line, or other than an item: only what is indented under the list
-                if (gap or not mm) and not (at >= lists[0][0] + 2 and (
+                if (gap or not mm) and not (nest and at >= lists[0][0] + 2 and (
                         mm or depth < LIST_DEPTH and (is_quote(cur) or is_fence(cur)))):
                     break
                 if gap:
@@ -629,7 +635,7 @@ def md_to_html(text, depth=0):
                         block, i = fence(i)
                     else:
                         inner, i = quoted(i)
-                        inner = md_to_html(inner, depth + len(lists))
+                        inner = md_to_html(inner, depth + len(lists), nesting + len(lists) + 1)
                         block = f"<blockquote class='md-quote'>{inner}</blockquote>"
                     tags.append(block)
                     markup.append(_spaced(tags, 2 if flat else 1))
@@ -639,14 +645,14 @@ def md_to_html(text, depth=0):
                 tag = "ol" if number else "ul"
                 while len(lists) > 1 and at < lists[-2][0] + 2:
                     tags += ["</li>", f"</{lists.pop()[1]}>"]
-                level = lists and (at < lists[-1][0] + 2 or depth + len(lists) >= LIST_DEPTH)
+                level = lists and (at < lists[-1][0] + 2 or len(lists) >= levels)
                 if level and lists[-1][1] == tag:
                     tags.append("</li>")  # the next item in this list
                     lists[-1][0] = at  # which its sub-items are measured from
                 else:
                     if level:  # the other kind of list takes this one's place
                         tags += ["</li>", f"</{lists.pop()[1]}>"]
-                    tags.append(f"<{tag} class='md-{tag}'{_list_start(number) if number else ''}>")
+                    tags.append(f"<{tag} class='md-{tag}'{_list_start(number) if number and nest else ''}>")
                     lists.append([at, tag])
                 # a flat rendering's newlines: one between two items in a list, and one
                 # either side of each list tag

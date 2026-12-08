@@ -162,13 +162,23 @@ script, so without JavaScript the fence is a plain code block.
 #### Lists
 
 An item indented two or more spaces past the item above it is its sub-item, and bullets
-and numbers can be mixed. A numbered list starts from its first item's number. A quote or
-code fence indented under an item stays in that item. A blank line ends a list, unless a
-sub-item, quote or fence indented under the list follows it.
+and numbers can be mixed. A quote or code fence indented under an item stays in that item.
+A quote's first line places all of it: in `- item\n  > inside\n> outside\n- next`, both
+quote lines go in the first item. A blank line ends a list, unless a sub-item, quote or
+fence indented under the list follows it.
+
+A numbered list starts from its first item's number, from 0 to 99. The digits can be of
+any script, mixed, and with leading zeros (`007.` starts at 7). A list whose first number
+is past 99 is numbered from 1, as a wider number is cut off on a narrow screen. A negative
+number, as in `-3.`, is not a list item, so the line stays text.
 
 Lists nest at most 8 levels deep. A deeper item stays at the eighth level, and a list in a
-quote at that level stays flat. Chromium rebuilds very deep nesting as it reads a page,
-which would move a saved note, and on a phone 8 levels still leave room for the text.
+quote at that level stays flat. A list also sits within at most 64 lists and quotes, itself
+included, counting a quote that sits in a list item: a deeper item stays at the last level
+that fits. A list that is itself past 64, under 64 quotes say, is as flat as when no list
+nested: it has no start number, and a quote or fence under an item ends it. Chromium
+rebuilds very deep nesting as it reads a page, which would move a saved note, and on a phone
+8 levels still leave room for the text.
 
 #### Heading links
 
