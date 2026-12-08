@@ -273,12 +273,20 @@ def _state_name(key):
     return f"{_safe_key(k)[:100]}~{hashlib.sha1(k.encode('utf-8')).hexdigest()[:12]}"
 
 
+def _part_of(srckey, key):
+    """Whether srckey names a text root of page key's own: a review page gives each
+    changed file's side the key "<page>#<side>:<path>", side a, b or u, and a path.
+    A bare key holds no "#"."""
+    return (isinstance(srckey, str) and len(srckey) > len(key) + 3
+            and srckey.startswith(tuple(f"{key}#{side}:" for side in "abu")))
+
+
 def _owns_record(rec, key):
     """Whether page key owns rec: whether its page shows rec once rec is in its log,
     and so whether a change made on it may touch rec. A plain bare key's file is
     kept whole and can still hold other keys' records from the old flattened
     naming; a hashed key only ever writes its own file."""
-    return _hashed(key) or rec.get("srckey") in (key, None, "")
+    return _hashed(key) or rec.get("srckey") in (key, None, "") or _part_of(rec.get("srckey"), key)
 
 
 def _owned_lines(lines, key):
@@ -296,7 +304,7 @@ def _owned_lines(lines, key):
             cuts[str(rec.get("id"))] = owner
         elif rec.get("op") in ("remove", "edit") and "srckey" not in rec:
             owner = cuts.get(str(rec.get("id")))
-        if owner in owners:
+        if owner in owners or _part_of(owner, key):
             owned.append(line)
     return owned
 

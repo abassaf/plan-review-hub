@@ -393,13 +393,17 @@ def plan_version(plan_dir):
     return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
+def plan_listing(pdir):
+    """The directory a plan folder is listed from: OpenSpec's changes, or plansDir."""
+    changes = os.path.join(REPO, "openspec", "changes")
+    return changes if os.path.dirname(pdir) == changes else _abs(CFG["plansDir"])
+
+
 def _doc_in_plan(pdir, path):
     """True when a plan's document, links resolved, is inside its plan folder, and
     that folder inside the directory the plan is listed from, as for mockups."""
-    changes = os.path.join(REPO, "openspec", "changes")
-    listing = changes if os.path.dirname(pdir) == changes else _abs(CFG["plansDir"])
     folder = os.path.realpath(pdir)
-    return _within(os.path.realpath(listing), folder) and _within(folder, os.path.realpath(path))
+    return _within(os.path.realpath(plan_listing(pdir)), folder) and _within(folder, os.path.realpath(path))
 
 
 def plan_doc_html(plan, filename):

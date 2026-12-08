@@ -13,6 +13,7 @@ from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audit
 from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file_to_html,
                        sanitise_html, slugify)
 from .mockups import render_mock_frame, render_mockups_card
+from .review import file_entries, section as review_section, tick as review_tick
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
 from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_annotations,
@@ -238,6 +239,15 @@ def _outlined(rendered, prefix):
     return rendered, f"<ul class='heads'>{links}</ul>" if links else ""
 
 
+# A review plan's verdicts, as a pull request names them
+REVIEW_VERDICTS = [
+    ("approve",              "Approve", "merge it"),
+    ("approve_with_changes", "Approve with changes", "see notes"),
+    ("hold",                 "Request changes", "needs work"),
+    ("reject",               "Close", "do not merge"),
+]
+
+
 def render_plan(plan, plans, theme_css, segments=()):
     """Render a leaf plan in three zones: the outline, the documents and the review
     panel. segments is the hub path it lives under; () = root hub, which keeps the
@@ -326,8 +336,9 @@ def render_plan(plan, plans, theme_css, segments=()):
         next_plan = (f"<a class='btn btn-outline' id='next-plan' href='{html.escape(hub_url(segments))}' "
                      "data-done='All plans reviewed: back to the hub' hidden>Back to the hub</a>")
 
-    # verdict radios
-    verdicts = [
+    # verdict radios; a review takes a pull request's wording, and stores the same values
+    review = plan.get("kind") == "review"
+    verdicts = REVIEW_VERDICTS if review else [
         ("approve",              "Approve", "build it"),
         ("approve_with_changes", "Approve with changes", "see notes"),
         ("hold",                 "Hold", "discuss first"),
@@ -364,7 +375,17 @@ def render_plan(plan, plans, theme_css, segments=()):
             f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(doc_file)}' "
             f"data-doc='doc-{n}' aria-label='{section_name} read'></label>"
             f"<a href='#doc-{n}'>{section_name}</a></div>{heads}</li>")
-    ndocs = len(doc_sections)
+    # a review's changed files, after its documents, each with two text roots of its own
+    files = []
+    for entry in file_entries(plan) if review else ():
+        n = len(doc_sections) + len(files)
+        label, section_html = review_section(plan, entry, n, key)
+        files.append(section_html)
+        doc_links.append(
+            f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(review_tick(entry))}' "
+            f"data-doc='doc-{n}' aria-label='{label} read'></label><a href='#doc-{n}'>{label}</a></div></li>")
+    files_html = f"<div class='rfs'>{''.join(files)}</div>" if files else ""
+    ndocs = len(doc_sections) + len(files)
     read_count = f"0 of {ndocs} docs read"
     docs_outline = f"""<div class='hint xs muted'><span>Plan {html.escape(plan['num'])}</span><span class='read-count'>{read_count}</span></div>
     <progress class='read-bar' max='{ndocs}' value='0' aria-label='Documents read'></progress>
@@ -374,6 +395,8 @@ def render_plan(plan, plans, theme_css, segments=()):
     # status badges and metadata
     if saved_v:
         vcls, vlabel = VERDICT_CHIP.get(saved_v, ("chip-none", saved_v.replace("_", " ")))
+        if review:
+            vlabel = {v: label for v, label, _ in REVIEW_VERDICTS}.get(saved_v, vlabel)
         status_html = chip(vcls, vlabel)
     else:
         status_html = chip("chip-none", "No feedback yet")
@@ -435,7 +458,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     {''.join(preview_cards)}
     {progress_card}
     {audits_card}
-    <div class='anno-content' data-srckey='{html.escape(key)}' data-srclabel='{html.escape(plan['title'])}'>{''.join(doc_sections)}</div>
+    <div class='anno-content' data-srckey='{html.escape(key)}' data-srclabel='{html.escape(plan['title'])}'>{''.join(doc_sections)}</div>{files_html}
     <footer class='footer'>plan-review-hub · <a href='/'>hub</a> · <a href='/feedback'>feedback JSON</a></footer>
   </main>
   <aside class='panel sheet' id='review' aria-label='Review' tabindex='-1'>
@@ -471,7 +494,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     trail = (hub_crumbs(segments, leaf_label=f"Plan {plan['num']}") if segments
              else crumbs(("Hub", "/"), (f"Plan {plan['num']}", None)))
     return page_shell(f"{plan['title']} — Plan Review Hub", trail, body, theme_css, page_key=key,
-                      menu=True, bar=True)
+                      menu=True, bar=True, review=review)
 
 
 AUDIT_BADGE = {
