@@ -793,6 +793,18 @@ class FrontmatterCard(ProjectCase):
         page = self.render(self.NOTE + "![d](/hub-assets/none.svg)\n")
         self.assertTrue(page.startswith(card + "\n<h3"), page)
 
+    def test_the_text_after_the_card_is_rendered_as_written(self):
+        # Sol's case (#61, cycle 1): an unclosed fence keeps its last empty line, as on main.
+        # Rejoining the lines after the card lost it, so a note after it moved.
+        source = "---\ntitle: x\n---\n```\nsame needle\n\n"
+        code = "<pre class='code-block'><code>same needle\n</code></pre>"
+        self.assertTrue(self.render(source).endswith("<hr class='md-hr fm-hr'>\n" + code))
+        self.assertEqual(self.stripped(self.render(source)), main_markdown().md_to_html(source))
+        markdown = sys.modules["prh.markdown"]  # text with CR LF, a BOM or no final newline
+        for text in (source.replace("\n", "\r\n"), source + "\n", source + "\ufeffx", source[:-2], source + "\r"):
+            with self.subTest(text=text):
+                self.assertEqual(self.stripped(markdown._render_text(text)), main_markdown().md_to_html(text))
+
     def test_anything_else_is_main_s_bytes(self):
         hr, end = "<hr class='md-hr'>", "<hr class='md-hr'>\n<p>x</p>"
         for source, expected in (

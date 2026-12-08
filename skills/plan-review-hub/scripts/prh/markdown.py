@@ -776,8 +776,10 @@ def _fm_value(value, flow=False):
 
 def _card(text):
     """(the card, the rest of the text) for a document that opens with simple frontmatter,
-    else ("", text). The rest is rendered on its own and joined on with a newline, which is
-    how main's whole rendering reads."""
+    else ("", text). The rest is the text after the closing line, untouched, so it splits into
+    exactly the lines main's renderer reads there; rejoining them would lose a last empty line,
+    which an unclosed fence keeps. It is rendered on its own and joined on with a newline,
+    which is how main's whole rendering reads."""
     if not text.startswith("---"):
         return "", text
     lines = text.splitlines()
@@ -791,8 +793,9 @@ def _card(text):
     spans = " <br>".join("<span class='fm-k'>%s:</span>%s<span class='fm-v%s'>%s</span>" % (
         key, gap, " fm-title" if key == "title" else "", html.escape(value)) for key, gap, value in
         (m.groups() for m in fields))
+    frontmatter = "".join(text.splitlines(True)[:end + 1])  # its lines with their own line breaks
     return ("<hr class='md-hr fm-hr'>\n<p class='fm'>%s</p>\n<hr class='md-hr fm-hr'>" % spans,
-            "\n".join(lines[end + 1:]))
+            text[len(frontmatter):])
 
 
 def _with_card(card, rendered):
