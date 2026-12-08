@@ -77,3 +77,17 @@ jobs:
           python .github/scripts/browser_smoke.py --stub > stub.log || true
           cat stub.log
           python .github/scripts/browser_smoke.py --check-stub stub.log
+      # The outbox and drafts (references/outbox-design.md), against real hubs.
+      - name: The outbox control's output check and its mutations' text, without a browser
+        run: python .github/scripts/test_outbox_smoke.py
+      - name: The outbox and drafts in both browsers, at 360 and 1,280 px
+        run: python .github/scripts/outbox_smoke.py
+      # The control, read as above: with an empty sync.js every check must report the one
+      # outbox assertion it names, and hub.js must otherwise behave as it does without it.
+      - name: Each of those checks fails its outbox assertion, and no other, with an empty sync.js
+        run: |
+          python .github/scripts/outbox_smoke.py --stub > outbox-stub.log || true
+          cat outbox-stub.log
+          python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log
+      - name: Each rule broken in sync.js fails its named check
+        run: python .github/scripts/outbox_smoke.py --mutations

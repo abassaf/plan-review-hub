@@ -1,0 +1,1261 @@
+"""CI only: the outbox and drafts (references/outbox-design.md) in Chromium and WebKit, at
+360 and 1,280 px, against real hubs. A gate in front of the hub can refuse a request, hold
+it, lose or replace its reply, and counts every add by its client id.
+
+A failed assertion prints "OUTBOX-FAIL <browser> <width> <check> <assertion>" and ends its
+check. Every check starts with a comment added online, which must be saved with no script
+error, sync.js or not.
+
+--stub serves an empty sync.js, the control: --check-stub FILE passes only when that run's
+output holds, once each and no other, the line of the one assertion each check names in
+STUB. The editor fix is in hub.js, so "editor-fix" has no line there.
+
+--mutations serves sync.js with one rule broken at a time; each must fail its named check.
+
+--only a,b  --browser chromium  --width 360 narrow a run. Without --browser, each browser
+runs in a process of its own, at the same time.
+
+Needs Playwright for Python, which never ships with the skill."""
+import collections
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKILL = os.path.join(HERE, "..", "..", "skills", "plan-review-hub")
+SCRIPTS = os.path.join(SKILL, "scripts")
+BROWSERS = ("chromium", "webkit")
+WIDTHS = (360, 1280)
+TOKEN = "outbox-smoke-token"  # made up here, for hubs in a temporary folder
+PASSAGES = ["Passage %s stays as written." % n for n in
+            ("one", "two", "three", "four", "five", "six", "seven", "eight")]
+
+
+class Failed(Exception):
+    """An assertion of a check did not hold."""
+
+
+def build_project(root):
+    for pid in ("alpha", "beta"):
+        folder = os.path.join(root, "plans", pid)
+        os.makedirs(folder)
+        with open(os.path.join(folder, "plan.json"), "w") as f:
+            json.dump({"title": pid.title() + " plan", "docs": ["a.md"], "decisions": [
+                {"id": "d%d" % n, "q": "Question %d?" % n,
+                 "options": [{"v": "a", "label": "Option a"}, {"v": "b", "label": "Option b"}]}
+                for n in (1, 2)]}, f)
+        write_doc(root, pid, PASSAGES)
+    return os.path.join(root, "plans")
+
+
+def write_doc(root, pid, passages):
+    with open(os.path.join(root, "plans", pid, "a.md"), "w") as f:
+        f.write("# Notes\n\n" + "\n\n".join(passages) + "\n\n" + "Filler line.\n\n" * 40)
+
+
+class Hub:
+    """A hub on 127.0.0.1. It can be stopped and started again on the same port."""
+
+    def __init__(self, plans, state, token=TOKEN):
+        self.plans, self.state, self.token, self.port, self.proc = plans, state, token, 0, None
+        self.start()
+
+    def start(self, token=None):
+        self.token = token or self.token
+        log = self.state + ".log"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
+        with open(log, "w") as out:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.join(SCRIPTS, "serve.py"), "--host=127.0.0.1", "--port=%d" % self.port,
+                 "--plans=" + self.plans, "--state=" + self.state, "--token=" + self.token],
+                stdout=out, stderr=subprocess.STDOUT, env=env)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            with open(log) as f:
+                found = re.search(r"running on 127\.0\.0\.1:(\d+)\n", f.read())
+            if found:
+                self.port = int(found.group(1))
+                self.base = "http://127.0.0.1:%d" % self.port
+                return
+            time.sleep(0.03)
+        self.proc.kill()
+        sys.exit("hub did not start")
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait()
+
+    def records(self, page, cut=False):
+        """The page's log, as written."""
+        path = os.path.join(self.state, "annotations-removed" if cut else "annotations", page + ".jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def added(self, page, cut=False):
+        """How many times each id was added to the page's log."""
+        return collections.Counter(r.get("id") for r in self.records(page, cut) if r.get("op", "add") == "add")
+
+    def post(self, path, body, as_json=False):
+        """A request from somewhere else: another tab, or another reviewer. (status, reply)"""
+        data = json.dumps(body).encode() if as_json else urllib.parse.urlencode(body).encode()
+        request = urllib.request.Request(self.base + path, data, {
+            "Cookie": "prh_token=" + self.token,
+            "Content-Type": "application/json" if as_json else "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as reply:
+                return reply.status, json.loads(reply.read())
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read() or b"{}")
+
+
+class Gate:
+    """The requests of one kind pass through here. `plan` holds what to do with the next
+    ones, in order; after that, `rest` applies. An action is:
+      "pass"                  to the hub, and its reply back
+      "down"                  refused before the hub sees it
+      "lost"                  the hub handles it; the reply never arrives
+      ("reply", status, body) answered here; the hub never sees it
+      ("after", status, body) the hub handles it; this reply goes back instead of its own
+      ("to", base)            handled by the hub at base
+      "hold"                  kept in `held` until release()
+      "stored"                the hub handles it; its reply is kept in `held` until release()
+    """
+
+    def __init__(self):
+        self.seen, self.plan, self.rest, self.held = [], [], "pass", []
+
+    def handle(self, route):
+        fields = dict(urllib.parse.parse_qsl(route.request.post_data or "", keep_blank_values=True))
+        self.seen.append(fields)
+        self.act(route, self.plan.pop(0) if self.plan else self.rest)
+
+    def act(self, route, action, reply=None):
+        if action == "pass":
+            route.fulfill(response=reply) if reply else route.continue_()
+        elif action == "down":
+            route.abort("connectionrefused")
+        elif action == "lost":
+            route.fetch()
+            route.abort("connectionreset")
+        elif action == "hold":
+            self.held.append((route, None))
+        elif action == "stored":
+            self.held.append((route, route.fetch()))
+        elif action[0] == "reply":
+            route.fulfill(status=action[1], content_type="application/json", body=action[2])
+        elif action[0] == "after":
+            route.fetch()
+            route.fulfill(status=action[1], content_type="application/json", body=action[2])
+        elif action[0] == "to":
+            url = action[1] + urllib.parse.urlsplit(route.request.url).path
+            route.fulfill(response=route.fetch(url=url))
+
+    def release(self, action="pass", index=0):
+        route, reply = self.held.pop(index)
+        self.act(route, action, reply)
+
+    def held_cids(self):
+        return [dict(urllib.parse.parse_qsl(route.request.post_data or "")).get("cid") for route, _ in self.held]
+
+    def sent(self, cid=None):
+        return [f for f in self.seen if cid is None or f.get("cid") == cid]
+
+
+# in the page: what a check reads, and a selection made as a reviewer's
+HELPERS = """
+window.T = {
+  seen: new Set(),
+  select(text) {
+    document.activeElement?.blur();
+    document.querySelectorAll('details').forEach(d => { d.open = true; });
+    const w = document.createTreeWalker(document.querySelector('main'), NodeFilter.SHOW_TEXT);
+    for (let n; n = w.nextNode();) {
+      const i = n.nodeValue.indexOf(text);
+      if (i < 0 || !n.parentNode.closest('[data-srckey]')) continue;
+      const r = document.createRange(), s = getSelection();
+      r.setStart(n, i); r.setEnd(n, i + text.length);
+      s.removeAllRanges(); s.addRange(r);
+      n.parentNode.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+      return true;
+    }
+    return false;
+  },
+  // a click on the page's text, which ends a selection
+  away() {
+    document.activeElement?.blur();
+    getSelection().removeAllRanges();
+    document.querySelector('main h1').dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+  },
+  notes() {
+    const rows = [...document.querySelector('.fb-list').children, ...document.querySelector('.cut-list').children];
+    return rows.map(e => ({id: e.dataset.id, sync: e.dataset.sync || '', why: e.querySelector('.anno-why')?.textContent || '',
+      text: e.textContent, buttons: [...e.querySelectorAll('button')].map(b => b.textContent)}));
+  },
+  cards() {
+    return [...document.querySelectorAll('.toasts [role=status]')].filter(c => !c.hidden)
+      .map(c => c.textContent + [...c.querySelectorAll('textarea')].map(t => ' [' + t.value + ']').join(''));
+  },
+  stored() { const o = {}; for (const k of Object.keys(sessionStorage)) o[k] = sessionStorage.getItem(k); return o; },
+  leaves() { const e = new Event('beforeunload', {cancelable: true}); dispatchEvent(e); return e.defaultPrevented; },
+  wake(n) {
+    for (let i = 0; i < n; i++) {
+      dispatchEvent(new Event('online'));
+      document.dispatchEvent(new Event('visibilitychange'));
+      dispatchEvent(new PageTransitionEvent('pageshow'));
+    }
+  },
+  // the stack and its buttons: inside the viewport, above the tab bar and a docked popup, and within reach
+  layout() {
+    const top = e => e?.getClientRects().length ? e.getBoundingClientRect().top : innerHeight;
+    const low = Math.min(top(document.querySelector('.tabbar')), innerWidth > 640 ? innerHeight : top(document.querySelector('#keep-pop')));
+    const inside = r => r.top >= 0 && r.left >= 0 && r.right <= innerWidth + 0.5 && r.bottom <= low + 0.5;
+    const cards = [...document.querySelectorAll('.toasts .toast')].filter(c => !c.hidden);
+    return {sideways: document.documentElement.scrollWidth > innerWidth,
+      stack: inside(document.querySelector('.toasts').getBoundingClientRect()), cards: cards.length,
+      reach: cards.flatMap(c => [...c.querySelectorAll('button')]).every(b => {
+        b.scrollIntoView({block: 'nearest'});
+        const r = b.getBoundingClientRect(), hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return inside(r) && b.contains(hit);
+      })};
+  },
+};
+// every note the tray has shown as saved
+new MutationObserver(() => {
+  for (const e of document.querySelectorAll('.fb-item:not([data-sync]), .cut-item:not([data-sync])')) T.seen.add(e.textContent);
+}).observe(document, {childList: true, subtree: true});
+addEventListener('pageshow', e => { (window.shows ||= []).push(e.persisted); });
+"""
+NO_STORAGE = """Object.defineProperty(window, 'sessionStorage', {get() { throw new DOMException('blocked', 'SecurityError'); }});"""
+
+
+class Tab:
+    """One browser tab on a hub, and what a reviewer does in it."""
+
+    def __init__(self, run, page=None):
+        self.run, self.page = run, page or run.context.new_page()
+        self.errors, self.dialogs, self.replies, self.leave = [], [], [], True
+        self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+        self.page.on("dialog", lambda d: (self.dialogs.append(d.type), d.accept() if self.leave else d.dismiss()))
+        self.page.on("response", self.reply)
+
+    def reply(self, response):
+        if response.url.endswith("-add") and response.status == 200:
+            try:
+                self.replies.append(response.json())
+            except Exception:  # cut off, or never delivered
+                pass
+
+    def open(self, path="/plan/alpha", wait=True):
+        self.page.goto(self.run.hub.base + path, wait_until="load")
+        if wait:
+            self.page.evaluate("() => loaded")
+
+    def reload(self, wait=True):
+        self.page.reload(wait_until="load")
+        if wait:
+            self.page.evaluate("() => loaded")
+
+    def js(self, source, arg=None):
+        return self.page.evaluate(source, arg)
+
+    def select(self, passage):
+        if not self.js("t => T.select(t)", passage):
+            raise Failed("select")
+        self.page.wait_for_selector("#keep-pop:not([hidden])", timeout=self.run.wait)
+
+    def comment(self, passage, text="A comment."):
+        self.select(passage)
+        self.page.fill(".kp-comment", text)
+        self.page.click(".kp-feedback")
+
+    def cut(self, passage, reason="A reason."):
+        self.select(passage)
+        self.page.fill(".kp-comment", reason)
+        self.page.click(".kp-remove")
+
+    def edit(self, text, new):
+        """Opens the note's editor and types; nothing is saved."""
+        self.js("() => sheet('cut-tray')")
+        self.page.click(".fb-item:has-text('%s') .fi-edit" % text)
+        self.page.fill(".anno-edit", new)
+
+    def notes(self):
+        return self.js("() => T.notes()")
+
+    def note(self, text):
+        return next((n for n in self.notes() if text in n["text"] or text == n["id"]), None)
+
+    def saved(self, text):
+        n = self.note(text)
+        return bool(n) and not n["sync"] and not n["why"]
+
+    def waiting(self, text):
+        return (self.note(text) or {}).get("sync") == "failed"
+
+    def ever_saved(self, text):
+        return self.js("t => [...T.seen].some(x => x.includes(t))", text)
+
+    def banner(self):
+        return " | ".join(self.js("() => T.cards()"))
+
+    def stored(self, part=""):
+        return {k: v for k, v in self.js("() => T.stored()").items() if k.startswith("prh:") and part in k}
+
+    def popup(self):
+        """The popup's text, or None while it is closed."""
+        return self.js("() => document.querySelector('#keep-pop').hidden ? null : document.querySelector('.kp-comment').value")
+
+    def editors(self):
+        return self.js("() => [...document.querySelector('.fb-list').querySelectorAll('.anno-edit')].map(t => t.value)")
+
+    def field(self, name):
+        return self.js("n => document.querySelector('#fbform').elements[n].value", name)
+
+    def receipt(self):
+        return self.js("() => document.querySelector('#receipt').textContent")
+
+    def review(self, notes=None):
+        """Opens the review form; types the notes, if given."""
+        self.js("() => sheet('review')")
+        if notes is not None:
+            self.page.fill("#notes", notes)
+
+    def toast(self):
+        """Waits for "This plan was updated", after the plan's file changed."""
+        self.run.skip(5)
+        self.page.wait_for_selector(".toast:has-text('This plan was updated')", timeout=self.run.wait)
+
+
+class Run:
+    """One check in one browser at one width: its project, its hub, its gates and its tabs."""
+
+    def __init__(self, browser, width, work, mode, patch):
+        self.width, self.mode, self.browser = width, mode, browser.browser_type.name
+        self.wait = 1500 if mode == "stub" else 5000
+        self.root = tempfile.mkdtemp(prefix="run-", dir=work)
+        self.plans = build_project(self.root)
+        self.hubs, self.gates = [], []
+        self.hub = self.new_hub()
+        self.context = browser.new_context(viewport={"width": width, "height": 480 if width == 360 else 800})
+        self.context.add_init_script(HELPERS)
+        self.context.clock.install()
+        self.gate = self.gate_for(r"/anno-(feedback|removed)-add$")
+        if mode == "stub" or patch:
+            self.context.route(re.compile(r"/assets/sync\.js"), lambda r: r.fulfill(
+                content_type="text/javascript", body="" if mode == "stub" else patch))
+        self.sign_in()
+        self.tab = Tab(self)
+
+    def new_hub(self, token=TOKEN):
+        hub = Hub(self.plans, tempfile.mkdtemp(prefix="state-", dir=self.root), token)
+        self.hubs.append(hub)
+        return hub
+
+    def gate_for(self, pattern):
+        gate = Gate()
+        self.gates.append(gate)
+        self.context.route(re.compile(pattern), gate.handle)
+        return gate
+
+    def sign_in(self, token=TOKEN):
+        self.context.add_cookies([{"name": "prh_token", "value": token, "url": self.hub.base}])
+
+    def must(self, name, test):
+        """test() must come true within the wait; a plain value is checked once."""
+        deadline = time.time() + self.wait / 1000
+        while True:
+            if test() if callable(test) else test:
+                return
+            if not callable(test) or time.time() > deadline:
+                raise Failed(name)
+            self.tab.page.wait_for_timeout(40)
+
+    def skip(self, seconds):
+        """The page's clock moves on; timers that came due fire."""
+        self.context.clock.fast_forward(int(seconds * 1000))
+        self.tab.page.wait_for_timeout(60)
+
+    def settle(self, ms=400):
+        """Let the page run, as a reviewer waiting would."""
+        self.tab.page.wait_for_timeout(ms)
+
+    def quiet(self, name, count, ms=300):
+        """count() must not change while the page runs for a while."""
+        before = count()
+        self.tab.page.wait_for_timeout(ms)
+        self.must(name, count() == before)
+
+    def note(self, text):
+        print("note %s %s %s" % (self.browser, self.width, text), flush=True)
+
+    def online_add(self, tab=None, passage=PASSAGES[0]):
+        """Every check starts here: a comment added online is saved, with no script error."""
+        tab = tab or self.tab
+        if not tab.page.url.startswith("http"):
+            tab.open()
+        tab.comment(passage, "Online first.")
+        self.must("online-add", lambda: tab.saved("Online first.")
+                  and sum(self.hub.added(tab.js("() => PAGE")).values()) == 1)
+        self.must("no-script-error", not tab.errors)
+        self.gate.seen.clear()
+
+    def hub_fields(self, page="alpha"):
+        return {"page": page, "hub": self.tab.js("() => HUB")}
+
+    def review_by_another(self, rev, notes):
+        """Another reviewer saves the plan's review; the new rev."""
+        status, reply = self.hub.post("/submit", {
+            "planId": "alpha", "title": "Alpha plan", "rev": rev, "hub": self.tab.js("() => HUB"), "verdict": "approve",
+            "decisions": {}, "decisionNotes": {}, "notes": notes, "priority": "", "assignee": "",
+            "submittedAt": "2026-01-01T00:00:00.000Z", "ua": "another reviewer"}, as_json=True)
+        if status != 200:
+            raise Failed("another-reviewer-saved")
+        return reply["rev"]
+
+    def close(self):
+        for gate in self.gates:  # a request still held is let go
+            for route, _ in gate.held:
+                try:
+                    route.abort()
+                except Exception:
+                    pass
+        self.context.close()
+        for hub in self.hubs:
+            hub.proc.kill()
+            hub.proc.wait()
+
+
+# ─── the checks ──────────────────────────────────────────────────────────────
+
+def offline_two(run):
+    tab = run.tab
+    run.online_add()
+    run.hub.stop()
+    tab.comment(PASSAGES[1], "First offline.")
+    tab.comment(PASSAGES[2], "Second offline.")
+    run.must("banner-offline-2", lambda: "Offline · 2 changes waiting" in tab.banner())
+    # an edit is never queued: it says so, and the count stays
+    first = tab.note("Online first.")["id"]
+    tab.edit("Online first.", "Edited offline.")
+    tab.page.click(".anno-edit-save")
+    run.must("edit-not-saved", lambda: "Not saved" in tab.note(first)["why"])
+    run.must("count-still-2", "Offline · 2 changes waiting" in tab.banner())
+    run.hub.start()
+    run.skip(1)
+    run.must("saved-without-reload", lambda: tab.saved("First offline.") and tab.saved("Second offline."))
+    run.must("banner-gone", lambda: "waiting" not in tab.banner())
+    run.must("each-once", sorted(run.hub.added("alpha").values()) == [1, 1, 1])
+    run.must("no-script-error", not tab.errors)
+
+
+def reply_shapes(run):
+    tab = run.tab
+    run.online_add()
+    # a comment and a cut whose first try was stored, its reply lost, and then deleted elsewhere
+    for cut, text, undo in ((False, "Deleted comment.", "/anno-feedback-remove"), (True, "Deleted cut.", "/anno-removed-undo")):
+        kind = "cut" if cut else "comment"
+        run.gate.plan = ["lost"]
+        (tab.cut if cut else tab.comment)(PASSAGES[1 + cut], text)
+        run.must(kind + "-stored", lambda: len(run.hub.records("alpha", cut)) == 2 - cut)
+        cid = run.gate.seen[-1]["cid"]
+        run.must(kind + "-deleted-elsewhere",
+                 run.hub.post(undo, dict(run.hub_fields(), id=("r_" if cut else "fb_") + cid))[0] == 200)
+        run.skip(1)
+        run.must(kind + "-replayed", lambda: len(run.gate.sent(cid)) == 2)
+        run.must(kind + "-gone", lambda: not tab.note(text))
+        run.must(kind + "-reply-says-deleted", tab.replies[-1].get("deleted") is True)
+        run.must(kind + "-never-saved", not tab.ever_saved(text))
+    # a queued cut settles on a 200 with its id and no "ok"
+    run.gate.rest = "down"
+    tab.cut(PASSAGES[3], "Kept cut.")
+    run.must("cut-waiting", lambda: tab.waiting("Kept cut."))
+    run.gate.rest = "pass"
+    run.skip(1)
+    run.must("cut-saved", lambda: tab.saved("Kept cut."))
+    run.must("cut-reply-has-no-ok", "ok" not in tab.replies[-1] and tab.replies[-1]["id"].startswith("r_"))
+    run.must("no-script-error", not tab.errors)
+
+
+def lost_reply(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.plan = ["lost"]
+    tab.comment(PASSAGES[1], "Reply lost.")
+    run.must("stored-by-first-try", lambda: len(run.hub.records("alpha")) == 2)
+    run.skip(1)
+    run.must("replayed", lambda: len(run.gate.seen) == 2)
+    run.must("same-request", run.gate.seen[0] == run.gate.seen[1])
+    run.must("saved", lambda: tab.saved("Reply lost."))
+    run.must("one-record", sorted(run.hub.added("alpha").values()) == [1, 1])
+    run.must("no-script-error", not tab.errors)
+
+
+def unknown_reply(run):
+    tab = run.tab
+    run.online_add()
+    cases = (("500-after-write", ("after", 500, '{"ok": false, "error": "could not save"}')),
+             ("cut-off-200", ("after", 200, '{"ok": tr')), ("bare-409", ("reply", 409, "{}")))
+    for n, (name, action) in enumerate(cases):
+        text = "Unknown %d." % n
+        run.gate.plan = [action]
+        tab.comment(PASSAGES[1 + n], text)
+        run.must(name + "-banner", lambda: "The hub could not save · 1 change waiting" in tab.banner())
+        run.must(name + "-still-queued", tab.waiting(text) and len(tab.stored(":q:")) == 1)
+        run.skip(1)
+        run.must(name + "-saved", lambda: tab.saved(text))
+        run.must(name + "-same-cid", len(run.gate.sent(run.gate.seen[-1]["cid"])) == 2)
+    run.must("each-once", sorted(run.hub.added("alpha").values()) == [1, 1, 1, 1])
+    run.must("no-script-error", not tab.errors)
+
+
+def closed_after_commit(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.plan = ["stored"]  # the hub has it; the tab never hears
+    tab.comment(PASSAGES[1], "Closed early.")
+    run.must("stored-by-hub", lambda: len(run.hub.records("alpha")) == 2)
+    cid = run.gate.seen[0]["cid"]
+    tab.reload()
+    run.must("replayed-with-the-cid", lambda: len(run.gate.sent(cid)) == 2)
+    run.must("saved", lambda: tab.saved("Closed early."))
+    run.must("one-record", sorted(run.hub.added("alpha").values()) == [1, 1])
+    run.must("nothing-left", not tab.stored(":q:"))
+    run.must("no-script-error", not tab.errors)
+
+
+def stale_list(run):
+    tab = run.tab
+    run.online_add()
+    lists = run.gate_for(r"/anno-feedback\?")
+    for when in ("before", "after"):
+        text = "Listed %s gone." % when
+        lists.rest = "hold"
+        tab.reload(wait=False)
+        run.must("list-held", lambda: len(lists.held) == 1)
+        run.gate.plan = ["lost"]
+        tab.comment(PASSAGES[1], text)
+        run.must("stored-by-hub", lambda: any(r.get("text") == text for r in run.hub.records("alpha")))
+        cid = run.gate.seen[-1]["cid"]
+        route = lists.held.pop()[0]
+        stale = route.fetch()  # the list as it was while the hub had the note
+        run.must("deleted-elsewhere", run.hub.post("/anno-feedback-remove", dict(run.hub_fields(), id="fb_" + cid))[0] == 200)
+        if when == "before":
+            route.fulfill(response=stale)
+            tab.js("() => loaded")
+            run.must("not-saved-by-the-list", tab.waiting(text) and not tab.ever_saved(text))
+        run.skip(1)
+        run.must("gone-" + when, lambda: not tab.note(text) and len(run.gate.sent(cid)) == 2)
+        if when == "after":
+            route.fulfill(response=stale)
+            tab.js("() => loaded")
+            run.settle()
+            run.must("never-returns", not tab.note(text))
+        run.must("never-saved-" + when, not tab.ever_saved(text))
+    run.must("no-script-error", not tab.errors)
+
+
+def discard(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "To discard.")
+    run.must("waiting-is-stored", lambda: tab.waiting("To discard.") and len(tab.stored(":q:")) == 1)
+    cid = run.gate.seen[0]["cid"]
+    tab.page.click(".fb-item:has-text('To discard.') button:has-text('Discard')")
+    run.must("removed", lambda: not tab.note("To discard.") and not tab.stored(":q:"))
+    tries = len(run.gate.sent(cid))
+    run.gate.rest = "pass"
+    tab.reload()
+    run.skip(20)
+    run.must("absent-after-reload", not tab.note("To discard.") and not tab.stored(":q:"))
+    run.must("never-sent-again", len(run.gate.sent(cid)) == tries and len(run.hub.records("alpha")) == 1)
+    # none while its request is in flight
+    run.gate.plan = ["hold"]
+    tab.comment(PASSAGES[2], "In flight.")
+    run.must("in-flight", lambda: len(run.gate.held) == 1 and tab.note("In flight.")["sync"] == "saving")
+    run.must("no-discard-in-flight", tab.note("In flight.")["buttons"] == [])
+    run.gate.release()
+    run.must("saved", lambda: tab.saved("In flight."))
+    run.must("no-script-error", not tab.errors)
+
+
+def discard_fails(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "Cannot discard.")
+    run.must("waiting-is-stored", lambda: tab.waiting("Cannot discard.") and len(tab.stored(":q:")) == 1)
+    entry = tab.stored(":q:")
+    tab.js("() => { Storage.prototype.removeItem = () => { throw new DOMException('blocked'); }; }")
+    tab.page.click(".fb-item:has-text('Cannot discard.') button:has-text('Discard')")
+    run.must("note-stays-with-the-reason", lambda: "Not discarded" in (tab.note("Cannot discard.") or {}).get("why", ""))
+    tab.reload()
+    run.must("there-after-reload", lambda: tab.waiting("Cannot discard.") and tab.stored(":q:") == entry)
+    run.must("no-script-error", not tab.errors)
+
+
+def two_tabs(run):
+    one, two = run.tab, Tab(run)
+    run.online_add()
+    two.open()
+    run.gate.rest = "down"
+    for n in range(20):
+        one.comment(PASSAGES[n % 8], "One %02d." % n)
+        two.comment(PASSAGES[n % 8], "Two %02d." % n)
+    run.must("first-tab-20-waiting", lambda: "20 changes waiting" in one.banner())
+    run.must("second-tab-20-waiting", lambda: "20 changes waiting" in two.banner())
+    run.must("own-queue-each", len(one.stored(":q:")) == 20 and len(two.stored(":q:")) == 20)
+    run.gate.rest = "pass"
+    run.skip(20)
+    run.must("all-saved", lambda: one.saved("One 19.") and two.saved("Two 19.")
+             and not one.stored(":q:") and not two.stored(":q:"))
+    added = run.hub.added("alpha")
+    run.must("41-records-each-once", len(added) == 41 and set(added.values()) == {1})
+    run.must("no-script-error", not one.errors and not two.errors)
+
+
+def duplicate_tab(run):
+    first = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    texts = ["Comment i.", "Cut i.", "Comment ii.", "Cut ii."]
+    for n, text in enumerate(texts):
+        (first.cut if n % 2 else first.comment)(PASSAGES[1 + n], text)
+    run.must("queued-in-first", lambda: len(first.stored(":q:")) == 4)
+    cids = [json.loads(v)["b"]["cid"] for _, v in sorted(first.stored(":q:").items())]
+    run.gate.rest = "hold"
+    with first.page.expect_popup() as opened:
+        first.js("() => { window.open(location.href); }")
+    copy = Tab(run, opened.value)
+    copy.page.wait_for_load_state("load")
+    # the copy sends the first tab's adds, under the same client ids
+    run.must("copy-sends", lambda: len(run.gate.held) == 1 and run.gate.seen[-1]["cid"] == cids[0])
+    first.page.click(".toasts button:has-text('Retry now')")
+    for n, (text, cid) in enumerate(zip(texts, cids)):
+        cut, kind = n % 2, ("cut-" if n % 2 else "comment-") + ("deleted-first" if n > 1 else "success-first")
+        undo = "/anno-removed-undo" if cut else "/anno-feedback-remove"
+        run.must(kind + "-overlap", lambda: run.gate.held_cids() == [cid, cid])
+        mine = next(i for i, (r, _) in enumerate(run.gate.held) if r.request.frame.page == first.page)
+        if n < 2:
+            # the first tab's success arrives, the note is deleted, then the copy hears "deleted"
+            run.gate.release(index=mine)
+            run.must(kind + "-saved-in-first", lambda: first.saved(text))
+            run.must(kind + "-deleted", run.hub.post(undo, dict(run.hub_fields(), id=("r_" if cut else "fb_") + cid))[0] == 200)
+            run.gate.release()
+        else:
+            # the first tab's success is held; the note is deleted; the copy hears "deleted" first
+            route = run.gate.held.pop(mine)[0]
+            success = route.fetch()
+            run.must(kind + "-deleted", run.hub.post(undo, dict(run.hub_fields(), id=("r_" if cut else "fb_") + cid))[0] == 200)
+            run.gate.release()
+        run.must(kind + "-gone-in-copy", lambda: not copy.note(text))
+        run.must(kind + "-never-saved-in-copy", not copy.ever_saved(text))
+        if n > 1:
+            route.fulfill(response=success)
+        run.must(kind + "-one-add", run.hub.added("alpha", cut)[("r_" if cut else "fb_") + cid] == 1)
+    # the limit: a success that was held shows until that tab loads again
+    run.gate.rest = "pass"
+    run.must("held-success-shows", lambda: first.saved(texts[3]))
+    first.reload()
+    run.must("gone-at-the-next-load", not any(first.note(t) for t in texts))
+    run.must("no-script-error", not first.errors and not copy.errors)
+
+
+def cross_page(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "From alpha one.")
+    tab.comment(PASSAGES[2], "From alpha two.")
+    run.must("queued-on-alpha", lambda: len(tab.stored(":q:")) == 2)
+    tab.open("/plan/beta")
+    run.must("banner-counts-and-links", lambda: "2 changes waiting" in tab.banner()
+             and tab.js("() => document.querySelector('.toasts [role=status] a')?.getAttribute('href')") == "/plan/alpha")
+    run.must("not-in-this-tray", tab.notes() == [])
+    tab.comment(PASSAGES[1], "From beta.")
+    run.must("three-waiting", lambda: "3 changes waiting" in tab.banner())
+    # one settles: the other two stay stored
+    run.gate.rest = ("reply", 500, "{}")
+    run.gate.plan = ["pass"]
+    run.skip(20)
+    run.must("one-settled", lambda: len(tab.stored(":q:")) == 2 and len(run.hub.records("alpha")) == 2)
+    run.gate.rest = "pass"
+    run.skip(20)
+    run.must("all-sent", lambda: not tab.stored(":q:") and tab.saved("From beta."))
+    sent = {f["comment"]: f["page"] for f in run.gate.seen}
+    run.must("each-with-its-page", sent == {"From alpha one.": "alpha", "From alpha two.": "alpha", "From beta.": "beta"})
+    run.must("logs", sorted(run.hub.added("alpha").values()) == [1, 1, 1] and sorted(run.hub.added("beta").values()) == [1])
+    run.must("banner-gone", lambda: "waiting" not in tab.banner())
+    run.must("no-script-error", not tab.errors)
+
+
+BREAK_WRITES = "() => { window.setItem0 = Storage.prototype.setItem; Storage.prototype.setItem = () => { throw new DOMException('full'); }; }"
+MEND_WRITES = "() => { Storage.prototype.setItem = window.setItem0; }"
+
+
+def history(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "Stored one.")
+    tab.js(BREAK_WRITES)
+    tab.comment(PASSAGES[2], "Memory one.")
+    tab.js(MEND_WRITES)
+    run.must("memory-only-says-so", lambda: "Not saved on this device: keep this tab open" in tab.banner())
+    run.must("one-stored", len(tab.stored(":q:")) == 1)
+    cid = json.loads(list(tab.stored(":q:").values())[0])["b"]["cid"]
+    tries = len(run.gate.sent(cid))
+    # the page goes into the history cache; a later page settles the stored add; the page comes back
+    tab.js("() => { dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true})); }")
+    tab.js("() => { for (const k of Object.keys(sessionStorage)) if (k.includes(':q:')) sessionStorage.removeItem(k); }")
+    run.gate.rest = "pass"
+    run.skip(20)
+    tab.js("() => { dispatchEvent(new Event('online')); dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true})); }")
+    run.must("memory-add-sent", lambda: tab.saved("Memory one."))
+    run.must("settled-add-not-sent", len(run.gate.sent(cid)) == tries)
+    run.must("its-note-left", not tab.note("Stored one."))
+    run.must("no-script-error", not tab.errors)
+    # the same through a real back and forward, counted only if the page did come from the cache
+    run.gate.rest = "down"
+    tab.reload()
+    tab.comment(PASSAGES[3], "Stored two.")
+    tab.js(BREAK_WRITES)
+    tab.comment(PASSAGES[4], "Memory two.")
+    tab.js(MEND_WRITES)
+    run.must("one-stored-again", lambda: len(tab.stored(":q:")) == 1)
+    cid = json.loads(list(tab.stored(":q:").values())[0])["b"]["cid"]
+    tab.open("/plan/beta")
+    run.gate.rest = "pass"
+    run.skip(20)
+    run.must("later-page-settled-it", lambda: not tab.stored(":q:"))
+    tries = len(run.gate.sent(cid))
+    tab.page.go_back(wait_until="commit")  # a page from the cache fires no load event
+    tab.page.wait_for_function("() => window.shows && document.readyState === 'complete' && typeof loaded !== 'undefined'")
+    cached = tab.js("() => window.shows.at(-1)")
+    if cached:
+        run.skip(20)
+        run.must("restored-memory-add-sent", lambda: tab.saved("Memory two."))
+        run.must("restored-settled-add-not-sent", len(run.gate.sent(cid)) == tries and not tab.note("Stored two."))
+    run.note("history: a real back-forward restore was %s" % ("seen (pageshow.persisted) and counted" if cached else "not seen; not counted"))
+
+
+def submit_409(run):
+    tab = run.tab
+    run.online_add()
+    first = tab.field("rev")
+    tab.review("My draft notes.")
+    run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+    second = run.review_by_another(first, "Their first review.")
+    tab.page.click("#fbform button[type=submit]")
+    run.must("real-409", lambda: "a newer review of this plan was saved" in tab.receipt())
+    draft = json.loads(list(tab.stored(":draft:").values())[0])
+    run.must("draft-kept-with-its-base", draft["v"]["notes"] == "My draft notes." and draft["base"] == first)
+    tab.reload()
+    run.must("shows-the-saved-review", tab.field("notes") == "Their first review." and tab.field("rev") == second)
+    run.must("the-choice", "You have an unsent draft from" in tab.receipt()
+             and tab.js("() => document.querySelector('#notes').disabled"))
+    tab.review()
+    tab.page.click("#receipt button:has-text('Show my draft')")
+    run.must("draft-shown", tab.field("notes") == "My draft notes."
+             and tab.js("() => document.querySelector('#fbform [type=submit]').textContent") == "Replace the saved review")
+    run.review_by_another(second, "Their second review.")
+    tab.page.click("#fbform button[type=submit]")
+    run.must("409-again", lambda: "a newer review of this plan was saved" in tab.receipt())
+    with open(os.path.join(run.hub.state, "feedback", "alpha.json")) as f:
+        run.must("nothing-overwritten", json.load(f)["notes"] == "Their second review.")
+    run.must("draft-still-stored", len(tab.stored(":draft:")) == 1)
+    tab.reload()
+    tab.js("() => sheet('review')")
+    tab.page.click("#receipt button:has-text('Discard the draft')")
+    run.must("draft-removed", lambda: not tab.stored(":draft:") and tab.field("notes") == "Their second review."
+             and not tab.js("() => document.querySelector('#notes').disabled"))
+    run.must("no-script-error", not tab.errors)
+
+
+def two_tab_drafts(run):
+    one, two = run.tab, Tab(run)
+    run.online_add()
+    two.open()
+    one.review("Draft one.")
+    two.review("Draft two.")
+    run.must("first-tab-draft-stored", lambda: len(one.stored(":draft:")) == 1)
+    run.must("second-tab-draft-stored", len(two.stored(":draft:")) == 1)
+    one.reload()
+    two.reload()
+    run.must("each-its-own", one.field("notes") == "Draft one." and two.field("notes") == "Draft two."
+             and "Unsent draft from" in one.receipt())
+    two.js("() => sheet('review')")
+    two.page.click("#receipt button:has-text('Discard draft')")
+    run.must("discarded-in-second", lambda: two.field("notes") == "" and not two.stored(":draft:"))
+    one.reload()
+    run.must("first-keeps-its-draft", one.field("notes") == "Draft one.")
+    run.must("no-script-error", not one.errors and not two.errors)
+
+
+def reload_keeps(run):
+    tab = run.tab
+    run.online_add()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "Queued note.")
+    tab.review("Form draft.")
+    tab.edit("Online first.", "Editor text.")
+    tab.select(PASSAGES[4])
+    tab.page.fill(".kp-comment", "Popup text.")
+
+    def kept(name):
+        run.must(name + "-form-draft", lambda: tab.field("notes") == "Form draft.")
+        run.must(name + "-popup-text", lambda: tab.popup() == "Popup text.")
+        run.must(name + "-editor-text", lambda: tab.editors() == ["Editor text."])
+        run.must(name + "-queued-note", lambda: tab.waiting("Queued note."))
+
+    tab.reload()
+    kept("reload")
+    # the toast's Reload: no prompt, and the scroll position too
+    write_doc(run.root, "alpha", PASSAGES + ["A passage the agent added."])
+    tab.toast()
+    tab.js("() => { sheet(''); scrollTo(0, 700); }")
+    asked = len(tab.dialogs)
+    tab.page.click(".toast button:has-text('Reload')")
+    tab.page.wait_for_selector("text=A passage the agent added.", state="attached", timeout=run.wait)  # behind the tray on a phone
+    tab.js("() => loaded")
+    kept("toast")
+    run.must("toast-no-prompt", len(tab.dialogs) == asked)
+    run.must("toast-scroll", lambda: abs(tab.js("() => scrollY") - 700) < 80)
+    run.must("no-script-error", not tab.errors)
+
+
+def popup_reset(run):
+    tab = run.tab
+    run.online_add()
+    tab.select(PASSAGES[2])
+    tab.page.fill(".kp-comment", "Typed, not added.")
+    run.must("slot-written", lambda: len(tab.stored(":pop:")) == 1)
+    tab.reload()
+    run.must("popup-restored", lambda: tab.popup() == "Typed, not added.")
+    # main's delayed callbacks empty the box; the text comes back
+    tab.js("() => document.dispatchEvent(new Event('selectionchange'))")
+    run.skip(1)
+    tab.js("() => document.querySelector('[data-srckey]').dispatchEvent(new Event('touchend', {bubbles: true}))")
+    run.skip(1)
+    run.must("kept-through-callbacks", tab.popup() == "Typed, not added.")
+    tab.page.click(".kp-feedback")
+    run.must("added-with-the-text", lambda: tab.saved("Typed, not added.") and not tab.stored(":pop:"))
+    run.must("no-script-error", not tab.errors)
+
+
+def editor_fix(run, slot=False):
+    """hub.js's own fix: a save's reply closes the editor only if its text is what was sent."""
+    tab = run.tab
+    run.online_add()
+    edits = run.gate_for(r"/anno-feedback-edit$")
+    edits.plan = ["hold"]
+    tab.edit("Online first.", "Sent text.")
+    tab.page.click(".anno-edit-save")
+    run.must("save-in-flight", lambda: len(edits.held) == 1)
+    tab.page.fill(".anno-edit", "Sent text, and more typed since.")
+    edits.release()
+    run.must("hub-has-what-was-sent", lambda: run.hub.records("alpha")[0]["text"] == "Sent text.")
+    run.settle(200)
+    run.must("typed-text-stays", tab.editors() == ["Sent text, and more typed since."])
+    if slot:
+        run.must("typed-text-stored", lambda: "more typed since" in "".join(tab.stored(":ed:").values()))
+        tab.reload()
+        run.must("typed-text-after-reload", lambda: tab.editors() == ["Sent text, and more typed since."])
+    run.must("no-script-error", not tab.errors)
+
+
+def editor_typing(run):
+    editor_fix(run, slot=True)
+
+
+def missing_target(run):
+    tab = run.tab
+    run.online_add()
+    tab.comment(PASSAGES[1], "A second note.")
+    run.must("second-saved", lambda: tab.saved("A second note."))
+    gone = tab.note("A second note.")["id"]
+    tab.edit("A second note.", "Editor orphan.")
+    tab.select(PASSAGES[5])
+    tab.page.fill(".kp-comment", "Popup orphan.")
+    run.must("slots-written", lambda: len(tab.stored(":pop:")) == 1 and len(tab.stored(":ed:")) == 1)
+    # the passage and the note go
+    write_doc(run.root, "alpha", [p for p in PASSAGES if p != PASSAGES[5]])
+    run.must("note-deleted-elsewhere", run.hub.post("/anno-feedback-remove", dict(run.hub_fields(), id=gone))[0] == 200)
+    tab.reload()
+    run.must("fallback-card", lambda: "Unsent text, 1 of 2" in tab.banner() and "[Popup orphan.]" in tab.banner()
+             and PASSAGES[5] in tab.banner())
+    tab.edit("Online first.", "A new editor.")
+    run.must("survives-a-new-editor", "Unsent text, 1 of 2" in tab.banner() and "[Popup orphan.]" in tab.banner())
+    run.must("leave-asks", tab.js("() => T.leaves()"))
+    tab.reload()
+    run.must("stored-until-dismiss", lambda: len(tab.stored(":lost:")) == 2 and "Unsent text, 1 of 2" in tab.banner())
+    tab.page.click(".toasts button:has-text('Dismiss')")
+    run.must("the-other-shows", lambda: "Unsent text, 1 of 1" in tab.banner() and "[Editor orphan.]" in tab.banner()
+             and len(tab.stored(":lost:")) == 1)
+    tab.page.click(".toasts button:has-text('Dismiss')")
+    run.must("all-dismissed", lambda: "Unsent text" not in tab.banner() and not tab.stored(":lost:"))
+    run.must("no-script-error", not tab.errors)
+
+
+def fallback_stack(run):
+    tab = run.tab
+    run.online_add()
+    for n in range(3):
+        tab.select(PASSAGES[1 + n])
+        tab.page.fill(".kp-comment", "Abandoned %d." % n)
+        tab.js("() => T.away()")
+        if not n:
+            run.must("first-fallback", lambda: "Unsent text, 1 of 1" in tab.banner() and "[Abandoned 0.]" in tab.banner())
+    run.must("one-of-three", lambda: "Unsent text, 1 of 3" in tab.banner())
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[5], "Waiting too.")
+    run.must("banner-too", lambda: "Offline · 1 change waiting" in tab.banner())
+    write_doc(run.root, "alpha", PASSAGES + ["A passage the agent added."])
+    tab.toast()
+    tab.js("() => sheet('')")
+    run.settle(300)
+    layout = tab.js("() => T.layout()")
+    run.must("three-cards", layout["cards"] == 3)
+    run.must("no-sideways-scroll", not layout["sideways"])
+    run.must("stack-in-view-above-the-bar", layout["stack"])
+    run.must("buttons-within-reach", layout["reach"])
+    run.must("no-script-error", not tab.errors)
+
+
+def receipt_edit(run):
+    tab = run.tab
+    run.online_add()
+    submits = run.gate_for(r"/submit$")
+    submits.plan = ["hold"]
+    tab.review("Reviewed.")
+    tab.js("() => document.querySelector('#fbform input[name=verdict]').click()")
+    tab.page.click("#fbform button[type=submit]")
+    run.must("controls-off-in-flight", lambda: len(submits.held) == 1 and tab.js("() => document.querySelector('#notes').disabled"))
+    submits.release()
+    run.must("saved-receipt", lambda: "✓ Saved" in tab.receipt())
+    run.must("draft-gone-once-saved", not tab.stored(":draft:"))
+    tab.review("Reviewed, then edited.")
+    run.must("receipt-goes-at-the-next-edit", lambda: "✓ Saved" not in tab.receipt())
+    run.must("no-script-error", not tab.errors)
+
+
+def stash_fails(run):
+    tab = run.tab
+    run.online_add()
+    tab.js("() => { const set = Storage.prototype.setItem;"
+           " Storage.prototype.setItem = function (k, v) { if (k.includes(':pop:')) throw new DOMException('full'); set.call(this, k, v); }; }")
+    tab.select(PASSAGES[2])
+    tab.page.fill(".kp-comment", "Not stored.")
+    run.must("says-so-at-once", lambda: "Not saved on this device: keep this tab open" in tab.banner())
+    write_doc(run.root, "alpha", PASSAGES + ["A passage the agent added."])
+    tab.toast()
+    layout = tab.js("() => (sheet(''), T.layout())")
+    run.must("stack-clear-of-the-popup", layout["stack"] and layout["reach"] and layout["cards"] == 2 and not layout["sideways"])
+    tab.js("() => { window.here = 1; }")
+    tab.page.click(".toast button:has-text('Reload')")
+    run.settle()
+    run.must("not-reloaded", tab.js("() => window.here === 1") and tab.popup() == "Not stored.")
+    run.must("toast-says-so", "Not reloaded" in tab.banner())
+    run.must("no-scroll-slot-left", "prh-reload" not in tab.js("() => T.stored()"))
+    # leaving: the page cancels it; whether the browser then asks is its own choice
+    run.must("leave-cancelled", tab.js("() => T.leaves()"))
+    tab.leave = False
+    asked = len(tab.dialogs)
+    tab.js("() => { setTimeout(() => location.reload()); }")
+    run.settle()
+    run.note("stash-fails: the browser's own leave prompt was %s" % ("shown" if len(tab.dialogs) > asked else "not shown"))
+    run.must("no-script-error", not tab.errors)
+    tab.leave = True
+
+
+def no_storage(run):
+    tab = run.tab
+    tab.page.add_init_script(NO_STORAGE)
+    run.online_add()
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[1], "From memory one.")
+    tab.comment(PASSAGES[2], "From memory two.")
+    run.must("runs-from-memory", lambda: "Offline · 2 changes waiting · Not saved on this device: keep this tab open" in tab.banner())
+    run.must("leave-asks", tab.js("() => T.leaves()"))
+    run.gate.rest = "pass"
+    run.skip(20)
+    run.must("saved", lambda: tab.saved("From memory one.") and tab.saved("From memory two."))
+    run.must("each-once", sorted(run.hub.added("alpha").values()) == [1, 1, 1])
+    run.must("banner-gone", lambda: tab.banner() == "")
+    run.must("no-script-error", not tab.errors)
+
+
+def signed_out(run):
+    tab = run.tab
+    run.online_add()
+    health = run.gate_for(r"/healthz")
+    run.hub.stop()
+    run.hub.start(token="rotated-" + TOKEN)
+    tab.comment(PASSAGES[1], "While signed out.")
+    run.must("banner-signed-out", lambda: "Sign in again with the hub link · 1 change waiting" in tab.banner())
+    probes = lambda: len(run.gate.seen)
+    run.must("one-probe", probes() == 1)
+    # a storm of wake-ups sends nothing before the interval is up
+    tab.js("() => T.wake(40)")
+    run.quiet("storm-sends-nothing", probes)
+    run.skip(15)
+    tab.js("() => T.wake(40)")
+    run.quiet("still-nothing-at-15s", probes)
+    run.skip(1.2)
+    run.must("one-probe-per-interval", lambda: probes() == 2)
+    tab.js("() => T.wake(40)")
+    run.quiet("and-no-more", probes)
+    run.must("healthz-not-asked", len(health.seen) == 0)
+    run.sign_in("rotated-" + TOKEN)
+    run.skip(16.2)
+    run.must("saved-after-sign-in", lambda: tab.saved("While signed out."))
+    run.must("once", sorted(run.hub.added("alpha").values()) == [1, 1] and probes() == 3)
+    run.must("no-script-error", not tab.errors)
+
+
+def other_hub(run):
+    tab = run.tab
+    run.online_add()
+    other = run.new_hub()
+    run.gate.rest = ("to", other.base)
+    tab.comment(PASSAGES[1], "For the first hub.")
+    run.must("banner-other-hub", lambda: "1 change not sent: this page is from a different hub. Kept in this tab" in tab.banner())
+    sent = lambda: len(run.gate.seen)
+    run.must("nothing-stored-there", other.records("alpha") == [])
+    tab.js("() => T.wake(40)")
+    run.skip(60)
+    tab.js("() => T.wake(40)")
+    run.quiet("one-request-only", sent)
+    run.must("one-request", sent() == 1)
+    run.must("pause-is-stored", len(tab.stored(":pause")) == 1)
+    tab.reload()
+    run.skip(60)
+    tab.js("() => T.wake(40)")
+    run.quiet("still-paused-after-reload", sent)
+    run.must("still-one-request", sent() == 1 and "not sent: this page is from a different hub" in tab.banner())
+    run.gate.rest = "pass"
+    tab.page.click(".toasts button:has-text('Retry now')")
+    run.must("saved-on-the-first-hub", lambda: tab.saved("For the first hub."))
+    run.must("once", sorted(run.hub.added("alpha").values()) == [1, 1] and other.records("alpha") == [] and sent() == 2)
+    run.must("no-script-error", not tab.errors)
+
+
+OLD_ADD = json.dumps({"u": "/anno-feedback-add", "at": "/plan/alpha", "b": {
+    "page": "alpha", "hub": "HUB", "cid": "aaaaaaaaaaaaaaaaaaaaaaaa", "srckey": "alpha", "text": PASSAGES[4], "comment": "From an old build."}})
+
+
+def old_keys(run):
+    tab = run.tab
+    run.online_add()
+    submits = run.gate_for(r"/submit$")
+    run.gate.rest = "down"
+    tab.comment(PASSAGES[3], "Queued by this build.")
+    run.must("queued", lambda: tab.waiting("Queued by this build."))
+    cid, hub = run.gate.seen[0]["cid"], tab.js("() => HUB")
+    # an earlier build's keys: unversioned, and in localStorage
+    old = {"local": {"prh:outbox": '[{"url": "/anno-feedback-add", "body": "page=alpha&comment=Old+op"}]',
+                     "prh:HUB:q:000000000000002-aaaaaaaaaaaaaaaaaaaaaaaa": OLD_ADD, "prh:HUB:draft:alpha": '{"notes": "An old draft."}'},
+           "session": {"prh:HUB:q:000000000000002-aaaaaaaaaaaaaaaaaaaaaaaa": OLD_ADD,
+                       "prh:HUB:1:q:000000000000002-aaaaaaaaaaaaaaaaaaaaaaaa": OLD_ADD,
+                       "prh:HUB:draft:alpha": '{"v": {"notes": "An old draft."}, "base": "x", "t": 1}'}}
+    old = {where: {k.replace("HUB", hub): v.replace("HUB", hub) for k, v in keys.items()} for where, keys in old.items()}
+    tab.js("old => { for (const k in old.local) localStorage.setItem(k, old.local[k]);"
+           " for (const k in old.session) sessionStorage.setItem(k, old.session[k]); }", old)
+    run.gate.rest = "pass"
+    tab.reload()
+    run.must("valid-add-sent", lambda: tab.saved("Queued by this build.") and run.hub.added("alpha")["fb_" + cid] == 1)
+    run.skip(20)
+    run.settle()
+    run.must("only-the-valid-add-sent", {f["cid"] for f in run.gate.seen} == {cid} and not submits.seen
+             and len(run.hub.records("alpha")) == 2)
+    now = tab.js("() => T.stored()")
+    run.must("session-keys-untouched", all(now.get(k) == v for k, v in old["session"].items()))
+    run.must("local-keys-untouched", old["local"] == tab.js(
+        "() => Object.fromEntries(Object.entries(localStorage).filter(([k]) => k.startsWith('prh:')))"))
+    run.must("no-old-draft-shown", tab.field("notes") == "")
+    run.must("no-script-error", not tab.errors)
+
+
+def bad_entry(run):
+    tab = run.tab
+    run.online_add()
+    submits = run.gate_for(r"/submit$")
+    hub, cid = tab.js("() => HUB"), "0123456789abcdef01234567"
+    body = lambda cid, **more: dict({"page": "alpha", "hub": hub, "cid": cid, "srckey": "alpha", "srclabel": "Alpha plan",
+                                     "text": PASSAGES[4], "comment": "Must not be sent."}, **more)
+    key = lambda n, cid: "prh:%s:2:q:%015d-%s" % (hub, n, cid)
+    add = lambda cid, at="/plan/alpha", u="/anno-feedback-add", **more: json.dumps({"u": u, "b": body(cid, **more), "at": at})
+    good = {key(1, cid): add(cid, comment="Seeded and valid.", text=PASSAGES[3])}
+    bad = {key(2, "b" * 24): add("b" * 24, u="/submit"),              # not an add
+           key(3, "c" * 24): add("d" * 24),                           # the cid is not the key's
+           key(4, "e" * 24): add("e" * 24, page=""),                  # no page
+           key(5, "f" * 24): add("f" * 24, hub="another"),            # another hub's
+           key(6, "9" * 24): add("9" * 24, at="//elsewhere.example/"),  # a path off this origin
+           key(7, "8" * 24): add("8" * 24, u="/anno-removed-add", id="r_other"),  # a cut under another id
+           key(8, "7" * 24): "not json"}
+    tab.js("keys => { for (const k in keys) sessionStorage.setItem(k, keys[k]); }", dict(good, **bad))
+    tab.reload()
+    run.must("valid-add-sent", lambda: tab.saved("Seeded and valid.") and run.hub.added("alpha")["fb_" + cid] == 1)
+    run.skip(20)
+    run.settle()
+    run.must("only-the-valid-add-sent", [f["cid"] for f in run.gate.seen] == [cid] and not submits.seen
+             and len(run.hub.records("alpha")) == 2 and not run.hub.records("alpha", cut=True))
+    now = tab.js("() => T.stored()")
+    run.must("bad-entries-untouched", all(now.get(k) == v for k, v in bad.items()))
+    run.must("not-shown", not tab.note("Must not be sent.") and "waiting" not in tab.banner())
+    run.must("no-script-error", not tab.errors)
+
+
+CHECKS = [
+    ("offline-two", offline_two), ("reply-shapes", reply_shapes), ("lost-reply", lost_reply),
+    ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
+    ("discard", discard), ("discard-fails", discard_fails), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("two-tab-drafts", two_tab_drafts),
+    ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
+    ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
+    ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
+    ("signed-out", signed_out), ("other-hub", other_hub), ("old-keys", old_keys), ("bad-entry", bad_entry)]
+# with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none
+STUB = {
+    "offline-two": "banner-offline-2", "reply-shapes": "comment-replayed", "lost-reply": "replayed",
+    "unknown-reply": "500-after-write-banner", "closed-after-commit": "replayed-with-the-cid",
+    "stale-list": "not-saved-by-the-list", "discard": "waiting-is-stored", "discard-fails": "waiting-is-stored",
+    "two-tabs": "first-tab-20-waiting", "duplicate-tab": "queued-in-first", "cross-page": "queued-on-alpha",
+    "history": "memory-only-says-so", "submit-409": "draft-stored", "two-tab-drafts": "first-tab-draft-stored",
+    "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
+    "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
+    "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
+    "other-hub": "banner-other-hub", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
+# (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
+MUTATIONS = [
+    ("a new cid for each attempt after the first", "await post(e.u, e.b)",
+     "await post(e.u, e.tried ? {...e.b, cid: newId()} : (e.tried = 1, e.b))", "lost-reply"),
+    ("deleted read after success", "if (r.deleted === true) forget0(e.id);", "if (0) forget0(e.id);", "reply-shapes"),
+    ("a list may settle an add", "skip = x => done.has(x.id) || es().some(e => e.id === x.id);",
+     "skip = x => done.has(x.id);", "stale-list"),
+    ("the Reload read-back skipped", "for (const [k, v] of kept) ok &&= raw(K + k) === v;", "", "stash-fails"),
+    ("a cached sender woken before it rereads storage", "sync(); clearTimeout(timer);",
+     "epoch || sync(); clearTimeout(timer);", "history"),
+    ("2: dropped from the prefix", "HUB + ':2:'", "HUB + ':'", "old-keys"),
+    ("the entry check removed", re.compile(r"if \(/\^q:.*?\) return \{k,", re.S), "return {k,", "bad-entry"),
+    ("the wrong-hub pause held in memory only", "return put('pause', '1'), rest('');",
+     "return kept.set('pause', '1'), mem.add('pause'), rest('');", "other-hub")]
+
+
+def fail_line(browser, width, check, assertion):
+    return "OUTBOX-FAIL %s %s %s %s" % (browser, width, check, assertion)
+
+
+def expected_from_stub():
+    return [fail_line(b, w, check, STUB[check]) for b in BROWSERS for w in WIDTHS for check, _ in CHECKS if check in STUB]
+
+
+def check_output(output, expected):
+    """What is wrong with a run's OUTBOX-FAIL lines: each expected one once, and no other."""
+    got = collections.Counter(line for line in output.splitlines() if line.startswith("OUTBOX-FAIL "))
+    want = collections.Counter(expected)
+    return (["missing: " + line for line in (want - got).elements()]
+            + ["not expected: " + line for line in (got - want).elements()])
+
+
+TIMES = collections.Counter()  # seconds in each check, over a run
+
+
+def option(name, default=None):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
+
+def launch(kind):
+    # "history" wants a real back-forward cache. Playwright turns Chromium's off, and its headless
+    # shell has none: so the full Chromium, in the new headless mode, with that flag left out.
+    # Playwright's WebKit build does not restore pages from its cache; "history" says what it saw.
+    if kind.name == "chromium":
+        return kind.launch(channel="chromium", ignore_default_args=["--disable-back-forward-cache"])
+    return kind.launch()
+
+
+def run_checks(p, mode, work, checks, browsers, widths, patch=None):
+    """Runs them; (the OUTBOX-FAIL lines, what else went wrong)."""
+    from playwright.sync_api import Error
+    lines, problems = [], []
+    for kind in (getattr(p, name) for name in browsers):
+        browser = launch(kind)
+        for width in widths:
+            for name, fn in checks:
+                run, began = Run(browser, width, work, mode, patch), time.time()
+                try:
+                    fn(run)
+                    print("ok", kind.name, width, name, flush=True)
+                except Failed as failed:
+                    lines.append(fail_line(kind.name, width, name, failed))
+                    print(lines[-1], flush=True)
+                except Error as exc:
+                    problems.append("%s %s %s: %s" % (kind.name, width, name, str(exc).splitlines()[0]))
+                    print("ERROR", problems[-1], flush=True)
+                    if option("--shots"):
+                        run.tab.page.screenshot(path=os.path.join(option("--shots"), "%s-%s-%s.png" % (kind.name, width, name)))
+                finally:
+                    run.close()
+                    TIMES[name] += time.time() - began
+        browser.close()
+    return lines, problems
+
+
+def mutated(source, old, new):
+    """sync.js with one rule broken; the text to replace must be there exactly once."""
+    found = old.findall(source) if hasattr(old, "findall") else [old] * source.count(old)
+    if len(found) != 1:
+        sys.exit("a mutation's text is in sync.js %d times: %r" % (len(found), old))
+    return source.replace(found[0], new)
+
+
+def main():
+    if sys.argv[1:2] == ["--check-stub"]:
+        with open(sys.argv[2], encoding="utf-8") as f:
+            wrong = check_output(f.read(), expected_from_stub())
+        print("\n".join(wrong) or "the control holds: with an empty sync.js, each check failed its outbox assertion and no other")
+        return 1 if wrong else 0
+    if not option("--browser"):  # one process for each browser, side by side
+        runs = [subprocess.Popen([sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--browser", name],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in BROWSERS]
+        for run in runs:
+            print(run.communicate()[0], end="", flush=True)
+        return max(run.returncode for run in runs)
+    from playwright.sync_api import sync_playwright
+    only = option("--only")
+    checks = [c for c in CHECKS if not only or c[0] in only.split(",")]
+    browsers = [option("--browser")]
+    widths = [int(option("--width"))] if option("--width") else WIDTHS
+    work = tempfile.mkdtemp(prefix="prh-outbox-")
+    with sync_playwright() as p:
+        if "--mutations" in sys.argv:
+            with open(os.path.join(SKILL, "assets", "sync.js"), encoding="utf-8") as f:
+                source = f.read()
+            missed = []
+            for rule, old, new, check in MUTATIONS:
+                if only and check not in only.split(","):
+                    continue
+                lines, problems = run_checks(p, "real", work, [c for c in CHECKS if c[0] == check], browsers, widths[-1:],
+                                             mutated(source, old, new))
+                caught = len(lines) == len(browsers) and not problems
+                print("%s: %s, by %s" % ("MUTATION-CAUGHT" if caught else "MUTATION-MISSED", rule, check), flush=True)
+                missed += [] if caught else [rule]
+            print("every mutation was caught by its check" if not missed else "%d mutations missed" % len(missed))
+            return 1 if missed else 0
+        lines, problems = run_checks(p, "stub" if "--stub" in sys.argv else "real", work, checks, browsers, widths)
+    print("slowest: " + ", ".join("%s %.0fs" % t for t in TIMES.most_common(6)))
+    print("\n".join(problems) or ("%d assertions failed" % len(lines) if lines else "every outbox check passed"))
+    return 1 if lines or problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
