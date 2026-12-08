@@ -13,7 +13,7 @@ from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audit
 from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file_to_html,
                        sanitise_html, slugify)
 from .mockups import render_mock_frame, render_mockups_card
-from .review import file_entries, section as review_section
+from .review import file_entries, section as review_section, tick as review_tick
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
 from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_annotations,
@@ -382,7 +382,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         label, section_html = review_section(plan, entry, n, key)
         files.append(section_html)
         doc_links.append(
-            f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{label}' "
+            f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(review_tick(entry))}' "
             f"data-doc='doc-{n}' aria-label='{label} read'></label><a href='#doc-{n}'>{label}</a></div></li>")
     files_html = f"<div class='rfs'>{''.join(files)}</div>" if files else ""
     ndocs = len(doc_sections) + len(files)

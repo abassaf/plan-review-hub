@@ -253,6 +253,110 @@ class ContainmentTests(ReviewPageCase):
         self.assertIn("<p class='x'>fine<del> before</del></p>", inside)
         self.assertIn("<p class='x'>fine<del data-t=' before'></del></p>", inside)
 
+    def links(self):
+        """A secret outside the plan folder, files inside it, and links to both at
+        each level of a snapshot path: the rel paths that reach a file through a link."""
+        outside = os.path.join(self.root, "secret.md")
+        with open(outside, "w") as f:
+            f.write("TOP SECRET\n")
+        self.write("before/ok.md", "fine before\n")
+        self.write("after/ok.md", "fine\n")
+        self.write("after/deep/ok.md", "fine\n")
+        plan = os.path.join(self.plans, "rev")
+        os.symlink(os.path.join(plan, "after", "ok.md"), os.path.join(plan, "after", "in-file.md"))  # inside, still a link
+        os.symlink(os.path.join(plan, "after", "deep"), os.path.join(plan, "after", "in-dir"))
+        os.symlink(os.path.join(plan, "after"), os.path.join(plan, "top"))
+        os.symlink(outside, os.path.join(plan, "after", "deep", "out-file.md"))
+        os.symlink(self.root, os.path.join(plan, "after", "deep", "out-dir"))
+        return ["after/in-file.md", "after/in-dir/ok.md", "top/ok.md", "top/deep/ok.md",
+                "after/deep/out-file.md", "after/deep/out-dir/secret.md"]
+
+    def refused(self, rels, read=None):
+        """Each rel as an after snapshot is not shown, and nothing outside leaks."""
+        from prh import review
+        for rel in rels:
+            self.assertIsNone(review.snapshot(os.path.join(self.plans, "rev"), rel), rel)
+        page = self.page([{"path": "f%d.md" % i, "before": "before/ok.md", "after": rel} for i, rel in enumerate(rels)])
+        self.assertNotIn("SECRET", page)
+        for n in range(1, len(rels) + 1):
+            self.assertIn(review.MISSING, self.section(page, n), rels[n - 1])
+
+    def test_a_link_at_any_level_of_a_snapshot_path_is_refused(self):
+        rels = self.links()
+        self.refused(rels)
+        from prh import review
+        self.assertTrue(review._WALK)  # this platform walks with dir_fd and O_NOFOLLOW
+        self.assertEqual(review.snapshot(os.path.join(self.plans, "rev"), "after/deep/ok.md"), "fine\n")
+
+    def test_without_dir_fd_each_part_is_checked(self):
+        from prh import review
+        rels = self.links()
+        with mock.patch.object(review, "_WALK", False):
+            self.refused(rels)
+            self.assertEqual(review.snapshot(os.path.join(self.plans, "rev"), "after/deep/ok.md"), "fine\n")
+
+    def test_a_link_swapped_in_after_a_check_is_not_followed(self):
+        # the walk has no separate check: each part is opened without following a link,
+        # so a folder swapped for a link just before its open is refused
+        from prh import review
+        plan = os.path.join(self.plans, "rev")
+        self.links()
+        real_open, swapped = os.open, []
+
+        def swap_then_open(path, flags, *a, **kw):
+            if path == "deep" and not swapped:
+                os.rename(os.path.join(plan, "after", "deep"), os.path.join(plan, "after", "was-deep"))
+                os.symlink(self.root, os.path.join(plan, "after", "deep"))
+                swapped.append(path)
+            return real_open(path, flags, *a, **kw)
+
+        with mock.patch.object(os, "open", swap_then_open):
+            self.assertIsNone(review.snapshot(plan, "after/deep/secret.md"))
+        self.assertEqual(swapped, ["deep"])
+
+    def test_without_dir_fd_a_file_swapped_after_its_check_is_refused(self):
+        # what the check saw must be the file opened: the same device and inode
+        from prh import review
+        plan = os.path.join(self.plans, "rev")
+        self.links()
+        real_lstat, swapped = os.lstat, []
+
+        def lstat_then_swap(path, *a, **kw):
+            st = real_lstat(path, *a, **kw)
+            if path.endswith(os.path.join("deep", "ok.md")) and not swapped:
+                os.replace(os.path.join(self.root, "secret.md"), path)
+                swapped.append(path)
+            return st
+
+        with mock.patch.object(review, "_WALK", False), mock.patch.object(os, "lstat", lstat_then_swap):
+            self.assertIsNone(review.snapshot(plan, "after/deep/ok.md"))
+        self.assertEqual(len(swapped), 1)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_a_fifo_is_refused_without_blocking(self):
+        from prh import review
+        self.write("before/ok.md", "fine before\n")
+        os.makedirs(os.path.join(self.plans, "rev", "after"), exist_ok=True)
+        os.mkfifo(os.path.join(self.plans, "rev", "after", "pipe.md"))
+        for walk in (True, False):
+            with mock.patch.object(review, "_WALK", walk):
+                self.refused(["after/pipe.md"])
+
+    def test_snapshot_paths_are_normalised_and_must_stay_below_the_folder(self):
+        from prh import review
+        plan = os.path.join(self.plans, "rev")
+        self.write("before/ok.md", "fine before\n")
+        self.write("after/ok.md", "fine\n")
+        for walk in (True, False):
+            with mock.patch.object(review, "_WALK", walk):
+                for rel in ("after/../before/ok.md", "after/x/../ok.md", "./after//ok.md", "after/./ok.md"):
+                    self.assertIsNotNone(review.snapshot(plan, rel), rel)
+                # absolute (inside or outside the plan), empty, the folder itself, or above it
+                for rel in (os.path.join(plan, "after", "ok.md"), os.path.join(self.root, "secret.md"), "", ".",
+                            "after/..", "..", "../rev/after/ok.md", "after/../../rev/after/ok.md", "after/ok.md\0",
+                            "after/\udc80.md", "after/\ud800.md", 5, None, "after"):
+                    self.assertIsNone(review.snapshot(plan, rel), rel)
+
     def test_an_entry_that_is_not_a_file_entry_is_skipped(self):
         page = self.page([{"path": ""}, {"before": "a"}, {"path": 5}, ["x"], {"path": "ok.md", "status": "D"}])
         self.assertEqual(re.findall(r"id='doc-(\d)'", page), ["0", "1"])
@@ -262,14 +366,78 @@ class EscapingTests(ReviewPageCase):
     def test_every_field_is_html_text(self):
         evil = "<img src=x onerror=alert(1)>'\"&"
         e = self.entry("a%s.md" % evil, "| %s |\n\nKeep '%s' here.\n" % (evil, evil), "| cell |\n\nKeep here.\n",
-                       status="R", old="o%s.md" % evil, oldMode=evil, newMode="100644", added=evil, removed=1)
-        page = self.page([e])
+                       status="R", old="o%s.md" % evil, oldMode=evil, newMode="100644", added=3, removed=1)
+        page = self.page([e, dict(e, path="b%s.md" % evil, added=evil)])
         self.assertNotIn("<img", page)
         self.assertNotIn("onerror=alert(1)>", page)
-        self.assertIn("a&lt;img src=x onerror=alert(1)&gt;&#x27;&quot;&amp;.md", page)
-        self.assertIn("from o&lt;img src=x onerror=alert(1)&gt;&#x27;&quot;&amp;.md", page)
+        shown = "&lt;img\\x20src=x\\x20onerror=alert(1)&gt;&#x27;\\&quot;&amp;"  # as label() writes it
+        self.assertIn("<summary>a%s.md <span class='badge badge-info'>Renamed</span>" % shown, page)
+        self.assertIn("from o%s.md" % shown, page)
+        self.assertIn("mode %s &rarr; 100644" % shown, page)
         self.assertIn("data-t='&lt;img src=x onerror=alert(1)&gt;&#x27;&quot;&amp;'", page)
-        self.assertNotIn("class='rc'", page)  # a count that is not a number is left out
+        # a count that is not a number makes the entry invalid; its path is still text
+        self.assertIn("<summary>b%s.md <span class='badge badge-destructive'>Invalid</span>" % shown, page)
+
+
+class LabelTests(ReviewPageCase):
+    def labels(self, page):
+        """Each changed file's (summary, outline link, tick aria-label, tick value)."""
+        sums = re.findall(r"<details class='spec-section card rf' id='doc-(\d+)'[^>]*><summary>(.*?) <span", page)
+        out = []
+        for n, summary in sums:
+            m = re.search(r"<input type='checkbox' value='([^']*)' data-doc='doc-%s' aria-label='(.*?) read'>"
+                          r"</label><a href='#doc-%s'>(.*?)</a>" % (n, n), page)
+            out.append((html.unescape(summary), html.unescape(m.group(3)), html.unescape(m.group(2)), html.unescape(m.group(1))))
+        return out
+
+    def test_file_labels_escape_names_as_the_generator_does(self):
+        from prh.names import label
+        names = [" lead.md", "trail.md ", "two  spaces.md", "zero\u200bwidth.md", "rtl\u200f.md", "plain.md",
+                 "caf\u00e9.md"]
+        page = self.page([{"path": p, "status": "D", "before": None, "after": None} for p in names])
+        shown = ["\\x20lead.md", "trail.md\\x20", "two\\x20\\x20spaces.md", "zero\\u200bwidth.md",
+                 "rtl\\u200f.md", "plain.md", "caf\\xe9.md"]
+        self.assertEqual([label(p) for p in names], shown)
+        self.assertEqual([lab[:3] for lab in self.labels(page)], [(s, s, s) for s in shown])
+        self.assertEqual(len({s for s in shown}), len(names))  # no two names look the same
+
+    def test_a_label_is_on_each_root_and_the_rename_badge(self):
+        page = self.page([self.entry("a  b.md", "x\n", "y\n", status="R", old=" old.md")])
+        self.assertIn("data-srclabel='a\\x20\\x20b.md (before)'", page)
+        self.assertIn("data-srclabel='a\\x20\\x20b.md'", page)
+        self.assertIn("from \\x20old.md", page)
+
+    def test_read_ticks_never_share_a_value(self):
+        # a changed summary.md at the root of the repository, next to the generated one
+        page = self.page([self.entry("summary.md", "x\n", "y\n"), self.entry("a b.md", "x\n", "y\n")])
+        ticks = re.findall(r"<input type='checkbox' value='([^']*)' data-doc", page)
+        self.assertEqual(ticks, ["summary.md", "#f:summary.md", "#f:a%20b.md"])
+
+
+class MalformedEntryTests(ReviewPageCase):
+    def test_an_entry_with_a_wrong_type_shows_as_invalid(self):
+        bad = [{"path": "change.md", "status": "binary", "change": []}, {"path": "status.md", "status": 5},
+               {"path": "before.md", "before": 3, "after": "after/x.md"}, {"path": "added.md", "added": -1},
+               {"path": "removed.md", "removed": True}, {"path": "mode.md", "oldMode": 100644},
+               {"path": "old.md", "status": "R", "old": ["x"]}, {"path": "gen.md", "generated": "yes"},
+               {"path": "kind.md", "status": "X"}]
+        page = self.page(bad + [self.entry("ok.md", "x\n", "y\n", generated=True, oldMode=None, added=None)])
+        for n, (entry, field) in enumerate(zip(bad, ["change", "status", "before", "added", "removed", "oldMode", "old",
+                                                       "generated", "status"]), 1):
+            section = self.section(page, n)
+            self.assertIn("<summary>%s <span class='badge badge-destructive'>Invalid</span></summary>" % entry["path"], section)
+            self.assertIn("This entry in plan.json is not valid (%s has the wrong type or value)" % field, section)
+        self.assertIn("class='rv'", self.section(page, len(bad) + 1))
+
+    def test_a_lone_surrogate_path_renders(self):
+        # JSON may hold a lone surrogate: the label escapes it, the key holds its bytes
+        page = self.page([self.entry("ok.md", "x\n", "y\n"), {"path": "x\ud800.md", "status": "binary",
+                                                                "change": "D"}])
+        page.encode("utf-8")  # the page can be sent
+        self.assertIn("<summary>x\\ud800.md <span class='badge badge'>Binary</span>", page)
+        self.assertIn("value='#f:x%ED%A0%80.md'", page)
+        from prh import review
+        self.assertIn("data-srckey='rev#a:x%ED%A0%80.md'", review.root("rev", "a", "x\ud800.md"))
 
 
 class PageTests(ReviewPageCase):
@@ -308,8 +476,8 @@ class NoteRootTests(ReviewPageCase):
     def test_each_side_is_a_root_keyed_by_page_side_and_path(self):
         page = self.page([self.entry("docs/a b#c.md", "Old words.\n", "New words.\n")])
         roots = self.roots(page, "docs/a b#c.md")
-        self.assertEqual(roots["rb"], ("rev#b:docs/a%20b%23c.md", "docs/a b#c.md (before)", "Old words."))
-        self.assertEqual(roots["ra"], ("rev#a:docs/a%20b%23c.md", "docs/a b#c.md", "New words."))
+        self.assertEqual(roots["rb"], ("rev#b:docs/a%20b%23c.md", "docs/a\\x20b#c.md (before)", "Old words."))
+        self.assertEqual(roots["ra"], ("rev#a:docs/a%20b%23c.md", "docs/a\\x20b#c.md", "New words."))
 
     def test_a_files_roots_do_not_depend_on_other_files(self):
         alone = self.page([self.entry("b.md", "- x\n- y\n", "- y\n- x\n- z\n")])

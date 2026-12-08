@@ -1,6 +1,8 @@
 /* Review pages only: a changed file's views (prh/review.py). Each file has a before
    root (.rb) and an after root (.ra); the radios before them pick the view. Text the
    other side holds is drawn from data-t, labels from data-h: neither is root text. */
+/* a long word or path wraps on a phone; code keeps its lines and scrolls in its own box */
+.rf{overflow-wrap:anywhere}
 .rc ins,.rc del{text-decoration:none;font:600 var(--text-xs)/1 var(--font-mono)}
 .rc ins{color:var(--success)}
 .rc del{color:var(--destructive)}
@@ -58,7 +60,8 @@ del.l::before,.cl::before{display:block;min-height:1.6em}
 :is(.va,.vb,.vs):checked~.rd [data-t]::before{content:none}
 :is(.va,.vb,.vs):checked~.rd del[data-t]{display:none}
 :is(.va,.vb):checked~.rd :is(.g,.ph){display:none}
-:is(.va,.vb):checked~.rd :is(ins,del){background:0 0;color:inherit;text-decoration:none}
+/* After shows the after text plain; Before keeps its deleted words marked */
+.va:checked~.rd :is(ins,del){background:0 0;color:inherit;text-decoration:none}
 :is(.va,.vb):checked~.rd>.rs>:is(.n,.d){background:0 0}
 .va:checked~.rd .cl>i::before{content:none}
 .vs:checked~.rd{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-auto-flow:dense}

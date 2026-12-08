@@ -9,7 +9,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import browser_smoke  # noqa: E402
 
-LAST = "PAGE-FAIL webkit /bench/plan/rev heading"  # the review page, last
+LAST = "PAGE-FAIL webkit /bench/plan/wrap heading"  # the phone review page, last
 
 
 class StubControl(unittest.TestCase):
@@ -26,8 +26,9 @@ class StubControl(unittest.TestCase):
         self.assertEqual(len(self.expected), 2 * len(pages))
         self.assertEqual(self.expected[0], "PAGE-FAIL chromium / heading")
         self.assertEqual(self.expected[-1], LAST)
-        for browser in browser_smoke.BROWSERS:  # the review page, once in each browser
-            self.assertEqual(self.expected.count("PAGE-FAIL %s /bench/plan/rev heading" % browser), 1)
+        for browser in browser_smoke.BROWSERS:  # the review pages, once in each browser
+            for path in ("/bench/plan/rev", "/bench/plan/wrap"):
+                self.assertEqual(self.expected.count("PAGE-FAIL %s %s heading" % (browser, path)), 1)
 
     def test_exactly_the_expected_lines_pass_in_any_order(self):
         self.assertEqual(self.wrong(self.expected[::-1]), [])

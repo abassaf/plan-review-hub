@@ -245,6 +245,10 @@ what it refuses and how it writes the folder. This section is what the hub reads
   `{"path": "content/about.md", "before": "before/content/about.md", "after": "after/content/about.md"}`.
   A missing `status` is read as `M`, or as `A` or `D` when one side is `null`.
 - Plain string entries are ordinary markdown documents, as in any plan.
+- An object entry with a field of the wrong type (a `change` of `[]`, a `before` of `3`, a
+  negative count), or a `status` or `change` not listed above, shows as an Invalid section
+  that names the field. `null` counts as left out. An object without a non-empty string
+  `path` is skipped.
 
 #### How the hub shows a review plan
 
@@ -289,12 +293,26 @@ The page reads only the plan folder: it never runs git.
   whole, with no word marks.
 - **Snapshots are read as UTF-8 bytes**, with no newline translation, so a line-ending
   change shows. A carriage return that does not end a line shows as `␍`.
-- **A snapshot must stay inside the plan folder.** `before` and `after` must be relative
-  paths that, after resolving links, are inside the plan folder, as for any document (see
-  [Linked files](#linked-files)). A `..` that stays inside is fine. A snapshot that leaves
-  the folder, is missing, or is not UTF-8 is not shown: the section says why.
+- **A snapshot must stay inside the plan folder, and no link may lead to it.** `before` and
+  `after` must be relative paths. Each is normalised first: a `..` that stays inside is
+  fine, but an absolute path (even one inside the plan folder), an empty one, or one that
+  still starts with `..` is refused. The file is then opened one folder at a time from the
+  plan folder, and a symbolic link at any level is refused, even one that points inside the
+  folder. Only a regular file is read, so a FIFO or a device is refused too. The generator
+  writes snapshots as plain files, so this costs it nothing. A refused, missing or non-UTF-8
+  snapshot is not shown: the section says why.
+  - On POSIX the walk opens each folder with `O_NOFOLLOW` relative to the one before it,
+    so a folder swapped for a link while the page is drawn can't redirect it.
+  - Windows has no such relative open. There, each part of the path is checked for a link
+    or junction, the file is opened, and it must be the same file (device and inode) that
+    was checked. A folder above the file swapped for a junction between the check and the
+    open is not caught.
 - **Everything is shown as text.** Paths, titles, badges and snapshot contents are escaped
-  as HTML text.
+  as HTML text. A file's path (in its section title, the outline, a rename's old path and a
+  note's label) is escaped as the generator escapes names in `title`: every character
+  outside printable ASCII, and every space, as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. So a
+  leading, trailing or doubled space, a zero-width space or a right-to-left mark shows, and
+  two different paths never look the same. Note keys keep the exact path.
 
 #### Notes on a review plan
 

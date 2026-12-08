@@ -12,11 +12,13 @@ import functools
 import html
 import os
 import re
+import stat
 import urllib.parse
 
 from . import diff
 from .loader import _doc_in_plan
 from .markdown import _CHECKBOX, inline_md, md_to_html
+from .names import label
 
 _MARKDOWN = (".md", ".markdown")
 VIEWS = (("c", "Changes"), ("s", "Side by side"), ("a", "After"), ("b", "Before"))
@@ -25,19 +27,40 @@ _STATUS = {"A": ("badge-success", "New"), "D": ("badge-destructive", "Deleted"),
            "R": ("badge-info", "Renamed"), "binary": ("badge", "Binary")}
 _CHANGE = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed"}
 MISSING = ("<p class='muted'>This file's snapshot is missing, is not UTF-8 text, or is "
-           "outside the plan folder, so it can't be shown.</p>")
+           "outside the plan folder or reached through a link, so it can't be shown.</p>")
 
 
 def esc(text, quote=True):
     return html.escape(text, quote)
 
 
+def _is(value, kind):
+    return value is None or isinstance(value, kind) and not isinstance(value, bool)
+
+
+# each field of a file entry, and whether a value of it is valid; null is as left out
+_FIELDS = {
+    "status": lambda v: v is None or v in ("A", "M", "D", "R", "binary"),
+    "change": lambda v: v is None or v in tuple(_CHANGE),  # a tuple: a list value is not hashable
+    "before": lambda v: _is(v, str), "after": lambda v: _is(v, str), "old": lambda v: _is(v, str),
+    "oldMode": lambda v: _is(v, str), "newMode": lambda v: _is(v, str),
+    "added": lambda v: _is(v, int) and (v is None or v >= 0),
+    "removed": lambda v: _is(v, int) and (v is None or v >= 0),
+    "generated": lambda v: v is None or isinstance(v, bool),
+}
+
+
 def file_entries(plan):
-    """A review plan's file entries (its object docs), each given a status: A, M, D, R
-    or binary. An entry without one, as written by hand, gets it from its sides."""
+    """A review plan's file entries (its object docs with a path), each given a status:
+    A, M, D, R or binary, from its sides when it has none, as written by hand. An entry
+    with a field of the wrong type keeps its path and lists the fields in "invalid"."""
     out = []
     for d in plan.get("docs", []):
         if not isinstance(d, dict) or not isinstance(d.get("path"), str) or not d["path"]:
+            continue
+        bad = [f for f, ok in _FIELDS.items() if not ok(d.get(f))]
+        if bad:
+            out.append({"path": d["path"], "status": None, "invalid": bad})
             continue
         status = d.get("status")
         if status != "binary":
@@ -47,18 +70,64 @@ def file_entries(plan):
     return out
 
 
+# Without dir_fd (Windows), each part of the path is checked, then the file opened
+# and compared with what was checked; a folder swapped for a link between the check
+# and the open is not caught there.
+_WALK = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+
+
+def _parts(rel):
+    """rel's parts after normalising, or None when rel is absolute or empty, or
+    leaves the folder it is read from."""
+    if not isinstance(rel, str) or not rel or "\0" in rel or os.path.isabs(rel) or os.path.splitdrive(rel)[0]:
+        return None
+    norm = os.path.normpath(rel)
+    parts = norm.split(os.sep)
+    return None if norm == os.curdir or parts[0] == os.pardir else parts
+
+
+def _read_walk(pdir, parts):
+    """The file's bytes, opened part by part from the plan folder without following
+    a link at any part, or None when it is not a regular file."""
+    fd = os.open(pdir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            fd, parent = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd), fd
+            os.close(parent)
+        # non-blocking, so a FIFO opens at once, and is then refused as not a file
+        f = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with open(f, "rb") as fh:
+        return fh.read() if stat.S_ISREG(os.fstat(f).st_mode) else None
+
+
+def _read_checked(pdir, parts):
+    """_read_walk without dir_fd: no part may be a link (or junction), and the file
+    opened must be the one checked."""
+    path = pdir
+    for part in parts:
+        path = os.path.join(path, part)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:  # a reparse point
+            return None
+    if not stat.S_ISREG(st.st_mode) or not _doc_in_plan(pdir, path):
+        return None
+    with open(path, "rb") as fh:
+        now = os.fstat(fh.fileno())
+        return fh.read() if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) else None
+
+
 def snapshot(pdir, rel):
     """A snapshot's exact text (no newline translation), or None when rel is not a
-    file inside the plan folder, links resolved, or the file is not UTF-8."""
-    if not isinstance(rel, str) or not rel or "\0" in rel:
-        return None
-    path = os.path.join(pdir, rel)
-    if not os.path.isfile(path) or not _doc_in_plan(pdir, path):
+    regular file inside the plan folder reached without a link, or not UTF-8."""
+    parts = _parts(rel)
+    if parts is None or not pdir or not _doc_in_plan(pdir, pdir):
         return None
     try:
-        with open(path, "rb") as f:
-            return f.read().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
+        data = (_read_walk if _WALK else _read_checked)(pdir, parts)
+        return None if data is None else data.decode("utf-8")
+    except (OSError, ValueError):  # a path the file system can't take; not UTF-8
         return None
 
 
@@ -69,8 +138,19 @@ def root(key, side, path):
     """The attributes that make an element a text root: notes anchor to its text. Its
     key is the page's, then "#", the side (a after, b before, u a fallback's diff) and
     the file's path, so a note stays with its file and side whatever else changes."""
-    srckey = f"{key}#{side}:{urllib.parse.quote(path, safe='/')}"
-    return f" data-srckey='{esc(srckey)}' data-srclabel='{esc(path + _SIDE[side])}'"
+    srckey = f"{key}#{side}:{_quoted(path)}"
+    return f" data-srckey='{esc(srckey)}' data-srclabel='{esc(label(path) + _SIDE[side])}'"
+
+
+def _quoted(path):
+    """path URL-encoded, "/" kept; a lone surrogate, which JSON allows, as its bytes."""
+    return urllib.parse.quote(path, safe="/", errors="surrogatepass")
+
+
+def tick(entry):
+    """A changed file's read tick value: "#f:" and its path, as in a note key, so it
+    never matches a document's, which is its file name."""
+    return "#f:" + _quoted(entry["path"])
 
 
 def _count(value):
@@ -80,16 +160,18 @@ def _count(value):
 def badges(entry):
     """The section header's badges: status, rename, mode change and line counts."""
     s, out = entry["status"], []
+    if entry.get("invalid"):
+        return "<span class='badge badge-destructive'>Invalid</span>"
     if s in _STATUS:
-        cls, label = _STATUS[s]
-        out.append(f"<span class='badge {cls}'>{label}</span>")
+        cls, word = _STATUS[s]
+        out.append(f"<span class='badge {cls}'>{word}</span>")
     if s == "binary" and entry.get("change") in _CHANGE:
         out.append(f"<span class='badge'>{_CHANGE[entry['change']]}</span>")
     if s == "R" and isinstance(entry.get("old"), str):
-        out.append(f"<span class='xs muted'>from {esc(entry['old'])}</span>")
+        out.append(f"<span class='xs muted'>from {esc(label(entry['old']))}</span>")
     old, new = entry.get("oldMode"), entry.get("newMode")
     if isinstance(old, str) and isinstance(new, str) and old != new:
-        out.append(f"<span class='badge badge-warning'>mode {esc(old)} &rarr; {esc(new)}</span>")
+        out.append(f"<span class='badge badge-warning'>mode {esc(label(old))} &rarr; {esc(label(new))}</span>")
     added, removed = _count(entry.get("added")), _count(entry.get("removed"))
     if added is not None and removed is not None:
         out.append(f"<span class='rc'><ins>+{added}</ins> <del>&minus;{removed}</del></span>")
@@ -99,6 +181,9 @@ def badges(entry):
 def body(pdir, entry, key, n):
     """What a file's section shows: the diff views, a new file's text, or a line."""
     s, path = entry["status"], entry["path"]
+    if entry.get("invalid"):
+        return (f"<p class='alert alert-warning'>This entry in plan.json is not valid ({', '.join(entry['invalid'])} "
+                "has the wrong type or value), so its file can't be shown.</p>")
     if s == "binary":
         return "<p class='muted'>A binary file or a submodule: it has no text to show.</p>"
     if s == "D":
@@ -449,8 +534,8 @@ def _code_rows(res, before, after):
 
 def section(plan, entry, n, key):
     """A changed file's section on the review page, as (label, HTML)."""
-    label = esc(entry["path"])
+    name = esc(label(entry["path"]))
     has_text = entry["status"] in ("A", "M", "R")
-    return label, (f"<details class='spec-section card rf' id='doc-{n}'{' open' if has_text else ''}>"
-                   f"<summary>{label} {badges(entry)}</summary>"
+    return name, (f"<details class='spec-section card rf' id='doc-{n}'{' open' if has_text else ''}>"
+                   f"<summary>{name} {badges(entry)}</summary>"
                    f"<div>{body(plan.get('_dir', ''), entry, key, n)}</div></details>")

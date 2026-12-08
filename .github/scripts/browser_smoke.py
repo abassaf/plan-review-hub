@@ -1,5 +1,6 @@
 """CI only: load the hub's pages in Chromium and WebKit. Each must show its own heading,
 hub pages must run hub.js, and any console error, page error or failed request fails.
+Review pages check their views; one is read 360 px wide, where no text may clip.
 A page that loads with a 200, still reads and fails one of those content checks prints
 "PAGE-FAIL <browser> <path> <check>".
 
@@ -10,6 +11,7 @@ says nothing there, as a browser that cannot start or dies on the way fails too.
 Needs Playwright for Python, which never ships with the skill."""
 import collections
 import http.server
+import json
 import os
 import re
 import subprocess
@@ -89,6 +91,39 @@ SIGNS = """ && [...document.querySelectorAll('pre.diff code>*')].map(
   l => l.nodeName[0] + l.firstChild.textContent.trim()).join() === 'S,S,S,S,D-,I+,S,D-,S,S,S,D-,I+'"""
 
 
+# a review plan read on a phone: a long word in a paragraph, a table cell and a list item,
+# a long path, and a long code line, which scrolls in its own box
+LONG = "w" * 300
+WRAP = {"before/docs/%s.md" % ("n" * 150): "# Wrap\n\nKeep the old word here.\n\n| Name | Value |\n|---|---|\n| a | x |\n\n- item\n",
+        "after/docs/%s.md" % ("n" * 150): "# Wrap\n\nKeep the new word here %s.\n\n| Name | Value |\n|---|---|\n| a | %s |\n\n- item %s\n" % (LONG, LONG, LONG),
+        "before/c.py": "a = 1\n", "after/c.py": "a = '%s'\n" % ("z" * 400)}
+PHONE = {"width": 360, "height": 740}
+# in each view, no text box is wider than its box and the page does not scroll sideways;
+# Before (checked last) keeps its deleted words struck through, on a tint
+WRAPS = """ && (() => {
+  const fits = e => e.scrollWidth <= e.clientWidth, bad = [];
+  for (const v of ['c', 's', 'a', 'b']) {
+    document.querySelectorAll('.rv input.v' + v).forEach(r => { r.checked = true; });
+    if (!fits(document.documentElement)) bad.push(v + ' page');
+    document.querySelectorAll('.rf, .rf>summary, .rf .rd:not(.code), .rf .rd:not(.code)>.rs').forEach(
+      e => fits(e) || bad.push(v + ' ' + e.className));
+  }
+  const del = getComputedStyle(document.querySelector('.rs.rb del'));
+  return !bad.length && del.textDecorationLine.includes('line-through') && del.backgroundColor !== 'rgba(0, 0, 0, 0)';
+})()"""
+
+
+def wrap_plan(plans):
+    """The phone page's review plan, at plans/wrap."""
+    path = "docs/%s.md" % ("n" * 150)
+    docs = [{"path": p, "before": "before/" + p, "after": "after/" + p} for p in (path, "c.py")]
+    for rel, text in list(WRAP.items()) + [("plan.json", json.dumps({"kind": "review", "title": "Wrap cases",
+                                                                       "docs": docs}))]:
+        os.makedirs(os.path.dirname(os.path.join(plans, "wrap", rel)), exist_ok=True)
+        with open(os.path.join(plans, "wrap", rel), "w", encoding="utf-8") as f:
+            f.write(text)
+
+
 BROWSERS = ("chromium", "webkit")
 
 
@@ -111,7 +146,8 @@ def pages_for(base, bench):
             (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
             (bench + "/plan/diffs", "Diff cases", read + SIGNS),
-            (bench + "/plan/rev", "Review: t3/resume", ran + review)]
+            (bench + "/plan/rev", "Review: t3/resume", ran + review),
+            (bench + "/plan/wrap", "Wrap cases", ran + WRAPS)]
 
 
 STUB_BENCH = "/bench"  # one stub stands in for both hubs, so each page keeps its own path
@@ -150,6 +186,7 @@ def main():
     else:
         bench_hub.build_hub(os.path.join(work, "bench"))
         bench_hub.review_hub(os.path.join(work, "bench"))
+        wrap_plan(os.path.join(work, "bench", "plans"))
         plan = os.path.join(work, "bench", "plans", "diffs")
         os.mkdir(plan)
         for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md"]}'), ("a.md", DIFFS)):
@@ -165,7 +202,7 @@ def main():
         for kind in (getattr(p, name) for name in BROWSERS):
             browser = kind.launch()
             for url, heading, script in pages:
-                page = browser.new_page()
+                page = browser.new_page(**({"viewport": PHONE} if url.endswith("/plan/wrap") else {}))
                 where = "%s %s" % (kind.name, url)
                 say = lambda what, w=where: problems.append("%s: %s" % (w, what))
                 page.on("console", lambda m: m.type == "error" and say("console error: " + m.text))
