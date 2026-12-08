@@ -59,7 +59,7 @@ body,.topbar,.btn-outline,.input,textarea,input[type=text],.filter{background:va
 .badge,.chip,.verdict,.alert,.skeleton,.seg,progress,kbd,.md-table th,code,pre.code-block,.ac-head{background:var(--muted)}
 body,.breadcrumb a:hover,.heads a:hover,.btn-secondary,.btn-outline,.btn-ghost,.input,textarea,input[type=text],.tab.on,.popover,dialog,.kv b,.empty-state h2,.filter{color:var(--foreground)}
 .badge,.chip,.verdict{display:inline-flex;align-items:center;gap:4px;min-height:22px;padding:0 8px;border-radius:999px;color:var(--muted-foreground);font:600 var(--text-xs)/1.3 var(--font-sans);white-space:nowrap}
-.verdict{max-width:100%;padding-block:2px;border-radius:11px;white-space:normal;overflow-wrap:anywhere}
+.verdict{max-width:100%;padding-block:clamp(0px,11px - .65em,2px);border-radius:11px;white-space:normal;overflow-wrap:anywhere}
 .badge-success,.chip-approve,.chip-done,.badge-fixed,.verdict-fixed{background:var(--success-soft);color:var(--success)}
 .badge-warning,.chip-hold,.verdict-todo{background:var(--warning-soft);color:var(--warning)}
 .badge-destructive,.chip-reject,.badge-bug{background:var(--destructive-soft);color:var(--destructive)}

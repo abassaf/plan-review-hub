@@ -90,6 +90,8 @@ on('click', e => {
     const to = byId(a.getAttribute('href').slice(1)), d = to.closest('details');
     if (d) d.open = true;
     opener = sheet(''); to.focus(); to.scrollIntoView();
+    // a document's summary, once the link is followed (which focuses the page), unless focus moved on
+    if (to == d) setTimeout(() => { const f = doc.activeElement; if (location.hash == '#' + d.id && (!f || f == BODY || f == a)) d.firstChild.focus(); });
   } else if (f && search) {
     status = f.dataset.f;
     all('.filter').forEach(x => x.ariaPressed = x === f);

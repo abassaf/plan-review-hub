@@ -55,8 +55,9 @@ ICONS = {
 
 
 def sprite(markup):
-    """A hidden <svg> holding the symbols for the icons the markup uses."""
-    used = set(re.findall(r"href='#i-([a-z]+)'", markup))
+    """A hidden <svg> holding the symbols for the icons the markup uses: the whole <use>
+    that icon() writes, so text that only quotes one, escaped, adds no symbol."""
+    used = set(re.findall(r"<use href='#i-([a-z]+)'/>", markup))
     symbols = "".join(f"<symbol id='i-{name}' viewBox='0 0 24 24'>{shape}</symbol>"
                       for name, shape in ICONS.items() if name in used)
     return f"<svg hidden width='0' height='0'>{symbols}</svg>"
