@@ -68,6 +68,68 @@ def _metadata(p, is_hub=False):
     return p
 
 
+# Container fields: one of the wrong type counts as left out, as null does, and an
+# item of the wrong type in a list is skipped on its own, so one bad entry hides
+# nothing else. An object's own text fields follow plan.json's rule one level down:
+# null counts as left out, and any other non-string, or a required field missing,
+# makes the object itself wrong-shaped.
+
+def _list_of(item):
+    """A cleaner for a list: its items that item() keeps, or None when it is no list."""
+    return lambda value: [x for x in map(item, value) if x is not None] if isinstance(value, list) else None
+
+
+def _shape(text=(), required=(), fields=()):
+    """A cleaner for one kind of object: the object, without its null text fields and
+    with each container field run through its cleaner (fields: (name, cleaner) pairs)
+    and left out when that gives None, or None when the object is wrong-shaped."""
+    def clean(value):
+        if not isinstance(value, dict):
+            return None
+        value = {k: v for k, v in value.items() if not (k in text and v is None)}
+        if not all(k in value for k in required) or not all(isinstance(value.get(k, ""), str) for k in text):
+            return None
+        for name, cleaner in fields:
+            if name in value:
+                kept = cleaner(value[name])
+                if kept is None:
+                    del value[name]
+                else:
+                    value[name] = kept
+        return value
+    return clean
+
+
+def _text_or(cleaner):
+    """A cleaner for an item that may be a string, or an object cleaner() keeps."""
+    return lambda v: v if isinstance(v, str) else cleaner(v)
+
+
+_option = _shape(text=("v", "value", "label", "preview"), required=("label",))
+_decision = _shape(text=("id", "q", "question", "help", "notePlaceholder"), required=("id",),
+                   fields=(("options", _list_of(_option)),))
+# a review plan's before/after entry is an object, which only a review page reads
+_plan_containers = _shape(fields=(
+    ("docs", _list_of(_text_or(lambda v: v if isinstance(v, dict) else None))),
+    ("mockups", _list_of(_text_or(_shape(text=("file", "title", "caption"))))),
+    ("decisions", _list_of(_decision))))
+
+_diff_lines = _list_of(_text_or(_shape(text=("text", "kind"))))
+_finding_fields = _shape(text=("file", "explanation", "verdict", "ref"),
+                         fields=(("before", _diff_lines), ("after", _diff_lines)))
+
+
+def _finding(value):
+    """A finding _finding_fields keeps. Its status shows as written, whatever it is,
+    but one that is a list or an object, which picks no section, skips it."""
+    value = _finding_fields(value)
+    return None if value is None or isinstance(value.get("status"), (list, dict)) else value
+
+# an audit's own text fields are as a plan's: one that is not a string leaves it unlisted
+_audit = _shape(text=("id", "title", "planId", "why", "summary"),
+                fields=(("findings", _list_of(_finding)), ("pattern", _shape(text=("buggy", "correct")))))
+
+
 def hub_plans_dir(segments):
     """Directory holding the plans for a hub level."""
     d = _abs(CFG["plansDir"])
@@ -202,7 +264,7 @@ def _load_generic(plans_dir):
         p = {}
         if os.path.isfile(pjson):
             try:
-                p = _metadata(json.loads(read_text(pjson)), is_hub)
+                p = _plan_containers(_metadata(json.loads(read_text(pjson)), is_hub))
             except Exception:
                 # a leaf with unreadable plan.json is skipped (as before); a sub-hub
                 # still renders using defaults so the level stays navigable
@@ -242,7 +304,7 @@ def _load_openspec(changes_dir):
         p = {}
         if os.path.isfile(pjson_path):
             try:
-                p = _metadata(json.loads(read_text(pjson_path)))
+                p = _plan_containers(_metadata(json.loads(read_text(pjson_path))))
             except Exception:
                 p = {}
         # infer title/tagline from proposal.md if not set
@@ -250,7 +312,10 @@ def _load_openspec(changes_dir):
         if "title" not in p or "tagline" not in p:
             proposal_text = ""
             if os.path.isfile(proposal_path) and _doc_in_plan(cdir, proposal_path):
-                proposal_text = read_text(proposal_path)
+                try:
+                    proposal_text = read_text(proposal_path)
+                except OSError:  # gone, or no longer a regular file, since the check
+                    pass
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
             p.setdefault("tagline", inf_tagline)
@@ -342,7 +407,7 @@ def _doc_in_plan(pdir, path):
 
 
 def plan_doc_html(plan, filename):
-    """A plan document rendered, or None if it is missing or empty, or resolves
+    """A plan document rendered, or None if it is missing, empty or unreadable, or resolves
     outside its plan folder, or the entry is not a file name (a review plan's
     before/after entry, which only a review-mode page can show)."""
     pdir = plan.get("_dir", "")
@@ -351,7 +416,10 @@ def plan_doc_html(plan, filename):
     path = os.path.join(pdir, filename)
     if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
         return None
-    return md_file_to_html(path)
+    try:
+        return md_file_to_html(path)
+    except OSError:  # gone, or no longer a regular file, since the check: left out as missing
+        return None
 
 
 # ─── audit loading ─────────────────────────────────────────────────────────────
@@ -388,10 +456,10 @@ def load_audits():
         if not _within(root, os.path.realpath(path)):  # linked in from outside: not listed
             continue
         try:
-            a = json.loads(read_text(path))
+            a = _audit(json.loads(read_text(path)))
         except Exception:
             continue
-        if not isinstance(a, dict):
+        if a is None:  # not an object, or a text field is not a string
             continue
         audits.append(_normalise_audit(a, name[:-len(".json")]))
     return audits

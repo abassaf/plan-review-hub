@@ -2,9 +2,11 @@
 The port is the one that must be parsed, so pick_port does that, once the winner is known.
 
 CFG is one dict, shared by every module and only ever changed in place."""
+import errno
 import json
 import locale
 import os
+import stat
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # scripts/
 REPO = os.path.dirname(HERE)  # the skill folder
@@ -72,20 +74,36 @@ def pick_port(flag, configured, lowest=0):
     return port
 
 
+def _regular_file(path, flags):
+    """open()'s opener for read_text: the descriptor of a regular file, links
+    followed as before. Anything else is refused once opened, with OSError, as an
+    unreadable file is. O_NONBLOCK (not on Windows) makes a FIFO's open return at
+    once instead of waiting for a writer. The descriptor is closed on any error."""
+    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def read_text(path, encoding=None):
     """A text file's contents, decoded strictly. Without an encoding: UTF-8, or for a
     file that is not, the locale's encoding, which older builds read every file
     with. For files people and agents write (config, plans, documents, audits,
     progress), so one that loaded before on Windows still does; the hub's own
-    state is ASCII or UTF-8."""
+    state is ASCII or UTF-8. A FIFO, device or socket is never waited on: it
+    raises OSError (see _regular_file)."""
     if encoding:
-        with open(path, encoding=encoding) as f:
+        with open(path, encoding=encoding, opener=_regular_file) as f:
             return f.read()
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", opener=_regular_file) as f:
             return f.read()
     except UnicodeDecodeError:
-        with open(path, encoding=locale.getpreferredencoding(False)) as f:
+        with open(path, encoding=locale.getpreferredencoding(False), opener=_regular_file) as f:
             return f.read()
 
 
