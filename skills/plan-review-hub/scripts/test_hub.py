@@ -2122,6 +2122,17 @@ print(json.dumps({
 """
 
 
+# Run under a non-UTF-8 locale: loads the theme.
+THEME_CHILD = r"""
+import importlib.util, json, locale, sys
+spec = importlib.util.spec_from_file_location("serve_child", sys.argv[1])
+serve = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(serve)
+serve.CFG["themePath"] = sys.argv[2]
+print(json.dumps([locale.getpreferredencoding(False), sys.modules["prh.shell"].load_theme_css()]))
+"""
+
+
 class Encoding(ProjectCase):
     """Every text file is UTF-8 whatever the locale. Windows' cp1252 read café as cafÃ©
     and dropped a plan titled 東京 (its UTF-8 holds a byte cp1252 leaves undefined)."""
@@ -2171,6 +2182,22 @@ class Encoding(ProjectCase):
                 sys.modules["prh.config"].read_text(os.path.join(plan["_dir"], "neither.md"))
             self.assertIsNone(sys.modules["prh.loader"].plan_doc_html(plan, "neither.md"))  # so left out
 
+    def test_a_theme_is_read_in_the_locale_s_encoding_as_before(self):
+        # not UTF-8 first, as read_text does by default: that would change what loads
+        theme = os.path.join(self.root, "theme.css")
+        with open(theme, "wb") as fh:
+            fh.write("/* caf\u00e9 */".encode("utf-8"))
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("PLAN_HUB_", "PYTHONUTF8", "PYTHONIOENCODING", "LC_"))}
+        env.update(LC_ALL="en_US.ISO8859-1", LANG="en_US.ISO8859-1")
+        done = subprocess.run([sys.executable, "-X", "utf8=0", "-c", THEME_CHILD, SERVE, theme],
+                              env=env, capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        encoding, css = json.loads(done.stdout.decode("ascii").splitlines()[-1])
+        if "utf" in encoding.lower().replace("-", ""):
+            self.skipTest("no non-UTF-8 locale on this machine")
+        self.assertEqual(css, "/* caf\u00c3\u00a9 */")
+
 
 class Receipts(ProjectCase):
     """What a copied hub or a retried save finds in the state directory."""
@@ -2200,6 +2227,19 @@ class Receipts(ProjectCase):
         serve.CFG["stateDir"] = self.state + " "
         first = state.hub_id()
         self.assertEqual(state.hub_id(), first)
+
+    def test_a_token_record_that_will_not_decode_still_raises(self):
+        # hub_id replaces its own garbled files; the token, the owner's way in, is
+        # neither adopted nor replaced behind their back
+        token = self.state_file("token", "kept-token\n")
+        record = os.path.join(self.state, "token.for")
+        with open(record, "wb") as fh:
+            fh.write(b"\x81\n")
+        for call in (lambda: tokens.made_for(self.state, "token"), lambda: tokens.ensure_token(self.state)):
+            with self.assertRaises(UnicodeDecodeError):
+                call()
+        with open(record, "rb") as fh:
+            self.assertEqual((read(token), fh.read()), ("kept-token\n", b"\x81\n"))
 
 
 # ─── HTTP ────────────────────────────────────────────────────────────────────
@@ -2708,6 +2748,85 @@ class InProcess(ProjectCase):
                     self.assertEqual(status, 200)
                     self.assertIn("Design words.", page)
                     self.assertNotIn("Doc words.", page)
+
+    # a page of each kind: every one is framed with the theme and the hub's id
+    FRAMED = (("/", 200), ("/_styleguide", 200), ("/docs/real", 200), ("/plan/a", 200), ("/nowhere", 404))
+
+    def framed_pages(self):
+        """A server for the FRAMED pages, with a theme file of the test's own."""
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        serve.CFG["themePath"] = theme = write(self.root, "theme.css", "/* theme words */")
+        address = self.quiet_server()
+        self.assertIn("theme words", self.get_page(address, "/")[1])
+        return address, theme
+
+    def assert_framed_without_the_theme(self, address, path, expected):
+        status, page = self.get_page(address, path)  # reads the whole body
+        self.assertEqual(status, expected)
+        self.assertIn("</html>", page)
+        self.assertNotIn("theme words", page)
+
+    def test_a_theme_that_will_not_decode_counts_as_missing(self):
+        address, theme = self.framed_pages()
+        with open(theme, "wb") as fh:
+            fh.write(b"/* theme words \x81 */")
+        for fallback in self.FALLBACKS:
+            for path, expected in self.FRAMED:
+                with self.subTest(fallback=fallback, path=path), self.falling_back_to(fallback):
+                    self.assert_framed_without_the_theme(address, path, expected)
+
+    def assert_a_theme_lost_after_its_check_counts_as_missing(self, then):
+        """then(theme) runs between the check that finds the theme and its read."""
+        address, theme = self.framed_pages()
+        isfile, lost = os.path.isfile, []
+
+        def check_then_lose(path):
+            found = isfile(path)
+            if path == theme and found:
+                os.unlink(theme)
+                then(theme)
+                lost.append(path)
+            return found
+
+        for path, expected in self.FRAMED:
+            with self.subTest(path=path):
+                write(self.root, "theme.css", "/* theme words */")
+                try:
+                    with mock.patch.object(os.path, "isfile", check_then_lose):
+                        self.assert_framed_without_the_theme(address, path, expected)
+                finally:
+                    self.release_fifo(theme)  # frees a server thread that waits on it
+        self.assertEqual(len(lost), len(self.FRAMED))
+
+    def test_a_theme_removed_after_its_check_counts_as_missing(self):
+        self.assert_a_theme_lost_after_its_check_counts_as_missing(lambda theme: None)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_theme_swapped_for_a_fifo_after_its_check_counts_as_missing(self):
+        self.assert_a_theme_lost_after_its_check_counts_as_missing(self.fifo)
+
+    def assert_a_garbled_id_file_is_replaced(self, name):
+        state = sys.modules["prh.state"]
+        address, _ = self.framed_pages()
+        for path, expected in self.FRAMED:
+            with self.subTest(path=path):
+                old = state.hub_id()
+                self.garble(os.path.join(self.state, name))
+                status, page = self.get_page(address, path)
+                self.assertEqual(status, expected)
+                new = re.search(r'data-hub="([0-9a-f]{16})"', page)[1]
+                self.assertNotEqual(new, old)
+                self.assertEqual(state.hub_id(), new)  # made once: its record is fresh too
+        # a page opened before is now another hub's, and its next save is refused
+        self.assertEqual(self.post(address, "/anno-feedback-add", page="a", hub=old, comment="hi"),
+                         (409, sys.modules["prh.handler"].OTHER_HUB))
+
+    def test_a_hub_id_that_will_not_decode_is_replaced(self):
+        self.assert_a_garbled_id_file_is_replaced("hub-id")
+
+    def test_a_hub_id_record_that_will_not_decode_gets_a_fresh_id(self):
+        self.assert_a_garbled_id_file_is_replaced("hub-id.for")
 
     @unittest.skipUnless(os.path.isdir("/dev/fd"), "needs /dev/fd")
     def test_a_failed_fstat_leaks_no_descriptor(self):

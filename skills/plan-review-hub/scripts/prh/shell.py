@@ -5,10 +5,11 @@ Styles live in assets/hub.css and behaviour in assets/hub.js. Page values reach
 the script as data-* attributes on <body> and the content containers."""
 import hashlib
 import html
+import locale
 import os
 import re
 
-from .config import CFG, REPO, _abs
+from .config import CFG, REPO, _abs, read_text
 from .loader import hub_title, hub_url
 from .state import hub_id
 
@@ -16,11 +17,15 @@ from .state import hub_id
 # ─── theming ───────────────────────────────────────────────────────────────────
 
 def load_theme_css():
-    """The theme file, or nothing: assets/hub.css carries a built-in light palette."""
+    """The theme file, or nothing: assets/hub.css carries a built-in light palette.
+    One that cannot be read or decoded counts as missing, with no log line: this
+    runs for every page."""
     theme_path = _abs(CFG["themePath"])
     if os.path.isfile(theme_path):
-        with open(theme_path) as f:
-            return f.read()
+        try:  # in the locale's encoding, as themes have always been read
+            return read_text(theme_path, locale.getpreferredencoding(False))
+        except (OSError, UnicodeDecodeError):
+            pass
     return ""
 
 
