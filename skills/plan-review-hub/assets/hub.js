@@ -89,7 +89,9 @@ on('click', e => {
     // a.hash would percent-encode a non-ASCII id
     const to = byId(a.getAttribute('href').slice(1)), d = to.closest('details');
     if (d) d.open = true;
-    opener = sheet(''); to.focus(); to.scrollIntoView();
+    opener = sheet(''); to.scrollIntoView();
+    // once the link is followed, which focuses the page when it goes to a document
+    setTimeout(() => (to == d ? d.firstChild : to).focus());
   } else if (f && search) {
     status = f.dataset.f;
     all('.filter').forEach(x => x.ariaPressed = x === f);

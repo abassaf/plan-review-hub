@@ -89,6 +89,11 @@ SIGNS = """ && [...document.querySelectorAll('pre.diff code>*')].map(
   l => l.nodeName[0] + l.firstChild.textContent.trim()).join() === 'S,S,S,S,D-,I+,S,D-,S,S,S,D-,I+'"""
 
 
+# choosing a document in the outline opens it and gives its summary the keyboard focus
+FOCUS = """ && (window.chose ||= (document.querySelector('.outline a[href="#doc-1"]').click(), true))
+  && document.querySelector('#doc-1').open && document.activeElement === document.querySelector('#doc-1>summary')"""
+
+
 BROWSERS = ("chromium", "webkit")
 
 
@@ -100,7 +105,7 @@ def pages_for(base, bench):
     # (the style guide's sample opens with "--- a/…", a file header that is no removed line)
     coloured = (" && !!document.querySelector('pre.diff ins') && !!document.querySelector('pre.diff del b')"
                 " && !document.querySelector('pre.diff del').textContent.startsWith('--- ')")
-    return [(base + "/", "Plan Review Hub", ran), (base + "/plan/api-versioning", "API versioning strategy", read),
+    return [(base + "/", "Plan Review Hub", ran), (base + "/plan/api-versioning", "API versioning strategy", read + FOCUS),
             (base + "/plan/dark-mode", "Dark mode support", read),
             (base + "/audit/operator-precedence-sweep", "Operator-precedence guard", ran),
             (base + "/_styleguide", "Style guide", ran + coloured),

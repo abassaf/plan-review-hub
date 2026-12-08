@@ -355,6 +355,25 @@ class DesignSystem(unittest.TestCase):
         for other in (".badge", ".chip"):
             self.assertEqual(rules[other]["white-space"], "nowrap")
 
+    def test_a_one_line_verdict_stays_22_px_tall_at_larger_type(self):
+        # its line is 1.3em; the block padding takes only the room left inside 22 px
+        rules = css_rules("hub.css")
+        self.assertEqual((rules[".verdict"]["min-height"], rules[".verdict"]["font"].split()[1]),
+                         ("22px", "var(--text-xs)/1.3"))
+
+        def px(value, em):  # a length of px, em, +, -, *, /, min(), max() and clamp(), in px
+            value = re.sub(r"clamp\(([^,()]+),([^,()]+),([^,()]+)\)", r"max(\1,min(\2,\3))", value)
+            value = re.sub(r"(-?[\d.]+)(px|em)", lambda m: f"({m[1]}*{em if m[2] == 'em' else 1})", value)
+            self.assertRegex(value, r"^[\d.()*/+\- ,minax]+$")
+            return eval(value, {"min": min, "max": max})
+
+        for size in range(10, 25):
+            with self.subTest(text_xs=size):
+                pad = px(rules[".verdict"]["padding-block"], size)
+                self.assertTrue(0 <= pad <= 2, pad)
+                self.assertAlmostEqual(max(22, 1.3 * size + 2 * pad), max(22, 1.3 * size))
+        self.assertEqual(px(rules[".verdict"]["padding-block"], 12), 2)  # as before at the default 12 px
+
     def test_every_colour_token_is_checked_and_both_dark_blocks_agree(self):
         checked = {name for pair in TEXT_PAIRS + UI_PAIRS for name in pair} | {"border", "secondary"}
         colours = {name for name, value in self.light.items() if value.startswith("#")}
@@ -656,6 +675,17 @@ class PageFrame(ProjectCase):
         used = set(re.findall(r"href='#i-([a-z]+)'", body))
         self.assertTrue(used)
         self.assertEqual(set(re.findall(r"<symbol id='i-([a-z]+)'", body)), used)
+
+    def test_text_that_quotes_an_icon_adds_no_symbol(self):
+        # the escaped markup survives sanitising with its quotes as written; no page draws i-book
+        write(self.plans, "x/plan.json", {"docs": ["a.md"], "headline": "<p>&lt;use href='#i-book'/&gt;</p>"})
+        write(self.plans, "x/a.md", "<use href='#i-book'/>\n")
+        plans = serve.load_plans()
+        page = serve.render_plan(plans[0], plans, "")
+        self.assertIn("&lt;use href='#i-book'/&gt;", page)
+        self.assertNotIn("i-book", sys.modules["prh.shell"].sprite(page))
+        used = set(re.findall(r"<use href='#i-([a-z]+)'/>", page))
+        self.assertEqual(set(re.findall(r"<symbol id='i-([a-z]+)'", page)), used)
 
     def test_every_outline_heading_can_take_the_focus(self):
         # hub.js focuses an outline link's target, which a bare heading refuses
@@ -3347,10 +3377,12 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("<div class='card'><h2>Which layout?</h2><div class='mock-grid'>",
                       page[:page.index("<form id='fbform'")])
         self.assertNotIn("prev-", page)
-        # hub.js closes the sheet a link is in, then focuses and scrolls to its target
+        # hub.js closes the sheet a link is in and scrolls to its target, then, once the link
+        # is followed, focuses it, or a document's summary (the browser smoke checks it runs)
         script = read(os.path.join(ASSETS, "hub.js"))
         self.assertIn("closest('.sheet a[href^=\"#\"]')", script)
-        self.assertRegex(script, r"opener = sheet\(''\);\s+to\.focus\(\);\s+to\.scrollIntoView\(\);")
+        self.assertRegex(script, r"opener = sheet\(''\); to\.scrollIntoView\(\);\n.*\n"
+                                 r"\s+setTimeout\(\(\) => \(to == d \? d\.firstChild : to\)\.focus\(\)\);")
         self.assertIn(".md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}", read(os.path.join(ASSETS, "hub.css")))
 
     def test_the_notes_button_is_named_by_its_label_and_count(self):
