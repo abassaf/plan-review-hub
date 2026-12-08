@@ -306,16 +306,27 @@ with **Retry now**. A waiting note keeps Retry and Discard in the Notes panel an
 shown as saved. Only new comments and cuts wait like this: an edit, a removal and the
 review are each sent once, and say "Not saved" and keep their text if that fails.
 
+If the page came from a different hub, nothing more is sent until you choose **Retry
+now**. That pause is stored, so it holds through a reload in the same tab. If the browser
+cannot store it, the waiting changes are held in memory only and the banner says so: a
+reload then drops them rather than send them.
+
 What you type is kept as you type it, and comes back after a reload: the review form, the
 text in the comment popup, and the text in an open note editor. If the review was saved
 again after your draft was written, the page shows the saved review and offers **Show my
 draft** or to discard it. Text whose passage or note has gone shows in an "Unsent text"
-card until you dismiss it.
+card until you dismiss it. So does text on a page you went Back to, if a later page in the
+tab has changed that draft since: the page loads again with the later text.
+
+Discard and Dismiss remove text only once the browser confirms the removal. If it cannot,
+the note, draft or card stays and says why.
 
 All of this is kept per tab, in the browser's session storage. Another tab does not see
-it, and closing the tab loses it, so leaving or reloading asks first while something is
-not saved. If the browser cannot store it, the banner says "Not saved on this device: keep
-this tab open".
+it, and closing the tab loses it. So the page asks before you leave or reload while a
+change is waiting, a draft is kept or unsent text is showing. The browser decides whether
+to show that prompt: it needs an earlier tap or key on the page, and a phone's browser can
+skip it. If the browser cannot store your text, the banner says "Not saved on this device:
+keep this tab open".
 
 The feedback form is frozen while it is being sent. If a newer review of the plan was
 saved after the page loaded, the form links to it in a new tab and asks you to submit
