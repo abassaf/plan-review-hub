@@ -157,6 +157,18 @@ where a hunk ends: inside one, a line starting `---` or `+++` is a change, and o
 names a file. The colour is added by the page's
 script, so without JavaScript the fence is a plain code block.
 
+#### Lists
+
+- An item indented 2 or more columns past the item above it starts a list inside that item.
+  A tab reaches the next multiple of 4. Bullets and numbers mix at any level.
+- A numbered list starts at its first number, such as `3.`, while its last number is 99
+  or less. Otherwise it counts from 1.
+- A run of lists ends at a blank line or at a line that starts another block (a quote,
+  fence, table, heading or rule). Such a block never moves into an item.
+- Nesting is limited. A run reaches at most 8 levels together with any quotes around it.
+  A run that would go deeper, or would number a list past 99, shows each list flat, as
+  hubs before #47 did. Its text stays the same either way, so notes keep their place.
+
 #### Heading links
 
 Every heading has an id, so you can link to a section, as in

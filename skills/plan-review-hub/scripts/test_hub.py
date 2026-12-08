@@ -495,11 +495,82 @@ class MarkdownGoldens(ProjectCase):
                    "<hr class='md-hr'>\n<p>next</p>")
 
     def test_nested_and_wrapped_lists(self):
-        # indented bullets are flattened into the surrounding list
-        self.check("- first item\n  wraps here\n  - nested\n- last\n\n1. one\n   wraps\n2. two", "\n".join([
-            "<ul class='md-ul'>", "<li>first item wraps here</li>", "<li>nested</li>",
-            "<li>last</li>", "</ul>",
-            "<ol class='md-ol'>", "<li>one wraps</li>", "<li>two</li>", "</ol>"]))
+        # an item indented 2 or more past the item above opens a list inside it (#47); between two
+        # items' text stand as many newlines as main's flat lists had, so notes keep their text
+        self.check("- first item\n  wraps here\n  - nested\n- last\n\n1. one\n   wraps\n2. two",
+                   "<ul class='md-ul'>\n<li>first item wraps here<ul class='md-ul'>\n<li>nested</li></ul></li>\n"
+                   "<li>last</li>\n</ul>\n<ol class='md-ol'>\n<li>one wraps</li>\n<li>two</li>\n</ol>")
+        # bullets and numbers mix at any level, one tab reaches the next multiple of 4, any white
+        # space indents (NBSP too), and a line that opens no block is the item's, as on main
+        self.check(">\t- a\n>\t\t- b\n> \t1. c",
+                   "<blockquote class='md-quote'><ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li>\n</ul>\n"
+                   "<ol class='md-ol'>\n<li>c</li></ol></li>\n</ul></blockquote>")
+        self.check("- a\n\xa0\xa0- b", "<ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li></ul></li>\n</ul>")
+        self.check("- a\nlazy\n  - b\n  more\n- c", "<ul class='md-ul'>\n<li>a lazy<ul class='md-ul'>\n"
+                   "<li>b more</li></ul></li>\n<li>c</li>\n</ul>")
+        # escaped HTML and composed inline markup stay main's, item by item
+        self.check("- <b>x</b> &amp;\n  - [*`**x**`*](https://example.com) and [*a **`![x](/i.png)`** b*](u)",
+                   "<ul class='md-ul'>\n<li>&lt;b&gt;x&lt;/b&gt; &amp;amp;<ul class='md-ul'>\n<li><a href="
+                   '"https://example.com" target="_blank" rel="noopener"><em><code><strong>x</strong></code></em></a> '
+                   'and <a href="u"><em>a <strong><code><img class="md-img" src="/i.png" alt="x" loading="lazy">'
+                   "</code></strong> b</em></a></li></ul></li>\n</ul>")
+
+    def test_an_ordered_list_keeps_its_first_number_while_it_ends_by_99(self):
+        self.check("98. a\n99. b", "<ol class='md-ol' start='98'>\n<li>a</li>\n<li>b</li>\n</ol>")
+        self.check("- x\n  98. a\n  99. b", "<ul class='md-ul'>\n<li>x\n\n<ol class='md-ol' start='98'>\n<li>a</li>\n"
+                   "<li>b</li></ol></li>\n</ul>")
+        # past 99 it counts from 1, as main does
+        self.check("99. a\n100. b", main_markdown().md_to_html("99. a\n100. b"))
+        self.check("- x\n  98. a\n  99. b\n  100. c", "<ul class='md-ul'>\n<li>x\n\n<ol class='md-ol'>\n<li>a</li>\n"
+                   "<li>b</li>\n<li>c</li></ol></li>\n</ul>")
+        # digits of any script, with zeros of any script dropped; a long number is past 99
+        self.check("- x\n  \u06600\uff17. seven\n  8. eight", "<ul class='md-ul'>\n<li>x\n\n"
+                   "<ol class='md-ol' start='7'>\n<li>seven</li>\n<li>eight</li></ol></li>\n</ul>")
+        for number in ("9" * 5000, "0" * 5000 + "1"):
+            with self.subTest(number=number[:3]):
+                self.check(number + ". a\n2. b", main_markdown().md_to_html(number + ". a\n2. b"))
+        # lists of both kinds side by side are one run, with one decision
+        self.check("1. a\n- b\n\u0667. c", "<ol class='md-ol'>\n<li>a</li>\n</ol>\n<ul class='md-ul'>\n<li>b</li>\n"
+                   "</ul>\n<ol class='md-ol' start='7'>\n<li>c</li>\n</ol>")
+
+    def test_regrouping_never_makes_a_marker_past_99(self):
+        # main draws one one-item list for each "1. top"; nested, they would be one list
+        main = main_markdown().md_to_html
+        self.check("1. top\n  - child\n" * 100, main("1. top\n  - child\n" * 100))
+        self.check("1. top\n  - child\n" * 1000, main("1. top\n  - child\n" * 1000))
+        nested = serve.md_to_html("1. top\n  - child\n" * 99)
+        self.assertEqual((nested.count("<ol"), nested.count("<li>top"), nested.count("start")), (1, 99, 0))
+
+    def test_a_run_nests_while_quotes_and_levels_come_to_at_most_8(self):
+        main, q = main_markdown().md_to_html, lambda n, text: "\n".join("> " * n + line for line in text.splitlines())
+        stairs = lambda levels: "\n".join("  " * k + "- step %d" % k for k in range(levels))  # noqa: E731
+        nested = serve.md_to_html(stairs(8))
+        self.assertEqual((nested.count("<ul"), nested.count("</li></ul>")), (8, 7))
+        for source in (stairs(9), q(1, stairs(8)), q(14, stairs(8)), q(7, "- a\n  1. b"), q(8, "3. x\n4. y"),
+                       q(9, "3. x\n4. y"), q(8, "- a\n  - b")):
+            with self.subTest(source=source):
+                self.check(source, main(source))
+        # under 7 quotes a flat run keeps a safe start
+        self.check(q(7, "3. x\n4. y"), "<blockquote class='md-quote'>" * 7 + "<ol class='md-ol' start='3'>\n<li>x</li>\n"
+                   "<li>y</li>\n</ol>" + "</blockquote>" * 7)
+        self.check(q(6, "- a\n  1. b"), "<blockquote class='md-quote'>" * 6 + "<ul class='md-ul'>\n<li>a\n\n"
+                   "<ol class='md-ol'>\n<li>b</li></ol></li>\n</ul>" + "</blockquote>" * 6)
+
+    def test_an_inline_svg_line_joins_an_item_only_as_main_s_continuation(self):
+        write(self.root, "assets/deep.svg", SVG)
+        figure = ("<figure class='md-svg'><svg viewBox=\"0 0 10 10\" xmlns=\"http://www.w3.org/2000/svg\">"
+                  "<rect width=\"10\" height=\"10\" /></svg></figure>")
+        # straight after an item, main reads the line as the item's: an <img> in its text
+        self.check("- a\n![alt](/hub-assets/deep.svg?inline)\n  \u0667. b",
+                   "<ul class='md-ul'>\n<li>a <img class=\"md-img\" src=\"/hub-assets/deep.svg?inline\" alt=\"alt\" "
+                   "loading=\"lazy\">\n\n<ol class='md-ol' start='7'>\n<li>b</li></ol></li>\n</ul>")
+        # after a blank line, the figure stands outside any run, in a quote as out of one
+        self.check("- a\n  - b\n\n![alt](/hub-assets/deep.svg?inline)\n\n  - c",
+                   "<ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li></ul></li>\n</ul>\n" + figure
+                   + "\n<ul class='md-ul'>\n<li>c</li>\n</ul>")
+        self.check("> - a\n>   - b\n>\n> ![alt](/hub-assets/deep.svg?inline)",
+                   "<blockquote class='md-quote'><ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li></ul></li>\n"
+                   "</ul>\n" + figure + "</blockquote>")
 
     def test_checkboxes(self):
         self.check("- [ ] open\n- [x] done\n- [X] also", "\n".join([
@@ -3281,8 +3352,8 @@ class InProcess(ProjectCase):
                 self.assertEqual(seen, [2])
 
 
-def spawn(root, *flags, env_extra=None, log_name="server.log"):
-    """Start serve.py on a free port; (process, log path)."""
+def spawn(root, *flags, env_extra=None, log_name="server.log", script=SERVE):
+    """Start serve.py (or script) on a free port; (process, log path)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"  # the log holds every line written before a kill
@@ -3290,7 +3361,7 @@ def spawn(root, *flags, env_extra=None, log_name="server.log"):
     log = os.path.join(root, log_name)
     with open(log, "wb") as out:
         proc = subprocess.Popen(
-            [sys.executable, SERVE, "--port", "0", "--plans", os.path.join(root, "plans"),
+            [sys.executable, script, "--port", "0", "--plans", os.path.join(root, "plans"),
              "--state", os.path.join(root, "state"), "--source", "generic"] + list(flags),
             env=env, stdout=out, stderr=subprocess.STDOUT)
     return proc, log
@@ -3318,9 +3389,9 @@ def stop_server(proc):
         raise errors[0]
 
 
-def launch(case, root, *flags, env_extra=None):
+def launch(case, root, *flags, env_extra=None, script=SERVE):
     """A running server, stopped when the test ends; (process, port, log path)."""
-    proc, log = spawn(root, *flags, env_extra=env_extra)
+    proc, log = spawn(root, *flags, env_extra=env_extra, script=script)
     case.addCleanup(stop_server, proc)
     deadline = time.time() + 5
     while True:

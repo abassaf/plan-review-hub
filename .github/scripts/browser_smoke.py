@@ -244,6 +244,44 @@ RESTORED = """async ([page, asked]) => {
 }"""
 
 
+# Nested lists and start numbers: #47's deep, mixed and wide cases. Each run nests only while its
+# quotes and levels come to at most 8, and only while each numbered list ends by 99.
+QUOTED = lambda n, text: "\n".join("> " * n + line for line in text.splitlines())  # noqa: E731
+STAIRS = lambda levels, word: "\n".join("  " * k + "- %s %d" % (word, k) for k in range(levels))  # noqa: E731
+NEST["lists.md"] = "\n\n".join([
+    "# Lists", "- step 0\n  - step 1\n    1. step 2\n       - step 3\n         3. step 4\n            - step 5\n"
+    "              - step 6\n                - step 7", STAIRS(9, "flat"), QUOTED(14, STAIRS(8, "quoted")),
+    QUOTED(6, "- six quotes\n  3. three\n  4. four"), QUOTED(7, "- seven quotes\n  3. three"),
+    "98. top ninety-eight\n99. top ninety-nine", "- x\n  98. ninety-eight\n  99. ninety-nine",
+    "1. top\n  - child\n" * 100, "- digits\n  \u06600\uff17. seven\n  8. eight",
+    "- an image\n![alt](/hub-assets/deep.svg?inline)\n  \u0667. after it", "![figure](/hub-assets/deep.svg?inline)"])
+NEST_ASSETS = {"deep.svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">' + "<g>" * 40
+               + '<rect width="10" height="10"/>' + "</g>" * 40 + "</svg>"}
+NOTES += [("step 1", "step 2"), ("step 3", "step 6"), ("ninety-eight", "ninety-nine"), ("seven", "eight")]
+# every marker of a numbered list (as wide as its number and ". ") sits 8 px inside the box
+# that clips it, the document's <details>
+CHECKS["markers"] = """(() => {
+  const ctx = document.createElement('canvas').getContext('2d');
+  return [...document.querySelectorAll('.anno-content ol')].every(ol => {
+    const clip = ol.closest('details'), edge = clip.getBoundingClientRect().left + clip.clientLeft;
+    return [...ol.querySelectorAll(':scope>li')].every((li, k) => {  // a note's span may sit between two
+      const s = getComputedStyle(li);
+      ctx.font = s.fontStyle + ' ' + s.fontWeight + ' ' + s.fontSize + ' ' + s.fontFamily;
+      return li.getBoundingClientRect().left - ctx.measureText((ol.start + k) + '. ').width >= edge + 8;
+    });
+  });
+})()"""
+# no nested item sits under more than 8 lists and quotes
+CHECKS["cap"] = """[...document.querySelectorAll('.anno-content li')].every(li => {
+  let lists = 0, quotes = 0;
+  for (let e = li.parentElement; !e.matches('.anno-content'); e = e.parentElement)
+    e.matches('ul, ol') ? lists++ : e.matches('blockquote') && quotes++;
+  return lists < 2 || lists + quotes <= 8;
+})"""
+MUTANTS["nocap"] = ("scripts/prh/markdown.py", "    if deepest > room:\n        return entries\n", "", ["cap"])
+MUTANTS["no99"] = ("scripts/prh/markdown.py", "first + lst[2] - 1 > 99:", "first + lst[2] - 1 > 10 ** 9:", ["markers"])
+
+
 def nest_fail(browser, width, check):
     return "PAGE-FAIL %s /plan/nest@%d %s" % (browser, width, check)
 
@@ -277,6 +315,10 @@ def nest_hubs(work, mutant):
                 os.makedirs(os.path.join(plans, "nest-%s-%d" % (browser, width)), exist_ok=True)
                 with open(os.path.join(plans, "nest-%s-%d" % (browser, width), name), "w", encoding="utf-8") as f:
                     f.write(text)
+    os.makedirs(os.path.join(work, "nest", "assets"))
+    for name, text in NEST_ASSETS.items():
+        with open(os.path.join(work, "nest", "assets", name), "w", encoding="utf-8") as f:
+            f.write(text)
     main = skill_copy(os.path.join(work, "main-skill"), [])
     shutil.copyfile(os.path.join(SCRIPTS, "testdata", "markdown_c4d3993.py"), os.path.join(main, "prh", "markdown.py"))
     head = skill_copy(os.path.join(work, "head-skill"), [MUTANTS[mutant][:3]]) if mutant else SCRIPTS
