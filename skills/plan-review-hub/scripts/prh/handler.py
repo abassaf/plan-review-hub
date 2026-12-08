@@ -19,7 +19,7 @@ from . import VERSION, cookie_value
 from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
                      load_research_docs, plan_dir, plan_version, resolve_hub, scoped_key)
-from .markdown import hub_asset_file
+from .markdown import UnreadableDocument, hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import crumbs, load_theme_css, page_shell
@@ -364,10 +364,19 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if not doc:
                 return self._404(f"Unknown research doc '{did}'")
             theme_css = load_theme_css()
+            failed = None
             try:
                 page = render_doc(doc, theme_css)
-            except OSError:  # gone, or no longer a regular file, since it was listed
+            except UnreadableDocument:  # gone, not a regular file or undecodable since it was listed
+                failed = 404
+            except OSError:  # building the page around it: the default traceback would print a path
+                failed = 500
+            # replied to out here: in an except, a failed write would log what it caught, paths and all
+            if failed == 404:
                 return self._404(f"Unknown research doc '{did}'")
+            if failed:
+                print("  [docs] could not render")
+                return self._send(500, "500 Internal Server Error", "text/plain")
             return self._page(page)
 
         if path.startswith("/audit/"):

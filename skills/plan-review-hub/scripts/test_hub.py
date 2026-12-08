@@ -2168,7 +2168,8 @@ class Encoding(ProjectCase):
             self.assertEqual([a["title"] for a in serve.load_audits()], ["Ünïcode"])
             self.assertEqual(serve.get_progress()["old"]["label"], "Prêt")
             with self.assertRaises(UnicodeDecodeError):  # never decoded lossily
-                sys.modules["prh.loader"].plan_doc_html(plan, "neither.md")
+                sys.modules["prh.config"].read_text(os.path.join(plan["_dir"], "neither.md"))
+            self.assertIsNone(sys.modules["prh.loader"].plan_doc_html(plan, "neither.md"))  # so left out
 
 
 class Receipts(ProjectCase):
@@ -2523,6 +2524,191 @@ class InProcess(ProjectCase):
                     self.assertIn("Untitled plan", index)
             self.assertIn("Demo title", self.get_page(address, "/")[1])
 
+    # 0x81 is no UTF-8, and cp1252, the usual fallback on Windows, leaves it undefined
+    UNDECODABLE = b"# Doc\n\nDoc words. \x81\n"
+    FALLBACKS = ("utf-8", "cp1252")
+
+    def garble(self, path):
+        with open(path, "wb") as fh:
+            fh.write(self.UNDECODABLE)
+
+    def falling_back_to(self, encoding):
+        """read_text with encoding as the locale's."""
+        return mock.patch.object(sys.modules["prh.config"].locale, "getpreferredencoding", lambda *args: encoding)
+
+    def test_a_plan_document_removed_before_its_size_is_read_is_left_out(self):
+        write(self.plans, "a/plan.json", {"docs": ["doc.md", "other.md"]})
+        doc = write(self.plans, "a/doc.md", "# Doc\n\nDoc words.\n")
+        write(self.plans, "a/other.md", "# Other\n\nOther words.\n")
+        address = self.quiet_server()
+        getsize, removed = os.path.getsize, []
+
+        def remove_then_size(path):
+            if path == doc:
+                os.unlink(path)
+                removed.append(path)
+            return getsize(path)
+
+        with mock.patch.object(os.path, "getsize", remove_then_size):
+            status, page = self.get_page(address, "/plan/a")
+        self.assertEqual((status, removed), (200, [doc]))
+        self.assertIn("Other words.", page)
+        self.assertNotIn("Doc words.", page)
+
+    def test_an_undecodable_plan_document_is_left_out(self):
+        write(self.plans, "a/plan.json", {"docs": ["doc.md", "other.md"]})
+        self.garble(write(self.plans, "a/doc.md", ""))
+        write(self.plans, "a/other.md", "# Other\n\nOther words.\n")
+        address = self.quiet_server()
+        for fallback in self.FALLBACKS:
+            with self.subTest(fallback=fallback), self.falling_back_to(fallback):
+                status, page = self.get_page(address, "/plan/a")
+                self.assertEqual(status, 200)
+                self.assertIn("Other words.", page)
+                self.assertNotIn("Doc words.", page)
+
+    def test_a_research_document_renders_and_a_missing_one_is_not_found(self):
+        write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        address = self.quiet_server()
+        status, page = self.get_page(address, "/docs/real")
+        self.assertEqual(status, 200)
+        self.assertIn("Doc words.", page)
+        status, page = self.get_page(address, "/docs/missing")
+        self.assertEqual(status, 404)
+        self.assertIn("Unknown research doc", page)
+
+    def test_a_research_document_garbled_after_it_is_listed_is_not_found(self):
+        pages = sys.modules["prh.pages"]
+        write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        address = self.quiet_server()
+        render = pages.md_file_to_html
+
+        def garble_then_render(path, *args):
+            self.garble(path)
+            return render(path, *args)
+
+        with mock.patch.object(pages, "md_file_to_html", garble_then_render):
+            status, page = self.get_page(address, "/docs/real")
+        self.assertEqual(status, 404)
+        self.assertIn("Unknown research doc", page)
+        self.assertEqual(self.get_status(address, "/docs/real"), 404)  # still garbled, so not listed
+
+    @contextlib.contextmanager
+    def stylesheet_failing_once(self, error):
+        """A research document on a server that logs as a real one does, whose next read
+        of hub.css raises error. Yields the server's address and its log."""
+        shell = sys.modules["prh.shell"]
+        write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        css, failures, log = os.path.join(shell.REPO, "assets", "hub.css"), [error], io.StringIO()
+
+        def fail_once(path, *args, **kwargs):
+            if path == css and failures:
+                raise failures.pop()
+            return open(path, *args, **kwargs)
+
+        address = self.serve_in_process(serve.HubHandler, quiet_errors=False)
+        with mock.patch.object(shell, "open", fail_once, create=True), \
+                contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            yield address, log
+        self.assertEqual(failures, [])
+
+    def test_an_error_after_a_research_document_is_read_is_a_500_that_logs_no_path(self):
+        shell = sys.modules["prh.shell"]
+        css = os.path.join(shell.REPO, "assets", "hub.css")
+        with self.stylesheet_failing_once(OSError(errno.EIO, "I/O error", css)) as (address, log):
+            conn = http.client.HTTPConnection(*address, timeout=2)
+            with contextlib.closing(conn):
+                conn.request("GET", "/docs/real")
+                resp = conn.getresponse()
+                body, sock = resp.read(), conn.sock
+                self.assertEqual((resp.status, resp.getheader("Content-Length"), body),
+                                 (500, str(len(body)), b"500 Internal Server Error"))
+                conn.request("GET", "/docs/real")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"Doc words.", resp.read())
+                self.assertIs(conn.sock, sock)  # kept open, as after a failed save
+        self.assertIn("  [docs] could not render\n", log.getvalue())
+        self.assertNotIn(shell.REPO, log.getvalue())
+        self.assertNotIn("Traceback", log.getvalue())
+
+    def test_another_error_after_a_research_document_is_read_is_the_servers_to_log(self):
+        error = UnicodeDecodeError("utf-8", b"\x81", 0, 1, "bad")
+        with self.stylesheet_failing_once(error) as (address, log):
+            with self.assertRaises(http.client.RemoteDisconnected):
+                self.get_status(address, "/docs/real")
+            self.assertIn("UnicodeDecodeError", log.getvalue())  # logged before the close
+            self.assertEqual(self.get_status(address, "/docs/real"), 200)
+
+    def failing_reply_once(self):
+        """The next reply's write fails once its headers are out."""
+        end_headers, failures = serve.HubHandler.end_headers, [OSError(errno.EIO, "reply write failed")]
+
+        def write_then_fail(handler):
+            end_headers(handler)
+            if failures:
+                raise failures.pop()
+
+        return mock.patch.object(serve.HubHandler, "end_headers", write_then_fail)
+
+    def cut_off_status(self, address, path):
+        """The status of a reply whose body never comes."""
+        conn = http.client.HTTPConnection(*address, timeout=2)
+        with contextlib.closing(conn):
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            with self.assertRaises(http.client.IncompleteRead):
+                resp.read()
+            return resp.status
+
+    def assert_only_the_write_is_logged(self, log, path):
+        self.assertEqual((log.count("Traceback"), log.count("reply write failed")), (1, 1), log)
+        self.assertNotIn("During handling of the above exception", log)
+        self.assertNotIn(path, log)
+
+    def test_a_500_that_cannot_be_written_logs_no_render_error(self):
+        css = os.path.join(sys.modules["prh.shell"].REPO, "assets", "hub.css")
+        with self.stylesheet_failing_once(OSError(errno.EIO, "I/O error", css)) as (address, log):
+            with self.failing_reply_once():
+                self.assertEqual(self.cut_off_status(address, "/docs/real"), 500)
+            self.assert_only_the_write_is_logged(log.getvalue(), css)
+            self.assertIn("  [docs] could not render\n", log.getvalue())
+            self.assertEqual(self.get_status(address, "/docs/real"), 200)
+
+    def test_a_404_that_cannot_be_written_logs_no_read_error(self):
+        pages = sys.modules["prh.pages"]
+        doc = write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+        address = self.serve_in_process(serve.HubHandler, quiet_errors=False)
+        render, log = pages.md_file_to_html, io.StringIO()
+
+        def garble_then_render(path, *args):
+            self.garble(path)
+            return render(path, *args)
+
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            with mock.patch.object(pages, "md_file_to_html", garble_then_render), self.failing_reply_once():
+                self.assertEqual(self.cut_off_status(address, "/docs/real"), 404)
+            self.assert_only_the_write_is_logged(log.getvalue(), doc)
+            write(self.root, "research/real.md", "# Real notes\n\nDoc words.\n")
+            self.assertEqual(self.get_status(address, "/docs/real"), 200)
+
+    def test_an_undecodable_openspec_proposal_takes_the_defaults(self):
+        loader = sys.modules["prh.loader"]
+        self.garble(write(self.root, "openspec/changes/demo/proposal.md", ""))
+        write(self.root, "openspec/changes/demo/design.md", "# Design\n\nDesign words.\n")
+        serve.CFG["source"] = "openspec"
+        address = self.quiet_server()
+        with mock.patch.object(loader, "REPO", self.root):
+            for fallback in self.FALLBACKS:
+                with self.subTest(fallback=fallback), self.falling_back_to(fallback):
+                    status, index = self.get_page(address, "/")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Untitled plan", index)
+                    status, page = self.get_page(address, "/plan/demo")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Design words.", page)
+                    self.assertNotIn("Doc words.", page)
+
     @unittest.skipUnless(os.path.isdir("/dev/fd"), "needs /dev/fd")
     def test_a_failed_fstat_leaks_no_descriptor(self):
         config = sys.modules["prh.config"]
@@ -2598,9 +2784,10 @@ class InProcess(ProjectCase):
         self.assertEqual(out.getvalue(), "  [feedback] could not save\n")
         self.assertIsNone(serve.get_feedback("alpha"))
 
-    def serve_in_process(self, handler):
+    def serve_in_process(self, handler, quiet_errors=True):
         server = serve.HubServer(("127.0.0.1", 0), handler)
-        server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
+        if quiet_errors:
+            server.handle_error = lambda *args: None  # the stdlib's traceback for an unanswered request
         self.addCleanup(server.server_close)
         # shutdown() waits for the next poll, which is half a second away by default
         loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
