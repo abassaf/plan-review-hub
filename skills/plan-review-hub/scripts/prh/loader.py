@@ -312,7 +312,10 @@ def _load_openspec(changes_dir):
         if "title" not in p or "tagline" not in p:
             proposal_text = ""
             if os.path.isfile(proposal_path) and _doc_in_plan(cdir, proposal_path):
-                proposal_text = read_text(proposal_path)
+                try:
+                    proposal_text = read_text(proposal_path)
+                except OSError:  # gone, or no longer a regular file, since the check
+                    pass
             inf_title, inf_tagline = _infer_title_tagline(proposal_text)
             p.setdefault("title", inf_title)
             p.setdefault("tagline", inf_tagline)
@@ -400,7 +403,7 @@ def _doc_in_plan(pdir, path):
 
 
 def plan_doc_html(plan, filename):
-    """A plan document rendered, or None if it is missing or empty, or resolves
+    """A plan document rendered, or None if it is missing, empty or unreadable, or resolves
     outside its plan folder, or the entry is not a file name (a review plan's
     before/after entry, which only a review-mode page can show)."""
     pdir = plan.get("_dir", "")
@@ -409,7 +412,10 @@ def plan_doc_html(plan, filename):
     path = os.path.join(pdir, filename)
     if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
         return None
-    return md_file_to_html(path)
+    try:
+        return md_file_to_html(path)
+    except OSError:  # gone, or no longer a regular file, since the check: left out as missing
+        return None
 
 
 # ─── audit loading ─────────────────────────────────────────────────────────────

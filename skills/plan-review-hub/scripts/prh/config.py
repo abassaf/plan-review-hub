@@ -76,12 +76,16 @@ def pick_port(flag, configured, lowest=0):
 
 def _regular_file(path, flags):
     """open()'s opener for read_text: the descriptor of a regular file, links
-    followed as before. Anything else raises OSError, as an unreadable file does.
-    O_NONBLOCK (not on Windows) keeps a FIFO's open from waiting for a writer."""
+    followed as before. Anything else is refused once opened, with OSError, as an
+    unreadable file is. O_NONBLOCK (not on Windows) makes a FIFO's open return at
+    once instead of waiting for a writer. The descriptor is closed on any error."""
     fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+    except BaseException:
         os.close(fd)
-        raise OSError(errno.EINVAL, "not a regular file", path)
+        raise
     return fd
 
 
