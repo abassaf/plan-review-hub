@@ -69,6 +69,31 @@ object and `docs` entries that are objects with `before` and `after` snapshots.
 [references/review-mode.md](../references/review-mode.md) defines the contract,
 including the hand-written `before`/`after` entry.
 
+### Wrong-shaped fields
+
+A field that holds the wrong type is handled so the rest of the plan still shows:
+
+- **Text fields** (`id`, `num`, `title`, `tagline`, `branch`, `effort`, `risk`,
+  `headline`): `null` counts as left out. Any other value that is not a string makes
+  `plan.json` invalid, and the plan is not listed.
+- **Lists and objects** (`docs`, `mockups`, `decisions`, a decision's `options`):
+  one of the wrong type, such as `"docs": 5` or an object where a list goes, counts as
+  left out, as `null` does. An item of the wrong type in a list is skipped on its own.
+  A `docs` item is a file name or a review entry (an object), and a `mockups` item a
+  file name or an object.
+- **An item's own fields** follow the same rules one level down. Its text fields
+  (`id`, `q`, `question`, `help` and `notePlaceholder` for a decision; `v`, `value`,
+  `label` and `preview` for an option; `file`, `title` and `caption` for a mockup) may
+  be `null`; any other non-string skips the item, and so does a decision with no `id`
+  or an option with no `label`. A decision whose `options` is not a list has none.
+
+A findings audit (below) follows the same rules: its `findings` and `pattern`, and a
+finding's `before` and `after`, are lists and objects, and its text fields are `id`,
+`title`, `planId`, `why` and `summary` (`file`, `explanation`, `verdict` and `ref` for a
+finding; `buggy` and `correct` for the pattern; `text` and `kind` for a line). An audit
+whose own text field is not a string is not listed. A finding's `status` shows as
+written, but a finding whose `status` is a list or an object is skipped.
+
 ### Linked files
 
 The hub does not show documents linked in from outside the folder it lists them from. Links

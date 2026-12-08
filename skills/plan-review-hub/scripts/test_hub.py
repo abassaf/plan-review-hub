@@ -2183,6 +2183,130 @@ class InProcess(ProjectCase):
                              "/version?plan=hub/nil", "/hub/hub/plan/nil"):
                     self.assertEqual(self.get_status(address, path), 200, path)
 
+    def get_page(self, address, path):
+        conn = http.client.HTTPConnection(*address, timeout=2)
+        with contextlib.closing(conn):
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode("utf-8")
+
+    # what each container field of SHAPED shows on the plan page
+    SHAPED = {"title": "Shaped plan", "docs": ["doc.md"], "mockups": ["a.html"],
+              "decisions": [{"id": "d1", "q": "Pick a layout", "options": [{"v": "x", "label": "Layout X"}]}]}
+    SHOWN = {"docs": "Doc words.", "mockups": "Proposed UI", "decisions": "name='dec__d1'"}
+    # a number, a string, an object, null and a list of nothing but wrong items
+    WRONG = (5, "a.html", {"doc.md": 1, "a.html": 1, "id": "d1"}, None, [5, None, [], 2.5, True])
+
+    def shaped_plan(self):
+        write(self.plans, "a/doc.md", "# Doc\n\nDoc words.\n")
+        write(self.plans, "a/a.html", "<p>A</p>")
+        write(self.plans, "a/b.html", "<p>B</p>")
+        return self.quiet_server()
+
+    def test_a_container_field_of_the_wrong_type_counts_as_left_out(self):
+        address = self.shaped_plan()
+        for field in self.SHOWN:
+            for value in self.WRONG:
+                with self.subTest(field=field, value=value):
+                    write(self.plans, "a/plan.json", dict(self.SHAPED, **{field: value}))
+                    status, page = self.get_page(address, "/plan/a")
+                    self.assertEqual(status, 200)
+                    for other, marker in self.SHOWN.items():  # the rest of the plan still shows
+                        (self.assertNotIn if other == field else self.assertIn)(marker, page)
+                    self.assertEqual(self.get_status(address, "/version?plan=a"), 200)
+                    status, index = self.get_page(address, "/")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Shaped plan", index)
+
+    def test_an_item_of_the_wrong_type_is_skipped_on_its_own(self):
+        address = self.shaped_plan()
+        write(self.plans, "a/plan.json", {
+            "docs": [5, None, ["doc.md"], {"doc.md": 1}, "doc.md", True],
+            "mockups": [5, None, ["b.html"], {"file": "b.html", "title": 5}, {"file": 5}, "a.html",
+                        {"file": "b.html", "title": None, "caption": "Caption B"}],
+            "decisions": [5, "d0", None, ["d0"], {"q": "No id"}, {"id": 5, "q": "Number id"},
+                          {"id": "d0", "q": 7}, {"id": "d0", "q": "Help list", "help": []},
+                          {"id": "d1", "q": "Pick a layout", "help": None, "options": [
+                              5, "x", None, {"v": "y"}, {"v": 1, "label": "Number v"},
+                              {"v": "z", "label": "Layout Z", "preview": 5},
+                              {"v": "x", "label": "Layout X", "preview": None}]},
+                          {"id": "d2", "q": "Options a number", "options": 5}]})
+        status, page = self.get_page(address, "/plan/a")
+        self.assertEqual(status, 200)
+        self.assertEqual(page.count("Doc words."), 1)
+        # each frame names its file twice: in the iframe and in its "Open full" link
+        self.assertEqual((page.count("<iframe"), page.count("/-/a.html'"), page.count("/-/b.html'")), (2, 2, 2))
+        self.assertIn("Caption B", page)
+        self.assertEqual(re.findall(r"name='dec__(\w+)'", page), ["d1"])  # its one good option
+        self.assertEqual(re.findall(r"<legend class='q'>([^<]*)</legend>", page)[1:],
+                         ["Pick a layout", "Options a number"])
+        self.assertIn("Layout X", page)
+        for gone in ("No id", "Number id", "Help list", "Number v", "Layout Z"):
+            self.assertNotIn(gone, page)
+        self.assertIn("0 of 2 decisions answered", page)
+        self.assertEqual(self.get_status(address, "/version?plan=a"), 200)
+        self.assertEqual(self.get_status(address, "/"), 200)
+
+    def test_a_decision_options_field_of_the_wrong_type_counts_as_left_out(self):
+        address = self.shaped_plan()
+        for value in self.WRONG:
+            with self.subTest(value=value):
+                write(self.plans, "a/plan.json", {"decisions": [
+                    {"id": "d1", "q": "Pick a layout", "options": value},
+                    {"id": "d2", "q": "Another", "options": [{"v": "x", "label": "Layout X"}]}]})
+                status, page = self.get_page(address, "/plan/a")
+                self.assertEqual(status, 200)
+                self.assertEqual(re.findall(r"<input type='radio' name='dec__(\w+)'", page), ["d2"])
+                self.assertIn("Pick a layout", page)
+
+    def test_openspec_docs_of_the_wrong_type_are_found_as_when_left_out(self):
+        loader = sys.modules["prh.loader"]
+        write(self.root, "openspec/changes/demo/proposal.md", "# Demo\n\nProposal words.\n")
+        serve.CFG["source"] = "openspec"
+        address = self.quiet_server()
+        with mock.patch.object(loader, "REPO", self.root):
+            for value in self.WRONG:
+                with self.subTest(value=value):
+                    write(self.root, "openspec/changes/demo/plan.json", {"docs": value, "decisions": value})
+                    status, page = self.get_page(address, "/plan/demo")
+                    self.assertEqual(status, 200)
+                    self.assertIn("Proposal words.", page)
+                    for path in ("/", "/version?plan=demo"):
+                        self.assertEqual(self.get_status(address, path), 200, path)
+
+    def test_an_audit_shaped_wrong_lists_the_rest(self):
+        address = self.quiet_server()
+        write(self.plans, "a/plan.json", {})
+        good = {"title": "Good audit", "planId": "a", "pattern": {"buggy": "x", "correct": "y"}, "findings": [
+            {"file": "kept.py", "before": ["old line"], "after": ["new line"]}]}
+        self.state_file("audits/good.json", good)
+        mixed = {"findings": [5, None, "x", {"file": 5}, {"file": "f.py", "status": ["fixed"]},
+                              {"file": "kept.py", "status": "fixed", "after": "new line",
+                               "before": [5, {"text": 5}, "old line", {"text": "stale words", "kind": []}]}]}
+        cases = [{field: value} for field in ("findings", "pattern") for value in self.WRONG]
+        cases += [mixed, {"pattern": {"buggy": 5, "correct": "y"}}, {"findings": [{"file": "kept.py", "before": 5}]}]
+        for case in cases:
+            with self.subTest(case=case):
+                self.state_file("audits/odd.json", dict(good, title="Odd audit", **case))
+                status, page = self.get_page(address, "/audit/odd")
+                self.assertEqual(status, 200)
+                for path in ("/", "/plan/a"):
+                    status, listed = self.get_page(address, path)
+                    self.assertEqual(status, 200, path)
+                    self.assertIn("Odd audit", listed, path)
+                if case is mixed:  # one finding kept, with only its good lines; an After that is a string has none
+                    self.assertEqual((page.count("kept.py"), page.count("f.py")), (1, 0))
+                    self.assertIn("old line", page)
+                    self.assertNotIn("stale words", page)
+                    self.assertNotIn("new line", page)
+        for field in ("id", "title", "planId", "why", "summary"):
+            for value in ([], {}, 5):
+                with self.subTest(field=field, value=value):
+                    self.state_file("audits/odd.json", dict(good, **{field: value}))
+                    self.assertEqual([a["id"] for a in serve.load_audits()], ["good"])
+                    self.assertEqual(self.get_status(address, "/"), 200)
+                    self.assertEqual(self.get_status(address, "/audit/odd"), 404)
+
     def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
         write(self.plans, "alpha/plan.json", {})
         _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
