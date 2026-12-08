@@ -7,6 +7,7 @@ import html.entities
 import html.parser
 import os
 import re
+import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 
@@ -677,6 +678,10 @@ def heading_ids(rendered, prefix):
 
 # ─── render cache ──────────────────────────────────────────────────────────────
 
+# the render and outline caches take no string larger than this in memory
+CACHE_MAX = 1 << 17
+
+
 @functools.lru_cache(maxsize=256)
 def _render_text(text):
     return md_to_html(text)
@@ -685,6 +690,8 @@ def _render_text(text):
 def md_file_to_html(path, encoding=None):
     """md_to_html of a file, rendered once per distinct text, so an edit shows whatever
     it does to the file's size, times or inode. Text that uses hub assets renders every
-    time: an inline SVG pulls in a file the text does not hold."""
+    time: an inline SVG pulls in a file the text does not hold. So does text over
+    CACHE_MAX."""
     text = read_text(path, encoding)
-    return md_to_html(text) if "/hub-assets/" in text else _render_text(text)
+    uncached = "/hub-assets/" in text or sys.getsizeof(text) > CACHE_MAX
+    return md_to_html(text) if uncached else _render_text(text)

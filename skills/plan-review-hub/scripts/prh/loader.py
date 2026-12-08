@@ -51,6 +51,23 @@ def _infer_title_tagline(text):
 _SEG_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
+# the plan.json fields the pages read as text
+_TEXT_FIELDS = ("id", "num", "title", "tagline", "branch", "effort", "risk", "headline")
+
+
+def _metadata(p, is_hub=False):
+    """A parsed plan.json without its null text fields, which count as left out, and
+    without a sub-hub's id, which is ignored. ValueError when it is not an object, or
+    a text field holds anything else: the caller treats that as unreadable."""
+    if not isinstance(p, dict):
+        raise ValueError("plan.json is not an object")
+    p = {k: v for k, v in p.items()
+         if k not in _TEXT_FIELDS or v is not None and not (is_hub and k == "id")}
+    if not all(isinstance(p.get(k, ""), str) for k in _TEXT_FIELDS):
+        raise ValueError("a text field of plan.json is not a string")
+    return p
+
+
 def hub_plans_dir(segments):
     """Directory holding the plans for a hub level."""
     d = _abs(CFG["plansDir"])
@@ -135,7 +152,7 @@ def hub_title(segments):
     pjson = os.path.join(pdir, "plan.json")
     if os.path.isfile(pjson):
         try:
-            t = (json.loads(read_text(pjson)) or {}).get("title")
+            t = _metadata(json.loads(read_text(pjson)), is_hub=True).get("title")
             if t:
                 return t
         except Exception:
@@ -185,9 +202,7 @@ def _load_generic(plans_dir):
         p = {}
         if os.path.isfile(pjson):
             try:
-                p = json.loads(read_text(pjson))
-                if not isinstance(p, dict):
-                    raise ValueError("plan.json is not an object")
+                p = _metadata(json.loads(read_text(pjson)), is_hub)
             except Exception:
                 # a leaf with unreadable plan.json is skipped (as before); a sub-hub
                 # still renders using defaults so the level stays navigable
@@ -227,9 +242,7 @@ def _load_openspec(changes_dir):
         p = {}
         if os.path.isfile(pjson_path):
             try:
-                p = json.loads(read_text(pjson_path))
-                if not isinstance(p, dict):
-                    raise ValueError("plan.json is not an object")
+                p = _metadata(json.loads(read_text(pjson_path)))
             except Exception:
                 p = {}
         # infer title/tagline from proposal.md if not set
@@ -279,10 +292,8 @@ def plan_dir(key):
             if not is_hub:
                 try:
                     text = read_text(os.path.join(pdir, "plan.json"))
-                    p = _parsed(text) if len(text.encode("utf-8")) <= 16384 else json.loads(text)
+                    p = _metadata(_parsed(text) if len(text.encode("utf-8")) <= 16384 else json.loads(text))
                 except Exception:  # skipped, as _load_generic skips it
-                    continue
-                if not isinstance(p, dict):  # and so is [] or 5
                     continue
                 dirs[p.get("id", name)] = pdir  # the last of an id wins, as in leaf_plans
             listed = True
