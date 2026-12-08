@@ -212,9 +212,10 @@ def asset_url(name):
 
 
 def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode="full",
-               menu=False, bar=False):
+               menu=False, bar=False, review=False):
     """menu: the page has an #outline that folds into a menu on a small screen.
-    bar: the page has a review panel, so a small screen gets the bottom bar."""
+    bar: the page has a review panel, so a small screen gets the bottom bar.
+    review: a review plan's page, which alone loads the diff views' style and script."""
     hub = html.escape(CFG.get('title') or 'Plan Review Hub')
     menu_btn = ("<button class='btn btn-ghost btn-icon menu' type='button' data-sheet='outline' "
                 f"aria-pressed='false' aria-label='Outline'>{icon('menu')}</button>") if menu else ""
@@ -232,6 +233,8 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 {annotation_ui_html(anno_mode) if page_key else ""}
 {TAB_BAR if bar else ""}
 {SHORTCUTS}"""
+    review_css = f"\n<link rel=\"stylesheet\" href=\"{asset_url('review.css')}\">" if review else ""
+    review_js = f"\n<script src=\"{asset_url('review.js')}\" defer></script>" if review else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -242,12 +245,12 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 <style>
 {theme_css}
 </style>
-<link rel="stylesheet" href="{asset_url('hub.css')}">
+<link rel="stylesheet" href="{asset_url('hub.css')}">{review_css}
 </head>
 <body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}" data-hub="{html.escape(hub_id())}"{' class="has-bar"' if bar else ''}>
 <a class="skip" href="#main">Skip to content</a>
 {sprite(content)}
 {content}
-<script src="{asset_url("hub.js")}" defer></script>
+<script src="{asset_url("hub.js")}" defer></script>{review_js}
 </body>
 </html>"""

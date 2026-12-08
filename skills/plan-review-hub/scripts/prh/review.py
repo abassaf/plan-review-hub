@@ -1,0 +1,435 @@
+"""A review plan's changed files as HTML: the Changes, Side by side, After and Before
+views of a file's diff, badges, and the plain fallback for a diff too large to show.
+
+prh/diff.py computes the diff; this module reads the snapshots and writes HTML.
+Each diffed file has two text roots: the before root holds the before text and
+nothing else, the after root the after text. What a view shows of the other side
+(a deleted word in the Changes view, a hunk header, a count of hidden lines) is
+in a data-t or data-h attribute that assets/review.css draws, so it is never part
+of either root's text. The views switch with radio inputs and CSS, without script.
+"""
+import functools
+import html
+import os
+import re
+
+from . import diff
+from .loader import _doc_in_plan
+from .markdown import _CHECKBOX, inline_md, md_to_html
+
+_MARKDOWN = (".md", ".markdown")
+VIEWS = (("c", "Changes"), ("s", "Side by side"), ("a", "After"), ("b", "Before"))
+_SPLIT = re.compile(r"(<[^>]*>)")
+_STATUS = {"A": ("badge-success", "New"), "D": ("badge-destructive", "Deleted"),
+           "R": ("badge-info", "Renamed"), "binary": ("badge", "Binary")}
+_CHANGE = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed"}
+MISSING = ("<p class='muted'>This file's snapshot is missing, is not UTF-8 text, or is "
+           "outside the plan folder, so it can't be shown.</p>")
+
+
+def esc(text, quote=True):
+    return html.escape(text, quote)
+
+
+def file_entries(plan):
+    """A review plan's file entries (its object docs), each given a status: A, M, D, R
+    or binary. An entry without one, as written by hand, gets it from its sides."""
+    out = []
+    for d in plan.get("docs", []):
+        if not isinstance(d, dict) or not isinstance(d.get("path"), str) or not d["path"]:
+            continue
+        status = d.get("status")
+        if status != "binary":
+            status = ("A" if d.get("before") is None else "D" if d.get("after") is None
+                      else status if status in ("M", "R") else "M")
+        out.append(dict(d, status=status))
+    return out
+
+
+def snapshot(pdir, rel):
+    """A snapshot's exact text (no newline translation), or None when rel is not a
+    file inside the plan folder, links resolved, or the file is not UTF-8."""
+    if not isinstance(rel, str) or not rel or "\0" in rel:
+        return None
+    path = os.path.join(pdir, rel)
+    if not os.path.isfile(path) or not _doc_in_plan(pdir, path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def root(key, side, path):
+    """The attributes that make an element a text root: notes anchor to its text."""
+    return ""
+
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def badges(entry):
+    """The section header's badges: status, rename, mode change and line counts."""
+    s, out = entry["status"], []
+    if s in _STATUS:
+        cls, label = _STATUS[s]
+        out.append(f"<span class='badge {cls}'>{label}</span>")
+    if s == "binary" and entry.get("change") in _CHANGE:
+        out.append(f"<span class='badge'>{_CHANGE[entry['change']]}</span>")
+    if s == "R" and isinstance(entry.get("old"), str):
+        out.append(f"<span class='xs muted'>from {esc(entry['old'])}</span>")
+    old, new = entry.get("oldMode"), entry.get("newMode")
+    if isinstance(old, str) and isinstance(new, str) and old != new:
+        out.append(f"<span class='badge badge-warning'>mode {esc(old)} &rarr; {esc(new)}</span>")
+    added, removed = _count(entry.get("added")), _count(entry.get("removed"))
+    if added is not None and removed is not None:
+        out.append(f"<span class='rc'><ins>+{added}</ins> <del>&minus;{removed}</del></span>")
+    return " ".join(out)
+
+
+def body(pdir, entry, key, n):
+    """What a file's section shows: the diff views, a new file's text, or a line."""
+    s, path = entry["status"], entry["path"]
+    if s == "binary":
+        return "<p class='muted'>A binary file or a submodule: it has no text to show.</p>"
+    if s == "D":
+        return "<p class='muted'>This file was deleted.</p>"
+    after = snapshot(pdir, entry.get("after"))
+    if after is None:
+        return MISSING
+    if s == "A":
+        if path.lower().endswith(_MARKDOWN):
+            return f"<div class='prose'{root(key, 'a', path)}>{md_to_html(after)}</div>"
+        return f"<pre class='code-block'{root(key, 'a', path)}><code>{esc(_shown(after), False)}</code></pre>"
+    before = snapshot(pdir, entry.get("before"))
+    if before is None:
+        return MISSING
+    if before == after:
+        return "<p class='muted'>No change to the text.</p>"
+    if len(before) + len(after) <= 1 << 20:  # what the cache holds stays bounded
+        return _views(path, before, after, key, n)
+    return _views.__wrapped__(path, before, after, key, n)
+
+
+@functools.lru_cache(maxsize=32)
+def _views(path, before, after, key, n):
+    md = path.lower().endswith(_MARKDOWN)
+    res = (diff.diff_markdown if md else diff.code_diff)(before, after)
+    if res["too_large"]:
+        return (f"<p class='alert alert-warning'>This file is shown as a plain unified diff: it has more "
+                f"than {diff.MAX_CHANGED_LINES:,} changed lines, or its changes would take too long to "
+                "match.</p><details class='fb'><summary>Show the unified diff</summary>"
+                f"<pre class='code-block'{root(key, 'u', path)}><code>{esc(_shown(res['unified']), False)}"
+                "</code></pre></details>")
+    rows = _md_rows(res) if md else _code_rows(res, before, after)
+    radios = "".join(
+        f"<input type='radio' name='v{n}' id='v{n}{v}' class='v{v}'{' checked' if v == 'c' else ''}>"
+        f"<label for='v{n}{v}'>{label}</label>" for v, label in VIEWS)
+    return (f"<div class='rv'>{radios}<div class='rd{'' if md else ' code'}'>"
+            f"<div class='rs rb'{root(key, 'b', path)}><i class='rh' data-h='Before'></i>{''.join(r[0] for r in rows)}</div>"
+            f"<div class='rs ra'{root(key, 'a', path)}><i class='rh' data-h='After'></i>{''.join(r[1] for r in rows)}</div>"
+            "</div></div>")
+
+
+# ─── inline word diffs ─────────────────────────────────────────────────────────
+
+def _mark(pieces, segs, own, other, placeholders):
+    """One side's HTML with its changed words wrapped in <own>. pieces are the side's
+    rendered tags and text; segs is word_diff over the two sides' text, so its equal
+    and own runs spell exactly this side's text. With placeholders, the other side's
+    runs become empty <del data-t> elements, drawn only in the Changes view."""
+    out, k, off = [], 0, 0
+    for piece in pieces:
+        if piece[0] == "<":
+            out.append(piece)
+            continue
+        text, i = html.unescape(piece), 0
+        while i < len(text):
+            while segs[k][0] == other:
+                if placeholders:
+                    out.append(f"<del data-t='{esc(segs[k][1])}'></del>")
+                k += 1
+            tag, seg = segs[k]
+            take = min(len(seg) - off, len(text) - i)
+            chunk = esc(text[i:i + take], False)
+            out.append(f"<{own}>{chunk}</{own}>" if tag == own else chunk)
+            i, off = i + take, off + take
+            if off == len(seg):
+                k, off = k + 1, 0
+    for tag, seg in segs[k:]:
+        if tag == other and placeholders:
+            out.append(f"<del data-t='{esc(seg)}'></del>")
+    return "".join(out)
+
+
+def _pair(before_html, after_html):
+    """(before, after) HTML of one edited inline text. Words are compared as the reader
+    sees them, after markdown, so each side keeps its own formatting and its text is
+    exactly what that side renders, whatever the other side holds."""
+    pa = [p for p in _SPLIT.split(before_html) if p]
+    pb = [p for p in _SPLIT.split(after_html) if p]
+    text = lambda pieces: "".join(html.unescape(p) for p in pieces if p[0] != "<")
+    segs = diff.word_diff(text(pa), text(pb))
+    return _mark(pa, segs, "del", "ins", False), _mark(pb, segs, "ins", "del", True)
+
+
+# ─── markdown blocks ───────────────────────────────────────────────────────────
+
+def _inline(b):
+    """A text block's content as inline HTML."""
+    rendered = inline_md(b["content"])
+    if b["type"] != "list_item":
+        return rendered
+    return _CHECKBOX.sub(lambda m: "<span class='chk chk-done'>&#9745;</span> " if m.group(1) in "xX"
+                         else "<span class='chk'>&#9744;</span> ", rendered)
+
+
+def _shown(text):
+    """Code as shown: a line's CR is dropped, and any other CR shows as a symbol, as
+    an HTML parser would read it as a line break."""
+    return text.replace("\r\n", "\n").replace("\r", "␍")
+
+
+def _cells(cells):
+    return "".join(f"<span>{c}</span>" for c in cells)
+
+
+def _inner(b):
+    """A block's inner HTML on its own (not compared with another block)."""
+    t = b["type"]
+    if t in ("fence", "frontmatter"):
+        return esc(_shown(b["content"]), False)
+    if t == "table_row":
+        return "" if b["separator"] else _cells((inline_md(c) for c in b["cells"]))
+    return "" if t == "hr" else _inline(b)
+
+
+def _inner_pair(x, y, op):
+    """(before, after) inner HTML of an edited block."""
+    t = x["type"]
+    if t in ("fence", "frontmatter"):
+        rows = _line_rows(op["code"], x["content"], y["content"])
+        return "".join(r[0] for r in rows), "".join(r[1] for r in rows)
+    if t == "table_row":
+        if x["separator"] or y["separator"]:
+            return "", ""
+        ca, cb = x["cells"], y["cells"]
+        sides = [_pair(inline_md(ca[i]) if i < len(ca) else "", inline_md(cb[i]) if i < len(cb) else "")
+                 for i in range(max(len(ca), len(cb)))]
+        return (_cells((s[0] for i, s in enumerate(sides) if i < len(ca))),
+                _cells((s[1] for s in sides)))
+    if t == "hr":
+        return "", ""
+    return _pair(_inline(x), _inline(y))
+
+
+def _wrap(b, inner, cls, header):
+    """A block element. cls marks a change: x edited, n new, d deleted, m moved."""
+    t, c = b["type"], f" {cls}" if cls else ""
+    if t == "heading":
+        level = min(b["level"] + 2, 6)
+        return f"<h{level} class='md-h{c}'>{inner}</h{level}>"
+    if t == "list_item":
+        marker = esc(b["marker"]) if b["ordered"] else "&bull;"
+        return f"<div class='li d{min(b['indent'] // 2, 4)}{c}' data-m='{marker}'>{inner}</div>"
+    if t == "table_row":
+        kind = "tr sep" if b["separator"] else "tr th" if header else "tr"
+        return f"<div class='{kind}{c}'>{inner}</div>"
+    if t in ("fence", "frontmatter"):
+        return f"<pre class='code-block{c}'><code>{inner}</code></pre>"
+    if t == "quote":
+        return f"<blockquote class='md-quote{c}'>{inner}</blockquote>"
+    if t == "hr":
+        return f"<hr class='md-hr{c}'>"
+    return f"<p class='{cls}'>{inner}</p>" if cls else f"<p>{inner}</p>"
+
+
+_TAGS = re.compile(r"<[^>]*>")
+
+
+def _gone(b, inner, cls="g"):
+    """The after root's stand-in for a block that left this place: its text is drawn
+    from data-t in the Changes view and is not part of the root's text."""
+    if b["type"] == "table_row":
+        text = " | ".join(html.unescape(_TAGS.sub("", c)) for c in re.findall(r"<span>(.*?)</span>", inner))
+    else:
+        text = html.unescape(_TAGS.sub("", inner))
+    code = " k" if b["type"] in ("fence", "frontmatter") else ""
+    return f"<div class='{cls}{code}' data-t='{esc(text)}'></div>" if text.strip() else f"<div class='{cls}'></div>"
+
+
+PLACEHOLDER = "<div class='ph'></div>"
+
+
+def _headers(blocks):
+    """Indexes of table rows that head a table: the row before a delimiter row."""
+    return {i for i in range(len(blocks) - 1)
+            if blocks[i]["type"] == "table_row" and blocks[i + 1].get("separator")}
+
+
+def _md_rows(res):
+    """[(before HTML, after HTML)], one pair per row of the Side by side view: each
+    root has one element per row, so rows line up when both are shown in a grid.
+    Rows come in after order, with a moved block's old place among them in before
+    order, so each root's blocks keep their own file's order."""
+    ba, bb, ops = res["before"], res["after"], res["ops"]
+    head_a, head_b = _headers(ba), _headers(bb)
+    moves = {o["a"]: o for o in ops if o["op"] == "move"}
+    sources = sorted(moves)
+    edited = {}  # before index: (before inner, after inner) of an edited block
+
+    def pair(o):
+        if o["a"] not in edited:
+            edited[o["a"]] = _inner_pair(ba[o["a"]], bb[o["b"]], o)
+        return edited[o["a"]]
+
+    def before(a, inner, cls):
+        return _wrap(ba[a], inner, cls, a in head_a)
+
+    def after(b, inner, cls):
+        return _wrap(bb[b], inner, cls, b in head_b)
+
+    rows, k = [], 0
+
+    def flush(limit):
+        nonlocal k
+        while k < len(sources) and (limit is None or sources[k] < limit):
+            o = moves[sources[k]]
+            edit = o["score"] < 1.0
+            inner = pair(o)[0] if edit else _inner(ba[o["a"]])
+            rows.append((before(o["a"], inner, "m x" if edit else "m"), _gone(ba[o["a"]], inner, "g f")))
+            k += 1
+
+    for o in ops:
+        op, a, b = o["op"], o["a"], o["b"]
+        if op != "move" and a is not None:
+            flush(a)
+        if op == "equal":
+            rows.append((before(a, _inner(ba[a]), ""), after(b, _inner(bb[b]), "")))
+        elif op == "replace":
+            hb, ha = pair(o)
+            rows.append((before(a, hb, "x"), after(b, ha, "x")))
+        elif op == "move":
+            edit = o["score"] < 1.0
+            rows.append((PLACEHOLDER, after(b, pair(o)[1] if edit else _inner(bb[b]), "m x" if edit else "m")))
+        elif op == "insert":
+            rows.append((PLACEHOLDER, after(b, _inner(bb[b]), "n")))
+        else:
+            inner = _inner(ba[a])
+            rows.append((before(a, inner, "d"), _gone(ba[a], inner)))
+    flush(None)
+    return rows
+
+
+# ─── code lines ────────────────────────────────────────────────────────────────
+
+def _lines(text):
+    lines = text.split("\n")
+    return lines[:-1] if lines[-1] == "" else lines
+
+
+def _line_items(res, before, after):
+    """A code_diff result as items, hidden context included: ("hide", [(old, new,
+    text)]), ("hunk", header), ("eq", old, new, text) and ("chg", old line, new line)
+    with either line None; a changed run's removed and added lines pair in order."""
+    a, b = _lines(before), _lines(after)
+    items, i2, j2 = [], 0, 0
+    for h in res["hunks"]:
+        i1, j1, hid = h["old_start"] - 1, h["new_start"] - 1, h["hidden_before"]
+        if hid:
+            items.append(("hide", [(i1 - hid + t + 1, j1 - hid + t + 1, b[j1 - hid + t]) for t in range(hid)]))
+        items.append(("hunk", h["header"]))
+        olds, news = [], []
+        for line in h["lines"] + [None]:
+            if line is None or line["tag"] == " ":
+                items += [("chg", olds[t] if t < len(olds) else None, news[t] if t < len(news) else None)
+                          for t in range(max(len(olds), len(news)))]
+                olds, news = [], []
+                if line:
+                    items.append(("eq", line["old"], line["new"], line["text"]))
+            else:
+                (olds if line["tag"] == "-" else news).append(line)
+        i2, j2 = i1 + h["old_count"], j1 + h["new_count"]
+    if res["hidden_after"]:
+        items.append(("hide", [(i2 + t + 1, j2 + t + 1, b[j2 + t]) for t in range(res["hidden_after"])]))
+    return items
+
+
+def _words(line, tag):
+    """A changed line's text, its changed character ranges wrapped in <tag>."""
+    text = line["text"].replace("\r", "␍")  # one character for one: ranges hold
+    out, at = [], 0
+    for s, e in line["words"] or ():
+        out += [esc(text[at:s], False), f"<{tag}>{esc(text[s:e], False)}</{tag}>"]
+        at = e
+    out.append(esc(text[at:], False))
+    return "".join(out) + ("" if line["noeol"] else "\n")
+
+
+def _eq(text):
+    """An unchanged line: its line-ending CR dropped, as in _shown."""
+    return esc(_shown(text[:-1] if text.endswith("\r") else text), False)
+
+
+def _line_rows(res, before, after):
+    """[(before HTML, after HTML)] of an edited fence or frontmatter: its lines in
+    order, the context expanded, a removed line drawn from data-t in the after root."""
+    rows = []
+    for item in _line_items(res, before, after):
+        if item[0] == "hide":
+            rows += [(_eq(t) + "\n", _eq(t) + "\n") for _, _, t in item[1]]
+        elif item[0] == "eq":
+            rows.append((_eq(item[3]) + "\n", _eq(item[3]) + "\n"))
+        elif item[0] == "chg":
+            old, new = item[1], item[2]
+            if old:
+                rows.append((f"<del class='l'>{_words(old, 'b')}</del>",
+                             f"<del class='l' data-t='{esc(_shown(old['text']))}'></del>"))
+            if new:
+                rows.append(("", f"<ins class='l'>{_words(new, 'b')}</ins>"))
+    return rows
+
+
+def _code_rows(res, before, after):
+    """[(before HTML, after HTML)] per row of a code diff: a line, a hunk header or a
+    fold of hidden lines. The after root's line holds the new line's number; in the
+    Changes view the removed line it replaces is drawn above it from data-t."""
+    rows, folds = [], 0
+
+    def eq(o, n, text):
+        line = _eq(text)
+        return (f"<div class='cl'><i data-o='{o}'></i>{line}\n</div>",
+                f"<div class='cl'><i data-o='{o}' data-n='{n}'></i>{line}\n</div>")
+
+    for item in _line_items(res, before, after):
+        if item[0] == "hide":
+            folds += 1
+            label = f"{len(item[1]):,} hidden line{'s' if len(item[1]) != 1 else ''}"
+            inner = [eq(o, n, t) for o, n, t in item[1]]
+            rows.append(tuple(f"<details class='hid' data-g='{folds}'><summary data-h='{label}'></summary>"
+                              f"{''.join(r[side] for r in inner)}</details>" for side in (0, 1)))
+        elif item[0] == "hunk":
+            rows.append((f"<div class='hh' data-h='{esc(item[1])}'></div>",) * 2)
+        elif item[0] == "eq":
+            rows.append(eq(item[1], item[2], item[3]))
+        else:
+            old, new = item[1], item[2]
+            ne = lambda line: " ne" if line["noeol"] else ""
+            gone = old and f" data-t='{old['old']:>5}{'':6}{esc(_shown(old['text']))}'"
+            b_row = (f"<div class='cl {'x' if new else 'd'}{ne(old)}'><i data-o='{old['old']}'></i>"
+                     f"{_words(old, 'del')}</div>") if old else PLACEHOLDER
+            a_row = (f"<div class='cl {'x' if old else 'n'}{ne(new)}'{gone or ''}><i data-n='{new['new']}'></i>"
+                     f"{_words(new, 'ins')}</div>") if new else f"<div class='cl g{ne(old)}'{gone}></div>"
+            rows.append((b_row, a_row))
+    return rows
+
+
+def section(plan, entry, n, key):
+    """A changed file's section on the review page, as (label, HTML)."""
+    label = esc(entry["path"])
+    has_text = entry["status"] in ("A", "M", "R")
+    return label, (f"<details class='spec-section card rf' id='doc-{n}'{' open' if has_text else ''}>"
+                   f"<summary>{label} {badges(entry)}</summary>"
+                   f"<div>{body(plan.get('_dir', ''), entry, key, n)}</div></details>")

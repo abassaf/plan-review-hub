@@ -368,7 +368,10 @@ class DesignSystem(unittest.TestCase):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         self.assertLess(sum(sizes.values()), 50400, sizes)
-        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
+        # review pages alone load review.css and review.js (test_review_page checks the links)
+        review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
+        self.assertLessEqual(sum(review.values()), 10000, review)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "review.css", "review.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
