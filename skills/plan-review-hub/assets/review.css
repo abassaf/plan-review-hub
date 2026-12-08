@@ -1,8 +1,9 @@
 /* Review pages only: a changed file's views (prh/review.py). Each file has a before
    root (.rb) and an after root (.ra); the radios before them pick the view. Text the
    other side holds is drawn from data-t, labels from data-h: neither is root text. */
-/* a long word or path wraps on a phone; code keeps its lines and scrolls in its own box */
-.rf{overflow-wrap:anywhere}
+/* a long word or path wraps on a phone, in a file and in the outline; code keeps its
+   lines and scrolls in its own box */
+.rf,.outline{overflow-wrap:anywhere}
 .rc ins,.rc del{text-decoration:none;font:600 var(--text-xs)/1 var(--font-mono)}
 .rc ins{color:var(--success)}
 .rc del{color:var(--destructive)}

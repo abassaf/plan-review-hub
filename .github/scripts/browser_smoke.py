@@ -98,13 +98,15 @@ WRAP = {"before/docs/%s.md" % ("n" * 150): "# Wrap\n\nKeep the old word here.\n\
         "after/docs/%s.md" % ("n" * 150): "# Wrap\n\nKeep the new word here %s.\n\n| Name | Value |\n|---|---|\n| a | %s |\n\n- item %s\n" % (LONG, LONG, LONG),
         "before/c.py": "a = 1\n", "after/c.py": "a = '%s'\n" % ("z" * 400)}
 PHONE = {"width": 360, "height": 740}
-# in each view, no text box is wider than its box and the page does not scroll sideways;
+# in each view, no text box (the outline's included) is wider than its box and the page
+# does not scroll sideways;
 # Before (checked last) keeps its deleted words struck through, on a tint
 WRAPS = """ && (() => {
   const fits = e => e.scrollWidth <= e.clientWidth, bad = [];
   for (const v of ['c', 's', 'a', 'b']) {
     document.querySelectorAll('.rv input.v' + v).forEach(r => { r.checked = true; });
     if (!fits(document.documentElement)) bad.push(v + ' page');
+    if (!fits(document.getElementById('outline'))) bad.push(v + ' outline');
     document.querySelectorAll('.rf, .rf>summary, .rf .rd:not(.code), .rf .rd:not(.code)>.rs').forEach(
       e => fits(e) || bad.push(v + ' ' + e.className));
   }

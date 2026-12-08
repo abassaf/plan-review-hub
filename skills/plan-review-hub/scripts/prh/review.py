@@ -16,7 +16,7 @@ import stat
 import urllib.parse
 
 from . import diff
-from .loader import _doc_in_plan
+from .loader import _doc_in_plan, plan_listing
 from .markdown import _CHECKBOX, inline_md, md_to_html
 from .names import label
 
@@ -86,10 +86,11 @@ def _parts(rel):
     return None if norm == os.curdir or parts[0] == os.pardir else parts
 
 
-def _read_walk(pdir, parts, take):
-    """take(file) of the file, opened part by part from the plan folder without
-    following a link at any part, or None when it is not a regular file."""
-    fd = os.open(pdir, os.O_RDONLY | os.O_DIRECTORY)
+def _read_walk(listing, parts, take):
+    """take(file) of the file, opened part by part from the trusted listing folder
+    (the plan folder's own parts first) without following a link at any part, or
+    None when it is not a regular file."""
+    fd = os.open(listing, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in parts[:-1]:
             fd, parent = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd), fd
@@ -98,20 +99,28 @@ def _read_walk(pdir, parts, take):
         f = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     finally:
         os.close(fd)
-    with open(f, "rb") as fh:
-        return take(fh) if stat.S_ISREG(os.fstat(f).st_mode) else None
+    try:  # f is closed on every path: a folder, a FIFO, or a failure to wrap it
+        fh = open(f, "rb") if stat.S_ISREG(os.fstat(f).st_mode) else None
+    except BaseException:
+        os.close(f)
+        raise
+    if fh is None:
+        os.close(f)
+        return None
+    with fh:
+        return take(fh)
 
 
-def _read_checked(pdir, parts, take):
+def _read_checked(listing, parts, take):
     """_read_walk without dir_fd: no part may be a link (or junction), and the file
     opened must be the one checked."""
-    path = pdir
+    path = listing
     for part in parts:
         path = os.path.join(path, part)
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:  # a reparse point
             return None
-    if not stat.S_ISREG(st.st_mode) or not _doc_in_plan(pdir, path):
+    if not stat.S_ISREG(st.st_mode) or not _doc_in_plan(os.path.join(listing, *parts[:-1]), path):
         return None
     with open(path, "rb") as fh:
         now = os.fstat(fh.fileno())
@@ -147,10 +156,16 @@ def _load(pdir, rel):
     early) when it is too large to diff; None when rel is not a regular file inside
     the plan folder reached without a link, or is not UTF-8."""
     parts = _parts(rel)
-    if parts is None or not pdir or not _doc_in_plan(pdir, pdir):
+    if parts is None or not pdir:
         return None
     try:
-        data = (_read_walk if _WALK else _read_checked)(pdir, parts, _take)
+        # the walk starts at the listing folder, which the hub trusts, so the plan
+        # folder itself is opened without following a link too
+        listing = os.path.abspath(plan_listing(pdir))
+        folder = os.path.relpath(os.path.abspath(pdir), listing).split(os.sep)  # (another drive: ValueError)
+        if folder[0] in (os.curdir, os.pardir):
+            return None
+        data = (_read_walk if _WALK else _read_checked)(listing, folder + parts, _take)
         return data.decode("utf-8") if isinstance(data, bytes) else data
     except (OSError, ValueError):  # a path the file system can't take; not UTF-8
         return None

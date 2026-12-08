@@ -379,24 +379,79 @@ class ContainmentTests(ReviewPageCase):
             self.refused(rels)
             self.assertEqual(review.snapshot(os.path.join(self.plans, "rev"), "after/deep/ok.md"), "fine\n")
 
-    def test_a_link_swapped_in_after_a_check_is_not_followed(self):
-        # the walk has no separate check: each part is opened without following a link,
-        # so a folder swapped for a link just before its open is refused
+    def test_a_link_swapped_in_before_any_open_is_not_followed(self):
+        # the walk has no separate check: each part, the plan folder's own included, is
+        # opened from the trusted listing folder without following a link, so a part
+        # swapped for a link just before its open is refused
         from prh import review
+        real_open = os.open
+        for name, rel in (("rev", "rev"), ("deep", "rev/after/deep"), ("ok.md", "rev/after/deep/ok.md")):
+            with self.subTest(swapped=name):
+                shutil.rmtree(self.plans, True)
+                shutil.rmtree(os.path.join(self.root, "decoy"), True)
+                self.write("after/deep/ok.md", "fine\n")
+                decoy = os.path.join(self.root, "decoy", rel)
+                os.makedirs(os.path.dirname(os.path.join(self.root, "decoy", "rev/after/deep/ok.md")))
+                with open(os.path.join(self.root, "decoy", "rev/after/deep/ok.md"), "w") as f:
+                    f.write("SECRET\n")
+                swapped = []
+
+                def swap_then_open(path, flags, *a, **kw):
+                    if path == name and kw.get("dir_fd") is not None and not swapped:
+                        real = os.path.join(self.plans, rel)
+                        os.rename(real, real + ".was")
+                        os.symlink(decoy, real)
+                        swapped.append(path)
+                    return real_open(path, flags, *a, **kw)
+
+                with mock.patch.object(os, "open", swap_then_open):
+                    self.assertIsNone(review.snapshot(os.path.join(self.plans, "rev"), "after/deep/ok.md"))
+                self.assertEqual(swapped, [name])
+
+    def test_a_plan_folder_that_is_a_link_shows_no_snapshot(self):
+        # the loader lists it (it resolves inside the plans folder); its page renders,
+        # and its files say their snapshots can't be shown
+        from prh import review
+        self.entry("a.md", "x\n", "y\n")
+        self.write("summary.md", "# Review summary\n")
+        self.write("plan.json", json.dumps({"id": "rev", "kind": "review", "title": "Review: t3/x",
+                                            "docs": ["summary.md", {"path": "a.md", "before": "before/a.md",
+                                                                    "after": "after/a.md"}]}))
+        os.makedirs(os.path.join(self.plans, "store"))
+        os.rename(os.path.join(self.plans, "rev"), os.path.join(self.plans, "store", "rev"))
+        os.symlink(os.path.join(self.plans, "store", "rev"), os.path.join(self.plans, "rev"))
+        plans = loader._load_generic(self.plans)
+        self.assertEqual([p["id"] for p in plans], ["rev"])
+        for walk in (True, False):
+            with mock.patch.object(review, "_WALK", walk):
+                page = pages.render_plan(plans[0], plans, "")
+                self.assertIn(review.MISSING, self.section(page, 1))
+                self.assertIsNone(review.snapshot(os.path.join(self.plans, "rev"), "after/a.md"))
+        # the same folder, not linked, shows its views
+        os.unlink(os.path.join(self.plans, "rev"))
+        os.rename(os.path.join(self.plans, "store", "rev"), os.path.join(self.plans, "rev"))
+        self.assertEqual(review.snapshot(os.path.join(self.plans, "rev"), "after/a.md"), "y\n")
+
+    @unittest.skipUnless(os.path.isdir("/dev/fd"), "needs /dev/fd")
+    def test_a_folder_or_fifo_as_the_last_part_leaks_no_descriptor(self):
+        from prh import review
+        self.write("after/sub/x.md", "x\n")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(self.plans, "rev", "after", "pipe"))
         plan = os.path.join(self.plans, "rev")
-        self.links()
-        real_open, swapped = os.open, []
-
-        def swap_then_open(path, flags, *a, **kw):
-            if path == "deep" and not swapped:
-                os.rename(os.path.join(plan, "after", "deep"), os.path.join(plan, "after", "was-deep"))
-                os.symlink(self.root, os.path.join(plan, "after", "deep"))
-                swapped.append(path)
-            return real_open(path, flags, *a, **kw)
-
-        with mock.patch.object(os, "open", swap_then_open):
-            self.assertIsNone(review.snapshot(plan, "after/deep/secret.md"))
-        self.assertEqual(swapped, ["deep"])
+        for walk in (True, False):
+            with mock.patch.object(review, "_WALK", walk):
+                review.snapshot(plan, "after/sub")  # anything opened once, for a fair count
+                before = len(os.listdir("/dev/fd"))
+                for _ in range(10):
+                    self.assertIsNone(review.snapshot(plan, "after/sub"))
+                    self.assertIsNone(review.snapshot(plan, "after/pipe"))
+                self.assertEqual(len(os.listdir("/dev/fd")), before, "walk" if walk else "checked")
+        # wrapping the descriptor can fail too: it is still closed
+        with mock.patch("builtins.open", side_effect=OSError("no wrap")):
+            before = len(os.listdir("/dev/fd"))
+            self.assertIsNone(review.snapshot(plan, "after/sub/x.md"))
+            self.assertEqual(len(os.listdir("/dev/fd")), before)
 
     def test_without_dir_fd_a_file_swapped_after_its_check_is_refused(self):
         # what the check saw must be the file opened: the same device and inode
