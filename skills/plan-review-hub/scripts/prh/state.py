@@ -260,8 +260,10 @@ def _state_name(key):
 
 def _part_of(srckey, key):
     """Whether srckey names a text root of page key's own: a review page gives each
-    changed file's side the key "<page>#<side>:<path>". A bare key holds no "#"."""
-    return isinstance(srckey, str) and srckey.startswith(f"{key}#")
+    changed file's side the key "<page>#<side>:<path>", side a, b or u, and a path.
+    A bare key holds no "#"."""
+    return (isinstance(srckey, str) and len(srckey) > len(key) + 3
+            and srckey.startswith(tuple(f"{key}#{side}:" for side in "abu")))
 
 
 def _owns_record(rec, key):

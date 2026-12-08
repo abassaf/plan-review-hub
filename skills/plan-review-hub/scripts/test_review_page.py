@@ -514,7 +514,9 @@ class NoteOwnershipTests(ReviewPageCase):
             self.assertEqual([c["srckey"] for c in state.load_removed(page)], [page + "#b:x.md"])
 
     def test_a_page_refuses_another_pages_roots(self):
-        for srckey in ("other#a:x.md", "rev2#a:x.md", "re#a:x.md", "revx.md"):
+        # only "#a:", "#b:" or "#u:" and a path are a root of the page's own
+        for srckey in ("other#a:x.md", "rev2#a:x.md", "re#a:x.md", "revx.md", "rev#", "rev#x:a.md", "rev#a:",
+                       "rev#a", "rev#ab:x.md", "rev#/x", "rev##a:x.md"):
             self.assertIsNone(state.append_annotation("rev", self.note(srckey)), srckey)
             self.assertIsNone(state._append_removed_event("rev", {"op": "add", "id": "r_" + srckey, "srckey": srckey,
                                                                   "text": "t"}), srckey)

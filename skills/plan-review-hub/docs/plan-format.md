@@ -329,8 +329,9 @@ path URL-encoded (`/` kept). So:
   plan id, as long as that file's text is unchanged: the key and the text it anchors to
   stay the same. A file whose text changed keeps its notes; each one shows wherever its
   quoted words are found, as on other documents.
-- The page owns every key that starts with its plan id and `#`. Another plan's page
-  doesn't show these notes and can't change them.
+- The page owns the keys that start with its plan id, then `#a:`, `#b:` or `#u:`, then a
+  path. Another plan's page doesn't show these notes and can't change them, and the page
+  refuses a note on any other key after its id and `#`.
 
 `assets/review.css` and `assets/review.js` load only on review pages. The script only keeps
 the two copies of a fold of hidden lines open or closed together.
