@@ -66,6 +66,34 @@ class ParseBlocksTests(unittest.TestCase):
         self.assertFalse(blocks[-1]["closed"])
         self.assertEqual(blocks[-1]["content"], "not closed\n# not a heading\n")
 
+    def test_a_control_character_is_text_and_only_a_cr_lf_ends_a_line(self):
+        # Sol's cycle 2 fixture: a VT and a CR before a CR LF, and a CR that ends the file
+        blocks = diff.parse_blocks("New\x0b\r\r\n\nTail\r")
+        self.assertEqual([(b["type"], b["content"], b["line"]) for b in blocks],
+                         [("paragraph", "New\x0b\r", 1), ("paragraph", "Tail\r", 3)])
+        # only spaces and tabs are trimmed, in every kind of block
+        text = ("# Head\x0b \n\n\x0c- one\x1f\n  \x1cmore\r\r\n\n> quote\x1d\n\n"
+                "| a\x0b | \x0cb |\n|---|---|\n\nwrapped\x1e\n\x0b\nlines \t\n")
+        self.assertEqual([(b["type"], b["content"]) for b in diff.parse_blocks(text)], [
+            ("heading", "Head\x0b"), ("paragraph", "\x0c- one\x1f \x1cmore\r"), ("quote", "quote\x1d"),
+            ("table_row", "| a\x0b | \x0cb |"), ("table_row", "|---|---|"), ("paragraph", "wrapped\x1e \x0b lines")])
+        self.assertEqual(diff.parse_blocks(text)[3]["cells"], ["a\x0b", "\x0cb"])
+        # a line of control characters alone is not blank: it is a paragraph
+        self.assertEqual([b["content"] for b in diff.parse_blocks("a\n\n\x0b\n\n\r\r\n\nb\n")], ["a", "\x0b", "\r", "b"])
+        # a line that is not shown can't hold one: with one, it is not a fence's opening
+        # line, a table's delimiter row or the line that closes the frontmatter
+        self.assertEqual([b["type"] for b in diff.parse_blocks("```py\x0b\ncode\n")], ["paragraph"])
+        self.assertEqual([b["type"] for b in diff.parse_blocks("```\x7f\n")], ["paragraph"])
+        self.assertEqual([b["separator"] for b in diff.parse_blocks("| a |\n|---\x0b|\n|---|\n")], [False, False, True])
+        self.assertEqual([(b["type"], b["content"]) for b in diff.parse_blocks("---\nk: v\n---\r\r\nbody\n")],
+                         [("hr", ""), ("paragraph", "k: v ---\r body")])
+        self.assertEqual([b["type"] for b in diff.parse_blocks("---\r\nk: v\r\n---\r\nbody\r\n")], ["frontmatter", "paragraph"])
+        # a file with CR LF line endings gives the blocks of the same file with LF ones
+        # (a fence and the frontmatter keep their lines as written)
+        text = "# T\n\npara one\nwraps\n\n- a\n  b\n1. c\n\n> q\n\n| a | b |\n|---|---|\n\n---\n"
+        self.assertEqual([(b["type"], b["content"], b["text"], b.get("cells")) for b in diff.parse_blocks(text.replace("\n", "\r\n"))],
+                         [(b["type"], b["content"], b["text"], b.get("cells")) for b in diff.parse_blocks(text)])
+
     def test_frontmatter_block(self):
         blocks = diff.parse_blocks("---\ntitle: X\n---\n\nBody\n")
         self.assertEqual(blocks[0]["type"], "frontmatter")
@@ -548,9 +576,15 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(sm.find_longest_match(0, 4, 0, 6), theirs(a, b, 0, 4, 0, 6))
         self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 14 + diff._SEARCH
                          + 3 * diff._SCAN + 8 * diff._OCC)
-        self.assertEqual(sm.find_longest_match(0, 4, 2, 5), theirs(a, b, 0, 4, 2, 5))  # pairs at 2 and 3 only
+        # pairs at 2 and 3 only: each of the three pairs of a has its places cut to that range
+        self.assertEqual(sm.find_longest_match(0, 4, 2, 5), theirs(a, b, 0, 4, 2, 5))
         self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 14 + 2 * diff._SEARCH
-                         + 6 * diff._SCAN + 11 * diff._OCC)
+                         + 6 * diff._SCAN + 11 * diff._OCC + 3 * diff._CUT)
+        # a range that holds no pair costs no place, and no pair costs less than its scan:
+        # three pairs scanned and cut, then two items looked up
+        self.assertEqual(sm.find_longest_match(0, 4, 3, 4), theirs(a, b, 0, 4, 3, 4))
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 10 + diff._GROUPS * 14 + 3 * diff._SEARCH
+                         + 11 * diff._SCAN + 11 * diff._OCC + 6 * diff._CUT)
         # one it can't pay for is refused, after the items scanned so far are charged
         some = diff._CALL + diff._ITEM * 10 + diff._GROUPS * 14 + diff._SEARCH + diff._SCAN + 3 * diff._OCC
         budget = diff.Budget(some + 1)
@@ -568,6 +602,13 @@ class BudgetTests(unittest.TestCase):
         # by fours: one stretch b lacks, then one run of 57 fours, each a place after the last
         self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 240 + diff._GROUPS * (2 * 240 + 4) + diff._SEARCH
                          + 2 * diff._SCAN)
+        # a range too short for a four holds no place of one: each of the 117 fours of a
+        # costs its scan and its cut, and each of the 119 pairs those and its one place
+        a = b = [0] * 120
+        budget = diff.Budget()
+        self.assertEqual(diff._Matcher(a, b, budget).find_longest_match(0, 120, 60, 62), theirs(a, b, 0, 120, 60, 62))
+        self.assertEqual(budget.spent, diff._CALL + diff._ITEM * 240 + diff._GROUPS * (2 * 240 + 4) + diff._SEARCH
+                         + (117 + 119) * (diff._SCAN + diff._CUT) + 119 * diff._OCC)
 
     def test_the_search_matches_difflib(self):
         rng = random.Random(2)
@@ -611,11 +652,12 @@ class BudgetTests(unittest.TestCase):
     def test_a_changed_line_is_stripped_once_and_charged_for_it_first(self):
         # a line's indentation costs its length once, however many lines the line is
         # weighed against: without it the same file costs _STRIP less for each character
+        # (and _SAME less, for the line as one of the file's)
         after = "y\n" * 50
         plain = need(diff.code_diff, "x\n", after)
         for space in (" ", "\t", "\u2003", "\u3000"):
             for line in (space * 4000 + "x\n", "x" + space * 4000 + "\n"):
-                self.assertEqual(need(diff.code_diff, line, after) - plain, diff._STRIP * 4000, repr(line[:3]))
+                self.assertEqual(need(diff.code_diff, line, after) - plain, (diff._STRIP + diff._SAME) * 4000, repr(line[:3]))
         # the charge comes before the stripping, and before the lines are matched or paired
         a, b = [" " * 4000 + "x\n"], ["y\n"] * 50
         rows, strip = diff._ROW * 51, diff._STRIP * 4051
@@ -651,6 +693,88 @@ class BudgetTests(unittest.TestCase):
         # 2,500 steps: the bullets' queue from 1,250 down to 1, and 1,250 queues of one heading
         self.assertEqual(sorted(taken), sorted(list(range(1, 1251)) + [1] * 1250))
 
+    def test_equal_items_are_made_one_object_and_charged_by_length_first(self):
+        a, b, seen = ["x" * 50, "y"], ["".join(["x"] * 50), "z"], {}
+        self.assertIsNot(a[0], b[0])
+        budget = diff.Budget()
+        sa, sb = diff._shared(budget, a, seen), diff._shared(budget, b, seen)
+        self.assertEqual((sa, sb), (a, b))
+        self.assertIs(sa[0], sb[0])
+        self.assertEqual(budget.spent, 2 * (diff._EACH * 2 + diff._SAME * 51))
+        # one unit short, nothing is read
+        budget, seen = diff.Budget(diff._EACH * 2 + diff._SAME * 51 - 1), {}
+        with self.assertRaises(diff.Spent):
+            diff._shared(budget, a, seen)
+        self.assertEqual((budget.spent, seen), (0, {}))
+
+    def test_every_matcher_is_given_equal_items_as_one_object(self):
+        # lines, block keys, words, tokens and stripped lines: two equal items of the two
+        # sequences are the same object, so a matcher's look-ups never read their text.
+        # (A line weighed by its characters is a str: its items are single characters.)
+        # The blocks' keys hold their texts as one object each, before they are matched
+        made, keyed = [], []
+        init, opcodes = diff._Matcher.__init__, diff._opcodes
+
+        def spy(sm, a, b, budget):
+            made.append((a, b))
+            init(sm, a, b, budget)
+
+        def matched(a, b, *rest):
+            keyed.extend(k[-1] for k in a + b if isinstance(k, tuple))
+            return opcodes(a, b, *rest)
+
+        long = "word " * 30
+        before = ("# T\n\n" + long + "one\n\n" + long + "two\n\n- " + long + "\n- " + long + "\n\n| a | " + long + " |\n\n"
+                  "```\n    " + long + "\nx = 1\n" + long + "\n```\n\nmoved " + long + "\n")
+        after = ("# T\n\nmoved " + long + "\n\n" + long + "three\n\n" + long + "four\n\n- " + long + "\n\n| a | " + long
+                 + " | b |\n\n```\n" + long + "\nx = 2\n  " + long + "\n```\n")
+        with mock.patch.object(diff._Matcher, "__init__", spy), mock.patch.object(diff, "_opcodes", matched):
+            self.assertFalse(diff.diff_markdown(before, after)["too_large"])
+            self.assertFalse(diff.code_diff(before, after)["too_large"])
+        lists = [a + b for a, b in made if not isinstance(a, str)]
+        self.assertGreater(len(lists), 12)
+        self.assertGreater(len(made), len(lists))
+        self.assertGreater(len(keyed), len(set(keyed)))
+        for items in lists + [keyed]:
+            seen = {}
+            for item in items:
+                self.assertIs(seen.setdefault(item, item), item, repr(item)[:60])
+
+    def test_equal_long_words_are_read_once_however_many_blocks_they_are_weighed_against(self):
+        # Sol's cycle 2 fixture: 180 paragraphs, each one long word and two short ones, all
+        # edited, so each is weighed against 180 others. The long words are equal but were
+        # 360 objects, and each look-up of one in a matcher read it again: 32,400 times
+        # its length. Each is read once now, when the file's equal words are made one
+        # object, whatever the words' length; that pass is charged for each character.
+        read = []
+
+        class Word(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                read.append(len(self))
+                return str.__eq__(self, other)
+
+        tokens = diff._tokens
+        results = []
+        for length in (2300, 4600):
+            before, after = ("".join("\U00020000" * length + f" steady {side}{i:03d}\n\n" for i in range(180))
+                             for side in ("old", "new"))
+            ba, bb = diff.parse_blocks(before), diff.parse_blocks(after)
+            del read[:]
+            with Spy(float("inf")) as spy, mock.patch.object(diff, "_tokens", lambda s: [Word(t) for t in tokens(s)]):
+                ops = diff.align(ba, bb, diff.Budget(float("inf")))
+            self.assertEqual([o["op"] for o in ops], ["replace"] * 180)
+            # 1,080 words: the long one and "steady" are each read 359 times, once for
+            # each copy after the first, and no word is read again
+            self.assertEqual(sorted(read), [6] * 359 + [length] * 359)
+            results.append((spy.budgets[0].spent, dict(spy.by)))
+        (small, by_small), (large, by_large) = results
+        # twice the length costs what its characters cost to split and to share (as words,
+        # and as block texts), and nothing more: no step's cost is the pairs times the length
+        self.assertEqual(large - small, 360 * 2300 * (diff._WORDS + 2 * diff._SAME))
+        self.assertEqual({k for k in by_small if by_small[k] != by_large[k]}, {"words", "_shared"})
+
     def test_each_step_is_charged_its_units(self):
         # one edited paragraph between unchanged blocks, and one edited fence line
         before = "# T\n\nalpha beta gamma\n\n- one\n\n```\nx = 1\ny = 2\n```\n"
@@ -672,7 +796,15 @@ class BudgetTests(unittest.TestCase):
             # each side's paragraph and fence, to pair them
             "words": d._WORDS * 2 * (len("alpha beta gamma") + len("x = 1\ny = 2\n")),
             "_ratio": d._QUICK * (6 + 12 + 10),
-            "_pair_in_order": d._CELL * 3,  # the paragraphs, the fences, and the fence's lines
+            # the paragraphs, the fences, and the fence's lines: one pair each
+            "_pair_in_order": 3 * (d._CALL + d._CELL * 2),
+            # every list a matcher is given, its equal items made one object first: the
+            # lines (7 of each side, 41 characters), the blocks' texts (4, 32) and three
+            # keys of each side, the words of both paragraphs (3, 14) and fences (6, 6),
+            # the paragraphs' tokens (5, 16), the fences' second lines (1, 6), those lines
+            # stripped (1, 5) and their tokens (5, 5)
+            "_shared": d._EACH * 2 * (7 + 4 + 3 + 3 + 6 + 5 + 1 + 1 + 5)
+                       + d._SAME * 2 * (41 + 32 + 11 + 14 + 6 + 16 + 6 + 5 + 5),
             "_block_words": d._ROW,
             "_word_diff": d._WORDS * (2 * len("alpha beta gamma") + 2 * len("y = 2")),
             "_hunks": d._ROW * 4 + d._STRIP * 10,  # the fence's lines, and its two changed ones stripped
@@ -681,7 +813,9 @@ class BudgetTests(unittest.TestCase):
             diff.code_diff("a\nb = 1\nc\n", "a\nb = 2\nc\n")
         self.assertEqual({k: v for k, v in spy.by.items() if k != "find_longest_match"}, {
             "__init__": 4 * d._CALL + d._ITEM * (2 + 2 + 10 + 10), "_hunks": d._ROW * 6 + d._STRIP * 10,
-            "_pair_in_order": d._CELL, "_ratio": d._QUICK * 10, "_word_diff": d._WORDS * 10})
+            "_pair_in_order": d._CALL + d._CELL * 2, "_ratio": d._QUICK * 10, "_word_diff": d._WORDS * 10,
+            # the changed line of each side, then stripped, then its five tokens
+            "_shared": d._EACH * 2 * (1 + 1 + 5) + d._SAME * 2 * (6 + 5 + 5)})
         # blocks left over in two regions are weighed against each other, to find one moved and edited
         before = "# A\n\nThe quick brown fox jumps.\n\n# B\n\nOther words here.\n"
         after = "# A\n\n# B\n\nOther words here.\n\nThe quick brown fox leaps.\n"
@@ -725,12 +859,16 @@ class BudgetTests(unittest.TestCase):
 
     def test_blocks_that_cant_be_matched_are_never_aligned_coarsely(self):
         # 250 delimiter rows against 250 others: blocks that are never paired or moved, so
-        # nothing after their matching is charged. The budget can't set up their matcher:
-        # align refuses, and does not give 250 deletes and 250 inserts for nothing
+        # nothing after their matching is charged. The budget pays for the rows and for
+        # sharing the 500 texts (5 characters) and then the 500 keys (3 parts), but can't
+        # set up their matcher: align refuses, and does not give 250 deletes and 250
+        # inserts for nothing
         ba, bb = diff.parse_blocks("|---|\n" * 250), diff.parse_blocks("|:--|\n" * 250)
         self.assertEqual(len(diff.align(ba, bb)), 500)
-        with self.assertRaises(diff.Spent):
-            diff.align(ba, bb, diff.Budget(diff._ROW * 500 + diff._CALL + diff._ITEM * 500 - 1))
+        shared = 500 * (2 * diff._EACH + diff._SAME * (5 + 3))
+        with Spy() as spy, self.assertRaises(diff.Spent):
+            diff.align(ba, bb, diff.Budget(diff._ROW * 500 + shared + diff._CALL + diff._ITEM * 500 - 1))
+        self.assertEqual(spy.refused, [(diff._CALL + diff._ITEM * 500, diff._CALL + diff._ITEM * 500 - 1)])
 
     def test_repetitive_lines_are_matched_or_fall_back_within_the_budget(self):
         # every line occurs 120 times on each side: no count difference to stop early
@@ -763,31 +901,38 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual([o["op"] for o in diff.align(ba, bb)], ["equal"] + ["replace"] * 3)
         with self.assertRaises(diff.Spent):
             diff.align(ba, bb, diff.Budget(0))
-        with self.assertRaises(diff.Spent):  # it pays for matching the blocks, not for pairing them
-            diff.align(ba, bb, diff.Budget(diff._ROW * 8 + diff._CALL + diff._ITEM * 6 + diff._GROUPS * 10
-                                           + diff._SEARCH + 2 * diff._SCAN))
+        # it pays for matching the blocks (sharing their 8 texts, then the 6 keys of 3 parts
+        # that differ), not for pairing them: the first block's words are refused
+        shared = diff._EACH * (8 + 6) + diff._SAME * (sum(len(b["content"]) for b in ba + bb) + 6 * 3)
+        with Spy() as spy, self.assertRaises(diff.Spent):
+            diff.align(ba, bb, diff.Budget(diff._ROW * 8 + shared + diff._CALL + diff._ITEM * 6 + diff._GROUPS * 10
+                                           + diff._SEARCH + 4 * diff._SCAN))
+        self.assertEqual(spy.refused, [(diff._WORDS * len(ba[1]["content"]), 0)])
         self.assertEqual(diff.word_diff("a b", "a c"), [("equal", "a "), ("del", "b"), ("ins", "c")])
 
 
 class RecogniserTests(unittest.TestCase):
-    """The parser reads each line in one pass. These are the patterns it used before,
+    r"""The parser reads each line in one pass. These are the patterns it used before,
     which could take time in the square of a long line's length (a run of spaces
-    matched at two places): each recogniser gives exactly what its pattern gave."""
+    matched at two places): each recogniser gives exactly what its pattern gave,
+    but for white space. A block's lines are trimmed of spaces and tabs alone now,
+    so the patterns here have "[ \t]" where they had "\s": a control character is
+    text that a reader is shown, and a fence's opening line can't hold one."""
 
     OLD = {
         "heading": re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$"),
-        "fence": re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$"),
+        "fence": re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*([^`\s]*)[^`\x0b]*$"),
         "list": re.compile(r"^([ \t]*)([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*)|[ \t]*$)"),
         "hr": re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$"),
-        "table": re.compile(r"^\s*\|"),
-        "sep": re.compile(r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$"),
+        "table": re.compile(r"^[ \t]*\|"),
+        "sep": re.compile(r"^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$"),
         "key": re.compile(r"^([A-Za-z0-9_][\w .-]*?)\s*:(?:\s+(.*?))?\s*$"),
         "item": re.compile(r"^\s*-(?:\s+(.*?))?\s*$"),
     }
 
     @staticmethod
     def old_cells(line):
-        s = line.strip()
+        s = line.strip(" \t")
         if s.startswith("|"):
             s = s[1:]
         if s.endswith("|") and not s.endswith("\\|"):
@@ -798,12 +943,12 @@ class RecogniserTests(unittest.TestCase):
                 buf, i = buf + "\\|", i + 2
                 continue
             if s[i] == "|":
-                cells.append(buf.strip())
+                cells.append(buf.strip(" \t"))
                 buf = ""
             else:
                 buf += s[i]
             i += 1
-        return cells + [buf.strip()]
+        return cells + [buf.strip(" \t")]
 
     @staticmethod
     def old_openers(blocks):
@@ -824,14 +969,14 @@ class RecogniserTests(unittest.TestCase):
         old = self.OLD
         match = lambda name, line, groups: (lambda m: m and groups(m))(old[name].match(line))  # noqa: E731
         checks = (
-            (" \t#ax\x0b\\", lambda l: match("heading", l, lambda m: (len(m.group(1)), (m.group(2) or "").strip())), diff._heading),
+            (" \t#ax\x0b\\", lambda l: match("heading", l, lambda m: (len(m.group(1)), (m.group(2) or "").strip(" \t"))), diff._heading),
             (" \t`~a\x0bx", lambda l: match("fence", l, lambda m: (m.group(2), m.group(3))), diff._fence),
             (" \t-1.)a\x0b", lambda l: match("list", l, lambda m: m.groups()), diff._list),
             (" \t*+9)-", lambda l: match("list", l, lambda m: m.groups()), diff._list),
             (" \t-*_a", lambda l: bool(old["hr"].match(l)), diff._hr),
             (" \t|a\x0b\x1c\xa0 　", lambda l: bool(old["table"].match(l)), diff._table),
             (" \t|:-x\x0b", lambda l: "|" in l and "-" in l and bool(old["sep"].match(l)), diff._is_table_sep),
-            (" |\\a\t", self.old_cells, diff._table_cells),
+            (" |\\a\t\x0b", self.old_cells, diff._table_cells),
             (" \t:a-.#\x0b_", lambda l: match("key", l, lambda m: (m.group(1), m.group(2))), diff._fm_key),
             (" \t-a\x0b", lambda l: match("item", l, lambda m: m.group(1) or ""), diff._fm_item),
             (" \t#a\x0b", lambda v: re.sub(r"\s+#.*$", "", v),

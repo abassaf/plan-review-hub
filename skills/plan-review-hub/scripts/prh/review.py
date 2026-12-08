@@ -299,12 +299,15 @@ _MARK, _LINE, _ROW, _OUT = 400, 1500, 3300, 10
 # A file whose budget runs out has taken that work and then its plain fallback,
 # and the fallback of a large file is not small: up to 20 MB of HTML to draw, pack
 # and send, when its text is all "&" or control characters. What the fallback
-# costs depends on its size alone, so it is known before any work is done: _PLAIN
-# units for each byte the text takes as HTML (the most a byte was measured to
-# cost over a whole request, gzip included). A file's work and its fallback
-# together get _WHOLE units; the fallback's share is set aside, and the views
-# get the rest, MAX_WORK at most. Only a file whose fallback is over 3.3 MB of
-# HTML gets less than MAX_WORK; one over 7.7 MB gets none, and is shown plain.
+# costs follows from its size, so it is estimated before any work is done, from
+# the snapshots alone: _PLAIN units for each byte their text takes once escaped
+# (the most a byte was measured to cost over a whole request, gzip included).
+# It is an estimate: the page also holds the diff's own lines (its headers and
+# signs) and the page around it, and what packing costs varies with the text.
+# A file's work and its fallback together get _WHOLE units; the fallback's share
+# is set aside, and the views get the rest, MAX_WORK at most. Only a file whose
+# fallback is over 3.3 MB of HTML gets less than MAX_WORK; one over 7.7 MB gets
+# none, and is shown plain.
 _WHOLE, _PLAIN = 350000000, 45
 _CONTROLS = bytes(c for c in range(32) if c not in (9, 10)) + b"\x7f"
 
@@ -476,7 +479,6 @@ def _inline(b, budget):
                          else "<span class='chk'>&#9744;</span> ", rendered)
 
 
-_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
 _PICTURES = [(chr(c), chr(0x2400 + c)) for c in range(32) if c not in (9, 10)] + [("\x7f", "\u2421")]
 
 
@@ -485,7 +487,7 @@ def _pictures(text):
     (a NUL as ␀, a CR as ␍, DEL as ␡), one character for one. A browser would drop a
     NUL, read a CR as a line break and draw nothing for the others; a reader sees
     every one, in the views and in a plain fallback alike."""
-    if _CONTROL.search(text):
+    if diff._CONTROL.search(text):
         for char, picture in _PICTURES:
             if char in text:
                 text = text.replace(char, picture)

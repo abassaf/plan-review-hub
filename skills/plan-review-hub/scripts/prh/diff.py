@@ -56,6 +56,10 @@ _MAX_PAIRS = 40000
 #     "|" (a table cell), and _FM per character of its frontmatter;
 #   - splitting text into words, to pair blocks or to diff them: _WORDS per
 #     character;
+#   - making each distinct line, word or block text of a file one object, so
+#     that equal ones are the same object and comparing or looking one up costs
+#     the same whatever its length: _EACH per item and _SAME per character (see
+#     _shared);
 #   - setting up a matcher (difflib's SequenceMatcher, no autojunk): _CALL, and
 #     _ITEM per item of its two sequences (lines, block keys, words or
 #     characters), _QUICK per item for its quick_ratio, and, the first time it
@@ -63,8 +67,10 @@ _MAX_PAIRS = 40000
 #     four items more (what grouping costs before its first item);
 #   - each search for a longest matching run: _SEARCH, then, before each before
 #     item it scans, _SCAN and _OCC per place in the after range searched where
-#     a matching run could go on (see _Matcher);
-#   - pairing blocks or lines in order: _CELL per pair it weighs;
+#     a matching run could go on, and _CUT when the item's places have to be cut
+#     to that range (see _Matcher);
+#   - pairing blocks or lines in order: _CALL, and _CELL per pair it weighs and
+#     per old item;
 #   - stripping a changed run's lines of their indentation, once each, before
 #     they are matched and paired: _STRIP per character;
 #   - a block to align, a hunk's line, and each string of an edited block: _ROW.
@@ -75,7 +81,7 @@ _MAX_PAIRS = 40000
 MAX_WORK = 200000000
 _LINE, _CHAR, _BAR, _FM, _WORDS = 3300, 8, 250, 300, 140
 _CALL, _ITEM, _QUICK, _GROUPS, _SEARCH, _SCAN, _OCC, _CELL, _ROW = 3000, 100, 130, 500, 3000, 400, 120, 500, 1200
-_STRIP = 6
+_STRIP, _SAME, _EACH, _CUT = 6, 4, 120, 800
 _LONG = 100  # a sequence over this many items is searched by fours first
 
 # A text block or code line longer than this many characters gets no word
@@ -293,9 +299,13 @@ _HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+|$)")
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _WORD = re.compile(r"\S*")
 _LIST = re.compile(r"([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*)|[ \t]*$)")  # an item, after its indent
-_TABLE_SEP = re.compile(r"\s*:?-+:?\s*")  # one cell of a delimiter row
+_TABLE_SEP = re.compile(r"[ \t]*:?-+:?[ \t]*")  # one cell of a delimiter row
 _PIPE = re.compile(r"(?<!\\)\|")  # a cell boundary: a pipe that no backslash escapes
 _QUOTE = re.compile(r"^ {0,3}>")
+# A control character but TAB and LF. A reader is shown every one (the renderer
+# draws its control picture), so the parser never takes one for white space: it
+# trims spaces and tabs alone, and a line's ending is "\n" or CR LF, no other CR.
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def _indent_width(s):
@@ -312,14 +322,15 @@ def _heading(line):
     body = text.rstrip("#")
     if body != text and body[-1:] in (" ", "\t"):
         text = body
-    return len(m.group(1)), text.strip()
+    return len(m.group(1)), text.strip(" \t")
 
 
 def _fence(line):
     """(opening run, language) of a line that opens a fence, or None: a run of
-    backticks or tildes with no backtick after it."""
+    backticks or tildes with no backtick after it, and no control character
+    (the line is not shown, so it would not be either)."""
     m = _FENCE.match(line)
-    if not m or "`" in line[m.end():]:
+    if not m or "`" in line[m.end():] or _CONTROL.search(line, m.end()):
         return None
     return m.group(1), _WORD.match(line[m.end():].lstrip(" \t")).group()
 
@@ -348,17 +359,17 @@ def _hr(line):
 
 
 def _table(line):
-    """True for a line that starts with a pipe, after any whitespace."""
-    return line.lstrip().startswith("|")
+    """True for a line that starts with a pipe, after any spaces and tabs."""
+    return line.lstrip(" \t").startswith("|")
 
 
 def _table_cells(line):
-    s = line.strip()
+    s = line.strip(" \t")
     if s.startswith("|"):
         s = s[1:]
     if s.endswith("|") and not s.endswith("\\|"):
         s = s[:-1]
-    return [c.strip() for c in _PIPE.split(s)]
+    return [c.strip(" \t") for c in _PIPE.split(s)]
 
 
 def _block(btype, lines, first, content, **extra):
@@ -373,14 +384,14 @@ def _is_table_sep(line):
     colon at either end, between pipes; the first and last pipe are optional."""
     if "|" not in line or "-" not in line:
         return False
-    s = line.strip()
+    s = line.strip(" \t")
     s = s[1:] if s.startswith("|") else s
     s = s[:-1] if s.endswith("|") else s
     return all(_TABLE_SEP.fullmatch(c) for c in s.split("|"))
 
 
 def _table_row(line, i):
-    return _block("table_row", [line], i + 1, line.strip(), cells=_table_cells(line),
+    return _block("table_row", [line], i + 1, line.strip(" \t"), cells=_table_cells(line),
                   separator=_is_table_sep(line))
 
 
@@ -396,7 +407,8 @@ def parse_blocks(md, budget=None):
     Each block is a dict with:
       type     one of frontmatter, heading, paragraph, list_item, table_row,
                fence, quote, hr
-      text     the exact source lines of the block, joined with "\\n"
+      text     the source lines of the block, joined with "\\n" (a CR LF's CR
+               left out)
       line     1-based first line in md; end is the last line
       content  the comparable text: heading text, list item text without its
                marker, a paragraph or quote with wrapped lines joined by one
@@ -413,8 +425,11 @@ def parse_blocks(md, budget=None):
                  closed (False when the file ends inside the fence)
       frontmatter pairs (from parse_frontmatter)
 
-    Blank lines separate blocks and are not blocks themselves. Lines that wrap
-    a paragraph, list item or quote join that block. A list item's
+    Blank lines (of spaces and tabs alone) separate blocks and are not blocks
+    themselves. Lines that wrap a paragraph, list item or quote join that
+    block. Only spaces and tabs are trimmed from a line, and only the CR of a
+    CR LF is a line ending: any other control character is text, so it is in
+    the content of the block its line is in (a renderer shows it). A list item's
     continuation lines must not open another block. Nested items are separate
     blocks with a larger indent. Never raises, unless budget, which is charged
     for the parsing before it starts, can't pay for it (Spent).
@@ -422,8 +437,9 @@ def parse_blocks(md, budget=None):
     if budget:
         budget.charge(_LINE * (md.count("\n") + 1) + _CHAR * len(md) + _BAR * md.count("|"))
     raw = md.split("\n")
-    lines = raw[:-1] if raw and raw[-1] == "" else raw[:]
-    lines = [l.rstrip("\r") for l in lines]
+    # a CR is a line ending only before the "\n": one that ends the text, or comes
+    # before a CR LF, is text
+    lines = [l[:-1] if l.endswith("\r") else l for l in raw[:-1]] + ([raw[-1]] if raw[-1] else [])
 
     def exact(k1, k2):
         # md's lines k1..k2-1 as written: each with its own "\n", CRs kept
@@ -432,7 +448,7 @@ def parse_blocks(md, budget=None):
     blocks = []
     i = 0
     span = _frontmatter_span(md)
-    if span is not None:
+    if span is not None and lines[span[2] - 1] in ("---", "..."):  # (not closed by a line with a CR of its own)
         _, body, n = span
         if budget:
             budget.charge(_FM * (len(md) - len(body)))
@@ -441,7 +457,7 @@ def parse_blocks(md, budget=None):
         i = n
     while i < len(lines):
         line = lines[i]
-        if not line.strip():
+        if not line.strip(" \t"):
             i += 1
             continue
         m = _fence(line)
@@ -472,7 +488,7 @@ def parse_blocks(md, budget=None):
         if "|" in line and i + 1 < len(lines) and _is_table_sep(lines[i + 1]):
             # a table without leading pipes, found by its delimiter row
             j = i + 2
-            while j < len(lines) and lines[j].strip() and "|" in lines[j]:
+            while j < len(lines) and lines[j].strip(" \t") and "|" in lines[j]:
                 j += 1
             blocks.extend(_table_row(lines[k], k) for k in range(i, j))
             i = j
@@ -481,9 +497,9 @@ def parse_blocks(md, budget=None):
         if m:
             indent, marker, num, text = m
             j = i + 1
-            while j < len(lines) and lines[j].strip() and not _starts_block(lines[j]):
+            while j < len(lines) and lines[j].strip(" \t") and not _starts_block(lines[j]):
                 j += 1
-            parts = [text or ""] + [l.strip() for l in lines[i + 1:j]]
+            parts = [text or ""] + [l.strip(" \t") for l in lines[i + 1:j]]
             blocks.append(_block("list_item", lines[i:j], i + 1, " ".join(p for p in parts if p),
                                  indent=_indent_width(indent), ordered=num is not None,
                                  start=int(num) if num is not None else None,
@@ -492,18 +508,18 @@ def parse_blocks(md, budget=None):
             continue
         if _QUOTE.match(line):
             j = i + 1
-            while j < len(lines) and lines[j].strip() and (
+            while j < len(lines) and lines[j].strip(" \t") and (
                     _QUOTE.match(lines[j]) or not _starts_block(lines[j])):
                 j += 1
-            parts = [re.sub(r"^ {0,3}>[ ]?", "", l).strip() for l in lines[i:j]]
+            parts = [re.sub(r"^ {0,3}>[ ]?", "", l).strip(" \t") for l in lines[i:j]]
             blocks.append(_block("quote", lines[i:j], i + 1, " ".join(p for p in parts if p)))
             i = j
             continue
         j = i + 1
-        while j < len(lines) and lines[j].strip() and not _starts_block(lines[j]):
+        while j < len(lines) and lines[j].strip(" \t") and not _starts_block(lines[j]):
             j += 1
         blocks.append(_block("paragraph", lines[i:j], i + 1,
-                             " ".join(l.strip() for l in lines[i:j])))
+                             " ".join(l.strip(" \t") for l in lines[i:j])))
         i = j
     return blocks
 
@@ -515,6 +531,17 @@ _TOKEN = re.compile(r"\s+|\w+(?:['’]\w+)*|[^\w\s]+", re.UNICODE)
 
 def _tokens(s):
     return _TOKEN.findall(s)
+
+
+def _shared(budget, items, seen):
+    """items (lines, words, block texts or keys) with each distinct one as the
+    one object seen holds for it, so that two equal items of a file are the same
+    object. Comparing two, or looking one up, then costs the same whatever
+    their length; without it, each candidate a long item is weighed against
+    reads it again. The pass reads every item once, and budget is charged for it
+    first: _EACH per item and _SAME per character."""
+    budget.charge(_EACH * len(items) + _SAME * sum(map(len, items)))
+    return [seen.setdefault(x, x) for x in items]
 
 
 def _list_openers(blocks):
@@ -572,7 +599,9 @@ def _similarity(a, b, words, budget):
 
 def _ratio(a, b, budget, rough=False):
     """difflib's ratio of two sequences, charged to budget; 0.0 when it is plainly
-    below SIMILARITY. rough gives the quick_ratio, from the items' counts alone."""
+    below SIMILARITY. rough gives the quick_ratio, from the items' counts alone.
+    The charges are per item: equal items are one object (_shared), or single
+    characters."""
     if 2.0 * min(len(a), len(b)) < SIMILARITY * (len(a) + len(b)):  # real_quick_ratio
         return 0.0
     sm = _Matcher(a, b, budget)
@@ -591,7 +620,7 @@ def _pair_in_order(n, m, score, budget):
     score(x, y) rates item x against item y. Returns [(x, y, score)] in order.
     Raises Spent, having done nothing, when budget can't pay for the DP.
     """
-    budget.charge(_CELL * n * m)
+    budget.charge(_CALL + _CELL * n * (m + 1))
     sim = [[score(x, y) for y in range(m)] for x in range(n)]
     best = [[0.0] * (m + 1) for _ in range(n + 1)]
     for x in range(n - 1, -1, -1):
@@ -648,20 +677,24 @@ def align(before_blocks, after_blocks, budget=None):
     budget = budget or Budget(float("inf"))
     budget.charge(_ROW * (len(before_blocks) + len(after_blocks)))
     cache = {}  # id(block) -> word tokens; never stored on the caller's blocks
+    seen = {}  # each distinct word and block text of the two files (see _shared)
 
     def words(b):
         w = cache.get(id(b))
         if w is None:
             budget.charge(_WORDS * len(b["content"]))
-            w = cache[id(b)] = [t for t in _tokens(b["content"]) if not t.isspace()]
+            w = cache[id(b)] = _shared(budget, [t for t in _tokens(b["content"]) if not t.isspace()], seen)
         return w
+
+    def keys(blocks):
+        openers = _list_openers(blocks)
+        out = [_key(b, i in openers) for i, b in enumerate(blocks)]
+        return [k[:-1] + (text,) for k, text in zip(out, _shared(budget, [k[-1] for k in out], seen))]
 
     def movable(b):
         return b["type"] not in ("hr", "frontmatter") and not b.get("separator") and words(b)
 
-    open_a, open_b = _list_openers(before_blocks), _list_openers(after_blocks)
-    keys_a = [_key(b, i in open_a) for i, b in enumerate(before_blocks)]
-    keys_b = [_key(b, j in open_b) for j, b in enumerate(after_blocks)]
+    keys_a, keys_b = keys(before_blocks), keys(after_blocks)
     opcodes, coarse = _opcodes(keys_a, keys_b, budget)
     if coarse:
         raise Spent()
@@ -768,7 +801,8 @@ def word_diff(a, b):
 def _word_diff(a, b, budget):
     """word_diff with its work charged to budget (raises Spent)."""
     budget.charge(_WORDS * (len(a) + len(b)))
-    ta, tb = _tokens(a), _tokens(b)
+    seen = {}
+    ta, tb = _shared(budget, _tokens(a), seen), _shared(budget, _tokens(b), seen)
     sm = _Matcher(ta, tb, budget)
     raw = []  # (tag, a_text, b_text)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -849,7 +883,9 @@ class Budget:
 
 class _Matcher(difflib.SequenceMatcher):
     """A SequenceMatcher (no autojunk) whose work is charged to budget before it
-    is done: the set-up, then each longest-match search (see MAX_WORK).
+    is done: the set-up, then each longest-match search (see MAX_WORK). Its
+    charges are per item, so equal items must be one object (_shared), or as
+    short as a character.
 
     The search gives difflib's result in less work. difflib visits every place
     where an item of a is also in b, in order of a then b, and keeps the first
@@ -905,8 +941,9 @@ class _Matcher(difflib.SequenceMatcher):
         can't be extended).
 
         Charged before the work: _SEARCH, then _SCAN for each stretch or item of
-        a it takes, and _OCC per place in the b range of an item's group; in the
-        search for one item, _SCAN per item. When the budget can't pay for the
+        a it takes, _OCC per place in the b range of an item's group, and _CUT
+        when its places are cut to that range; in the search for one item, _SCAN
+        per item. When the budget can't pay for the
         next step, it is charged the work done and refuses the step (Spent)."""
         ahi = len(self.a) if ahi is None else ahi
         bhi = len(self.b) if bhi is None else bhi
@@ -926,7 +963,8 @@ class _Matcher(difflib.SequenceMatcher):
                 if js and end == i + 1:
                     if js[0] < blo or js[-1] >= top:
                         cut = bisect.bisect_left(js, blo), bisect.bisect_left(js, top)
-                    cost += _OCC * (cut[1] - cut[0] if cut else len(js))
+                        cost += _CUT
+                    cost += _OCC * (max(cut[1] - cut[0], 0) if cut else len(js))
                 if used + cost > room:
                     budget.charge(used)
                     budget.charge(cost)  # more than is left: raises Spent
@@ -972,10 +1010,11 @@ def _opcodes(a, b, budget, max_changed=None):
 
     The shared prefix and suffix are taken as unchanged first, so an edit
     next to repeated items is anchored before the repeated run (difflib can
-    place it elsewhere), and only the middle is matched. When its items
-    whose counts differ already make more than max_changed changes, or the
-    budget can't pay for matching it, the middle becomes one coarse replace
-    and coarse is True: no matching ever runs unpaid.
+    place it elsewhere), and only the middle is matched, with its equal
+    items made one object first (_shared). When its items whose counts differ
+    already make more than max_changed changes, or the budget can't pay for
+    matching it, the middle becomes one coarse replace and coarse is True: no
+    matching ever runs unpaid.
     """
     n, m = len(a), len(b)
     p = 0
@@ -991,7 +1030,8 @@ def _opcodes(a, b, budget, max_changed=None):
     elif max_changed is None or sum(((collections.Counter(ma) - collections.Counter(mb))
                                      + (collections.Counter(mb) - collections.Counter(ma))).values()) <= max_changed:
         try:
-            mid = _Matcher(ma, mb, budget).get_opcodes()
+            seen = {}
+            mid = _Matcher(_shared(budget, ma, seen), _shared(budget, mb, seen), budget).get_opcodes()
         except Spent:
             pass
     coarse = mid is None
@@ -1166,7 +1206,9 @@ def _hunks(a, b, opcodes, context, budget):
             # indentation first, so a re-indented block pairs line for line,
             # then similar lines, so an unrelated inserted line stays unpaired.
             budget.charge(_STRIP * sum(len(l["text"]) for l in olds + news))
-            so, sn = [o["text"].strip() for o in olds], [n["text"].strip() for n in news]
+            seen = {}
+            so = _shared(budget, [o["text"].strip() for o in olds], seen)
+            sn = _shared(budget, [n["text"].strip() for n in news], seen)
             runs = _Matcher(so, sn, budget).get_opcodes()
             for ptag, p1, p2, q1, q2 in runs:
                 pairs = []

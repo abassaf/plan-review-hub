@@ -280,6 +280,125 @@ class ControlCharacterTests(ReviewPageCase):
         self.assertIn("<ins class='l'>A\n</ins>last␍\n</code></pre>", out)
 
 
+    def test_a_control_character_at_a_block_boundary_shows_in_every_view(self):
+        # Sol's cycle 2 fixture: a VT and a CR before a CR LF, and a CR that ends the file.
+        # The four views are drawn from the two roots: each holds its side's characters
+        before, after = "Old\x0b\r\r\n\nTail\r", "New\x0b\r\r\n\nTail\r"
+        out = self.drawn("edges.md", before, after)
+        self.assertEqual(Roots(out).texts, {"rb": ["Old␋␍Tail␍"], "ra": ["New␋␍Tail␍"]})
+        self.assertIn("<i class='rh' data-h='Before'></i><div class='ph'></div><p class='d'>Old␋␍</p><p>Tail␍</p></div>", out)
+        self.assertIn("<i class='rh' data-h='After'></i><p class='n'>New␋␍</p><div class='g' data-t='Old␋␍'></div>"
+                      "<p>Tail␍</p></div>", out)
+        # an edited paragraph's word diff keeps them too
+        out = self.drawn("edges.md", "One two old\x0b\r\r\n", "One two new\x0b\r\r\n")
+        self.assertIn("<p class='x'>One two <del>old</del>␋␍</p>", out)
+        self.assertIn("<p class='x'>One two <del data-t='old'></del><ins>new</ins>␋␍</p>", out)
+        # the plain path: the CR of the CR LF is the line's ending, the others are shown
+        self.assertIn("<code>--- before\n+++ after\n@@ -1,3 +1,3 @@\n-Old␋␍\n+New␋␍\n \n Tail␍\n"
+                      "\\ No newline at end of file\n</code>", self.drawn("edges.md", before, after, 0))
+        # a new file, drawn and plain
+        self.assertIn("<p>New␋␍</p><p>Tail␍</p></div></div>", self.drawn("edges.md", None, after))
+        self.assertIn("<code>New␋␍\n\nTail␍</code>", self.drawn("edges.md", None, after, 0))
+        # as code, the changed line shows its line ending's CR too (a CR LF change shows)
+        self.assertEqual(Roots(self.drawn("edges.py", before, after)).texts,
+                         {"rb": ["Old␋␍␍\n\nTail␍\n"], "ra": ["New␋␍␍\n\nTail␍\n"]})
+
+    def controlled(self, rng, kind):
+        """A text with control characters at the starts and ends of its lines, inside them,
+        alone on a line and at the edges of its blocks, the lines that only shape a
+        Markdown file included. A line ends in LF, CR LF or CR CR LF; the last may
+        end in a CR, or in nothing."""
+        ctl = lambda: rng.choice(CONTROLS.replace("\t", ""))  # noqa: E731
+        word = lambda: rng.choice(("alpha", "beta gamma", "x = 1", "delta é", "word"))  # noqa: E731
+        shapes = (lambda: ["# " + word()], lambda: [word(), word()], lambda: ["- " + word(), "  " + word(), "1. " + word()],
+                  lambda: ["> " + word(), word()], lambda: ["| a | " + word() + " |", "|---|---|", "| " + word() + " | b |"],
+                  lambda: ["```py", word(), "", word(), "```"], lambda: ["---"], lambda: ["  " + word() + " \t"])
+        lines = ["---", "k: " + word(), "---"] if kind == "md" and rng.random() < .3 else []
+        for _ in range(rng.randint(3, 8)):
+            lines += rng.choice(shapes)() if kind == "md" else [word(), "    " + word()]
+            lines += [rng.choice(("", "", "", " \t", ctl(), ctl() + ctl()))]
+        out = []
+        for line in lines:
+            if rng.random() < .25:
+                line = ctl() + line
+            if rng.random() < .25:
+                line += ctl()
+            if line and rng.random() < .15:
+                at = rng.randrange(len(line))
+                line = line[:at] + ctl() + line[at:]
+            out.append(line + rng.choice(("\n", "\n", "\n", "\r\n", "\r\n", "\r\r\n")))
+        return "".join(out) + rng.choice(("", "", "end", "end\r", "end" + ctl(), ctl()))
+
+    def edited(self, rng, text):
+        """text with some lines changed, dropped and added; its first and last lines stay."""
+        lines = text.split("\n")
+        for _ in range(rng.randint(1, 4)):
+            at = rng.randrange(1, len(lines) - 1)
+            lines[at:at + 1] = rng.choice(([], [lines[at].replace("a", "o") + " new"], [lines[at], "added " + rng.choice(CONTROLS)]))
+        return "\n".join(lines)
+
+    def shows(self, shown, texts, exact, note):
+        """shown holds the picture of every control character of texts: one for each, but
+        for the CR of a CR LF, which is a line's ending (exact: it is never shown)."""
+        for char, picture in zip(CONTROLS, PICTURES):
+            if char == "\t":
+                continue
+            count, most = shown.count(picture), sum(t.count(char) for t in texts)
+            if char != "\r":
+                self.assertEqual(count, most, (note, char))
+            else:
+                least = most - sum(t.count("\r\n") for t in texts)
+                self.assertTrue(count == least if exact else least <= count <= most, (note, count, least, most))
+
+    def test_no_control_character_of_a_file_goes_unshown(self):
+        # generated Markdown, code and text. In the views each root shows every control
+        # character of its side, wherever its line went: kept, edited, moved, deleted or
+        # folded. A plain diff shows every one of the lines it holds
+        from prh import diff
+        raw = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+        pictures = str.maketrans(CONTROLS.replace("\t", ""), PICTURES.replace("\t", ""))
+        code = lambda out: _text(re.search(r"<code>(.*)</code>", out, re.S).group(1))  # noqa: E731
+
+        def plain(unified):
+            # a CR is a line's ending before its LF, and is not before the marker's
+            return re.sub(r"\r\n(?!\\ No newline at end of file\n)", "\n", unified).translate(pictures)
+
+        rng = random.Random(56)
+        kinds = {"md": 0, "py": 0, "txt": 0}
+        for case in range(300):
+            kind = ("md", "py", "txt")[case % 3]
+            path, fn = "g." + kind, diff.diff_markdown if kind == "md" else diff.code_diff
+            before = self.controlled(rng, kind)
+            after = self.edited(rng, before)
+            if before == after:
+                continue
+            kinds[kind] += 1
+            note = (case, before, after)
+            with Spy(float("inf")) as spy:
+                out = self.drawn(path, before, after)
+            self.assertIn("class='rd", out, note)
+            self.assertIsNone(raw.search(out), note)
+            texts = Roots(out).texts
+            self.shows(texts["rb"][0], [before], False, note)
+            self.shows(texts["ra"][0], [after], False, note)
+            # the plain diff: of the lines as matched, when the budget runs out at the last
+            # step, and with one replace when there is no budget
+            matched = diff.unified(before, after, fn(before, after)["line_ops"])
+            self.assertEqual(code(self.drawn(path, before, after, spy.budgets[0].spent - 1)), plain(matched), note)
+            self.assertEqual(code(self.drawn(path, before, after, 0)), plain(fn(before, after, max_changed=0)["unified"]), note)
+            # two files that differ from the first line to the last: the diff holds every line
+            sides = ["x" + before + "y", "z" + after + "w"]
+            out = self.drawn(path, sides[0], sides[1], 0)
+            self.assertIsNone(raw.search(out), note)
+            self.shows(code(out), sides, True, note)
+            # a new file, drawn and plain
+            out = self.drawn(path, None, after)
+            self.assertIsNone(raw.search(out), note)
+            self.shows(Roots(out).texts["ra"][0] if kind == "md" else code(out), [after], kind != "md", note)
+            self.shows(code(self.drawn(path, None, after, 0)), [after], True, note)
+        self.assertTrue(all(n > 90 for n in kinds.values()), kinds)
+
+
 def _text(out):
     """The text a reader sees of HTML: its tags gone and its entities read, data-t included."""
     return html.unescape(re.sub(r"<[^>]*>", "", out))
@@ -499,10 +618,10 @@ class CostTests(ReviewPageCase):
         after = ("---\ntitle: U\n---\n# Plan\n\nMoved words there.\n\nKeep **these** lines & [a link](/x).\n\n- two\n- one\n\n"
                  "| A | B |\n|---|---|\n| one | three |\n\n```\nx = 1\ny = 3\n```\n\nNew.\n")
         code = ("a = 1\nb = 2\nc = 3\n", "a = 1\nb = 20\nc = 3\nd = 4\n")
-        cases = (("f.md", before, after, {"parse_blocks", "align", "words", "__init__", "find_longest_match", "_ratio",
+        cases = (("f.md", before, after, {"parse_blocks", "align", "words", "_shared", "__init__", "find_longest_match", "_ratio",
                                            "_pair_in_order", "_block_words", "_word_diff", "_hunks", "_html", "_md",
                                            "_read", "_pair", "_md_rows", "_line_items", "_keep"}),
-                 ("f.py", code[0], code[1], {"__init__", "find_longest_match", "_ratio", "_pair_in_order", "_word_diff",
+                 ("f.py", code[0], code[1], {"_shared", "__init__", "find_longest_match", "_ratio", "_pair_in_order", "_word_diff",
                                              "_hunks", "_line_items", "_keep"}),
                  ("n.md", None, after, {"parse_blocks", "_new", "_html", "_md", "_keep"}))
         for path, a, b, steps in cases:

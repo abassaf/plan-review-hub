@@ -200,6 +200,15 @@ def single_files():
     pictures = ["".join("".join(rng56.choices(controls, k=99)) + "\n" for _ in range(20000)) for _ in range(2)]
     letters = ["".join(rng56.choices("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", k=79)) + "\n" for _ in range(20000)]
     ends = lambda text: "".join(l[:-4] + "!!!!\n" if i % 8 == 0 else l + "\n" for i, l in enumerate(text.split("\n")[:-1]))
+
+    def tailed(alphabet, tail):
+        # the review's slowest whole requests: two files of 20,000 random lines, each ending in tail
+        rng = random.Random(5904)
+        for _ in range(2):
+            text = "".join("".join(rng.choices(alphabet, k=99)) + "\n" for _ in range(20000))
+            yield text[:-(len(tail.encode("utf-8")) + 1)] + tail + "\n"
+
+    every = "".join(chr(c) for c in range(32) if c not in (9, 10)) + "\x7f"
     views = [
         ("the costliest of the 64 resumes (4,000 lines, 15% of bullets edited)", "a.md") + resume,
         ("4,000 equal list items, one replaced", "a.md") + one_changed(["- item\n"] * 4000, 2000, "- changed item\n"),
@@ -258,6 +267,9 @@ def single_files():
         ("a line of 2,000,000 bytes, its end changed", "a.md", "x" * 1999990 + " old\n", "x" * 1999990 + " new\n"),
         ("a line indented by 333,332 em spaces against 1,249 lines, and 3 MB of '&'", "a.py",
          "\u2003" * 333332 + "x\n" + "&" * 1000001 + "\n", "y\n" * 1249 + "&" * 1997499 + "\n"),
+        # each paragraph is weighed against 180: its long word is one object, read once
+        ("180 paragraphs of a 2,300-character word and two more, each edited", "a.md")
+        + tuple("".join("\U00020000" * 2300 + f" steady {side}{i:03d}\n\n" for i in range(180)) for side in ("old", "new")),
         # the work and then a large fallback: the fallback's share of the budget is set aside first
         (LETTERS, "a.py", "".join(letters), ends("".join(letters))),
         (EDITED_ENTITIES, "a.py", entities[0], ends(entities[0])),
@@ -272,6 +284,8 @@ def single_files():
          "".join("l%d\n" % (i * 7 % 100) for i in range(12000))),
         (ENTITIES, "a.py", entities[0], entities[1]),
         (CONTROLS, "a.txt", pictures[0], pictures[1]),
+        (TAILED_ENTITIES, "a.txt") + tuple(tailed("&<>", "\U0001f600" + every)),
+        (TAILED_CONTROLS, "a.txt") + tuple(tailed(every + "&<>" * 10, "\U0001f600")),
     ]
     notices = [("one line changed above 720,000 equal lines", "a.txt", "old\n" + "a\n" * 720000, "new\n" + "a\n" * 720000),
                ("1,000,000 lines changed", "a.txt", "old\n" * 1000000, "new\n" * 1000000)]
@@ -282,14 +296,17 @@ def single_files():
 # Files fetched from a server too: one that spends the whole budget and then sends
 # a small plain diff, and the plain diffs that make the largest pages, rewritten
 # (no work is done first) and with the end of every eighth line edited (the lines
-# are matched and paired, if the budget allows)
+# are matched and paired, if the budget allows); the last two were the slowest
+# whole requests of the second review
 BULLETS = "19,990 bullets, one changed"
 ENTITIES = "20,000 lines of 99 random '&', '<' and '>' rewritten (two files of 2,000,000 bytes)"
 CONTROLS = "20,000 lines of 99 random control characters, '&', '<' and '>' rewritten"
 EDITED_ENTITIES = "20,000 lines of 99 random '&', '<' and '>', the end of every eighth edited"
 EDITED_CONTROLS = "20,000 lines of 99 random control characters, '&', '<' and '>', the end of every eighth edited"
 LETTERS = "20,000 lines of 79 random letters, the end of every eighth edited"
-SERVED = (BULLETS, ENTITIES, CONTROLS, EDITED_ENTITIES, EDITED_CONTROLS, LETTERS)
+TAILED_ENTITIES = "20,000 lines of 99 random '&', '<' and '>' rewritten, the last ending in an emoji and every control character"
+TAILED_CONTROLS = "20,000 lines of 99 random control characters, '&', '<' and '>' rewritten, the last ending in an emoji"
+SERVED = (BULLETS, ENTITIES, CONTROLS, EDITED_ENTITIES, EDITED_CONTROLS, LETTERS, TAILED_ENTITIES, TAILED_CONTROLS)
 
 
 def cold_file(pdir, path, new=False):
