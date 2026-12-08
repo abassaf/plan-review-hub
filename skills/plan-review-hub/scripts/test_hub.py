@@ -818,7 +818,10 @@ class FrontmatterCard(ProjectCase):
                 ("---\na: 1\n```\n---\n```\n---\nx", f"{hr}\n<p>a: 1</p>\n<pre class='code-block'><code>---</code></pre>\n{end}"),
                 ("---\na: {b: 1}\n---\nx", f"{hr}\n<p>a: {{b: 1}}</p>\n{end}"),
                 ("---\n---\nx", f"{hr}\n{end}"), ("x\n---\na: 1\n---", "<p>x</p>\n<hr class='md-hr'>\n<p>a: 1</p>\n" + hr),
-                (" ---\na: 1\n---\nx", f"{hr}\n<p>a: 1</p>\n{end}"), ("---\na: 1 \n---\nx", f"{hr}\n<p>a: 1</p>\n{end}")):
+                (" ---\na: 1\n---\nx", f"{hr}\n<p>a: 1</p>\n{end}"), ("---\na: 1 \n---\nx", f"{hr}\n<p>a: 1</p>\n{end}"),
+                # a quoted value main renders with markup, and a comma inside a quoted list entry
+                ('---\ntitle: "**bold**"\n---\nx', f"{hr}\n<p>title: &quot;<strong>bold</strong>&quot;</p>\n{end}"),
+                ('---\ntags: ["a,b"]\n---\nx', f"{hr}\n<p>tags: [&quot;a,b&quot;]</p>\n{end}")):
             with self.subTest(source=source):
                 self.assertEqual(self.render(source), expected)
                 self.assertEqual(expected, main_markdown().md_to_html(source))
@@ -829,14 +832,22 @@ class FrontmatterCard(ProjectCase):
         values = ['"q"', '"a: b"', '"a\\q"', "'s'", "'it''s'", "plain words", "a: b", "a:", "-", "- x", "~",
                   "[a, b]", '["a a", \'b\']', "[]", "[a,,b]", "[[a]]", "{b: 1}", "**b**", "*i*", "`c`", "a # c",
                   "<b>&amp;", "[l](/u)", "x\0y", "2026-06-19", "a  b", "&", "| x", "> q", "@x", "%x", "!x", "\xa0x"]
+        # what follows the frontmatter: lists, unclosed fences, trailing empty lines and a BOM
+        bodies = ([], ["", "- a", "  - b"], ["```", "same needle"], ["```", "same needle", ""], ["```diff", "-a", "", ""],
+                  ["x", "", ""], ["\ufeffx"], ["```", "\ufeff", ""])
+        markdown = sys.modules["prh.markdown"]
         for _ in range(3000):
             lines = ["%s:%s%s" % (rng.choice(keys), rng.choice((" ", "  ", "", "\t")), rng.choice(values))
                      for _ in range(rng.randint(0, 5))]
-            source = "\n".join(["---"] + lines + [rng.choice(("---", "--- ", "***"))] + rng.choice(([], ["", "- a", "  - b"])))
-            # the rest of the document is md_to_html's, whatever it does with lists
+            source = "\n".join(["---"] + lines + [rng.choice(("---", "--- ", "***"))] + rng.choice(bodies))
+            source = rng.choice(("", "", "\ufeff")) + source + rng.choice(("", "\n", "\n\n"))  # a final newline or not
+            source = source.replace("\n", rng.choice(("\n", "\n", "\r\n", "\r")))
+            # the rest of the document is md_to_html's, whatever it does with lists. A file read
+            # turns CR LF into LF, so the text path is checked too.
             page, whole = self.render(source), serve.md_to_html(source)
             with self.subTest(source=source):
                 self.assertEqual(self.stripped(page), whole)
+                self.assertEqual(self.stripped(markdown._render_text(source)), whole)
                 self.assertEqual(page == whole, CARD not in page)
 
     def test_card_css_loads_on_a_page_with_a_card_and_on_no_other(self):
@@ -846,10 +857,14 @@ class FrontmatterCard(ProjectCase):
         write(self.plans, "a/two.md", FrontmatterCard.NOTE)
         write(self.plans, "b/plan.json", {"title": "B", "docs": ["one.md"]})
         write(self.plans, "b/one.md", "---\ntitle: **Notice**\n---\nx\n")
+        write(self.plans, "c/plan.json", {"title": "C", "docs": ["one.md", "two.md"]})  # the card second
+        write(self.plans, "c/one.md", "plain\n")
+        write(self.plans, "c/two.md", FrontmatterCard.NOTE)
         plans = serve.load_plans()
         pages = {p["id"]: serve.render_plan(p, plans, "") for p in plans}
         self.assertEqual((pages["a"].count(link), pages["a"].count(CARD)), (1, 2))
         self.assertEqual((pages["b"].count(link), pages["b"].count(CARD)), (0, 0))
+        self.assertEqual((pages["c"].count(link), pages["c"].count(CARD)), (1, 1))
         research = sys.modules["prh.pages"]  # its documents are read from <plans>/../research
         for text, count in ((FrontmatterCard.NOTE, 1), ("---\ntitle:\n---\n", 0)):
             write(self.root, "research/r.md", text)

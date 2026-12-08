@@ -360,6 +360,13 @@ MUTANTS["cardtext"] = ("scripts/prh/markdown.py", '" <br>".join(', '"<br>".join(
 MUTANTS["cardhide"] = ("assets/card.css", ".fm-hr{display:none}", ".fm-hr,.fm-k{display:none}", ["notes", "card"])
 MUTANTS["cardmove"] = ("assets/card.css", ".fm{padding", ".fm{display:grid;grid-template-columns:auto 1fr;padding",
                        ["fields", "card"])
+# Sol's two documents (#61, cycle 1): after a card, an unclosed fence keeps its last empty line,
+# so a note on the second "same needle", in later.md, stays there on both pages
+NEST["fence.md"] = "---\ntitle: x\n---\n```\nsame needle\n\n"
+NEST["later.md"] = "same needle\n"
+LATER += [("same needle", "needle", 1)]
+MUTANTS["cardjoin"] = ("scripts/prh/markdown.py", "text[len(frontmatter):])", '"\\n".join(lines[end + 1:]))',
+                       ["text", "notes"])
 
 
 def compare(browser, name, main_base, head_base, say):
