@@ -128,15 +128,16 @@ class Gate:
       ("to", base)            handled by the hub at base
       "hold"                  kept in `held` until release()
       "stored"                the hub handles it; its reply is kept in `held` until release()
+    `cids` holds an action for every request of one client id, ahead of both.
     """
 
     def __init__(self):
-        self.seen, self.plan, self.rest, self.held = [], [], "pass", []
+        self.seen, self.plan, self.rest, self.held, self.cids = [], [], "pass", [], {}
 
     def handle(self, route):
         fields = dict(urllib.parse.parse_qsl(route.request.post_data or "", keep_blank_values=True))
         self.seen.append(fields)
-        self.act(route, self.plan.pop(0) if self.plan else self.rest)
+        self.act(route, self.cids.get(fields.get("cid")) or (self.plan.pop(0) if self.plan else self.rest))
 
     def act(self, route, action, reply=None):
         if action == "pass":
@@ -606,6 +607,65 @@ def discard_fails(run):
     run.must("note-stays-with-the-reason", lambda: "Not discarded" in (tab.note("Cannot discard.") or {}).get("why", ""))
     tab.reload()
     run.must("there-after-reload", lambda: tab.waiting("Cannot discard.") and tab.stored(":q:") == entry)
+    run.must("no-script-error", not tab.errors)
+
+
+# storage that fails in one way at a time
+UNREADABLE = ("part => { window.get0 ||= Storage.prototype.getItem; Storage.prototype.getItem = function (k) {"
+              " if (k.includes(part)) throw new DOMException('unreadable'); return get0.call(this, k); }; }")
+READABLE = "() => { Storage.prototype.getItem = window.get0; }"
+NO_REMOVAL = ("() => { window.remove0 ||= Storage.prototype.removeItem;"
+              " Storage.prototype.removeItem = () => { throw new DOMException('blocked'); }; }")
+REMOVAL = "() => { Storage.prototype.removeItem = window.remove0; }"
+
+
+def discard_unsure(run):
+    tab, text = run.tab, "Written, not read back."
+    run.online_add()
+    run.gate.rest = "down"
+    # the add is written, but its read-back fails: storage may hold it
+    tab.js(UNREADABLE, ":q:")
+    tab.comment(PASSAGES[1], text)
+    run.must("says-not-saved-on-this-device", lambda: "Not saved on this device: keep this tab open" in tab.banner())
+    cid = run.gate.seen[0]["cid"]
+    tab.js(NO_REMOVAL)
+    tab.page.click(".fb-item:has-text('%s') button:has-text('Discard')" % text)
+    run.must("discard-says-why", lambda: "Not discarded" in (tab.note(text) or {}).get("why", ""))
+    tab.js(READABLE)
+    run.must("the-add-is-in-storage", len(tab.stored(":q:")) == 1)
+    # the hub saves it while the removal still fails: saved here, not sent again, and cleared at the next load
+    run.gate.rest = "pass"
+    tab.page.click(".toasts button:has-text('Retry now')")
+    run.must("saved-while-the-removal-fails", lambda: tab.saved(text))
+    sends = len(run.gate.sent(cid))
+    tab.js(REMOVAL)
+    tab.js("() => T.wake(5)")
+    run.skip(20)
+    run.quiet("not-sent-again-in-this-page", lambda: len(run.gate.sent(cid)))
+    run.must("its-key-is-still-stored", len(tab.stored(":q:")) == 1 and len(run.gate.sent(cid)) == sends)
+    tab.reload()
+    run.must("cleared-at-the-next-load", lambda: not tab.stored(":q:") and tab.saved(text))
+    run.must("one-record", sorted(run.hub.added("alpha").values()) == [1, 1] and len(run.gate.sent(cid)) == sends + 1)
+    run.must("no-script-error", not tab.errors)
+
+
+def null_reply(run):
+    tab, null = run.tab, ("reply", 200, "null")
+    run.online_add()
+    run.gate.plan = [null]
+    tab.comment(PASSAGES[1], "Answered with null.")
+    run.must("banner-could-not-save", lambda: "The hub could not save · 1 change waiting" in tab.banner())
+    cid = run.gate.seen[0]["cid"]
+    run.gate.cids[cid] = null  # and at every later try
+    tab.comment(PASSAGES[2], "The next one.")
+    run.skip(1.1)
+    run.must("next-add-drains", lambda: tab.saved("The next one."))
+    run.must("null-add-still-queued", tab.waiting("Answered with null.") and len(tab.stored(":q:")) == 1)
+    run.must("under-its-own-cid", {f["cid"] for f in run.gate.seen if f["comment"] == "Answered with null."} == {cid})
+    del run.gate.cids[cid]
+    run.skip(20)
+    run.must("saved-once-answered", lambda: tab.saved("Answered with null."))
+    run.must("each-once", sorted(run.hub.added("alpha").values()) == [1, 1, 1])
     run.must("no-script-error", not tab.errors)
 
 
@@ -1089,6 +1149,39 @@ def other_hub(run):
     run.must("no-script-error", not tab.errors)
 
 
+def pause_faults(run):
+    tab = run.tab
+    run.online_add()
+    other = run.new_hub()
+    run.gate.rest = ("to", other.base)
+    sent = lambda: len(run.gate.seen)
+    paused = lambda: "not sent: this page is from a different hub" in tab.banner()
+    # the pause cannot be written: the add leaves storage with it, so a reload has nothing to send
+    tab.js("() => { const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) {"
+           " if (k.endsWith(':pause')) throw new DOMException('full'); set.call(this, k, v); }; }")
+    tab.comment(PASSAGES[1], "Pause not stored.")
+    run.must("paused-and-says-memory-only", lambda: paused() and "Not saved on this device: keep this tab open" in tab.banner())
+    run.must("the-add-left-storage", not tab.stored(":q:") and not tab.stored(":pause"))
+    run.must("leave-asks", tab.js("() => T.leaves()"))
+    tab.reload()
+    tab.js("() => T.wake(40)")
+    run.skip(60)
+    run.quiet("nothing-sent-after-the-reload", sent)
+    run.must("one-request", sent() == 1)
+    # a stored pause that cannot be read at the next load still holds the stored add
+    tab.comment(PASSAGES[2], "Pause unreadable.")
+    run.must("paused-and-stored", lambda: paused() and len(tab.stored(":pause")) == 1 and len(tab.stored(":q:")) == 1)
+    tab.page.add_init_script("{ const get = Storage.prototype.getItem; Storage.prototype.getItem = function (k) {"
+                             " if (k.endsWith(':pause')) throw new DOMException('unreadable'); return get.call(this, k); }; }")
+    tab.reload()
+    tab.js("() => T.wake(40)")
+    run.skip(60)
+    run.quiet("held-while-the-pause-is-unreadable", sent)
+    run.must("still-two-requests", sent() == 2 and paused())
+    run.must("nothing-stored-there", other.records("alpha") == [])
+    run.must("no-script-error", not tab.errors)
+
+
 OLD_ADD = json.dumps({"u": "/anno-feedback-add", "at": "/plan/alpha", "b": {
     "page": "alpha", "hub": "HUB", "cid": "aaaaaaaaaaaaaaaaaaaaaaaa", "srckey": "alpha", "text": PASSAGES[4], "comment": "From an old build."}})
 
@@ -1158,12 +1251,13 @@ def bad_entry(run):
 CHECKS = [
     ("offline-two", offline_two), ("reply-shapes", reply_shapes), ("lost-reply", lost_reply),
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
-    ("discard", discard), ("discard-fails", discard_fails), ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
+    ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply),
+    ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
     ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
-    ("signed-out", signed_out), ("other-hub", other_hub), ("old-keys", old_keys), ("bad-entry", bad_entry)]
+    ("signed-out", signed_out), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
 # with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none
 STUB = {
     "offline-two": "banner-offline-2", "reply-shapes": "comment-replayed", "lost-reply": "replayed",
@@ -1174,7 +1268,8 @@ STUB = {
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
-    "other-hub": "banner-other-hub", "tray-reach": "banner-with-the-storage-warning", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
+    "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save",
+    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
 MUTATIONS = [
     ("a new cid for each attempt after the first", "await post(e.u, e.b)",
@@ -1187,8 +1282,11 @@ MUTATIONS = [
      "epoch || sync(); clearTimeout(timer);", "history"),
     ("2: dropped from the prefix", "HUB + ':2:'", "HUB + ':'", "old-keys"),
     ("the entry check removed", re.compile(r"if \(/\^q:.*?\) return \{k,", re.S), "return {k,", "bad-entry"),
-    ("the wrong-hub pause held in memory only", "return put('pause', '1'), rest('');",
-     "return kept.set('pause', '1'), mem.add('pause'), rest('');", "other-hub")]
+    ("the wrong-hub pause held in memory only", "put('pause', '1');",
+     "kept.set('pause', '1'), mem.set('pause', 0);", "other-hub"),
+    ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
+    ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
+    ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults")]
 
 
 def fail_line(browser, width, check, assertion):

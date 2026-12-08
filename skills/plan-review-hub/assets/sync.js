@@ -2,8 +2,9 @@
 {
 const K = 'prh:' + HUB + ':2:', P = 'pop:' + PAGE, E = 'ed:' + PAGE, ADD = '/anno-feedback-add', CUT = '/anno-removed-add';
 const OTHER = 'this page is from a different hub', CANT = 'this browser could not remove it', AUTH = 'Sign in again with the hub link';
-// kept: what the tab holds; mem: its keys that storage does not have; done: ids no list speaks for
-const kept = new Map(), mem = new Set(), q = new Map(), done = new Set(), es = () => [...q.values()];
+const SAVE = 'The hub could not save';
+// kept: what the tab holds; mem: its keys that did not read back, 1 if storage may hold one; done: ids no list speaks for
+const kept = new Map(), mem = new Map(), q = new Map(), done = new Set(), es = () => [...q.values()];
 const tiny = one('.toast small'), stack = one('.toasts') || BODY.appendChild(el('div', 'toasts')), box = el('div');
 const forget0 = forget, draw = render, evaluate = evaluateSelection;
 let hold, going, ready, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
@@ -12,12 +13,17 @@ let hold, going, ready, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, 
 const raw = k => { try { return sessionStorage.getItem(k); } catch {} };
 const parse = k => { try { return JSON.parse(kept.get(k)); } catch {} };
 const put = (k, v) => {
-  try { sessionStorage.setItem(K + k, v); } catch {}
-  kept.set(k, v); raw(K + k) === v ? mem.delete(k) : mem.add(k); banner();
+  let may = kept.has(k) && mem.get(k) !== 0;
+  try { sessionStorage.setItem(K + k, v); may = 1; } catch {}
+  kept.set(k, v);
+  const got = raw(K + k);
+  got === v ? mem.delete(k) : mem.set(k, got === null ? 0 : +(may || got != null));
+  banner();
 };
+const out = k => { try { sessionStorage.removeItem(K + k); } catch {} return raw(K + k); };
+// gone only if storage says so, or cannot say and never had it
 const del = k => {
-  try { sessionStorage.removeItem(K + k); } catch {}
-  const ok = mem.has(k) || raw(K + k) === null;
+  const got = out(k), ok = got === null || got === undefined && mem.get(k) === 0;
   if (ok) kept.delete(k), mem.delete(k), banner();
   return ok;
 };
@@ -39,7 +45,8 @@ const sync = () => {
   if (hold = !keys) return;
   for (const k of kept.keys()) if (!mem.has(k) && !keys.includes(K + k)) kept.delete(k);
   for (const key of keys) {
-    const k = key.slice(K.length), v = key.startsWith(K) && !mem.has(k) && raw(key);
+    // a pause that cannot be read is still a pause
+    const k = key.slice(K.length), v = key.startsWith(K) && !mem.has(k) && (raw(key) ?? k === 'pause');
     if (v) kept.set(k, v);
   }
   for (const [k, e] of q) if (!kept.has(k)) q.delete(k), done.add(e.id), forget0(e.id);
@@ -85,7 +92,9 @@ const rest = (s, secs) => {
   if (s) next = Date.now() + wait * 1e3, timer = setTimeout(drain, wait * 1e3);
   paint();
 };
-const drain = async now => {
+// whatever goes wrong, the loop is let go and tries again
+const drain = now => go(now).catch(() => rest(SAVE));
+const go = async now => {
   if (now) next = 0;
   if (going) return;
   sync(); clearTimeout(timer);
@@ -98,7 +107,8 @@ const drain = async now => {
   let bad = '';
   for (let e; ep === epoch && (e = es().find(e => e.p !== pass && can(e)));) {
     e.p = pass; e.on = 1; paint();
-    const [s, r] = await post(e.u, e.b), it = notes.find(x => x.id === e.id);
+    // a reply that is no object is unknown
+    const [s, got] = await post(e.u, e.b), r = got || {}, it = notes.find(x => x.id === e.id);
     // a reload, a pagehide or a later attempt took the entry
     if (ep !== epoch) return;
     e.on = 0;
@@ -108,9 +118,14 @@ const drain = async now => {
       if (r.deleted === true) forget0(e.id);
       else if (it) delete it._sync, delete it._why;
     } else if (s === 401) return rest(AUTH, 16);
-    else if (s === 409 && r.error === OTHER) return put('pause', '1'), rest('');
+    else if (s === 409 && r.error === OTHER) {
+      put('pause', '1');
+      // not stored: the adds leave storage too, so a reload has none to send
+      for (const x of es()) if (mem.has('pause') && out(x.k) === null) mem.set(x.k, 0);
+      return rest('');
+    }
     else if (r.error && r.error === r.error + '' && (s === 400 || s === 404 || s === 200 && r.ok === false)) put('e:' + e.cid, r.error);
-    else if (s) bad = 'The hub could not save';
+    else if (s) bad = SAVE;
     // no reply: to the back, so it cannot hold the rest
     else return q.delete(e.k), q.set(e.k, e), rest('Offline');
   }
