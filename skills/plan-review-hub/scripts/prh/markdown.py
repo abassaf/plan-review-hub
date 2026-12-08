@@ -457,9 +457,73 @@ _TABLE_SEP = re.compile(r"^\s*\|[\s\|\-:]+\|\s*$")
 _HR = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
 _QUOTE_MARK = re.compile(r"^\s*>\s?")
 _INLINE_SVG = re.compile(r"^!\[([^\]]*)\]\(/hub-assets/([\w.-]+\.svg)(?:\?[^)]*)?\)\s*$")
+_LIST_ITEM = re.compile(r"(\s*)(?:[-*]|(\d+)\.)\s")  # _BULLET or _OLIST: the indent, and a number
+NEST_MAX = 8  # the quotes around a run of lists plus the levels it reaches, at most, for it to nest
 
 
-def md_to_html(text):
+def _start(number):
+    """An ordered item's number: digits of any script, less its leading zeros of any script,
+    and 100 for more than two digits after them, so int() never reads a long one."""
+    for k, c in enumerate(number):
+        if int(c):
+            return int(number[k:]) if len(number) - k <= 2 else 100
+    return 0
+
+
+def _spaced(tags, k):
+    """tags with k newlines between and before them: one before each of the last k, and any
+    more before the first. So a run's text keeps the newlines main's flat lists put there."""
+    split = max(len(tags) - k, 1)
+    return "\n" * (k - len(tags) + split) + "".join(tags[:split]) + "".join("\n" + t for t in tags[split:])
+
+
+def _list_run(lines, first, end, entries, room):
+    """A run of lists, lines[first:end], that main rendered as entries (flat lists, a new one
+    at each change of kind), nested by each item's indent from the item above: or entries,
+    if it would reach more than room levels or an ordered list would end past 99. An item's
+    HTML is main's; only tags move, so the text stays main's to the character (#47)."""
+    texts = (e[4:-5] for e in entries if e[:4] == "<li>")
+    items, stack, lists, deepest = [], [], [], 0  # stack: [indent of its last item, tag, list]
+    for line in lines[first:end]:
+        m = _LIST_ITEM.match(line)
+        if not m:
+            continue  # a continuation, in its item's text already
+        at, tag, tags = len(m.group(1).expandtabs(4)), "ol" if m.group(2) else "ul", []
+        while len(stack) > 1 and at < stack[-2][0] + 2:
+            tags += ["</li>", "</%s>" % stack.pop()[1]]
+        if stack and at < stack[-1][0] + 2:  # the next item of the list above, or a list of the other kind
+            tags.append("</li>")
+            if tag == stack[-1][1]:
+                stack[-1][0] = at
+                stack[-1][2][2] += 1
+            else:
+                tags.append("</%s>" % stack.pop()[1])
+        if not stack or tag != stack[-1][1] or at >= stack[-1][0] + 2:
+            lists.append([tag, m.group(2), 1])  # its tag, first number and items
+            stack.append([at, tag, lists[-1]])
+            tags.append(lists[-1])  # its opening tag, once its items are counted
+            deepest = max(deepest, len(stack))
+        items.append((tags + ["<li>"], tag, next(texts)))
+    if deepest > room:
+        return entries
+    for lst in lists:  # an ordered list keeps its first number while it ends by 99, else counts from 1
+        first = _start(lst[1]) if lst[0] == "ol" else 1
+        first = first if first + lst[2] - 1 <= 99 else 1
+        if lst[0] == "ol" and first + lst[2] - 1 > 99:
+            return entries  # a marker past 99 may not fit at 320 px: main's flat lists
+        lst[1] = " start='%d'" % first if first != 1 else ""
+    out, last = [], None
+    for tags, tag, text in items:
+        tags = [t if isinstance(t, str) else "<{0} class='md-{0}'{1}>".format(*t) for t in tags]
+        out.append(_spaced(tags, 1 if last in (None, tag) else 3) + text)
+        last = tag
+    ends = []
+    for entry in reversed(stack):
+        ends += ["</li>", "</%s>" % entry[1]]
+    return ["".join(out) + _spaced(ends, 1)]
+
+
+def md_to_html(text, quotes=0):
     """
     Minimal Markdown → HTML.
     Block-level: ATX headings (#–####), bullet lists (- / *) with wrapped
@@ -481,6 +545,9 @@ def md_to_html(text):
     n = len(lines)
     out = []
     i = 0
+    # a run of lists may nest while the quotes around it leave room (#47). Under NEST_MAX quotes
+    # or more, the list loop is main's, but for one false test an item
+    nest, run_end, odd = quotes < NEST_MAX, -1, False
 
     is_heading = _HEADING_START.match
     is_bullet = _BULLET.match
@@ -548,7 +615,7 @@ def md_to_html(text):
             while i < n and is_quote(lines[i]):
                 q_lines.append(_QUOTE_MARK.sub("", lines[i]))
                 i += 1
-            inner = md_to_html("\n".join(q_lines))
+            inner = md_to_html("\n".join(q_lines), quotes + 1)  # an argument, not a stack frame
             out.append(f"<blockquote class='md-quote'>{inner}</blockquote>")
             continue
 
@@ -558,6 +625,10 @@ def md_to_html(text):
             ("ol", _OLIST_ITEM, str) if is_olist(line) else None)
         if listed:
             tag, item, mark = listed
+            if nest:  # a run nests if an item is indented, or an ordered list's first number is not 1
+                if i != run_end:
+                    run_first, run_out, odd = i, len(out), False
+                odd = odd or tag == "ol" and not stripped.startswith("1.")
             out.append(f"<{tag} class='md-{tag}'>")
             while i < n:
                 cur = lines[i]
@@ -566,6 +637,8 @@ def md_to_html(text):
                 mm = item.match(cur)
                 if not mm:
                     break
+                if nest and cur[:1].isspace():
+                    odd = True
                 parts = [mm.group(1).strip()]
                 i += 1
                 while i < n and lines[i].strip() and not block_starts(lines[i]):
@@ -573,6 +646,10 @@ def md_to_html(text):
                     i += 1
                 out.append(f"<li>{mark(inline(' '.join(parts)))}</li>")
             out.append(f"</{tag}>")
+            if nest:  # the run ends at a line that starts no list
+                run_end = i
+                if odd and not (i < n and (is_bullet(lines[i]) or is_olist(lines[i]))):
+                    out[run_out:] = _list_run(lines, run_first, i, out[run_out:], NEST_MAX - quotes)
             continue
 
         # horizontal rule: ---, ***, ___
@@ -676,6 +753,56 @@ def heading_ids(rendered, prefix):
     return _MD_HEADING.sub(mark, rendered), heads
 
 
+# ─── frontmatter card ──────────────────────────────────────────────────────────
+# Main renders a leading "---" block as a rule, a paragraph of its lines joined by spaces, and
+# a rule. A card is that HTML with classes, spans and line breaks added (#47): every character
+# of the text stays, visible, so notes keep their place. Frontmatter of any other shape, or
+# whose text main renders with markup, leaves main's bytes.
+
+_FM_FIELD = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):( +)(\S(?:.*\S)?)")  # at column 0, no space at the end
+_FM_QUOTED = re.compile(r"\"[^\"\\]*\"|'[^']*'")
+_FM_PLAIN = re.compile(r"""[^-?:,\[\]{}#&*!|>'"%@`\s][^"'\[\]{}#*`]*""")  # no indicator first
+
+
+def _fm_value(value, flow=False):
+    """True for a value that means its text: quoted, plain, or a flow list of those."""
+    if _FM_QUOTED.fullmatch(value):
+        return True
+    if not flow and value[:1] == "[" and value[-1:] == "]":
+        return all(_fm_value(entry.strip(), True) for entry in value[1:-1].split(","))
+    return (bool(_FM_PLAIN.fullmatch(value)) and ": " not in value and value[-1] != ":"
+            and not (flow and "," in value))
+
+
+def _card(text):
+    """(the card, the rest of the text) for a document that opens with simple frontmatter,
+    else ("", text). The rest is the text after the closing line, untouched, so it splits into
+    exactly the lines main's renderer reads there; rejoining them would lose a last empty line,
+    which an unclosed fence keeps. It is rendered on its own and joined on with a newline,
+    which is how main's whole rendering reads."""
+    if not text.startswith("---"):
+        return "", text
+    lines = text.splitlines()
+    end = lines.index("---", 1) if lines[:1] == ["---"] and "---" in lines[1:] else 0
+    fields = [_FM_FIELD.fullmatch(line) for line in lines[1:end]]
+    if not fields or not all(m and _fm_value(m.group(3)) for m in fields):
+        return "", text
+    joined = " ".join(lines[1:end])  # main's paragraph, which must hold no markup
+    if inline_md(joined) != html.escape(joined):
+        return "", text
+    spans = " <br>".join("<span class='fm-k'>%s:</span>%s<span class='fm-v%s'>%s</span>" % (
+        key, gap, " fm-title" if key == "title" else "", html.escape(value)) for key, gap, value in
+        (m.groups() for m in fields))
+    frontmatter = "".join(text.splitlines(True)[:end + 1])  # its lines with their own line breaks
+    return ("<hr class='md-hr fm-hr'>\n<p class='fm'>%s</p>\n<hr class='md-hr fm-hr'>" % spans,
+            text[len(frontmatter):])
+
+
+def _with_card(card, rendered):
+    """As main joins blocks: a newline between the card and what follows it."""
+    return card + "\n" + rendered if card and rendered else card or rendered
+
+
 # ─── render cache ──────────────────────────────────────────────────────────────
 
 # the render and outline caches take no string larger than this in memory
@@ -688,7 +815,8 @@ class _TooBig(Exception):
 
 @functools.lru_cache(maxsize=256)
 def _render_text(text):
-    rendered = md_to_html(text)
+    card, rest = _card(text)
+    rendered = _with_card(card, md_to_html(rest))  # md_to_html called here, as main did: no new frame
     if sys.getsizeof(rendered) > CACHE_MAX:
         raise _TooBig(rendered)
     return rendered
@@ -700,16 +828,17 @@ class UnreadableDocument(OSError):
 
 
 def md_file_to_html(path, encoding=None):
-    """md_to_html of a file, rendered once per distinct text, so an edit shows whatever
-    it does to the file's size, times or inode. Text that uses hub assets renders every
-    time: an inline SVG pulls in a file the text does not hold. So does text over
-    CACHE_MAX, and text whose HTML is."""
+    """md_to_html of a file, with its frontmatter as a card if it has some, rendered once per
+    distinct text, so an edit shows whatever it does to the file's size, times or inode. Text
+    that uses hub assets renders every time: an inline SVG pulls in a file the text does not
+    hold. So does text over CACHE_MAX, and text whose HTML is."""
     try:
         text = read_text(path, encoding)
     except (OSError, UnicodeDecodeError) as e:
         raise UnreadableDocument(f"could not read {path}") from e
     if "/hub-assets/" in text or sys.getsizeof(text) > CACHE_MAX:
-        return md_to_html(text)
+        card, rest = _card(text)
+        return _with_card(card, md_to_html(rest))
     try:
         return _render_text(text)
     except _TooBig as big:

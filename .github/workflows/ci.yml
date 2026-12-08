@@ -77,6 +77,15 @@ jobs:
           python .github/scripts/browser_smoke.py --stub > stub.log || true
           cat stub.log
           python .github/scripts/browser_smoke.py --check-stub stub.log
+      # The comparison's controls (#47): each mutant of head's renderer or card must fail the
+      # checks it targets, at every width in both browsers; its exit status says nothing.
+      - name: Each mutant fails the comparison checks it targets
+        run: |
+          for m in $(python .github/scripts/browser_smoke.py --list-mutants); do
+            python .github/scripts/browser_smoke.py --mutant "$m" > "$m.log" || true
+            cat "$m.log"
+            python .github/scripts/browser_smoke.py --check-mutant "$m" "$m.log"
+          done
       # The outbox and drafts (references/outbox-design.md), against real hubs.
       - name: The outbox control's output check and its mutations' text, without a browser
         run: python .github/scripts/test_outbox_smoke.py

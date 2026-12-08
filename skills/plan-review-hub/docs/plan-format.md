@@ -157,6 +157,18 @@ where a hunk ends: inside one, a line starting `---` or `+++` is a change, and o
 names a file. The colour is added by the page's
 script, so without JavaScript the fence is a plain code block.
 
+#### Lists
+
+- An item indented 2 or more columns past the item above it starts a list inside that item.
+  A tab reaches the next multiple of 4. Bullets and numbers mix at any level.
+- A numbered list starts at its first number, such as `3.`, while its last number is 99
+  or less. Otherwise it counts from 1.
+- A run of lists ends at a blank line or at a line that starts another block (a quote,
+  fence, table, heading or rule). Such a block never moves into an item.
+- Nesting is limited. A run reaches at most 8 levels together with any quotes around it.
+  A run that would go deeper, or would number a list past 99, shows each list flat, as
+  hubs before #47 did. Its text stays the same either way, so notes keep their place.
+
 #### Heading links
 
 Every heading has an id, so you can link to a section, as in
@@ -180,6 +192,46 @@ twice repeats its ids, and a link goes to the first. Two names that share both t
 above and the six characters of the hash are told apart by `-2` on the later one, so
 adding or removing one can move the other's links. Renaming a heading or a file changes
 its ids.
+
+#### Frontmatter
+
+A document that opens with simple frontmatter shows it as a card, one field a line:
+
+```
+---
+title: "Baton: a relay"
+date: "2026-06-19"
+tags: ["a a", "b"]
+---
+```
+
+A block makes a card only when all of these hold:
+
+- **Where it is.** The file's first line is exactly `---`, with nothing before it, not even a
+  space or a byte order mark. The block ends at the next line that is exactly `---`, which may
+  be the file's last line.
+- **Its lines.** At least one line comes between, and each is one field at the start of the
+  line: a key, a colon, one or more spaces and a value. A key is a letter or `_`, then any
+  letters, digits, `_` or `-`. A tab after the colon, or a space at the end of the line, means
+  no card.
+- **Its values.** Each value is one of these:
+  - quoted with `"`, with no `"` or `\` inside, or quoted with `'`, with no `'` inside;
+  - a list in brackets, split at every comma. Each entry, trimmed, is quoted as above or plain
+    with no comma, and none is empty. So a quoted entry can't hold a comma: `tags: ["a,b"]`
+    makes no card;
+  - plain. It doesn't start with any of `-?:,[]{}#&*!|>'"%@` or a backtick. It holds no quote,
+    bracket, brace, `#`, asterisk or backtick, and no colon followed by a space, and it doesn't
+    end with a colon. So `note: word:` makes no card.
+- **No inline Markdown.** The lines are read together, as one paragraph, and must format
+  nothing: bold, italics, code, a link or an image sends the block to the fallback, quoted or
+  not. So `title: "**bold**"` makes no card. One backtick inside quotes formats nothing, but
+  two quoted values that each hold one make code together, so they make no card.
+
+The card shows the text as written, quotes and brackets included, so notes keep their place.
+
+Any other block renders as ordinary Markdown, exactly as it did before #47, and what that shows
+depends on the lines. Often each `---` is a rule and the lines between are one paragraph, but a
+`---` inside a code fence is code, and an empty block (`---` and then `---`) is two rules.
 
 ### Review plans
 

@@ -54,6 +54,23 @@ def load_serve():
 serve = load_serve()
 import hubctl  # noqa: E402  (load_serve put this folder on the path)
 from prh import tokens  # noqa: E402
+from prh.pages import CARD  # noqa: E402
+
+# a byte copy of prh/markdown.py at c4d3993: the renderer notes saved before #47 were
+# anchored to, kept to compare with and never under test
+MAIN_MARKDOWN = os.path.join(HERE, "testdata", "markdown_c4d3993.py")
+MAIN_BLOB = "0a088efd480054abb5b62981ff8cb7d3af7fd049"  # its git blob id at c4d3993
+
+
+def main_markdown():
+    """The pinned renderer, loaded once as prh.markdown_c4d3993 (it imports prh.config)."""
+    name = "prh.markdown_c4d3993"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, MAIN_MARKDOWN)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
 
 
 def write(root, rel, content):
@@ -420,8 +437,10 @@ class DesignSystem(unittest.TestCase):
         # review pages alone load review.css and review.js (test_review_page checks the links)
         review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
         self.assertLessEqual(sum(review.values()), 10000, review)
+        # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
+        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
         self.assertEqual(sorted(os.listdir(ASSETS)),
-                         ["hub.css", "hub.js", "review.css", "review.js", "sync.js", "themes"])
+                         ["card.css", "hub.css", "hub.js", "review.css", "review.js", "sync.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -473,6 +492,12 @@ class MarkdownGoldens(ProjectCase):
     def check(self, source, expected):
         self.assertEqual(serve.md_to_html(source), expected)
 
+    def test_the_pinned_main_renderer_is_c4d3993s(self):
+        with open(MAIN_MARKDOWN, "rb") as f:
+            data = f.read()
+        self.assertEqual(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest(), MAIN_BLOB)
+        self.assertEqual(main_markdown().md_to_html("- a\n  - b"), "<ul class='md-ul'>\n<li>a</li>\n<li>b</li>\n</ul>")
+
     def test_headings(self):
         self.check("# One\n## Two\n### Three\n#### Four\n##### Five", "\n".join([
             "<h3 class='md-h'>One</h3>", "<h4 class='md-h'>Two</h4>",
@@ -485,11 +510,82 @@ class MarkdownGoldens(ProjectCase):
                    "<hr class='md-hr'>\n<p>next</p>")
 
     def test_nested_and_wrapped_lists(self):
-        # indented bullets are flattened into the surrounding list
-        self.check("- first item\n  wraps here\n  - nested\n- last\n\n1. one\n   wraps\n2. two", "\n".join([
-            "<ul class='md-ul'>", "<li>first item wraps here</li>", "<li>nested</li>",
-            "<li>last</li>", "</ul>",
-            "<ol class='md-ol'>", "<li>one wraps</li>", "<li>two</li>", "</ol>"]))
+        # an item indented 2 or more past the item above opens a list inside it (#47); between two
+        # items' text stand as many newlines as main's flat lists had, so notes keep their text
+        self.check("- first item\n  wraps here\n  - nested\n- last\n\n1. one\n   wraps\n2. two",
+                   "<ul class='md-ul'>\n<li>first item wraps here<ul class='md-ul'>\n<li>nested</li></ul></li>\n"
+                   "<li>last</li>\n</ul>\n<ol class='md-ol'>\n<li>one wraps</li>\n<li>two</li>\n</ol>")
+        # bullets and numbers mix at any level, one tab reaches the next multiple of 4, any white
+        # space indents (NBSP too), and a line that opens no block is the item's, as on main
+        self.check(">\t- a\n>\t\t- b\n> \t1. c",
+                   "<blockquote class='md-quote'><ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li>\n</ul>\n"
+                   "<ol class='md-ol'>\n<li>c</li></ol></li>\n</ul></blockquote>")
+        self.check("- a\n\xa0\xa0- b", "<ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li></ul></li>\n</ul>")
+        self.check("- a\nlazy\n  - b\n  more\n- c", "<ul class='md-ul'>\n<li>a lazy<ul class='md-ul'>\n"
+                   "<li>b more</li></ul></li>\n<li>c</li>\n</ul>")
+        # escaped HTML and composed inline markup stay main's, item by item
+        self.check("- <b>x</b> &amp;\n  - [*`**x**`*](https://example.com) and [*a **`![x](/i.png)`** b*](u)",
+                   "<ul class='md-ul'>\n<li>&lt;b&gt;x&lt;/b&gt; &amp;amp;<ul class='md-ul'>\n<li><a href="
+                   '"https://example.com" target="_blank" rel="noopener"><em><code><strong>x</strong></code></em></a> '
+                   'and <a href="u"><em>a <strong><code><img class="md-img" src="/i.png" alt="x" loading="lazy">'
+                   "</code></strong> b</em></a></li></ul></li>\n</ul>")
+
+    def test_an_ordered_list_keeps_its_first_number_while_it_ends_by_99(self):
+        self.check("98. a\n99. b", "<ol class='md-ol' start='98'>\n<li>a</li>\n<li>b</li>\n</ol>")
+        self.check("- x\n  98. a\n  99. b", "<ul class='md-ul'>\n<li>x\n\n<ol class='md-ol' start='98'>\n<li>a</li>\n"
+                   "<li>b</li></ol></li>\n</ul>")
+        # past 99 it counts from 1, as main does
+        self.check("99. a\n100. b", main_markdown().md_to_html("99. a\n100. b"))
+        self.check("- x\n  98. a\n  99. b\n  100. c", "<ul class='md-ul'>\n<li>x\n\n<ol class='md-ol'>\n<li>a</li>\n"
+                   "<li>b</li>\n<li>c</li></ol></li>\n</ul>")
+        # digits of any script, with zeros of any script dropped; a long number is past 99
+        self.check("- x\n  \u06600\uff17. seven\n  8. eight", "<ul class='md-ul'>\n<li>x\n\n"
+                   "<ol class='md-ol' start='7'>\n<li>seven</li>\n<li>eight</li></ol></li>\n</ul>")
+        for number in ("9" * 5000, "0" * 5000 + "1"):
+            with self.subTest(number=number[:3]):
+                self.check(number + ". a\n2. b", main_markdown().md_to_html(number + ". a\n2. b"))
+        # lists of both kinds side by side are one run, with one decision
+        self.check("1. a\n- b\n\u0667. c", "<ol class='md-ol'>\n<li>a</li>\n</ol>\n<ul class='md-ul'>\n<li>b</li>\n"
+                   "</ul>\n<ol class='md-ol' start='7'>\n<li>c</li>\n</ol>")
+
+    def test_regrouping_never_makes_a_marker_past_99(self):
+        # main draws one one-item list for each "1. top"; nested, they would be one list
+        main = main_markdown().md_to_html
+        self.check("1. top\n  - child\n" * 100, main("1. top\n  - child\n" * 100))
+        self.check("1. top\n  - child\n" * 1000, main("1. top\n  - child\n" * 1000))
+        nested = serve.md_to_html("1. top\n  - child\n" * 99)
+        self.assertEqual((nested.count("<ol"), nested.count("<li>top"), nested.count("start")), (1, 99, 0))
+
+    def test_a_run_nests_while_quotes_and_levels_come_to_at_most_8(self):
+        main, q = main_markdown().md_to_html, lambda n, text: "\n".join("> " * n + line for line in text.splitlines())
+        stairs = lambda levels: "\n".join("  " * k + "- step %d" % k for k in range(levels))  # noqa: E731
+        nested = serve.md_to_html(stairs(8))
+        self.assertEqual((nested.count("<ul"), nested.count("</li></ul>")), (8, 7))
+        for source in (stairs(9), q(1, stairs(8)), q(14, stairs(8)), q(7, "- a\n  1. b"), q(8, "3. x\n4. y"),
+                       q(9, "3. x\n4. y"), q(8, "- a\n  - b")):
+            with self.subTest(source=source):
+                self.check(source, main(source))
+        # under 7 quotes a flat run keeps a safe start
+        self.check(q(7, "3. x\n4. y"), "<blockquote class='md-quote'>" * 7 + "<ol class='md-ol' start='3'>\n<li>x</li>\n"
+                   "<li>y</li>\n</ol>" + "</blockquote>" * 7)
+        self.check(q(6, "- a\n  1. b"), "<blockquote class='md-quote'>" * 6 + "<ul class='md-ul'>\n<li>a\n\n"
+                   "<ol class='md-ol'>\n<li>b</li></ol></li>\n</ul>" + "</blockquote>" * 6)
+
+    def test_an_inline_svg_line_joins_an_item_only_as_main_s_continuation(self):
+        write(self.root, "assets/deep.svg", SVG)
+        figure = ("<figure class='md-svg'><svg viewBox=\"0 0 10 10\" xmlns=\"http://www.w3.org/2000/svg\">"
+                  "<rect width=\"10\" height=\"10\" /></svg></figure>")
+        # straight after an item, main reads the line as the item's: an <img> in its text
+        self.check("- a\n![alt](/hub-assets/deep.svg?inline)\n  \u0667. b",
+                   "<ul class='md-ul'>\n<li>a <img class=\"md-img\" src=\"/hub-assets/deep.svg?inline\" alt=\"alt\" "
+                   "loading=\"lazy\">\n\n<ol class='md-ol' start='7'>\n<li>b</li></ol></li>\n</ul>")
+        # after a blank line, the figure stands outside any run, in a quote as out of one
+        self.check("- a\n  - b\n\n![alt](/hub-assets/deep.svg?inline)\n\n  - c",
+                   "<ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li></ul></li>\n</ul>\n" + figure
+                   + "\n<ul class='md-ul'>\n<li>c</li>\n</ul>")
+        self.check("> - a\n>   - b\n>\n> ![alt](/hub-assets/deep.svg?inline)",
+                   "<blockquote class='md-quote'><ul class='md-ul'>\n<li>a<ul class='md-ul'>\n<li>b</li></ul></li>\n"
+                   "</ul>\n" + figure + "</blockquote>")
 
     def test_checkboxes(self):
         self.check("- [ ] open\n- [x] done\n- [X] also", "\n".join([
@@ -677,6 +773,195 @@ class MarkdownGoldens(ProjectCase):
                 src = f"/hub-assets/{name}?inline"
                 self.check(f"![d]({src})",
                            f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
+
+
+class FrontmatterCard(ProjectCase):
+    """A document's leading frontmatter shows as a card (#47): main's rule, paragraph and rule
+    with classes, spans and line breaks added, so every character of main's text is there."""
+    NOTE = ('---\ntitle: "Baton: a relay"\ndate: "2026-06-19"\ntags: ["a a", "b"]\nrepo: plan-review-hub\n---\n'
+            "# Field note\n\n- one\n  - two\n")
+
+    def render(self, text):
+        markdown = sys.modules["prh.markdown"]
+        markdown._render_text.cache_clear()
+        return markdown.md_file_to_html(write(self.root, "doc.md", text))
+
+    @staticmethod
+    def stripped(page):
+        """A card's page with what the card adds taken out: main's bytes, if it kept the text."""
+        page = re.sub(r"<span class='fm-[kv][^']*'>|</span>", "", page.replace(" <br>", " "))
+        return page.replace(" class='md-hr fm-hr'", " class='md-hr'").replace("<p class='fm'>", "<p>")
+
+    def test_a_field_note_s_frontmatter_shows_as_a_card(self):
+        key = "<span class='fm-k'>%s:</span> <span class='fm-v%s'>%s</span>"
+        card = ("<hr class='md-hr fm-hr'>\n<p class='fm'>" + " <br>".join([
+            key % ("title", " fm-title", "&quot;Baton: a relay&quot;"), key % ("date", "", "&quot;2026-06-19&quot;"),
+            key % ("tags", "", "[&quot;a a&quot;, &quot;b&quot;]"), key % ("repo", "", "plan-review-hub")])
+            + "</p>\n<hr class='md-hr fm-hr'>")
+        self.assertEqual(self.render(self.NOTE), card + "\n" + serve.md_to_html("# Field note\n\n- one\n  - two\n"))
+        self.assertEqual(self.stripped(card), main_markdown().md_to_html(self.NOTE.split("# Field")[0]))
+        # as the whole document, and with hub assets, which are never cached
+        self.assertEqual(self.render(self.NOTE.split("# Field")[0]), card)
+        page = self.render(self.NOTE + "![d](/hub-assets/none.svg)\n")
+        self.assertTrue(page.startswith(card + "\n<h3"), page)
+
+    def test_the_text_after_the_card_is_rendered_as_written(self):
+        # Sol's case (#61, cycle 1): an unclosed fence keeps its last empty line, as on main.
+        # Rejoining the lines after the card lost it, so a note after it moved.
+        source = "---\ntitle: x\n---\n```\nsame needle\n\n"
+        code = "<pre class='code-block'><code>same needle\n</code></pre>"
+        self.assertTrue(self.render(source).endswith("<hr class='md-hr fm-hr'>\n" + code))
+        self.assertEqual(self.stripped(self.render(source)), main_markdown().md_to_html(source))
+        markdown = sys.modules["prh.markdown"]  # text with CR LF, a BOM or no final newline
+        for text in (source.replace("\n", "\r\n"), source + "\n", source + "\ufeffx", source[:-2], source + "\r"):
+            with self.subTest(text=text):
+                self.assertEqual(self.stripped(markdown._render_text(text)), main_markdown().md_to_html(text))
+
+    def test_every_branch_of_the_file_entry_point_keeps_the_text_after_the_card(self):
+        # md_file_to_html renders text with hub assets, or over CACHE_MAX, on its own, and other
+        # text through _render_text's cache, which misses, hits or renders past CACHE_MAX. Sol
+        # (#61, cycle 2) put the rejoin back on one branch and only the browser noticed, so the
+        # cycle 1 tail goes through the file on each, and the cache's counts show which one ran.
+        markdown, main = sys.modules["prh.markdown"], main_markdown()
+        tail, code = "```\nsame needle\n\n", "<pre class='code-block'><code>same needle\n</code></pre>"
+        cases = (  # branch, value, what comes before the tail, change in (misses, hits, cached)
+            ("hub assets", "/hub-assets/name", "", (0, 0, 0)), ("text over CACHE_MAX", "x", "words\n" * 30000, (0, 0, 0)),
+            ("a cache miss", "x", "", (1, 0, 1)), ("a cache hit", "x", "", (0, 1, 0)),
+            ("HTML over CACHE_MAX", "x", "&" * 30000 + "\n", (1, 0, 0)))
+        markdown._render_text.cache_clear()
+        for branch, value, body, change in cases:
+            source = "---\ntitle: %s\n---\n%s%s" % (value, body, tail)
+            with self.subTest(branch=branch):
+                path, before = write(self.root, "doc.md", source), markdown._render_text.cache_info()
+                page = markdown.md_file_to_html(path)  # as a plan's document is read
+                after = markdown._render_text.cache_info()
+                self.assertEqual((after.misses - before.misses, after.hits - before.hits,
+                                  after.currsize - before.currsize), change)
+                self.assertTrue(CARD in page and page.endswith(code), page[-200:])
+                self.assertEqual(self.stripped(page), main.md_to_html(source))
+                self.assertEqual(markdown.md_file_to_html(path, "utf-8"), page)  # as a research document is
+        # a card whose closing line ends the file, on the cached branch and the uncached one
+        card = ("<hr class='md-hr fm-hr'>\n<p class='fm'><span class='fm-k'>title:</span> "
+                "<span class='fm-v fm-title'>%s</span></p>\n<hr class='md-hr fm-hr'>")
+        for value in ("x", "/hub-assets/name"):
+            with self.subTest(value=value):
+                self.assertEqual(self.render("---\ntitle: %s\n---" % value), card % value)
+
+    # each field docs/plan-format.md shows in code, and whether it makes a card
+    DOC_FIELDS = {'tags: ["a,b"]': False, "note: word:": False, 'title: "**bold**"': False}
+    # what it says in words: a phrase from it, and the sources that phrase answers for
+    DOC_WORDS = (
+        ("The file's first line is exactly `---`",
+         [("---x\na: 1\n---\nx\n", False), ("----\na: 1\n---\nx\n", False), ("--- \na: 1\n---\nx\n", False)]),
+        ("not even a space or a byte order mark", [(" ---\na: 1\n---\n", False), ("\ufeff---\na: 1\n---\n", False)]),
+        ("which may be the file's last line", [("---\na: 1\n---", True)]),
+        ("a colon, one or more spaces and a value", [("---\na:  1\n---\n", True)]),
+        ("A key is a letter or `_`, then any letters, digits, `_` or `-`.",
+         [("---\n_k-2: v\n---\n", True), ("---\n2k: v\n---\n", False)]),
+        ("A tab after the colon, or a space at the end of the line, means no card.",
+         [("---\na:\t1\n---\n", False), ("---\na: 1 \n---\n", False)]),
+        ("quoted with `\"`, with no `\"` or `\\` inside, or quoted with `'`, with no `'` inside",
+         [('---\na: "x: y"\n---\n', True), ('---\na: "x\\y"\n---\n', False), ("---\na: 'it''s'\n---\n", False)]),
+        ("and none is empty", [("---\ntags: [a, \"b c\"]\n---\n", True), ("---\ntags: [a,,b]\n---\n", False)]),
+        ("It doesn't start with any of `-?:,[]{}#&*!|>'\"%@` or a backtick.",
+         [("---\na: -x\n---\n", False), ("---\na: %x\n---\n", False), ("---\na: x-\n---\n", True)]),
+        ("It holds no quote, bracket, brace, `#`, asterisk or backtick, and no colon followed by a space",
+         [("---\na: x # y\n---\n", False), ("---\na: x: y\n---\n", False)]),
+        ("One backtick inside quotes formats nothing, but two quoted values that each hold one make code together",
+         [('---\na: "x ` y"\n---\n', True), ('---\na: "x ` y"\nb: "z ` w"\n---\n', False)]),
+        ("a `---` inside a code fence is code", [("---\na: 1\n```\n---\n```\n---\nx", False)]),
+        ("an empty block (`---` and then `---`) is two rules", [("---\n---\nx", False)]))
+
+    def test_every_example_the_docs_give_renders_as_they_say(self):
+        # Sol (#61, cycle 2): the docs drifted from the code twice. Every field they show in code
+        # needs a golden here, the card they show is the design note's HTML, and each rule they
+        # state in words is pinned beside the phrase that states it.
+        def read(*rel):
+            with open(os.path.join(HERE, "..", *rel), encoding="utf-8") as f:
+                return f.read()
+        docs, main = read("docs", "plan-format.md"), main_markdown()
+        section = docs[docs.index("#### Frontmatter\n"):docs.index("### Review plans\n")]
+        example = re.search(r"\n```\n(---\n.*?\n---\n)```\n", section, re.S).group(1)
+        self.assertIn("```html\n%s\n```" % self.render(example), read("references", "lists-and-card-design.md"))
+        self.assertEqual(set(re.findall(r"`([A-Za-z_][\w-]*: [^`]*)`", section)), set(self.DOC_FIELDS))
+        cases = [("---\n%s\n---\nx\n" % field, card) for field, card in self.DOC_FIELDS.items()]
+        words = " ".join(section.split())
+        for phrase, sources in self.DOC_WORDS:
+            self.assertIn(phrase, words)
+            cases += sources
+        for source, card in cases:
+            with self.subTest(source=source):
+                page = self.render(source)
+                self.assertEqual(CARD in page, card)
+                self.assertEqual(self.stripped(page) if card else page, main.md_to_html(source))
+        # the fallback's two cases show what the words say: code, and two rules
+        self.assertIn("<pre class='code-block'><code>---</code></pre>", self.render("---\na: 1\n```\n---\n```\n---\nx"))
+        self.assertEqual(self.render("---\n---\nx"), "<hr class='md-hr'>\n<hr class='md-hr'>\n<p>x</p>")
+
+    def test_anything_else_is_main_s_bytes(self):
+        hr, end = "<hr class='md-hr'>", "<hr class='md-hr'>\n<p>x</p>"
+        for source, expected in (
+                # #47's five: markup, no value, an empty entry, a bare indicator, an escape
+                ("---\ntitle: **Notice**\n---\nx", f"{hr}\n<p>title: <strong>Notice</strong></p>\n{end}"),
+                ("---\ntitle:\n---\nx", f"{hr}\n<p>title:</p>\n{end}"),
+                ("---\ntags: [a,,b]\n---\nx", f"{hr}\n<p>tags: [a,,b]</p>\n{end}"),
+                ("---\nkind: -\n---\nx", f"{hr}\n<p>kind: -</p>\n{end}"),
+                ('---\nnote: "a\\q"\n---\nx', f"{hr}\n<p>note: &quot;a\\q&quot;</p>\n{end}"),
+                # a "---" inside a fence, and a flow mapping
+                ("---\na: 1\n```\n---\n```\n---\nx", f"{hr}\n<p>a: 1</p>\n<pre class='code-block'><code>---</code></pre>\n{end}"),
+                ("---\na: {b: 1}\n---\nx", f"{hr}\n<p>a: {{b: 1}}</p>\n{end}"),
+                ("---\n---\nx", f"{hr}\n{end}"), ("x\n---\na: 1\n---", "<p>x</p>\n<hr class='md-hr'>\n<p>a: 1</p>\n" + hr),
+                (" ---\na: 1\n---\nx", f"{hr}\n<p>a: 1</p>\n{end}"), ("---\na: 1 \n---\nx", f"{hr}\n<p>a: 1</p>\n{end}"),
+                # a quoted value main renders with markup, and a comma inside a quoted list entry
+                ('---\ntitle: "**bold**"\n---\nx', f"{hr}\n<p>title: &quot;<strong>bold</strong>&quot;</p>\n{end}"),
+                ('---\ntags: ["a,b"]\n---\nx', f"{hr}\n<p>tags: [&quot;a,b&quot;]</p>\n{end}")):
+            with self.subTest(source=source):
+                self.assertEqual(self.render(source), expected)
+                self.assertEqual(expected, main_markdown().md_to_html(source))
+
+    def test_fuzzed_frontmatter_keeps_main_s_text(self):
+        rng = random.Random(4703)
+        keys = ["title", "date", "tags", "x-y", "_k", "2k", "a b", "", "Title"]
+        values = ['"q"', '"a: b"', '"a\\q"', "'s'", "'it''s'", "plain words", "a: b", "a:", "-", "- x", "~",
+                  "[a, b]", '["a a", \'b\']', "[]", "[a,,b]", "[[a]]", "{b: 1}", "**b**", "*i*", "`c`", "a # c",
+                  "<b>&amp;", "[l](/u)", "x\0y", "2026-06-19", "a  b", "&", "| x", "> q", "@x", "%x", "!x", "\xa0x"]
+        # what follows the frontmatter: lists, unclosed fences, trailing empty lines and a BOM
+        bodies = ([], ["", "- a", "  - b"], ["```", "same needle"], ["```", "same needle", ""], ["```diff", "-a", "", ""],
+                  ["x", "", ""], ["\ufeffx"], ["```", "\ufeff", ""])
+        markdown = sys.modules["prh.markdown"]
+        for _ in range(3000):
+            lines = ["%s:%s%s" % (rng.choice(keys), rng.choice((" ", "  ", "", "\t")), rng.choice(values))
+                     for _ in range(rng.randint(0, 5))]
+            source = "\n".join(["---"] + lines + [rng.choice(("---", "--- ", "***"))] + rng.choice(bodies))
+            source = rng.choice(("", "", "\ufeff")) + source + rng.choice(("", "\n", "\n\n"))  # a final newline or not
+            source = source.replace("\n", rng.choice(("\n", "\n", "\r\n", "\r")))
+            # the rest of the document is md_to_html's, whatever it does with lists. A file read
+            # turns CR LF into LF, so the text path is checked too.
+            page, whole = self.render(source), serve.md_to_html(source)
+            with self.subTest(source=source):
+                self.assertEqual(self.stripped(page), whole)
+                self.assertEqual(self.stripped(markdown._render_text(source)), whole)
+                self.assertEqual(page == whole, CARD not in page)
+
+    def test_card_css_loads_on_a_page_with_a_card_and_on_no_other(self):
+        link = "/assets/card.css?v="
+        write(self.plans, "a/plan.json", {"title": "A", "docs": ["one.md", "two.md"]})
+        write(self.plans, "a/one.md", FrontmatterCard.NOTE)
+        write(self.plans, "a/two.md", FrontmatterCard.NOTE)
+        write(self.plans, "b/plan.json", {"title": "B", "docs": ["one.md"]})
+        write(self.plans, "b/one.md", "---\ntitle: **Notice**\n---\nx\n")
+        write(self.plans, "c/plan.json", {"title": "C", "docs": ["one.md", "two.md"]})  # the card second
+        write(self.plans, "c/one.md", "plain\n")
+        write(self.plans, "c/two.md", FrontmatterCard.NOTE)
+        plans = serve.load_plans()
+        pages = {p["id"]: serve.render_plan(p, plans, "") for p in plans}
+        self.assertEqual((pages["a"].count(link), pages["a"].count(CARD)), (1, 2))
+        self.assertEqual((pages["b"].count(link), pages["b"].count(CARD)), (0, 0))
+        self.assertEqual((pages["c"].count(link), pages["c"].count(CARD)), (1, 1))
+        research = sys.modules["prh.pages"]  # its documents are read from <plans>/../research
+        for text, count in ((FrontmatterCard.NOTE, 1), ("---\ntitle:\n---\n", 0)):
+            write(self.root, "research/r.md", text)
+            self.assertEqual(research.render_doc(research.load_research_docs()[0], "").count(link), count)
 
 
 # ─── page frame ──────────────────────────────────────────────────────────────
@@ -3324,8 +3609,8 @@ class InProcess(ProjectCase):
                 self.assertEqual(seen, [2])
 
 
-def spawn(root, *flags, env_extra=None, log_name="server.log"):
-    """Start serve.py on a free port; (process, log path)."""
+def spawn(root, *flags, env_extra=None, log_name="server.log", script=SERVE):
+    """Start serve.py (or script) on a free port; (process, log path)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLAN_HUB_")}
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"  # the log holds every line written before a kill
@@ -3333,7 +3618,7 @@ def spawn(root, *flags, env_extra=None, log_name="server.log"):
     log = os.path.join(root, log_name)
     with open(log, "wb") as out:
         proc = subprocess.Popen(
-            [sys.executable, SERVE, "--port", "0", "--plans", os.path.join(root, "plans"),
+            [sys.executable, script, "--port", "0", "--plans", os.path.join(root, "plans"),
              "--state", os.path.join(root, "state"), "--source", "generic"] + list(flags),
             env=env, stdout=out, stderr=subprocess.STDOUT)
     return proc, log
@@ -3361,9 +3646,9 @@ def stop_server(proc):
         raise errors[0]
 
 
-def launch(case, root, *flags, env_extra=None):
+def launch(case, root, *flags, env_extra=None, script=SERVE):
     """A running server, stopped when the test ends; (process, port, log path)."""
-    proc, log = spawn(root, *flags, env_extra=env_extra)
+    proc, log = spawn(root, *flags, env_extra=env_extra, script=script)
     case.addCleanup(stop_server, proc)
     deadline = time.time() + 5
     while True:
