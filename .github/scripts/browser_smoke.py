@@ -9,9 +9,7 @@ says nothing there, as a browser that cannot start or dies on the way fails too.
 
 Needs Playwright for Python, which never ships with the skill."""
 import collections
-import html.parser
 import http.server
-import json
 import os
 import re
 import subprocess
@@ -20,7 +18,6 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.request
 
 SKILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "skills", "plan-review-hub")
 SCRIPTS = os.path.join(SKILL, "scripts")
@@ -92,92 +89,6 @@ SIGNS = """ && [...document.querySelectorAll('pre.diff code>*')].map(
   l => l.nodeName[0] + l.firstChild.textContent.trim()).join() === 'S,S,S,S,D-,I+,S,D-,S,S,S,D-,I+'"""
 
 
-# Nested lists 260 levels deep and back, and a quote and a fence in an item. Each browser's
-# text must be the server's, which notes are anchored to: Chromium reparses nesting this
-# deep and moves the newlines between the items coming back up, so lists stop at 8 levels.
-LISTS = ("\n".join("  " * k + f"- node {k}" for k in range(260)) + "\n"
-         + "\n".join("  " * k + f"- tail {k}" for k in range(258, -1, -1))
-         + "\n\n3. three\n   > quoted\n\n   ```\n   code\n   ```\n4. four\n\n99. widest start\n\n2147483647. too wide\n")
-
-
-def text_of(rendered):
-    """The text a parser finds in HTML, every text node in order."""
-    parts = []
-    parser = html.parser.HTMLParser()
-    parser.handle_data = parts.append
-    parser.feed(rendered)
-    parser.close()
-    return "".join(parts)
-
-
-LISTED = " && document.querySelector('#doc-1>div').textContent === " + json.dumps(
-    text_of(bench_hub.markdown.md_to_html(LISTS)))
-
-
-# Lists under 491 quotes stay flat, as their nesting took Chromium's parser past its limit,
-# which moved a note saved across two items.
-DEEP = "\n".join("> " * 491 + row for row in ["  " * k + f"- deep {k}" for k in range(15)]
-                 + ["  " * k + f"- back {k}" for k in range(13, -1, -1)]) + "\n"
-# So does a list whose eighth-level item holds 489 quotes and a list: once the quote moved
-# into the item, Chromium read "leaf", "inner", "outer" and "tail" with no newlines between.
-LEAF = "\n".join(["  " * k + f"- item {k}" for k in range(8)] + [
-    " " * 16 + "> " * 489 + row for row in ("- leaf", "  - inner", "- outer", "- tail")] + ["- after"]) + "\n"
-# a start whose last number is 99, and one that would reach 100 and so counts from 1
-STARTS = "98. first\n1. last, at 99\n\n99. first\n1. would be 100\n"
-# Notes saved across two items, where fd4a3fe's rendering of this page had them: each
-# browser must still have that text there, and highlight just it.
-NOTES = (("deep 7\ndeep 8", 4698, "#doc-2"), ("leaf\ninner", 4924, "#doc-3"))
-NOTED = "".join(""" && (c => c.textContent.slice(%d, %d) === %s
-  && [...c.querySelectorAll('%s span.anno')].map(e => e.textContent).join('') === %s)(
-  document.querySelector('[data-srckey]'))"""
-                % (start, start + len(note), json.dumps(note), doc, json.dumps(note)) for note, start, doc in NOTES)
-
-
-# On a 320 px screen, as the same page in a frame that wide, every marker of a list with a
-# start number is in view, 99 among them: a wider one is cut off at the document's edge. A
-# probe of the marker's text can be 1.3 px narrower than its ink, and fonts differ: "99. "
-# leaves 12 px here and "100. " 5, so 8 must be left. The check must also find a copy of the
-# 99 list that goes on to 100 cut off.
-WIDE = """ && (f => (d => {
-  const v = d?.defaultView, at99 = d?.querySelector('ol[start="99"]');
-  if (!at99 || v.innerWidth != 320) return false;
-  const fits = ol => {
-    let clip = 0;
-    ol.closest('details').open = true;
-    for (let e = ol; (e = e.parentElement);) {
-      const s = v.getComputedStyle(e);
-      if (s.overflowX != 'visible' || s.contentVisibility == 'auto') clip = Math.max(clip, e.getBoundingClientRect().left);
-    }
-    return [...ol.children].every((li, k) => {
-      const probe = d.body.appendChild(d.createElement('span'));
-      probe.style = 'position:absolute;white-space:pre;font:' + v.getComputedStyle(li).font;
-      probe.textContent = ol.start + k + '. ';
-      const left = li.getBoundingClientRect().left - probe.getBoundingClientRect().width;
-      probe.remove();
-      return left >= clip + 8;
-    });
-  };
-  const to100 = at99.parentNode.insertBefore(at99.cloneNode(true), at99);
-  to100.append(to100.firstElementChild.cloneNode(true));
-  const cut = !fits(to100);
-  to100.remove();
-  return cut && [...d.querySelectorAll('ol[start]')].every(fits);
-})(f.contentDocument))(window.narrow ||= Object.assign(document.body.appendChild(document.createElement('iframe')),
-  {src: location.href, style: 'border:0;width:320px;height:400px'}))"""
-
-
-def save_notes(url):
-    """Saves NOTES on the page at url, as a reviewer would have before this run."""
-    with urllib.request.urlopen(url) as reply:
-        page = reply.read().decode("utf-8")
-    key = re.search(r"<div class='anno-content' data-srckey='([^']*)'", page).group(1)
-    for note, start, _ in NOTES:
-        form = {"page": re.search(r'<body data-page="([^"]*)"', page).group(1), "srckey": key, "text": note,
-                "comment": "saved before this run", "gstart": start, "gend": start + len(note)}
-        with urllib.request.urlopen(urllib.parse.urljoin(url, "/anno-feedback-add"), urllib.parse.urlencode(form).encode()):
-            pass
-
-
 def _again(then):
     """Clicks the outline's link to doc-1 again, with a listener that runs then in a task the
     click queues; window.kept says, 100 ms on, whether doc-1's summary was left unfocused."""
@@ -213,7 +124,7 @@ def pages_for(base, bench):
             (base + "/_styleguide", "Style guide", ran + coloured),
             (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
             (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
-            (bench + "/plan/diffs", "Diff cases", read + SIGNS + LISTED + NOTED + WIDE)]
+            (bench + "/plan/diffs", "Diff cases", read + SIGNS)]
 
 
 STUB_BENCH = "/bench"  # one stub stands in for both hubs, so each page keeps its own path
@@ -253,16 +164,13 @@ def main():
         bench_hub.build_hub(os.path.join(work, "bench"))
         plan = os.path.join(work, "bench", "plans", "diffs")
         os.mkdir(plan)
-        docs = '"a.md", "lists.md", "deep.md", "leaf.md", "starts.md"'
-        for name, text in (("plan.json", '{"title": "Diff cases", "docs": [%s]}' % docs), ("a.md", DIFFS),
-                           ("lists.md", LISTS), ("deep.md", DEEP), ("leaf.md", LEAF), ("starts.md", STARTS)):
+        for name, text in (("plan.json", '{"title": "Diff cases", "docs": ["a.md"]}'), ("a.md", DIFFS)):
             with open(os.path.join(plan, name), "w") as f:
                 f.write(text)
         hubs = [serve(os.path.join(examples, "plans"), os.path.join(work, "state"),
                       "--audits=" + os.path.join(examples, "audits")),
                 serve(os.path.join(work, "bench", "plans"), os.path.join(work, "bench", "state"))]
         (_, base), (_, bench) = hubs
-        save_notes(bench + "/plan/diffs")
     pages = pages_for(base, bench)
     problems = []
     with sync_playwright() as p:

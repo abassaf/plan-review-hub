@@ -215,8 +215,6 @@ h4.md-h{font-size:16px}
 .spec-section p,.prose p,.md-ul,.md-ol{margin:0 0 12px}
 .md-ul,.md-ol{padding-left:22px}
 .md-ul li,.md-ol li{margin:4px 0}
-li>.md-ul,li>.md-ol{margin:4px 0 0;padding-left:18px}
-li li li li li>:is(.md-ul,.md-ol){padding-left:6px}
 .md-quote{margin:12px 0;padding:2px 14px;border-left:3px solid var(--border)}
 .md-table{display:block;max-width:100%;margin:12px 0;overflow-x:auto;border-collapse:collapse}
 .md-table th,.md-table td{padding:6px 10px;border:1px solid var(--border);text-align:left;vertical-align:top}
