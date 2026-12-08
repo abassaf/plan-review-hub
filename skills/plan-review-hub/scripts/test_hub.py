@@ -2184,9 +2184,9 @@ class Encoding(ProjectCase):
 
     def test_a_theme_is_read_in_the_locale_s_encoding_as_before(self):
         # not UTF-8 first, as read_text does by default: that would change what loads
-        theme = os.path.join(self.root, "theme.css")
+        theme, raw = os.path.join(self.root, "theme.css"), "/* caf\u00e9 */".encode("utf-8")
         with open(theme, "wb") as fh:
-            fh.write("/* caf\u00e9 */".encode("utf-8"))
+            fh.write(raw)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("PLAN_HUB_", "PYTHONUTF8", "PYTHONIOENCODING", "LC_"))}
         env.update(LC_ALL="en_US.ISO8859-1", LANG="en_US.ISO8859-1")
@@ -2196,7 +2196,11 @@ class Encoding(ProjectCase):
         encoding, css = json.loads(done.stdout.decode("ascii").splitlines()[-1])
         if "utf" in encoding.lower().replace("-", ""):
             self.skipTest("no non-UTF-8 locale on this machine")
-        self.assertEqual(css, "/* caf\u00c3\u00a9 */")
+        try:
+            expected = raw.decode(encoding)  # ISO 8859-1 where the machine has it
+        except UnicodeDecodeError:  # ASCII where it does not: unreadable before, missing now
+            expected = ""
+        self.assertEqual(css, expected)
 
 
 class Receipts(ProjectCase):
