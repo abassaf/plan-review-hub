@@ -8,7 +8,8 @@ error, sync.js or not.
 
 --stub serves an empty sync.js, the control: --check-stub FILE passes only when that run's
 output holds, once each and no other, the line of the one assertion each check names in
-STUB. The editor fix is in hub.js, so "editor-fix" has no line there.
+STUB, and no browser error. The editor fix is in hub.js, so "editor-fix" has no line there:
+it must pass, in each browser at each width.
 
 --mutations serves sync.js with one rule broken at a time; each must fail its named check.
 
@@ -1227,6 +1228,43 @@ def retry_caret(run):
     run.must("no-script-error", not tab.errors)
 
 
+# every request of the page: when it was made by the page's clock, and how many are over
+RECORD = ("() => { const real = fetch; window.calls = []; window.over = 0; window.fetch = (u, o) => {"
+          " calls.push([Date.now(), u.split('?')[0]]); return real(u, o).finally(() => { over++; }); }; }")
+
+
+def backoff(run):
+    """Offline, the hub is asked again after 1, 2, 4, 8 and 16 s, then every 16 s: /healthz first, and no add while it fails."""
+    tab = run.tab
+    run.online_add()
+    health = run.gate_for(r"/healthz")
+    run.gate.rest = "down"
+    health.plan = ["down", ("reply", 503, "{}")] * 3  # no reply, or one that is not a 200
+    # the page's clock stands still from here: each wait is exact, and a timer fires only when the check moves it
+    run.context.clock.pause_at(tab.js("() => Date.now()") / 1000 + 1)
+    tab.js(RECORD)
+    tab.comment(PASSAGES[1], "Sent once, then probes.")
+    run.must("banner-offline", lambda: "Offline · 1 change waiting" in tab.banner())
+    tries = lambda: tab.js("() => over === calls.length && calls.filter(c => /healthz|-add$/.test(c[1]))") or []
+    for n, secs in enumerate((1, 2, 4, 8, 16, 16), 1):
+        run.context.clock.run_for(secs * 1000 - 1)
+        run.settle(150)
+        run.must("nothing-before-wait-%d-of-%ds-is-up" % (n, secs), len(tries()) == n)
+        run.context.clock.run_for(1)
+        run.must("probe-%d-asked" % n, lambda: len(tries()) == n + 1)
+        run.must("a-failed-probe-sends-no-add", len(health.seen) == n and len(run.gate.seen) == 1)
+    seen = tries()
+    run.must("an-add-then-six-probes", [c[1] for c in seen] == ["/anno-feedback-add"] + ["/healthz"] * 6)
+    run.must("waits-of-1-2-4-8-16-16-s", [b[0] - a[0] for a, b in zip(seen, seen[1:])] == [1000, 2000, 4000, 8000, 16000, 16000])
+    run.must("still-waiting", "Offline · 1 change waiting" in tab.banner() and tab.waiting("Sent once, then probes."))
+    run.gate.rest = "pass"
+    run.context.clock.run_for(16000)
+    run.must("sent-once-the-probe-passes", lambda: tab.saved("Sent once, then probes."))
+    run.must("once", sorted(run.hub.added("alpha").values()) == [1, 1] and len(run.gate.seen) == 2 and len(health.seen) == 7)
+    run.must("banner-gone", lambda: tab.banner() == "")
+    run.must("no-script-error", not tab.errors)
+
+
 def other_hub(run):
     tab = run.tab
     run.online_add()
@@ -1362,7 +1400,7 @@ CHECKS = [
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
-    ("signed-out", signed_out), ("retry-caret", retry_caret), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
+    ("signed-out", signed_out), ("retry-caret", retry_caret), ("backoff", backoff), ("other-hub", other_hub), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
 # with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none
 STUB = {
     "offline-two": "banner-offline-1", "reply-shapes": "comment-replayed", "lost-reply": "replayed",
@@ -1373,7 +1411,7 @@ STUB = {
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
-    "retry-caret": "banner-signed-out",
+    "retry-caret": "banner-signed-out", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save",
     "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
@@ -1393,7 +1431,9 @@ MUTATIONS = [
     ("a null reply read as an object", "r = got || {}", "r = got", "null-reply"),
     ("a discard taken as done when storage cannot say", "got === undefined && mem.get(k) === 0", "mem.has(k)", "discard-unsure"),
     ("a pause that cannot be read ignored", "(raw(key) ?? k === 'pause')", "raw(key)", "pause-faults"),
-    ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret")]
+    ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret"),
+    ("a retry with no health probe first", "state && state !== AUTH && !await timed(", "0 && !await timed(", "backoff"),
+    ("a retry every second", "wait * 2 || 1", "1", "backoff")]
 
 
 def fail_line(browser, width, check, assertion):
@@ -1404,12 +1444,19 @@ def expected_from_stub():
     return [fail_line(b, w, check, STUB[check]) for b in BROWSERS for w in WIDTHS for check, _ in CHECKS if check in STUB]
 
 
-def check_output(output, expected):
-    """What is wrong with a run's OUTBOX-FAIL lines: each expected one once, and no other."""
-    got = collections.Counter(line for line in output.splitlines() if line.startswith("OUTBOX-FAIL "))
-    want = collections.Counter(expected)
+def passes_from_stub():
+    return ["ok %s %s %s" % (b, w, check) for b in BROWSERS for w in WIDTHS for check, _ in CHECKS if check not in STUB]
+
+
+def check_output(output, expected, passes):
+    """What is wrong with a control run's output: each expected OUTBOX-FAIL line and each expected
+    pass once, no other of either, and no browser error."""
+    lines = output.splitlines()
+    got = collections.Counter(line for line in lines if line.startswith(("OUTBOX-FAIL ", "ok ")))
+    want = collections.Counter(expected + passes)
     return (["missing: " + line for line in (want - got).elements()]
-            + ["not expected: " + line for line in (got - want).elements()])
+            + ["not expected: " + line for line in (got - want).elements()]
+            + ["browser error: " + line for line in lines if line.startswith("ERROR ")])
 
 
 TIMES = collections.Counter()  # seconds in each check, over a run
@@ -1466,8 +1513,9 @@ def mutated(source, old, new):
 def main():
     if sys.argv[1:2] == ["--check-stub"]:
         with open(sys.argv[2], encoding="utf-8") as f:
-            wrong = check_output(f.read(), expected_from_stub())
-        print("\n".join(wrong) or "the control holds: with an empty sync.js, each check failed its outbox assertion and no other")
+            wrong = check_output(f.read(), expected_from_stub(), passes_from_stub())
+        print("\n".join(wrong) or "the control holds: with an empty sync.js, each check failed its outbox assertion and no other,"
+              " and hub.js's own editor fix held")
         return 1 if wrong else 0
     if not option("--browser"):  # one process for each browser, side by side
         runs = [subprocess.Popen([sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--browser", name],
