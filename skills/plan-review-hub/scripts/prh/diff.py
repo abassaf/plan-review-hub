@@ -40,12 +40,18 @@ SIMILARITY = 0.5
 # bounded on pathological input.
 _MAX_PAIRS = 40000
 
-# Line matching is metered: each search for a longest match is charged the
-# number of after-side occurrences of the before lines it scans. Above this
-# total the diff falls back to the plain unified diff, so highly repetitive
-# files stay fast. The meter counts work, not time, so the result does not
-# depend on the machine.
-_MAX_LINE_WORK = 3000000
+# A diff's matching is metered, for the whole file; a unit is roughly the same
+# work everywhere. Each search for a longest matching run of lines is charged 3
+# per before line it scans and 4 per after-side occurrence of those lines; when
+# line matching would go past the budget, the diff falls back to the plain
+# unified diff, so highly repetitive files stay fast. Each pair of blocks or
+# code lines scored for similarity is charged 70 plus 5 per word (blocks) or
+# character (code lines) of the two, and a pair that reaches the full ratio
+# another 15 per item plus the product of the two lengths; once the budget is
+# spent, the pairs left are not scored and stay plain deletes and inserts, as
+# in a region over _MAX_PAIRS. The meter counts work, not time, so the result
+# does not depend on the machine.
+_MAX_WORK = 12000000
 
 # Inside one changed run of a code diff, at most this many removed x added
 # line pairs are scored for similarity. The cap applies only to that pairing:
@@ -448,9 +454,9 @@ def _key(b, opener=False):
     return (t, extra, " ".join(b["content"].split()))
 
 
-def _similarity(a, b, words):
+def _similarity(a, b, words, meter):
     """Word-level difflib ratio of two blocks, 0.0 for different types.
-    words(block) returns the block's word tokens."""
+    words(block) returns the block's word tokens; meter is charged the work."""
     if a["type"] != b["type"]:
         return 0.0
     if a["type"] in ("hr", "frontmatter"):
@@ -460,9 +466,19 @@ def _similarity(a, b, words):
     wa, wb = words(a), words(b)
     if not wa and not wb:
         return 1.0
-    sm = difflib.SequenceMatcher(None, wa, wb, autojunk=False)
+    return _ratio(wa, wb, meter)
+
+
+def _ratio(a, b, meter):
+    """difflib's ratio of two sequences, charged to meter; 0.0 when it is plainly
+    below SIMILARITY, or once the meter is spent (the pair is not scored)."""
+    if meter.left <= 0:
+        return 0.0
+    meter.left -= 70 + 5 * (len(a) + len(b))
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     if sm.real_quick_ratio() < SIMILARITY or sm.quick_ratio() < SIMILARITY:
         return 0.0
+    meter.left -= 15 * (len(a) + len(b)) + len(a) * len(b)
     return sm.ratio()
 
 
@@ -497,7 +513,7 @@ def _pair_in_order(n, m, score):
     return pairs
 
 
-def align(before_blocks, after_blocks):
+def align(before_blocks, after_blocks, meter=None):
     """Align two block lists (from parse_blocks) into display-ordered ops.
 
     Each op is a dict {"op", "a", "b"} where a and b are indexes into
@@ -521,7 +537,11 @@ def align(before_blocks, after_blocks):
     region similar blocks pair up in order as replaces (so one edited bullet
     in a list is one replace and its neighbours stay equal); finally similar
     blocks left across regions become moves.
+
+    meter, when given, is charged the pairing work, and once it is spent the
+    blocks left are not paired; without one the work is not bounded.
     """
+    meter = meter or _Meter(float("inf"))
     cache = {}  # id(block) -> word tokens; never stored on the caller's blocks
 
     def words(b):
@@ -563,8 +583,8 @@ def align(before_blocks, after_blocks):
     for i1, i2, j1, j2 in regions:
         ra = [i for i in range(i1, i2) if i not in used_a]
         rb = [j for j in range(j1, j2) if j not in used_b]
-        if ra and rb and len(ra) * len(rb) <= _MAX_PAIRS:
-            sim = lambda x, y: _similarity(before_blocks[ra[x]], after_blocks[rb[y]], words)
+        if ra and rb and len(ra) * len(rb) <= _MAX_PAIRS and meter.left > 0:
+            sim = lambda x, y: _similarity(before_blocks[ra[x]], after_blocks[rb[y]], words, meter)
             for x, y, s in _pair_in_order(len(ra), len(rb), sim):
                 replaced[ra[x]] = (rb[y], s)
     used_a.update(replaced)
@@ -573,11 +593,11 @@ def align(before_blocks, after_blocks):
     # Pass 3: similar blocks across regions are moved and edited.
     rest_a = [i for i in left_a if i not in used_a and movable(before_blocks[i])]
     rest_b = [j for j in left_b if j not in used_b and movable(after_blocks[j])]
-    if rest_a and rest_b and len(rest_a) * len(rest_b) <= _MAX_PAIRS:
+    if rest_a and rest_b and len(rest_a) * len(rest_b) <= _MAX_PAIRS and meter.left > 0:
         cands = []
         for i in rest_a:
             for j in rest_b:
-                s = _similarity(before_blocks[i], after_blocks[j], words)
+                s = _similarity(before_blocks[i], after_blocks[j], words, meter)
                 if s >= SIMILARITY:
                     cands.append((-s, i, j))
         cands.sort()
@@ -697,27 +717,37 @@ class _TooCostly(Exception):
     pass
 
 
-class _MeteredMatcher(difflib.SequenceMatcher):
-    """A SequenceMatcher (no autojunk) that raises _TooCostly once its
-    longest-match searches have scanned more than budget candidates."""
+class _Meter:
+    """Work left of a budget; charge raises _TooCostly once it is spent."""
 
-    def __init__(self, a, b, budget):
+    def __init__(self, budget):
+        self.left = budget
+
+    def charge(self, work):
+        self.left -= work
+        if self.left < 0:
+            raise _TooCostly()
+
+
+class _MeteredMatcher(difflib.SequenceMatcher):
+    """A SequenceMatcher (no autojunk) whose longest-match searches are charged
+    to meter: 3 per before line scanned and 4 per after-side occurrence of it."""
+
+    def __init__(self, a, b, meter):
         super().__init__(None, a, b, autojunk=False)
         pref = [0]
         for line in a:
-            pref.append(pref[-1] + len(self.b2j.get(line, ())))
-        self._pref, self._left = pref, budget
+            pref.append(pref[-1] + 3 + 4 * len(self.b2j.get(line, ())))
+        self._pref, self._meter = pref, meter
 
     def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
         ahi = len(self.a) if ahi is None else ahi
-        self._left -= self._pref[ahi] - self._pref[alo]
-        if self._left < 0:
-            raise _TooCostly()
+        self._meter.charge(self._pref[ahi] - self._pref[alo])
         return super().find_longest_match(alo, ahi, blo, len(self.b) if bhi is None else bhi)
 
 
-def _line_opcodes(a, b, max_changed):
-    """(opcodes, too_large) for two line lists.
+def _line_opcodes(a, b, max_changed, meter):
+    """(opcodes, too_large) for two line lists; the matching is charged to meter.
 
     The shared prefix and suffix are taken as unchanged first, so an edit
     next to repeated lines is anchored before the repeated run (difflib can
@@ -738,7 +768,7 @@ def _line_opcodes(a, b, max_changed):
     mid = None
     if sum(((ca - cb) + (cb - ca)).values()) <= max_changed:
         try:
-            mid = _MeteredMatcher(ma, mb, _MAX_LINE_WORK).get_opcodes()
+            mid = _MeteredMatcher(ma, mb, meter).get_opcodes()
         except _TooCostly:
             pass
     coarse = mid is None
@@ -793,12 +823,9 @@ def _too_large(a, b, opcodes, context):
             "removed": sum(i2 - i1 for tag, i1, i2, j1, j2 in opcodes if tag != "equal")}
 
 
-def _line_sim(old, new):
+def _line_sim(old, new, meter):
     """Character-level difflib ratio of two lines, ignoring indentation."""
-    sm = difflib.SequenceMatcher(None, old.strip(), new.strip(), autojunk=False)
-    if sm.real_quick_ratio() < SIMILARITY or sm.quick_ratio() < SIMILARITY:
-        return 0.0
-    return sm.ratio()
+    return _ratio(old.strip(), new.strip(), meter)
 
 
 def _line_words(old, new):
@@ -822,7 +849,7 @@ def _line_words(old, new):
     return ro, rn
 
 
-def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
+def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES, meter=None):
     """Line diff of two texts with line numbers and intra-line word ranges.
 
     Returns a dict:
@@ -851,9 +878,12 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
                         marks a last line without a trailing newline
       hidden_after  unchanged lines collapsed after the last hunk (the whole
                     file when nothing changed)
+
+    meter, when given, is charged the matching work in place of the diff's own.
     """
+    meter = meter or _Meter(_MAX_WORK)
     a, b = _lines(before), _lines(after)
-    opcodes, too_large = _line_opcodes(a, b, max_changed)
+    opcodes, too_large = _line_opcodes(a, b, max_changed, meter)
     if too_large:
         return _too_large(a, b, opcodes, context)
     added = sum(j2 - j1 for tag, i1, i2, j1, j2 in opcodes if tag in ("insert", "replace"))
@@ -888,10 +918,10 @@ def code_diff(before, after, context=3, max_changed=MAX_CHANGED_LINES):
             for ptag, p1, p2, q1, q2 in pm.get_opcodes():
                 if ptag == "equal":
                     pairs = [(k, k) for k in range(p2 - p1)]
-                elif ptag == "replace" and (p2 - p1) * (q2 - q1) <= _MAX_LINE_PAIRS:
+                elif ptag == "replace" and (p2 - p1) * (q2 - q1) <= _MAX_LINE_PAIRS and meter.left > 0:
                     ro, rn = olds[p1:p2], news[q1:q2]
                     pairs = [(x, y) for x, y, _ in _pair_in_order(
-                        len(ro), len(rn), lambda x, y: _line_sim(ro[x]["text"], rn[y]["text"]))]
+                        len(ro), len(rn), lambda x, y: _line_sim(ro[x]["text"], rn[y]["text"], meter))]
                 else:
                     pairs = []
                 for x, y in pairs:
@@ -923,18 +953,21 @@ def diff_markdown(before, after, max_changed=MAX_CHANGED_LINES):
     removed counts: the plan.json entry already carries them.
     """
     la, lb = _lines(before), _lines(after)
-    opcodes, too_large = _line_opcodes(la, lb, max_changed)
+    meter = _Meter(_MAX_WORK)
+    opcodes, too_large = _line_opcodes(la, lb, max_changed, meter)
     if too_large:
         return {"too_large": True, "before": [], "after": [], "ops": [],
                 "unified": _unified(la, lb, opcodes, 3)}
     ba, bb = parse_blocks(before), parse_blocks(after)
-    ops = align(ba, bb)
-
+    ops = align(ba, bb, meter)
     for op in ops:
         if op["op"] == "replace" or (op["op"] == "move" and op["score"] < 1.0):
             x, y = ba[op["a"]], bb[op["b"]]
             if x["type"] in ("fence", "frontmatter"):  # content keeps its line endings
-                op["code"] = code_diff(x["content"], y["content"])
+                op["code"] = code_diff(x["content"], y["content"], meter=meter)
+                if op["code"]["too_large"]:  # its line matching spent the meter
+                    return {"too_large": True, "before": [], "after": [], "ops": [],
+                            "unified": _unified(la, lb, opcodes, 3)}
             else:
                 op["words"] = word_diff(x["content"], y["content"])
     return {"too_large": False, "before": ba, "after": bb, "ops": ops}

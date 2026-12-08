@@ -14,6 +14,7 @@ import re
 import sys
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -451,6 +452,99 @@ class DiffCycle3Tests(unittest.TestCase):
         self.assertEqual([l["words"] for l in lines if "keep" in l["text"]], [[[0, 2]], [[0, 4]]])
         self.assertTrue(all(l["words"] is None for l in lines if "keep" not in l["text"]))
 
+
+
+def rewritten_runs(runs, size, heading, words_per_line=(10, 16)):
+    """runs changed runs of size similar lines (long, so pairing them is
+    costly), each run after an unchanged heading line."""
+    rng = random.Random(4)
+    words = "the a of to and in plan hub page server note save branch change test budget render".split()
+    before, after = [], []
+    for r in range(runs):
+        before.append(heading % r)
+        after.append(heading % r)
+        for _ in range(size):
+            line = " ".join(rng.choice(words) for _ in range(rng.randint(*words_per_line)))
+            before.append("- %s.\n" % line)
+            after.append("- %s, edited.\n" % line.replace(" the ", " a "))
+    return "".join(before), "".join(after)
+
+
+class MeterTests(unittest.TestCase):
+    """The meter bounds a whole file's matching work: once pairing has spent it,
+    the blocks or lines left stay plain deletes and inserts; when line matching
+    would spend it, the file falls back to the plain unified diff."""
+
+    def test_a_spent_meter_leaves_later_code_runs_unpaired(self):
+        # 50 runs of 50 removed x 50 added lines: each run is under the per-run
+        # pair cap, but scoring all of them took 24 s
+        a, b = rewritten_runs(50, 50, "def section_%d():\n")
+        t0 = time.perf_counter()
+        r = diff.code_diff(a, b)
+        self.assertLess((time.perf_counter() - t0) * 1000, 1500)
+        self.assertFalse(r["too_large"])
+        removed = [l for h in r["hunks"] for l in h["lines"] if l["tag"] == "-"]
+        self.assertEqual(len(removed), 2500)
+        self.assertIsNotNone(removed[0]["words"])
+        self.assertIsNone(removed[-1]["words"])
+
+    def test_a_spent_meter_leaves_later_markdown_regions_unpaired(self):
+        # 24 regions of 100 edited bullets each: under the per-region cap, 2 s to pair
+        a, b = rewritten_runs(24, 100, "## Section %d\n")
+        t0 = time.perf_counter()
+        r = diff.diff_markdown(a, b)
+        self.assertLess((time.perf_counter() - t0) * 1000, 1500)
+        self.assertFalse(r["too_large"])
+        kinds = [o["op"] for o in r["ops"] if o["op"] != "equal"]
+        self.assertEqual(kinds[:100], ["replace"] * 100)
+        self.assertEqual(set(kinds[-200:]), {"delete", "insert"})
+
+    def test_a_spent_meter_stops_pairing_inside_one_region(self):
+        # one region of 60 x 60 long bullets: 2.5 s to score every pair
+        a, b = rewritten_runs(1, 60, "## Section %d\n", (100, 120))
+        t0 = time.perf_counter()
+        r = diff.diff_markdown(a, b)
+        self.assertLess((time.perf_counter() - t0) * 1000, 1500)
+        kinds = [o["op"] for o in r["ops"] if o["op"] != "equal"]
+        self.assertEqual(kinds[0], "replace")
+        self.assertLess(kinds.count("replace"), 60)
+        self.assertEqual(kinds.count("delete"), kinds.count("insert"))
+        self.assertGreater(kinds.count("delete"), 0)
+
+    def test_fewer_regions_still_pair(self):
+        a, b = rewritten_runs(6, 40, "## Section %d\n")
+        self.assertEqual([o["op"] for o in diff.diff_markdown(a, b)["ops"]].count("replace"), 240)
+        a, b = rewritten_runs(3, 10, "def section_%d():\n")
+        removed = [l for h in diff.code_diff(a, b)["hunks"] for l in h["lines"] if l["tag"] == "-"]
+        self.assertTrue(all(l["words"] is not None for l in removed))
+
+    def test_a_line_search_is_charged_for_every_line_it_scans(self):
+        # 3 per before line scanned, 4 per after-side occurrence: a line absent
+        # from the after side still costs a lookup
+        meter = diff._Meter(1000)
+        diff._MeteredMatcher(["x\n", "gone\n", "y\n"], ["y\n", "y\n", "x\n"], meter).find_longest_match(0, 3, 0, 3)
+        self.assertEqual(1000 - meter.left, 3 * 3 + 4 * 3)
+
+    def test_a_fence_whose_line_matching_spends_the_meter_falls_back(self):
+        # the file's line matching and the fence's share one meter: a fence that
+        # cannot be matched would show no lines, so the file falls back instead
+        body = ["l%d\n" % (i % 50) for i in range(1000)]
+        edited = [("x\n" if i % 10 == 0 else line) for i, line in enumerate(body)]
+        before, after = "```\n" + "".join(body) + "```\n", "```\n" + "".join(edited) + "```\n"
+        spent = diff._Meter(10 ** 12)
+        diff._line_opcodes(diff._lines(before), diff._lines(after), diff.MAX_CHANGED_LINES, spent)
+        once = 10 ** 12 - spent.left
+        with mock.patch.object(diff, "_MAX_WORK", once * 3 // 2):
+            r = diff.diff_markdown(before, after)
+            self.assertTrue(r["too_large"])
+            self.assertTrue(r["unified"].startswith("--- before\n+++ after\n@@ -1,5 +1,5 @@\n ```\n-l0\n+x\n"))
+        with mock.patch.object(diff, "_MAX_WORK", once * 3):
+            self.assertEqual([o["op"] for o in diff.diff_markdown(before, after)["ops"]], ["replace"])
+
+    def test_align_alone_is_not_bounded(self):
+        ba, bb = (diff.parse_blocks(t) for t in rewritten_runs(1, 3, "## Section %d\n"))
+        self.assertEqual([o["op"] for o in diff.align(ba, bb)], ["equal"] + ["replace"] * 3)
+        self.assertNotIn("replace", [o["op"] for o in diff.align(ba, bb, diff._Meter(0))])
 
 
 class MovedAndEditedTests(unittest.TestCase):
