@@ -415,7 +415,9 @@ class DesignSystem(unittest.TestCase):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         self.assertLess(sum(sizes.values()), 50400, sizes)
-        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "themes"])
+        # the outbox and drafts: its own file, on the pages that save, with its own cap
+        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 13000)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "sync.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -433,19 +435,28 @@ class DesignSystem(unittest.TestCase):
                          ["prh-read-", "prh-reload", "prh-theme", "prh-theme"])
 
     def test_the_page_script_keeps_to_plain_http_and_text(self):
-        script = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, "hub.js")), flags=re.S)
-        lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
-        self.assertGreater(len(lines), 400)
-        # dynamic text is set as text; the hub is plain http, so no secure-context APIs
-        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
-                       "navigator.clipboard", "navigator.locks", "crypto.subtle"):
-            with self.subTest(banned=banned):
-                self.assertNotIn(banned, "\n".join(lines))
-        # storage can be blocked, so every use of it is inside a try block
-        uses = [i for i, line in enumerate(lines) if "localStorage." in line or "sessionStorage." in line]
-        self.assertGreaterEqual(len(uses), 5)
-        for i in uses:
-            self.assertTrue(any("try {" in line for line in lines[max(0, i - 3):i + 1]), lines[i])
+        for name, least in (("hub.js", 400), ("sync.js", 150)):
+            script = re.sub(r"/\*.*?\*/", "", read(os.path.join(ASSETS, name)), flags=re.S)
+            lines = [line for line in script.splitlines() if not line.lstrip().startswith("//")]
+            self.assertGreater(len(lines), least, name)
+            # dynamic text is set as text; the hub is plain http, so no secure-context APIs
+            for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "randomUUID",
+                           "navigator.clipboard", "navigator.locks", "crypto.subtle"):
+                with self.subTest(name=name, banned=banned):
+                    self.assertNotIn(banned, "\n".join(lines))
+            # storage can be blocked, so every use of it is inside a try block
+            uses = [i for i, line in enumerate(lines) if "localStorage" in line or "sessionStorage" in line]
+            self.assertGreaterEqual(len(uses), 5, name)
+            for i in uses:
+                self.assertTrue(any("try {" in line for line in lines[max(0, i - 3):i + 1]), lines[i])
+
+    def test_the_outbox_keeps_to_its_own_tab_and_its_own_keys(self):
+        script = read(os.path.join(ASSETS, "sync.js"))
+        # per tab: nothing shared between tabs, and no key of an earlier build is read
+        for shared in ("localStorage", "BroadcastChannel", "addEventListener('storage'", "indexedDB"):
+            self.assertNotIn(shared, script)
+        self.assertEqual(re.findall(r"'prh[^']*'", script), ["'prh:'"])
+        self.assertIn("const K = 'prh:' + HUB + ':2:'", script)
 
     def test_a_missing_theme_file_falls_back_to_the_built_in_palette(self):
         with mock.patch.dict(serve.CFG, themePath=os.path.join(ASSETS, "themes", "nope.css")):
@@ -675,6 +686,25 @@ class PageFrame(ProjectCase):
         used = set(re.findall(r"href='#i-([a-z]+)'", body))
         self.assertTrue(used)
         self.assertEqual(set(re.findall(r"<symbol id='i-([a-z]+)'", body)), used)
+
+    def test_only_a_page_that_saves_notes_loads_the_outbox(self):
+        write(self.plans, "x/plan.json", {"docs": ["a.md"]})
+        path = write(self.plans, "x/a.md", "# One\n")
+        self.state_file("audits/a.json", {"id": "a", "title": "A"})
+        plans = serve.load_plans()
+        pages = sys.modules["prh.pages"]
+        tags = lambda page: re.findall(r'<script src="/assets/([a-z]+\.js)\?v=[0-9a-f]{8}" defer></script>', page)
+        for view, page in (("plan", serve.render_plan(plans[0], plans, "")),
+                           ("audit", serve.render_audit(serve.load_audits()[0], "")),
+                           ("research", pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, ""))):
+            # after hub.js, whose names it uses
+            self.assertEqual(tags(page), ["hub.js", "sync.js"], view)
+        for view, page in (("index", serve.render_index(plans, "")),
+                           ("style guide", sys.modules["prh.styleguide"].render_styleguide(""))):
+            self.assertEqual(tags(page), ["hub.js"], view)
+            self.assertNotIn("sync.js", page, view)
+        # nor does a page with no key, such as the 404
+        self.assertNotIn("sync.js", sys.modules["prh.shell"].page_shell("404 Not Found", "", "", ""))
 
     def test_text_that_quotes_an_icon_adds_no_symbol(self):
         # the escaped markup survives sanitising with its quotes as written; no page draws i-book
@@ -3751,7 +3781,8 @@ class HttpSmoke(unittest.TestCase):
             "/hub-assets/..%2Foutside%2Fsecret.svg")
 
     def test_assets(self):
-        for name, ctype in (("hub.css", "text/css; charset=utf-8"), ("hub.js", "text/javascript; charset=utf-8")):
+        for name, ctype in (("hub.css", "text/css; charset=utf-8"), ("hub.js", "text/javascript; charset=utf-8"),
+                            ("sync.js", "text/javascript; charset=utf-8")):
             status, headers, _ = self.get(f"/assets/{name}?v=1")
             self.assertEqual((status, headers["Content-Type"]), (200, ctype), name)
         plan = self.page("/plan/alpha")
@@ -4063,7 +4094,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_assets_are_immutable_only_under_their_own_hash(self):
         urls = re.findall(r'(?:href|src)="(/assets/[a-z]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
-        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js"])
+        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js", "/assets/sync.js"])
         for url in urls:
             self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
         for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):

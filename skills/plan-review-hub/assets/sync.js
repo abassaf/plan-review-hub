@@ -1,0 +1,261 @@
+/* The outbox and drafts, per tab: references/outbox-design.md. Runs after hub.js and uses its names. */
+{
+const K = 'prh:' + HUB + ':2:', P = 'pop:' + PAGE, E = 'ed:' + PAGE, ADD = '/anno-feedback-add', CUT = '/anno-removed-add';
+const OTHER = 'this page is from a different hub', CANT = 'this browser could not remove it', AUTH = 'Sign in again with the hub link';
+// kept: what the tab holds; mem: its keys that storage does not have; done: ids no list speaks for
+const kept = new Map(), mem = new Set(), q = new Map(), done = new Set(), es = () => [...q.values()];
+const tiny = one('.toast small'), stack = one('.toasts') || BODY.appendChild(el('div', 'toasts')), box = el('div');
+const forget0 = forget, draw = render, evaluate = evaluateSelection;
+let hold, going, ready, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
+
+// every access is guarded and read back
+const raw = k => { try { return sessionStorage.getItem(k); } catch {} };
+const parse = k => { try { return JSON.parse(kept.get(k)); } catch {} };
+const put = (k, v) => {
+  try { sessionStorage.setItem(K + k, v); } catch {}
+  kept.set(k, v); raw(K + k) === v ? mem.delete(k) : mem.add(k); banner();
+};
+const del = k => {
+  try { sessionStorage.removeItem(K + k); } catch {}
+  const ok = mem.has(k) || raw(K + k) === null;
+  if (ok) kept.delete(k), mem.delete(k), banner();
+  return ok;
+};
+const lose = (quote, t) => put('lost:' + (Date.now() * 100 + lostN++), JSON.stringify({q: quote, t}));  // in the order lost
+const lost = () => [...kept.keys()].filter(k => k.startsWith('lost:')).sort();
+
+// a stored add is checked before it is used
+const entry = (k, v) => {
+  try {
+    const {u, b, at} = JSON.parse(v), cid = k.slice(18), cut = u === CUT;
+    if (/^q:\d{15}-[0-9a-f]{24}$/.test(k) && (cut || u === ADD) && b.cid === cid && b.hub === HUB && b.page && b.page === b.page + ''
+        && /^\/(?![/\\])/.test(at) && (!cut || b.id === 'r_' + cid)) return {k, u, b, at, cut, cid, id: cut ? b.id : 'fb_' + cid};
+  } catch {}
+};
+// storage again: an add no longer there was settled or discarded by a later page in this tab
+const sync = () => {
+  let keys;
+  try { keys = Object.keys(sessionStorage).sort(); } catch {}
+  if (hold = !keys) return;
+  for (const k of kept.keys()) if (!mem.has(k) && !keys.includes(K + k)) kept.delete(k);
+  for (const key of keys) {
+    const k = key.slice(K.length), v = key.startsWith(K) && !mem.has(k) && raw(key);
+    if (v) kept.set(k, v);
+  }
+  for (const [k, e] of q) if (!kept.has(k)) q.delete(k), done.add(e.id), forget0(e.id);
+  for (const [k, v] of kept) {
+    const e = !q.has(k) && entry(k, v);
+    if (!e || done.has(e.id)) continue;
+    q.set(k, e);
+    if (e.b.page !== PAGE || notes.some(x => x.id === e.id)) continue;
+    const {cid, hub, page, comment, ...at} = e.b;
+    const it = e.cut ? {...at, _cut: true} : {...at, id: e.id, kind: 'selection', selection: at.text, text: comment};
+    notes.push(it); highlight(it);
+  }
+};
+
+skip = x => done.has(x.id) || es().some(e => e.id === x.id);
+// an add is written once: every try sends what is stored
+sendAdd = it => {
+  const cut = it._cut, cid = it.id.slice(cut ? 2 : 3), {id, srckey, srclabel, gstart, gend, text} = it, e = es().find(e => e.id === id);
+  if (e) {
+    e.why = e.p = next = 0; del('e:' + cid);
+  } else {
+    const k = 'q:' + (Date.now() + '').padStart(15, 0) + '-' + cid;
+    put(k, JSON.stringify({u: cut ? CUT : ADD, at: location.pathname, b: {page: PAGE, hub: HUB, cid, srckey, srclabel, gstart, gend,
+      ...cut ? {id, text, reason: it.reason} : {text: it.selection, comment: text}}}));
+    q.set(k, entry(k, kept.get(k)));
+    del(P);  // the outbox first, the popup's text second
+  }
+  drain();
+};
+// Discard, once the removal is confirmed
+forget = id => {
+  const e = es().find(e => e.id === id);
+  if (!e) return forget0(id);
+  if (e.on) return;
+  if (del(e.k)) q.delete(e.k), del('e:' + e.cid), done.add(id), forget0(id);
+  else e.why = 'Not discarded: ' + CANT;
+  paint();
+};
+
+// one loop, one timer
+const rest = (s, secs) => {
+  going = 0; state = s; wait = s ? secs || Math.min(16, wait * 2 || 1) : 0;
+  if (s) next = Date.now() + wait * 1e3, timer = setTimeout(drain, wait * 1e3);
+  paint();
+};
+const drain = async now => {
+  if (now) next = 0;
+  if (going) return;
+  sync(); clearTimeout(timer);
+  const can = e => !kept.has('e:' + e.cid) && !(hold && !mem.has(e.k)), left = next - Date.now(), ep = epoch;
+  if (kept.has('pause') || !es().some(can)) return rest('');
+  // a wake-up never shortens a wait
+  if (left > 0) return timer = setTimeout(drain, left), paint();
+  going = 1; pass++;
+  if (state && state !== AUTH && !await timed('/healthz', {cache: 'no-store'}, 5e3).then(r => r.ok, () => 0)) return ep === epoch && rest('Offline');
+  let bad = '';
+  for (let e; ep === epoch && (e = es().find(e => e.p !== pass && can(e)));) {
+    e.p = pass; e.on = 1; paint();
+    const [s, r] = await post(e.u, e.b), it = notes.find(x => x.id === e.id);
+    // a reload, a pagehide or a later attempt took the entry
+    if (ep !== epoch) return;
+    e.on = 0;
+    if (s === 200 && r.id === e.id && (r.deleted === true || r.ok !== false && (e.cut || r.ok === true))) {
+      q.delete(e.k); done.add(e.id); del(e.k);
+      // deleted is read first: saved by an earlier try, deleted since
+      if (r.deleted === true) forget0(e.id);
+      else if (it) delete it._sync, delete it._why;
+    } else if (s === 401) return rest(AUTH, 16);
+    else if (s === 409 && r.error === OTHER) return put('pause', '1'), rest('');
+    else if (r.error && r.error === r.error + '' && (s === 400 || s === 404 || s === 200 && r.ok === false)) put('e:' + e.cid, r.error);
+    else if (s) bad = 'The hub could not save';
+    // no reply: to the back, so it cannot hold the rest
+    else return q.delete(e.k), q.set(e.k, e), rest('Offline');
+  }
+  if (ep === epoch) rest(bad);
+};
+
+const paint = () => {
+  const stuck = state || kept.has('pause');
+  let s = '';
+  for (const e of q.values()) {
+    const it = notes.find(x => x.id === e.id), no = kept.get('e:' + e.cid);
+    if (!it) continue;
+    it._why = e.on ? '' : e.why || (no ? 'Not saved: ' + no : stuck ? 'Not saved: waiting for the hub' : '');
+    s += e.id + (it._sync = it._why ? 'failed' : 'saving') + it._why;
+  }
+  if (s !== drawn) drawn = s, render();
+  banner();
+};
+const card = (...parts) => { const c = el('div', 'popover toast'); c.role = 'status'; c.append(...parts); return c; };
+const banner = () => {
+  const n = q.size, bad = es().filter(e => kept.has('e:' + e.cid)).length, far = es().find(e => e.b.page !== PAGE);
+  const stop = kept.has('pause'), gone = lost(), ch = x => x + ' change' + (x > 1 ? 's' : ''), cards = [];
+  let text = !n ? '' : stop ? ch(n) + ' not sent: ' + OTHER + '. Kept in this tab'
+    : state ? state + ' · ' + ch(n) + ' waiting' : bad ? ch(bad) + ' not saved' : '';
+  if (mem.size) text += (text && ' · ') + 'Not saved on this device: keep this tab open';
+  const now = [text, far?.at, gone.length, gone[0]] + '';
+  if (now === sig) return;
+  sig = now;
+  if (text) {
+    cards.push(card(el('span', '', text), far ? Object.assign(el('a', '', 'Open its page'), {href: far.at}) : '',
+      n && (stop || state) ? btn('Retry now', 'btn btn-sm', () => { del('pause'); drain(1); }) : ''));
+  }
+  if (gone[0]) {
+    const d = parse(gone[0]) || {}, ta = el('textarea'), why = el('small');
+    ta.readOnly = true; ta.value = d.t;
+    cards.push(card(el('span', '', 'Unsent text, 1 of ' + gone.length), btn('Dismiss', 'btn btn-sm btn-outline',
+      () => del(gone[0]) || (why.textContent = 'Not dismissed: ' + CANT)), el('small', '', d.q), ta, why));
+  }
+  box.replaceChildren(...cards);
+};
+box.style.display = 'contents'; stack.prepend(box);
+// the stack scrolls within the viewport, above the tab bar and above a popup docked on a phone
+const lift = () => {
+  const up = POP.hidden || POP.style.top ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
+  stack.style.cssText = `display:grid;gap:8px;overflow:auto;bottom:calc(${up});max-height:calc(100dvh - ${up} - 16px)`;
+};
+new MutationObserver(lift).observe(POP, {attributes: true});
+lift();
+
+// the popup's text outlives main's resets of its box
+COMMENT.addEventListener('input', () => COMMENT.value && snap ? put(P, JSON.stringify({s: snap, t: COMMENT.value})) : del(P));
+evaluateSelection = t => {
+  evaluate(t);
+  const d = parse(P);
+  if (!d) return;
+  if (snap && !POP.hidden && snap.srckey === d.s.srckey && snap.text === d.s.text) COMMENT.value ||= d.t;
+  else lose(d.s.text, d.t), del(P);
+};
+on('keydown', e => { if (e.key === 'Escape' && !POP.hidden) del(P); }, true);
+// editors' text, as typed and as they open and close
+const stash = () => {
+  const s = JSON.stringify(notes.filter(x => x._draft != null).map(x => [x.id, x._draft]));
+  s === '[]' ? del(E) : s !== kept.get(E) && put(E, s);
+};
+render = () => { draw(); ready && stash(); };
+on('input', e => e.target.matches('.anno-edit') && stash());
+
+// the toast's Reload: every slot must read back as what the tab shows
+stay = () => {
+  keep?.(); stash();
+  let ok = raw(RELOAD) != null;
+  for (const [k, v] of kept) ok &&= raw(K + k) === v;
+  if (ok) return void (unsent.length = 0);
+  try { sessionStorage.removeItem(RELOAD); } catch {}
+  tiny.textContent = 'Not reloaded: this browser could not keep your unsent text.';
+  return 1;
+};
+unsent.push(() => q.size || lost()[0]);
+addEventListener('pagehide', () => { epoch++; going = 0; clearTimeout(timer); for (const e of q.values()) e.on = 0; });
+addEventListener('pageshow', () => drain());
+addEventListener('online', () => drain());
+on('visibilitychange', () => doc.hidden || drain());
+drain();
+
+if (form) {
+  const D = 'draft:' + form.planId.value, shown = form.rev.value, submit = form.onsubmit, rec = kept.get(D), d = parse(D);
+  const receipt = byId('receipt'), lock = off => { for (const f of form.elements) f.disabled = off; };
+  let base = d ? d.base : shown;
+  const fill = v => {
+    for (const f of form.elements) {
+      const n = f.name;
+      if (f.type === 'radio') f.checked = f.value === (n === 'verdict' ? v.verdict : v.decisions[n.slice(5)]);
+      else if (n.startsWith('decnote__')) f.value = v.decisionNotes[n.slice(9)] || '';
+      else if (n in v) f.value = v[n];
+    }
+    // text for a decision the plan no longer has
+    for (const k in v.decisionNotes) if (!form['decnote__' + k]) form.notes.value += '\n' + v.decisionNotes[k];
+    form.onchange?.();
+  };
+  // base: the saved review the text was written against; only a saved submit changes it
+  keep = () => {
+    if (form.notes.disabled) return;
+    if (!receipt.matches('.err')) say('');
+    const v = values();
+    JSON.stringify(v) === saved ? del(D) : put(D, JSON.stringify({v, base, t: Date.now()}));
+  };
+  form.addEventListener('input', keep);
+  form.onsubmit = e => {
+    keep();
+    submit(e)?.then(why => { if (!why) base = form.rev.value, del(D); });
+  };
+  try {
+    const at = new Date(d.t).toTimeString().slice(0, 5);
+    // only the record the button was drawn for
+    const drop = () => kept.get(D) === rec && del(D) ? (lock(false), fill(JSON.parse(saved)), say('')) : receipt.append(' Not discarded: ' + CANT);
+    if (JSON.stringify(d.v) === saved) del(D);
+    else if (base === shown) fill(d.v), say('', 'Unsent draft from ' + at + ' restored. ', btn('Discard draft', 'btn btn-sm btn-outline', drop));
+    else {
+      lock(true);
+      say(' err', 'You have an unsent draft from ' + at + ', written before the review shown here was saved. ',
+        btn('Show my draft', 'btn btn-sm', () => {
+          lock(false); fill(d.v); say('');
+          form.querySelector('[type=submit]').textContent = 'Replace the saved review';
+        }), ' ', btn('Discard the draft from ' + at, 'btn btn-sm btn-outline', drop));
+    }
+  } catch {}
+}
+
+// once the hub's notes are in: the popup on its passage, each editor on its note
+loaded.then(() => {
+  const d = parse(P);
+  try {
+    const c = one('[data-srckey="' + CSS.escape(d.s.srckey) + '"]'), len = d.s.text.length, txt = textOf(c), r = doc.createRange();
+    const a = txt.substr(d.s.gstart, len) === d.s.text ? d.s.gstart : txt.indexOf(d.s.text);
+    const at = n => { const w = doc.createTreeWalker(c, 4); let node; while ((node = w.nextNode()).length < n) n -= node.length; return [node, n]; };
+    r.setStart(...at(a)); r.setEnd(...at(a + len));
+    for (let p = c; p = p.parentElement?.closest('details');) p.open = true;
+    getSelection().removeAllRanges(); getSelection().addRange(r);
+  } catch {}
+  if (d) evaluateSelection();
+  for (const [id, t] of parse(E) || []) {
+    const it = notes.find(x => x.id === id);
+    if (it) it._editing = true, it._draft = t, sheet('cut-tray'), showTab(it._cut ? 'removed' : 'feedback');
+    else lose('', t);
+  }
+  ready = 1; render();
+});
+}
