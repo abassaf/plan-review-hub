@@ -8,7 +8,9 @@ budget is missed. Run directly or through `validate_skill.py --bench`.
 
 A second project holds one review plan: its summary and a 1,000-line resume with
 about a tenth of its lines edited. Single files at the 5,000-changed-line threshold,
-and files past it or past the matching meter, are timed through the review renderer.
+files that spend the matching meter (among them the inputs that ran for seconds in
+review cycle 1), and files past the threshold or past the meter's fallback stage,
+are timed through the review renderer.
 """
 import gzip
 import json
@@ -145,19 +147,44 @@ def runs(count, size, heading):
     return "".join(before), "".join(after)
 
 
+def one_changed(items, at, changed):
+    """(before, after): the items joined, and the same with item at replaced."""
+    edited = list(items)
+    edited[at] = changed
+    return "".join(items), "".join(edited)
+
+
 def single_files():
-    """{label: (path, before, after)}: files at the threshold, which show the views,
-    and files past it or past the meter, which fall back."""
+    """{label: (path, before, after)}: files that show the views (at the threshold,
+    or spending the meter), and files past the threshold or past the meter's
+    fallback stage, which fall back."""
     in_runs = lambda i, l: l.replace("the", "a") + " more" if i // 50 % 2 else l
     every_other = lambda i, l: l.replace("the", "a") + " more" if i % 2 else l
+    rng = random.Random(6)
+    paragraphs = [" ".join(rng.choice(WORDS) for _ in range(650)) for _ in range(40)]
     views = {"5,000 bullets, 2,500 edited in runs of 50": ("a.md",) + edited_lines(5000, in_runs, "- "),
              "5,000 code lines, 2,500 edited in runs of 50": ("a.py",) + edited_lines(5000, in_runs, "    "),
              "24 regions of 100 edited bullets": ("a.md",) + runs(24, 100, "## Part %d\n"),
-             "50 runs of 50 edited code lines": ("a.py",) + runs(50, 50, "def part_%d():\n")}
+             "50 runs of 50 edited code lines": ("a.py",) + runs(50, 50, "def part_%d():\n"),
+             "4,000 equal list items, one replaced": ("a.md",) + one_changed(["- item\n"] * 4000, 2000,
+                                                                             "- changed item\n"),
+             "a 22.5 KB JSON array on one line, one value changed": (
+                 "a.json", json.dumps(["x"] * 4500 + ["a"]) + "\n", json.dumps(["x"] * 4500 + ["b"]) + "\n"),
+             "a 35 KB paragraph on one line, its last word changed": (
+                 "a.md", "review sample " * 2500 + "pending\n", "review sample " * 2500 + "approved\n"),
+             "40 paragraphs of 650 words, each edited": (
+                 "a.md", "\n\n".join(paragraphs) + "\n",
+                 "\n\n".join(p.replace(" hub ", " HUB ", 30) for p in paragraphs) + "\n")}
     fallbacks = {"6,000 bullets rewritten": ("a.md",) + edited_lines(6000, lambda i, l: l[::-1], "- "),
                  "20,000 code lines rewritten": ("a.py",) + edited_lines(20000, lambda i, l: l[::-1]),
                  "5,000 bullets, every other edited (meter)": ("a.md",) + edited_lines(5000, every_other, "- "),
-                 "5,000 code lines, every other edited (meter)": ("a.py",) + edited_lines(5000, every_other, "    ")}
+                 "5,000 code lines, every other edited (meter)": ("a.py",) + edited_lines(5000, every_other, "    "),
+                 "4,000 bullets of 50 kinds, reordered (meter)": (
+                     "a.md", "".join("- l%d\n" % (i % 50) for i in range(4000)),
+                     "".join("- l%d\n" % (i * 3 % 50) for i in range(4000))),
+                 "12,000 lines of 100 kinds, reordered (meter)": (
+                     "a.txt", "".join("l%d\n" % (i % 100) for i in range(12000)),
+                     "".join("l%d\n" % (i * 7 % 100) for i in range(12000)))}
     return views, fallbacks
 
 

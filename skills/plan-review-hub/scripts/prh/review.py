@@ -123,7 +123,7 @@ def body(pdir, entry, key, n):
 @functools.lru_cache(maxsize=32)
 def _views(path, before, after, key, n):
     md = path.lower().endswith(_MARKDOWN)
-    res = (diff.diff_markdown if md else diff.code_diff)(before, after)
+    res = diff.diff_markdown(before, after, shown=_seen) if md else diff.code_diff(before, after)
     if res["too_large"]:
         return (f"<p class='alert alert-warning'>This file is shown as a plain unified diff: it has more "
                 f"than {diff.MAX_CHANGED_LINES:,} changed lines, or its changes would take too long to "
@@ -144,8 +144,8 @@ def _views(path, before, after, key, n):
 
 def _mark(pieces, segs, own, other, placeholders):
     """One side's HTML with its changed words wrapped in <own>. pieces are the side's
-    rendered tags and text; segs is word_diff over the two sides' text, so its equal
-    and own runs spell exactly this side's text. With placeholders, the other side's
+    rendered tags and text; segs is the engine's word diff of the two sides' text (as
+    _seen gives it), so its equal and own runs spell exactly this side's text. With placeholders, the other side's
     runs become empty <del data-t> elements, drawn only in the Changes view."""
     out, k, off = [], 0, 0
     for piece in pieces:
@@ -171,14 +171,28 @@ def _mark(pieces, segs, own, other, placeholders):
     return "".join(out)
 
 
-def _pair(before_html, after_html):
-    """(before, after) HTML of one edited inline text. Words are compared as the reader
-    sees them, after markdown, so each side keeps its own formatting and its text is
-    exactly what that side renders, whatever the other side holds."""
+def _text(rendered):
+    """The text a reader sees of inline HTML."""
+    return "".join(html.unescape(p) for p in _SPLIT.split(rendered) if p and p[0] != "<")
+
+
+def _seen(b):
+    """What the engine word-diffs of a text block (diff_markdown's shown): the text a
+    reader sees of each cell of a table row, or of the block, after markdown."""
+    if b["type"] == "hr" or b.get("separator"):
+        return []
+    if b["type"] == "table_row":
+        return [_text(inline_md(c)) for c in b["cells"]]
+    return [_text(_inline(b))]
+
+
+def _pair(before_html, after_html, segs):
+    """(before, after) HTML of one edited inline text, given segs, the engine's word
+    diff of the two sides' text. Words are compared as the reader sees them, after
+    markdown, so each side keeps its own formatting and its text is exactly what that
+    side renders, whatever the other side holds."""
     pa = [p for p in _SPLIT.split(before_html) if p]
     pb = [p for p in _SPLIT.split(after_html) if p]
-    text = lambda pieces: "".join(html.unescape(p) for p in pieces if p[0] != "<")
-    segs = diff.word_diff(text(pa), text(pb))
     return _mark(pa, segs, "del", "ins", False), _mark(pb, segs, "ins", "del", True)
 
 
@@ -223,13 +237,13 @@ def _inner_pair(x, y, op):
         if x["separator"] or y["separator"]:
             return "", ""
         ca, cb = x["cells"], y["cells"]
-        sides = [_pair(inline_md(ca[i]) if i < len(ca) else "", inline_md(cb[i]) if i < len(cb) else "")
-                 for i in range(max(len(ca), len(cb)))]
+        sides = [_pair(inline_md(ca[i]) if i < len(ca) else "", inline_md(cb[i]) if i < len(cb) else "",
+                       op["words"][i]) for i in range(max(len(ca), len(cb)))]
         return (_cells((s[0] for i, s in enumerate(sides) if i < len(ca))),
                 _cells((s[1] for s in sides)))
     if t == "hr":
         return "", ""
-    return _pair(_inline(x), _inline(y))
+    return _pair(_inline(x), _inline(y), op["words"][0])
 
 
 def _wrap(b, inner, cls, header):

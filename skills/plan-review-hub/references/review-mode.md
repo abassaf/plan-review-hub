@@ -212,8 +212,18 @@ So no value can start a new line. Commit records are split on LF only.
 diffs the review page shows (see
 [How the hub shows a review plan](../docs/plan-format.md#how-the-hub-shows-a-review-plan)).
 It is pure: no HTML and no file or git access. A block that is moved and
-edited, including a fence whose only change is a line ending or a blank line,
-scores below 1.0 and carries its diff; only an exact move scores 1.0.
+edited, including a fence whose only change is a line ending, a blank line or
+its fence marker (` ``` ` to `~~~`), scores below 1.0 and carries its diff;
+only an exact move scores 1.0. Word diffs compare the text a reader sees: the
+renderer passes `shown` to `diff_markdown` and draws the result, so it never
+diffs on its own.
+
+Every step of a file's matching is charged to one meter before it runs (see
+the comment at `_MAX_WORK`), and a step the balance can't pay for does not
+run, so no input runs unbounded matching. The units are calibrated so a file
+whose matching takes under about 600 ms on Python 3.9 is not changed by the
+meter, unless its line matching alone takes over about 400 ms; that file
+falls back, so a fallback stays under half a second.
 
 ## Known limits
 

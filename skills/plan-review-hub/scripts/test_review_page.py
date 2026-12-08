@@ -132,6 +132,26 @@ class ViewsTests(ReviewPageCase):
         ra = re.findall(r"<div class='rs ra'([^>]*)>", page)[1]
         self.assertIn(CODE_GOLDEN.format(rb=rb, ra=ra), page)
 
+    def test_words_come_from_the_engine_and_its_meter(self):
+        # the renderer never word-diffs on its own: it draws diff_markdown's words,
+        # compared as the reader sees them (here, without the ** markers)
+        from prh import diff, review
+        before = "Keep **this** line and that one.\n\n| A | B |\n|---|---|\n| one | two |\n"
+        after = "Keep **these** lines and that one.\n\n| A | B |\n|---|---|\n| one | three |\n"
+        res = diff.diff_markdown(before, after, shown=review._seen)
+        words = [o["words"] for o in res["ops"] if o["op"] == "replace"]
+        self.assertEqual(words[0], [[("equal", "Keep "), ("del", "this line"), ("ins", "these lines"),
+                                     ("equal", " and that one.")]])
+        self.assertEqual(words[1], [[("equal", "one")], [("del", "two"), ("ins", "three")]])
+        with mock.patch.object(diff, "word_diff", side_effect=AssertionError("renderer word-diffed")):
+            page = self.page([self.entry("w.md", before, after)])
+        self.assertTrue("<strong><del>this</del></strong><del> line</del>" in page)
+        self.assertTrue("<span><del data-t='two'></del><ins>three</ins></span>" in page)
+        # a block over the cap is one whole replace
+        long_before, long_after = "x " * 1500 + "old\n", "x " * 1500 + "new\n"
+        page = self.page([self.entry("l.md", long_before, long_after)])
+        self.assertTrue("<p class='x'><del>%s</del></p>" % long_before[:-1] in page)
+
     def test_changes_is_the_default_view_of_every_file(self):
         page = self.page([self.entry("a.md", "x\n", "y\n"), self.entry("b.py", "x\n", "y\n")])
         radios = re.findall(r"<input type='radio' name='v(\d)' id='v\d(\w)' class='v\w'( checked)?>", page)

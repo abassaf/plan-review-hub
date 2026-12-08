@@ -279,9 +279,14 @@ The page reads only the plan folder: it never runs git.
   deleted or binary file is listed without its text, and a mode-only change says there is
   no change to the text.
 - **Big diffs fall back.** A file with more than 5,000 changed lines (removed plus added),
-  or whose matching would take too long, shows a notice and a plain unified diff, folded.
-  The matching is metered in units of work, not time, so a file falls back the same way
-  on every machine.
+  or whose line or block matching would take too long, shows a notice and a plain unified
+  diff, folded.
+- **The rest of a big diff is simplified, not dropped.** All of a file's matching shares
+  one budget, metered in units of work, not time, so a file shows the same way on every
+  machine. Once pairing blocks or lines has spent it, the blocks or lines left show as
+  plain deletions and insertions. An edited block or code line over 2,000 characters, or
+  one whose word diff the budget can't pay for, is struck through whole and shown again
+  whole, with no word marks.
 - **Snapshots are read as UTF-8 bytes**, with no newline translation, so a line-ending
   change shows. A carriage return that does not end a line shows as `␍`.
 - **A snapshot must stay inside the plan folder.** `before` and `after` must be relative
