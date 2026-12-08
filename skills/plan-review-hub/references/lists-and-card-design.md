@@ -182,7 +182,7 @@ with classes, spans and line breaks added:
 
   Anything else is main's bytes. Exact bytes are pinned for: #47's five cases, a `---` inside a
   fence, a flow mapping, a value with markup, and the synthetic field note's card.
-- **`assets/card.css`** holds the card's CSS (about 300 B, held to 600 B by a test). A plan or
+- **`assets/card.css`** holds the card's CSS (487 B, held to 600 B by a test). A plan or
   research page that shows a card links it once; any other page, fallbacks included, never
   does. The shared files gain 0 B.
 

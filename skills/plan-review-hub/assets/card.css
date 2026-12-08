@@ -1,0 +1,7 @@
+/* Pages with a frontmatter card only (prh/markdown.py _card). The card is main's rule,
+   paragraph and rule: the rules hide, as they hold no text, and every character of the
+   paragraph stays visible, one field a line. No grid or flex: a note's span stays inline. */
+.fm-hr{display:none}
+.fm{padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius)}
+.fm-k{color:var(--muted-foreground);font-size:var(--text-sm)}
+.fm-title{font-size:var(--text-lg);font-weight:600}

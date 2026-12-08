@@ -753,6 +753,53 @@ def heading_ids(rendered, prefix):
     return _MD_HEADING.sub(mark, rendered), heads
 
 
+# ─── frontmatter card ──────────────────────────────────────────────────────────
+# Main renders a leading "---" block as a rule, a paragraph of its lines joined by spaces, and
+# a rule. A card is that HTML with classes, spans and line breaks added (#47): every character
+# of the text stays, visible, so notes keep their place. Frontmatter of any other shape, or
+# whose text main renders with markup, leaves main's bytes.
+
+_FM_FIELD = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):( +)(\S(?:.*\S)?)")  # at column 0, no space at the end
+_FM_QUOTED = re.compile(r"\"[^\"\\]*\"|'[^']*'")
+_FM_PLAIN = re.compile(r"""[^-?:,\[\]{}#&*!|>'"%@`\s][^"'\[\]{}#*`]*""")  # no indicator first
+
+
+def _fm_value(value, flow=False):
+    """True for a value that means its text: quoted, plain, or a flow list of those."""
+    if _FM_QUOTED.fullmatch(value):
+        return True
+    if not flow and value[:1] == "[" and value[-1:] == "]":
+        return all(_fm_value(entry.strip(), True) for entry in value[1:-1].split(","))
+    return (bool(_FM_PLAIN.fullmatch(value)) and ": " not in value and value[-1] != ":"
+            and not (flow and "," in value))
+
+
+def _card(text):
+    """(the card, the rest of the text) for a document that opens with simple frontmatter,
+    else ("", text). The rest is rendered on its own and joined on with a newline, which is
+    how main's whole rendering reads."""
+    if not text.startswith("---"):
+        return "", text
+    lines = text.splitlines()
+    end = lines.index("---", 1) if lines[:1] == ["---"] and "---" in lines[1:] else 0
+    fields = [_FM_FIELD.fullmatch(line) for line in lines[1:end]]
+    if not fields or not all(m and _fm_value(m.group(3)) for m in fields):
+        return "", text
+    joined = " ".join(lines[1:end])  # main's paragraph, which must hold no markup
+    if inline_md(joined) != html.escape(joined):
+        return "", text
+    spans = " <br>".join("<span class='fm-k'>%s:</span>%s<span class='fm-v%s'>%s</span>" % (
+        key, gap, " fm-title" if key == "title" else "", html.escape(value)) for key, gap, value in
+        (m.groups() for m in fields))
+    return ("<hr class='md-hr fm-hr'>\n<p class='fm'>%s</p>\n<hr class='md-hr fm-hr'>" % spans,
+            "\n".join(lines[end + 1:]))
+
+
+def _with_card(card, rendered):
+    """As main joins blocks: a newline between the card and what follows it."""
+    return card + "\n" + rendered if card and rendered else card or rendered
+
+
 # ─── render cache ──────────────────────────────────────────────────────────────
 
 # the render and outline caches take no string larger than this in memory
@@ -765,7 +812,8 @@ class _TooBig(Exception):
 
 @functools.lru_cache(maxsize=256)
 def _render_text(text):
-    rendered = md_to_html(text)
+    card, rest = _card(text)
+    rendered = _with_card(card, md_to_html(rest))  # md_to_html called here, as main did: no new frame
     if sys.getsizeof(rendered) > CACHE_MAX:
         raise _TooBig(rendered)
     return rendered
@@ -777,16 +825,17 @@ class UnreadableDocument(OSError):
 
 
 def md_file_to_html(path, encoding=None):
-    """md_to_html of a file, rendered once per distinct text, so an edit shows whatever
-    it does to the file's size, times or inode. Text that uses hub assets renders every
-    time: an inline SVG pulls in a file the text does not hold. So does text over
-    CACHE_MAX, and text whose HTML is."""
+    """md_to_html of a file, with its frontmatter as a card if it has some, rendered once per
+    distinct text, so an edit shows whatever it does to the file's size, times or inode. Text
+    that uses hub assets renders every time: an inline SVG pulls in a file the text does not
+    hold. So does text over CACHE_MAX, and text whose HTML is."""
     try:
         text = read_text(path, encoding)
     except (OSError, UnicodeDecodeError) as e:
         raise UnreadableDocument(f"could not read {path}") from e
     if "/hub-assets/" in text or sys.getsizeof(text) > CACHE_MAX:
-        return md_to_html(text)
+        card, rest = _card(text)
+        return _with_card(card, md_to_html(rest))
     try:
         return _render_text(text)
     except _TooBig as big:

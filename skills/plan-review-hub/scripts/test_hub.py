@@ -54,6 +54,7 @@ def load_serve():
 serve = load_serve()
 import hubctl  # noqa: E402  (load_serve put this folder on the path)
 from prh import tokens  # noqa: E402
+from prh.pages import CARD  # noqa: E402
 
 # a byte copy of prh/markdown.py at c4d3993: the renderer notes saved before #47 were
 # anchored to, kept to compare with and never under test
@@ -434,7 +435,9 @@ class DesignSystem(unittest.TestCase):
         # review pages alone load review.css and review.js (test_review_page checks the links)
         review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
         self.assertLessEqual(sum(review.values()), 10000, review)
-        self.assertEqual(sorted(os.listdir(ASSETS)), ["hub.css", "hub.js", "review.css", "review.js", "themes"])
+        # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
+        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
+        self.assertEqual(sorted(os.listdir(ASSETS)), ["card.css", "hub.css", "hub.js", "review.css", "review.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -758,6 +761,87 @@ class MarkdownGoldens(ProjectCase):
                 src = f"/hub-assets/{name}?inline"
                 self.check(f"![d]({src})",
                            f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
+
+
+class FrontmatterCard(ProjectCase):
+    """A document's leading frontmatter shows as a card (#47): main's rule, paragraph and rule
+    with classes, spans and line breaks added, so every character of main's text is there."""
+    NOTE = ('---\ntitle: "Baton: a relay"\ndate: "2026-06-19"\ntags: ["a a", "b"]\nrepo: plan-review-hub\n---\n'
+            "# Field note\n\n- one\n  - two\n")
+
+    def render(self, text):
+        markdown = sys.modules["prh.markdown"]
+        markdown._render_text.cache_clear()
+        return markdown.md_file_to_html(write(self.root, "doc.md", text))
+
+    @staticmethod
+    def stripped(page):
+        """A card's page with what the card adds taken out: main's bytes, if it kept the text."""
+        page = re.sub(r"<span class='fm-[kv][^']*'>|</span>", "", page.replace(" <br>", " "))
+        return page.replace(" class='md-hr fm-hr'", " class='md-hr'").replace("<p class='fm'>", "<p>")
+
+    def test_a_field_note_s_frontmatter_shows_as_a_card(self):
+        key = "<span class='fm-k'>%s:</span> <span class='fm-v%s'>%s</span>"
+        card = ("<hr class='md-hr fm-hr'>\n<p class='fm'>" + " <br>".join([
+            key % ("title", " fm-title", "&quot;Baton: a relay&quot;"), key % ("date", "", "&quot;2026-06-19&quot;"),
+            key % ("tags", "", "[&quot;a a&quot;, &quot;b&quot;]"), key % ("repo", "", "plan-review-hub")])
+            + "</p>\n<hr class='md-hr fm-hr'>")
+        self.assertEqual(self.render(self.NOTE), card + "\n" + serve.md_to_html("# Field note\n\n- one\n  - two\n"))
+        self.assertEqual(self.stripped(card), main_markdown().md_to_html(self.NOTE.split("# Field")[0]))
+        # as the whole document, and with hub assets, which are never cached
+        self.assertEqual(self.render(self.NOTE.split("# Field")[0]), card)
+        page = self.render(self.NOTE + "![d](/hub-assets/none.svg)\n")
+        self.assertTrue(page.startswith(card + "\n<h3"), page)
+
+    def test_anything_else_is_main_s_bytes(self):
+        hr, end = "<hr class='md-hr'>", "<hr class='md-hr'>\n<p>x</p>"
+        for source, expected in (
+                # #47's five: markup, no value, an empty entry, a bare indicator, an escape
+                ("---\ntitle: **Notice**\n---\nx", f"{hr}\n<p>title: <strong>Notice</strong></p>\n{end}"),
+                ("---\ntitle:\n---\nx", f"{hr}\n<p>title:</p>\n{end}"),
+                ("---\ntags: [a,,b]\n---\nx", f"{hr}\n<p>tags: [a,,b]</p>\n{end}"),
+                ("---\nkind: -\n---\nx", f"{hr}\n<p>kind: -</p>\n{end}"),
+                ('---\nnote: "a\\q"\n---\nx', f"{hr}\n<p>note: &quot;a\\q&quot;</p>\n{end}"),
+                # a "---" inside a fence, and a flow mapping
+                ("---\na: 1\n```\n---\n```\n---\nx", f"{hr}\n<p>a: 1</p>\n<pre class='code-block'><code>---</code></pre>\n{end}"),
+                ("---\na: {b: 1}\n---\nx", f"{hr}\n<p>a: {{b: 1}}</p>\n{end}"),
+                ("---\n---\nx", f"{hr}\n{end}"), ("x\n---\na: 1\n---", "<p>x</p>\n<hr class='md-hr'>\n<p>a: 1</p>\n" + hr),
+                (" ---\na: 1\n---\nx", f"{hr}\n<p>a: 1</p>\n{end}"), ("---\na: 1 \n---\nx", f"{hr}\n<p>a: 1</p>\n{end}")):
+            with self.subTest(source=source):
+                self.assertEqual(self.render(source), expected)
+                self.assertEqual(expected, main_markdown().md_to_html(source))
+
+    def test_fuzzed_frontmatter_keeps_main_s_text(self):
+        rng = random.Random(4703)
+        keys = ["title", "date", "tags", "x-y", "_k", "2k", "a b", "", "Title"]
+        values = ['"q"', '"a: b"', '"a\\q"', "'s'", "'it''s'", "plain words", "a: b", "a:", "-", "- x", "~",
+                  "[a, b]", '["a a", \'b\']', "[]", "[a,,b]", "[[a]]", "{b: 1}", "**b**", "*i*", "`c`", "a # c",
+                  "<b>&amp;", "[l](/u)", "x\0y", "2026-06-19", "a  b", "&", "| x", "> q", "@x", "%x", "!x", "\xa0x"]
+        for _ in range(3000):
+            lines = ["%s:%s%s" % (rng.choice(keys), rng.choice((" ", "  ", "", "\t")), rng.choice(values))
+                     for _ in range(rng.randint(0, 5))]
+            source = "\n".join(["---"] + lines + [rng.choice(("---", "--- ", "***"))] + rng.choice(([], ["", "- a", "  - b"])))
+            # the rest of the document is md_to_html's, whatever it does with lists
+            page, whole = self.render(source), serve.md_to_html(source)
+            with self.subTest(source=source):
+                self.assertEqual(self.stripped(page), whole)
+                self.assertEqual(page == whole, CARD not in page)
+
+    def test_card_css_loads_on_a_page_with_a_card_and_on_no_other(self):
+        link = "/assets/card.css?v="
+        write(self.plans, "a/plan.json", {"title": "A", "docs": ["one.md", "two.md"]})
+        write(self.plans, "a/one.md", FrontmatterCard.NOTE)
+        write(self.plans, "a/two.md", FrontmatterCard.NOTE)
+        write(self.plans, "b/plan.json", {"title": "B", "docs": ["one.md"]})
+        write(self.plans, "b/one.md", "---\ntitle: **Notice**\n---\nx\n")
+        plans = serve.load_plans()
+        pages = {p["id"]: serve.render_plan(p, plans, "") for p in plans}
+        self.assertEqual((pages["a"].count(link), pages["a"].count(CARD)), (1, 2))
+        self.assertEqual((pages["b"].count(link), pages["b"].count(CARD)), (0, 0))
+        research = sys.modules["prh.pages"]  # its documents are read from <plans>/../research
+        for text, count in ((FrontmatterCard.NOTE, 1), ("---\ntitle:\n---\n", 0)):
+            write(self.root, "research/r.md", text)
+            self.assertEqual(research.render_doc(research.load_research_docs()[0], "").count(link), count)
 
 
 # ─── page frame ──────────────────────────────────────────────────────────────

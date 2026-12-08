@@ -193,6 +193,30 @@ above and the six characters of the hash are told apart by `-2` on the later one
 adding or removing one can move the other's links. Renaming a heading or a file changes
 its ids.
 
+#### Frontmatter
+
+A document that opens with simple frontmatter shows it as a card, one field a line:
+
+```
+---
+title: "Baton: a relay"
+date: "2026-06-19"
+tags: ["a a", "b"]
+---
+```
+
+- The first line is `---`, and the block ends at the next line that is exactly `---`.
+- Each line between is `key: value`, at the start of the line.
+- A value is one of these:
+  - quoted with `"` (no `"` or `\` inside) or with `'` (no `'` inside);
+  - a list in brackets of such values, or of plain words, with none left empty;
+  - plain words, which don't start with a YAML symbol such as `-`, `&` or `!`. They hold
+    no quotes, brackets, braces, `#`, `*` or backtick, and no `: `.
+- The card shows the text as written, quotes and brackets included, so notes keep their
+  place.
+- Frontmatter of any other shape shows as hubs before #47 showed it: a rule, a paragraph
+  and a rule.
+
 ### Review plans
 
 A review plan shows one branch's changes for review: the changed files are its documents,

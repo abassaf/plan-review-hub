@@ -326,6 +326,31 @@ def nest_hubs(work, mutant):
     return [serve(plans, state, scripts=s, log=os.path.join(work, n + ".log")) for n, s in (("main", main), ("head", head))]
 
 
+# The frontmatter card: main's text, every character of it visible, one field a line. Notes sit
+# inside it, on a key, entering it, leaving it, crossing it, and after it on the second "repeat".
+NEST["card.md"] = ('---\ntitle: "Baton: a relay"\ndate: "2026-06-19"\ntags: ["a a", "b"]\nrepo: plan-review-hub\n'
+                   "---\n# Field note\n\nA repeat, then another repeat.\n")
+NOTES += [("Baton", "relay"), ("title:", "title:"), ("after it", "date:"), ("plan-review-hub", "Field note"),
+          ("after it", "Field"), ("relay", "tags:"), ("another |repeat", "repeat")]
+# each key starts a line of its own at the card's left edge, below the one before
+CHECKS["card"] = """[...document.querySelectorAll('.fm')].every(p => {
+  const left = p.getBoundingClientRect().left + p.clientLeft + parseFloat(getComputedStyle(p).paddingLeft);
+  return [...p.querySelectorAll('.fm-k')].every((k, n, keys) => {
+    const r = k.getBoundingClientRect();
+    return r.width > 0 && Math.abs(r.left - left) < 1 && (!n || r.top > keys[n - 1].getBoundingClientRect().bottom - 1);
+  });
+}) && !!document.querySelector('.fm')"""
+# where each key and value sits in the card: notes drawn over them never move one
+STEADY["fields"] = """[...document.querySelectorAll('.fm-k, .fm-v')].map(e => {
+  const r = e.getBoundingClientRect(), p = e.closest('.fm').getBoundingClientRect();
+  return r.width || r.height ? [Math.round(r.left - p.left), Math.round(r.top - p.top)] : null;  // no box: hidden
+})"""
+MUTANTS["cardtext"] = ("scripts/prh/markdown.py", '" <br>".join(', '"<br>".join(', ["text", "notes"])
+MUTANTS["cardhide"] = ("assets/card.css", ".fm-hr{display:none}", ".fm-hr,.fm-k{display:none}", ["notes", "card"])
+MUTANTS["cardmove"] = ("assets/card.css", ".fm{padding", ".fm{display:grid;grid-template-columns:auto 1fr;padding",
+                       ["fields", "card"])
+
+
 def compare(browser, name, main_base, head_base, say):
     """At each width: main's page and head's hold the same text; notes saved on each are drawn
     on head's where they were saved, and seen; and the checks hold on every load of head's."""
@@ -362,8 +387,8 @@ def compare(browser, name, main_base, head_base, say):
 
         def notes(page):  # saves each note of NOTES on page; the text of each
             text, asked = page.evaluate(TEXT)[0], []
-            for start, end in NOTES:
-                at = text.index(start)
+            for start, end in NOTES:  # a "|" in start marks where the note starts, if not at its start
+                at = text.index(start.replace("|", "")) + max(start.find("|"), 0)
                 to = text.index(end, at) + len(end)
                 asked.append(text[at:to].strip())
                 page.evaluate(SAVE, [at, to])
