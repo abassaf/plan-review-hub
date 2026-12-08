@@ -155,7 +155,7 @@ box.style.display = 'contents'; stack.prepend(box);
 // the stack scrolls within the viewport, above the tab bar and above a popup docked on a phone
 const lift = () => {
   const up = POP.hidden || POP.style.top ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
-  stack.style.cssText = `display:grid;gap:8px;overflow:auto;bottom:calc(${up});max-height:calc(100dvh - ${up} - 16px)`;
+  stack.style.cssText = `display:grid;gap:8px;overflow:auto;bottom:calc(${up});max-height:calc(100dvh - (${up}) - 16px)`;
 };
 new MutationObserver(lift).observe(POP, {attributes: true});
 lift();

@@ -608,9 +608,10 @@ def two_tabs(run):
     run.online_add()
     two.open()
     run.gate.rest = "down"
-    for n in range(20):
-        one.comment(PASSAGES[n % 8], "One %02d." % n)
-        two.comment(PASSAGES[n % 8], "Two %02d." % n)
+    for tab, name in ((one, "One"), (two, "Two")):
+        tab.page.bring_to_front()  # a tab behind another is slow to act in
+        for n in range(20):
+            tab.comment(PASSAGES[n % 8], "%s %02d." % (name, n))
     run.must("first-tab-20-waiting", lambda: "20 changes waiting" in one.banner())
     run.must("second-tab-20-waiting", lambda: "20 changes waiting" in two.banner())
     run.must("own-queue-each", len(one.stored(":q:")) == 20 and len(two.stored(":q:")) == 20)
@@ -922,8 +923,11 @@ def fallback_stack(run):
     write_doc(run.root, "alpha", PASSAGES + ["A passage the agent added."])
     tab.toast()
     tab.js("() => sheet('')")
+    # too short for three cards, whatever the fonts: the stack must scroll, not leave the screen
+    tab.page.set_viewport_size({"width": run.width, "height": 260})
     run.settle(300)
     layout = tab.js("() => T.layout()")
+    run.must("stack-scrolls", tab.js("() => { const s = document.querySelector('.toasts'); return s.scrollHeight > s.clientHeight; }"))
     run.must("three-cards", layout["cards"] == 3)
     run.must("no-sideways-scroll", not layout["sideways"])
     run.must("stack-in-view-above-the-bar", layout["stack"])
