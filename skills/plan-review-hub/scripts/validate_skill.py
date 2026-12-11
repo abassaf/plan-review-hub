@@ -249,8 +249,9 @@ def smoke_server() -> None:
             try:
                 fetch_text(base + probe)
             except urllib.error.HTTPError as exc:
-                if exc.code == 404:
-                    continue
+                with exc:
+                    if exc.code == 404:
+                        continue
             raise CheckError(f"Smoke {probe} did not return 404 (path traversal)")
         with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
             sock.sendall(b"GET /assets/x\x00y HTTP/1.1\r\nHost: x\r\n\r\n")

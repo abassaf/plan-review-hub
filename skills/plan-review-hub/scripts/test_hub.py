@@ -5696,6 +5696,36 @@ class Runner(unittest.TestCase):
                 self.assertEqual({(prefix, cpus) for [(_, prefix, cpus)] in notes.values()},
                                  {(os.path.join(caller, "cache"), "3")})
 
+    def test_the_skill_smoke_closes_http_errors(self):
+        # Keep errors alive so Python versions that close them on collection
+        # without a ResourceWarning still have to pass the same check.
+        done = subprocess.run([sys.executable, "-W", "error::ResourceWarning", "-c", """
+import urllib.error
+import urllib.request
+import validate_skill
+
+errors = []
+urlopen = urllib.request.urlopen
+
+def track_errors(*args, **kwargs):
+    try:
+        return urlopen(*args, **kwargs)
+    except urllib.error.HTTPError as error:
+        errors.append(error)
+        raise
+
+urllib.request.urlopen = track_errors
+status = validate_skill.main()
+if not status:
+    unclosed = sum(not error.fp.closed for error in errors)
+    errors.clear()
+    if unclosed:
+        raise SystemExit(f"Smoke left {unclosed} HTTPError responses open")
+raise SystemExit(status)
+""", "--smoke", "--no-tests"], cwd=HERE, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("ResourceWarning", done.stderr)
+
     def test_the_skill_smoke_runs_every_test_file(self):
         spec = importlib.util.spec_from_file_location("validate_skill", os.path.join(HERE, "validate_skill.py"))
         validate = importlib.util.module_from_spec(spec)
