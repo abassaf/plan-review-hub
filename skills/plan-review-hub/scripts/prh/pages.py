@@ -8,6 +8,7 @@ import re
 import sys
 
 from .config import CFG, _abs
+from .review import DeletedTextBudget
 from .frontmatter import CARD
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
@@ -390,9 +391,10 @@ def render_plan(plan, plans, theme_css, segments=()):
             f"<a href='#doc-{n}'>{section_name}</a></div>{heads}</li>")
     # a review's changed files, after its documents, each with two text roots of its own
     files = []
+    deleted_budget = DeletedTextBudget() if review else None
     for entry in file_entries(plan) if review else ():
         n = len(doc_sections) + len(files)
-        label, section_html = review_section(plan, entry, n, key)
+        label, section_html = review_section(plan, entry, n, key, deleted_budget)
         files.append(section_html)
         doc_links.append(
             f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(review_tick(entry))}' "

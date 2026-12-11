@@ -364,6 +364,8 @@ The page reads only the plan folder: it never runs git.
   below), not by the renderer of plan pages.
 - **A deleted file** starts collapsed with a Deleted badge. Opening it shows the
   before text in one column with the same Markdown and code limits as a new file.
+  Each page has a 2,250,000-byte allowance for deleted snapshots in document order.
+  A deleted snapshot that does not fit keeps its badge and shows the page-limit notice.
   Binary files are listed without text, and a mode-only change says there is no
   change to the text.
 - **A file too large to review is not diffed.** A file over 20,000 lines or 2,000,000 bytes

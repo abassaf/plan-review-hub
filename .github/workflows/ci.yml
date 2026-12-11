@@ -102,3 +102,5 @@ jobs:
           python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log
       - name: Each rule broken in sync.js fails its named check
         run: python .github/scripts/outbox_smoke.py --mutations
+      - name: Read deleted review files on a phone
+        run: python .github/scripts/review_deleted_smoke.py

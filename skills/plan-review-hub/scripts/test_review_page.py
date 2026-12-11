@@ -434,6 +434,23 @@ def _text(out):
 
 
 class FileListTests(ReviewPageCase):
+    def test_deleted_text_page_budget_caps_snapshots_in_doc_order(self):
+        from prh import review
+
+        text = "One å.\n"
+        docs = [self.entry(path, text, None, status="D") for path in ("one.md", "two.md", "three.md")]
+        docs.append(self.entry("new.md", None, "Added text.\n", status="A"))
+        with mock.patch.object(review, "DELETED_PAGE_BYTES", 2 * len(text.encode("utf-8")), create=True):
+            for _ in range(2):  # each request earns its own allowance
+                page = self.page(docs)
+                self.assertIn("#b:one.md", self.section(page, 1))
+                self.assertIn("#b:two.md", self.section(page, 2))
+                limited = self.section(page, 3)
+                self.assertIn("Deleted</span>", limited)
+                self.assertIn("Deleted text is hidden because the page limit was reached.", limited)
+                self.assertNotIn("data-srckey", limited)
+                self.assertIn("Added text.", self.section(page, 4))
+
     def test_deleted_text_has_one_before_root_and_is_versioned(self):
         deleted = [self.entry("gone.md", "# Gone\n\nAn **old** word.\n", None, status="D"),
                    self.entry("gone.py", "old = '<text>'\r\nreturn\x07\r", None, status="D"),

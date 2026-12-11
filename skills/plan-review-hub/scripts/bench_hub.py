@@ -559,27 +559,31 @@ def main():
 
 
 def deleted_bench():
-    with tempfile.TemporaryDirectory(prefix="prh-bench-deleted-") as root:
-        CFG.update(plansDir=root, stateDir=os.path.join(root, "state"), source="generic", token=None)
-        pdir = os.path.join(root, "many")
-        os.makedirs(os.path.join(pdir, "before"))
-        entries = []
-        rng = random.Random(5)
-        at_cap = "&" * (review.MAX_BYTES - 4) + "😀"
-        for n in range(203):
-            name = f"{n:03}.md"
-            text = document(rng, name, 25) if n < 200 else at_cap
-            rel = "before/" + name
-            with open(os.path.join(pdir, rel), "w", encoding="utf-8", newline="") as fh:
-                fh.write(text)
-            entries.append({"path": name, "status": "D", "before": rel, "after": None})
-        with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
-            json.dump({"id": "many", "kind": "review", "title": "Many deleted files", "docs": entries}, fh)
-        results = requests(root, "many")
-        print(f"Python {sys.version.split()[0]}, 200 small and three at-cap deletions, median of five requests")
-        for encoding, (elapsed, size) in results.items():
-            print(f"  {encoding}: {elapsed:.1f} ms, {size:,} bytes (target 350 ms, ceiling 500 ms)")
-        return int(any(elapsed > 500 for elapsed, _ in results.values()))
+    cases = (("200 Markdown files of 600 lines", 600, 0), ("200 small and three at-cap deletions", 25, 3))
+    worst = 0
+    for label, lines, large in cases:
+        with tempfile.TemporaryDirectory(prefix="prh-bench-deleted-") as root:
+            CFG.update(plansDir=root, stateDir=os.path.join(root, "state"), source="generic", token=None)
+            pdir = os.path.join(root, "many")
+            os.makedirs(os.path.join(pdir, "before"))
+            entries = []
+            rng = random.Random(5)
+            at_cap = "&" * (review.MAX_BYTES - 4) + "😀"
+            for n in range(200 + large):
+                name = f"{n:03}.md"
+                text = at_cap if n < large else document(rng, name, lines)
+                rel = "before/" + name
+                with open(os.path.join(pdir, rel), "w", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+                entries.append({"path": name, "status": "D", "before": rel, "after": None})
+            with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
+                json.dump({"id": "many", "kind": "review", "title": "Many deleted files", "docs": entries}, fh)
+            results = requests(root, "many")
+            print(f"Python {sys.version.split()[0]}, {label}, median of five requests")
+            for encoding, (elapsed, size) in results.items():
+                worst = max(worst, elapsed)
+                print(f"  {encoding}: {elapsed:.1f} ms, {size:,} bytes (target 350 ms, ceiling 500 ms)")
+    return int(worst > 500)
 
 
 if __name__ == "__main__":

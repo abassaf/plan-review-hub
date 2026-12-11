@@ -191,6 +191,8 @@ def _read_checked(listing, parts, take, pdir):
 MAX_LINES = 20000
 MAX_BYTES = 2000000
 _COUNT_MAX = 64 << 20  # a count reads this and one byte more; a longer file has "more than"
+DELETED_PAGE_BYTES = 2_250_000
+_DELETION_LIMIT = object()
 
 
 def _take(fh):
@@ -209,6 +211,24 @@ def _take(fh):
         if read >= _COUNT_MAX:
             return count, True
         count, read, last = count + chunk.count(b"\n"), read + len(chunk), chunk[-1:]
+
+
+class DeletedTextBudget:
+    """Bound the original bytes read and rendered for deleted files on one page."""
+
+    def __init__(self):
+        self.remaining = DELETED_PAGE_BYTES
+
+    def take(self, fh):
+        size = os.fstat(fh.fileno()).st_size
+        if size > self.remaining:
+            return _DELETION_LIMIT
+        data = _take(fh)
+        used = len(data) if isinstance(data, bytes) else size
+        if used > self.remaining:
+            return _DELETION_LIMIT
+        self.remaining -= used
+        return data
 
 
 def _load(pdir, rel, take=None):
@@ -315,7 +335,7 @@ def badges(entry):
     return " ".join(out)
 
 
-def body(pdir, entry, key, n):
+def body(pdir, entry, key, n, deleted_budget=None):
     """What a file's section shows: the diff views, a new file's text, or a line."""
     s, path = entry["status"], entry["path"]
     if entry.get("invalid"):
@@ -326,7 +346,10 @@ def body(pdir, entry, key, n):
     if s in ("A", "D"):
         deleted = s == "D"
         notice = "<p class='muted'>This file was deleted.</p>" if deleted else ""
-        text = _load(pdir, entry.get("before" if deleted else "after"))
+        take = deleted_budget.take if deleted and deleted_budget is not None else None
+        text = _load(pdir, entry.get("before" if deleted else "after"), take)
+        if text is _DELETION_LIMIT:
+            return "<p class='muted'>Deleted text is hidden because the page limit was reached.</p>"
         if text is None:
             return notice + MISSING
         if isinstance(text, tuple):
@@ -833,10 +856,10 @@ def _code_rows(res, before, after, budget):
     return rows
 
 
-def section(plan, entry, n, key):
+def section(plan, entry, n, key, deleted_budget=None):
     """A changed file's section on the review page, as (label, HTML)."""
     name = esc(label(entry["path"]))
     has_text = entry["status"] in ("A", "M", "R")
     return name, (f"<details class='spec-section card rf' id='doc-{n}'{' open' if has_text else ''}>"
                    f"<summary>{name} {badges(entry)}</summary>"
-                   f"<div>{body(plan.get('_dir', ''), entry, key, n)}</div></details>")
+                   f"<div>{body(plan.get('_dir', ''), entry, key, n, deleted_budget)}</div></details>")
