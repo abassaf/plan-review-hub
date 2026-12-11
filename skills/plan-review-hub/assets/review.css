@@ -3,7 +3,7 @@
    other side holds is drawn from data-t, labels from data-h: neither is root text. */
 /* a long word or path wraps on a phone, in a file and in the outline; code keeps its
    lines and scrolls in its own box */
-.rf,.outline{overflow-wrap:anywhere}
+.rf,.outline,.hero{overflow-wrap:anywhere}
 .rc ins,.rc del{text-decoration:none;font:600 var(--text-xs)/1 var(--font-mono)}
 .rc ins{color:var(--success)}
 .rc del{color:var(--destructive)}
@@ -82,5 +82,6 @@ del.l::before,.cl::before{display:block;min-height:1.6em}
 @media (max-width:1099px){
   .vs:checked~.code{grid-template-columns:minmax(0,1fr)}
   .vs:checked~.code>.rs{display:block}
+  .vs:checked~.code .cl{white-space:pre;overflow-wrap:normal}
   .vs:checked~.code :is(.g,.ph){display:none}
 }

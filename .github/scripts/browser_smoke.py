@@ -99,10 +99,12 @@ SIGNS = """ && [...document.querySelectorAll('pre.diff code>*')].map(
 # a review plan read on a phone: a long word in a paragraph, a table cell and a list item,
 # a long path, and a long code line, which scrolls in its own box
 LONG = "w" * 300
+WRAP_TITLE = "Wrap cases " + "W" * 45
 WRAP = {"before/docs/%s.md" % ("n" * 150): "# Wrap\n\nKeep the old word here.\n\n| Name | Value |\n|---|---|\n| a | x |\n\n- item\n",
         "after/docs/%s.md" % ("n" * 150): "# Wrap\n\nKeep the new word here %s.\n\n| Name | Value |\n|---|---|\n| a | %s |\n\n- item %s\n" % (LONG, LONG, LONG),
         "before/c.py": "a = 1\n", "after/c.py": "a = '%s'\n" % ("z" * 400)}
 PHONE = {"width": 360, "height": 740}
+FITS_PHONE = " && document.documentElement.scrollWidth === 360"
 # in each view, no text box (the outline's included) is wider than its box and the page
 # does not scroll sideways;
 # Before (checked last) keeps its deleted words struck through, on a tint
@@ -114,6 +116,12 @@ WRAPS = """ && (() => {
     if (!fits(document.getElementById('outline'))) bad.push(v + ' outline');
     document.querySelectorAll('.rf, .rf>summary, .rf .rd:not(.code), .rf .rd:not(.code)>.rs').forEach(
       e => fits(e) || bad.push(v + ' ' + e.className));
+    const code = document.querySelector('.rd.code');
+    if (v !== 'b' && (fits(code) || getComputedStyle(code).overflowX !== 'auto'))
+      bad.push(v + ' code cannot scroll');
+    if (v === 's' && code.querySelector('.rb').getBoundingClientRect().bottom >
+        code.querySelector('.ra').getBoundingClientRect().top)
+      bad.push('code sides did not stack');
   }
   const del = getComputedStyle(document.querySelector('.rs.rb del'));
   return !bad.length && del.textDecorationLine.includes('line-through') && del.backgroundColor !== 'rgba(0, 0, 0, 0)';
@@ -124,8 +132,8 @@ def wrap_plan(plans):
     """The phone page's review plan, at plans/wrap."""
     path = "docs/%s.md" % ("n" * 150)
     docs = [{"path": p, "before": "before/" + p, "after": "after/" + p} for p in (path, "c.py")]
-    for rel, text in list(WRAP.items()) + [("plan.json", json.dumps({"kind": "review", "title": "Wrap cases",
-                                                                       "docs": docs}))]:
+    for rel, text in list(WRAP.items()) + [("plan.json", json.dumps({"kind": "review", "title": WRAP_TITLE,
+                                                                  "tagline": "Branch " + "s" * 60, "docs": docs}))]:
         os.makedirs(os.path.dirname(os.path.join(plans, "wrap", rel)), exist_ok=True)
         with open(os.path.join(plans, "wrap", rel), "w", encoding="utf-8") as f:
             f.write(text)
@@ -169,10 +177,10 @@ def pages_for(base, bench):
             (base + "/audit/operator-precedence-sweep", "Operator-precedence guard", ran),
             (base + "/_styleguide", "Style guide", ran + coloured),
             (base + "/mock/dark-mode/-/mockups/toggle-navbar.html", "Dashboard", None),
-            (bench + "/", "Plan Review Hub", ran), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
+            (bench + "/", "Plan Review Hub", ran + FITS_PHONE), (bench + "/plan/plan-00", "Synthetic plan 00", read + coloured),
             (bench + "/plan/diffs", "Diff cases", read + SIGNS),
             (bench + "/plan/rev", "Review: t3/resume", ran + review),
-            (bench + "/plan/wrap", "Wrap cases", ran + WRAPS)]
+            (bench + "/plan/wrap", WRAP_TITLE, ran + WRAPS)]
 
 
 STUB_BENCH = "/bench"  # one stub stands in for both hubs, so each page keeps its own path
@@ -356,7 +364,8 @@ STEADY["fields"] = """[...document.querySelectorAll('.fm-k, .fm-v')].map(e => {
   const r = e.getBoundingClientRect(), p = e.closest('.fm').getBoundingClientRect();
   return r.width || r.height ? [Math.round(r.left - p.left), Math.round(r.top - p.top)] : null;  // no box: hidden
 })"""
-MUTANTS["cardtext"] = ("scripts/prh/markdown.py", '" <br>".join(', '"<br>".join(', ["text", "notes"])
+MUTANTS["cardtext"] = ("scripts/prh/markdown.py", 'frontmatter.spans(fields, " <br>")', 'frontmatter.spans(fields, "<br>")',
+                       ["text", "notes"])
 MUTANTS["cardhide"] = ("assets/card.css", ".fm-hr{display:none}", ".fm-hr,.fm-k{display:none}", ["notes", "card"])
 MUTANTS["cardmove"] = ("assets/card.css", ".fm{padding", ".fm{display:grid;grid-template-columns:auto 1fr;padding",
                        ["fields", "card"])
@@ -365,7 +374,7 @@ MUTANTS["cardmove"] = ("assets/card.css", ".fm{padding", ".fm{display:grid;grid-
 NEST["fence.md"] = "---\ntitle: x\n---\n```\nsame needle\n\n"
 NEST["later.md"] = "same needle\n"
 LATER += [("same needle", "needle", 1)]
-MUTANTS["cardjoin"] = ("scripts/prh/markdown.py", "text[len(frontmatter):])", '"\\n".join(lines[end + 1:]))',
+MUTANTS["cardjoin"] = ("scripts/prh/markdown.py", "text[len(prefix):])", '"\\n".join(lines[end + 1:]))',
                        ["text", "notes"])
 # the same two, rendered uncached as text with hub assets is (Sol, #61 cycle 2), and a control
 # that rejoins the text after the card on that branch alone
@@ -505,7 +514,8 @@ def main():
                 compare(browser, kind.name, nest[0][1], nest[1][1],
                         lambda what, w=kind.name + " /plan/nest": problems.append("%s: %s" % (w, what)))
             for url, heading, script in pages:
-                page = browser.new_page(**({"viewport": PHONE} if url.endswith("/plan/wrap") else {}))
+                phone = url in (bench + "/", bench + "/plan/wrap")
+                page = browser.new_page(**({"viewport": PHONE} if phone else {}))
                 where = "%s %s" % (kind.name, url)
                 say = lambda what, w=where: problems.append("%s: %s" % (w, what))
                 page.on("console", lambda m: m.type == "error" and say("console error: " + m.text))

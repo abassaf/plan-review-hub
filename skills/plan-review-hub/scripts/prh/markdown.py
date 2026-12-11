@@ -11,6 +11,7 @@ import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 
+from . import frontmatter
 from .config import CFG, _abs, read_text
 
 
@@ -759,21 +760,6 @@ def heading_ids(rendered, prefix):
 # of the text stays, visible, so notes keep their place. Frontmatter of any other shape, or
 # whose text main renders with markup, leaves main's bytes.
 
-_FM_FIELD = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):( +)(\S(?:.*\S)?)")  # at column 0, no space at the end
-_FM_QUOTED = re.compile(r"\"[^\"\\]*\"|'[^']*'")
-_FM_PLAIN = re.compile(r"""[^-?:,\[\]{}#&*!|>'"%@`\s][^"'\[\]{}#*`]*""")  # no indicator first
-
-
-def _fm_value(value, flow=False):
-    """True for a value that means its text: quoted, plain, or a flow list of those."""
-    if _FM_QUOTED.fullmatch(value):
-        return True
-    if not flow and value[:1] == "[" and value[-1:] == "]":
-        return all(_fm_value(entry.strip(), True) for entry in value[1:-1].split(","))
-    return (bool(_FM_PLAIN.fullmatch(value)) and ": " not in value and value[-1] != ":"
-            and not (flow and "," in value))
-
-
 def _card(text):
     """(the card, the rest of the text) for a document that opens with simple frontmatter,
     else ("", text). The rest is the text after the closing line, untouched, so it splits into
@@ -784,18 +770,16 @@ def _card(text):
         return "", text
     lines = text.splitlines()
     end = lines.index("---", 1) if lines[:1] == ["---"] and "---" in lines[1:] else 0
-    fields = [_FM_FIELD.fullmatch(line) for line in lines[1:end]]
-    if not fields or not all(m and _fm_value(m.group(3)) for m in fields):
+    fields = frontmatter.fields(lines[1:end])
+    if not fields:
         return "", text
     joined = " ".join(lines[1:end])  # main's paragraph, which must hold no markup
     if inline_md(joined) != html.escape(joined):
         return "", text
-    spans = " <br>".join("<span class='fm-k'>%s:</span>%s<span class='fm-v%s'>%s</span>" % (
-        key, gap, " fm-title" if key == "title" else "", html.escape(value)) for key, gap, value in
-        (m.groups() for m in fields))
-    frontmatter = "".join(text.splitlines(True)[:end + 1])  # its lines with their own line breaks
-    return ("<hr class='md-hr fm-hr'>\n<p class='fm'>%s</p>\n<hr class='md-hr fm-hr'>" % spans,
-            text[len(frontmatter):])
+    spans = frontmatter.spans(fields, " <br>")
+    prefix = "".join(text.splitlines(True)[:end + 1])  # its lines with their own line breaks
+    return ("<hr class='md-hr fm-hr'>\n%s%s</p>\n<hr class='md-hr fm-hr'>" % (frontmatter.CARD, spans),
+            text[len(prefix):])
 
 
 def _with_card(card, rendered):

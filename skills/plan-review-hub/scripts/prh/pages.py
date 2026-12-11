@@ -8,6 +8,7 @@ import re
 import sys
 
 from .config import CFG, _abs
+from .frontmatter import CARD
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
 from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file_to_html,
@@ -21,10 +22,6 @@ from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_ann
 
 
 # ─── page renderers ────────────────────────────────────────────────────────────
-
-# how markdown opens a frontmatter card; escaped text never holds it, so a page that does
-# shows a card and loads card.css
-CARD = "<p class='fm'>"
 
 # The hub index's status filters, in order. A plan is in one of them.
 FILTERS = [("needs", "Needs review"), ("approved", "Approved"), ("hold", "Hold"),
@@ -498,7 +495,8 @@ def render_plan(plan, plans, theme_css, segments=()):
     trail = (hub_crumbs(segments, leaf_label=f"Plan {plan['num']}") if segments
              else crumbs(("Hub", "/"), (f"Plan {plan['num']}", None)))
     return page_shell(f"{plan['title']} — Plan Review Hub", trail, body, theme_css, page_key=key,
-                      menu=True, bar=True, review=review, card=any(CARD in s for s in doc_sections))
+                      menu=True, bar=True, review=review,
+                      card=CARD in files_html or any(CARD in s for s in doc_sections))
 
 
 AUDIT_BADGE = {
