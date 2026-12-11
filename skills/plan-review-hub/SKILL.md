@@ -190,6 +190,12 @@ Interpret each file:
 - `priority`: ordering hint (e.g. `high`, `1`, `urgent`)
 - `assignee`: optional routing hint
 
+For a `#cite=cN` token in Notes or a decision note, read the corresponding
+`citations.cN` entry and resolve its anchor in the named document. Apply feedback
+to a passage only when the saved snapshot or both clips identify it under the
+[citation rules](docs/plan-format.md#citations). For an unresolved citation, use
+the saved quote as context and ask the reviewer if the exact location matters.
+
 Plans with `approve` or `approve_with_changes` proceed to dispatch.
 For a `kind: "review"` plan, read `/feedback` even in a flat hub. Dispatch an
 approval only when its entry has `reviewMatchesCurrent: true`. Otherwise report

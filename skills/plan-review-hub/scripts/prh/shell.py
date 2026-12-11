@@ -218,7 +218,7 @@ def asset_url(name):
 
 
 def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode="full",
-               menu=False, bar=False, review=False, card=False):
+               menu=False, bar=False, review=False, card=False, cite_samples=False):
     """menu: the page has an #outline that folds into a menu on a small screen.
     bar: the page has a review panel, so a small screen gets the bottom bar.
     review: a review plan's page, which alone loads the diff views' style and script.
@@ -228,7 +228,15 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
                 f"aria-pressed='false' aria-label='Outline'>{icon('menu')}</button>") if menu else ""
     # a narrow screen hides the label; the button is still named "Notes" and its count
     # the outbox and drafts, only on a page that saves notes
-    sync = f'\n<script src="{asset_url("sync.js")}" defer></script>' if page_key else ""
+    scripts = ["hub.js"]
+    if page_key:
+        scripts.append("anchors.js")
+        if bar:
+            scripts.extend(("cite-editor.js", "cite-chips.js"))
+        scripts.extend(("anno-anchors.js", "cite-link.js", "sync.js"))
+    if review:
+        scripts.append("review.js")
+    script_tags = "\n".join(f'<script src="{asset_url(name)}" defer></script>' for name in scripts)
     notes_btn = ("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
                  f"aria-pressed='false' aria-labelledby='notes-label notes-total'>{icon('message')}"
                  "<span id='notes-label'>Notes</span> <span class='anno-total' id='notes-total'>0</span></button>") if page_key else ""
@@ -243,8 +251,8 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 {TAB_BAR if bar else ""}
 {SHORTCUTS}"""
     review_css = f"\n<link rel=\"stylesheet\" href=\"{asset_url('review.css')}\">" if review else ""
-    review_js = f"\n<script src=\"{asset_url('review.js')}\" defer></script>" if review else ""
     card_css = f"\n<link rel=\"stylesheet\" href=\"{asset_url('card.css')}\">" if card else ""
+    cite_css = f'\n<link rel="stylesheet" href="{asset_url("cite.css")}">' if page_key or cite_samples else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -255,12 +263,12 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 <style>
 {theme_css}
 </style>
-<link rel="stylesheet" href="{asset_url('hub.css')}">{review_css}{card_css}
+<link rel="stylesheet" href="{asset_url('hub.css')}">{review_css}{card_css}{cite_css}
 </head>
 <body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}" data-hub="{html.escape(hub_id())}"{' class="has-bar"' if bar else ''}>
 <a class="skip" href="#main">Skip to content</a>
 {sprite(content)}
 {content}
-<script src="{asset_url("hub.js")}" defer></script>{sync}{review_js}
+{script_tags}
 </body>
 </html>"""

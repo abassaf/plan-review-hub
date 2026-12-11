@@ -3,6 +3,7 @@ import datetime
 import functools
 import hashlib
 import html
+import json
 import os
 import re
 import sys
@@ -311,6 +312,8 @@ def render_plan(plan, plans, theme_css, segments=()):
         dnotes = fb.get("decisionNotes")
         dnote = dnotes.get(d["id"]) if isinstance(dnotes, dict) else None
         saved_dnote = html.escape(dnote if isinstance(dnote, str) else "")
+        if saved_dnote.startswith("\n"):
+            saved_dnote = "\n" + saved_dnote  # HTML consumes the first textarea newline
         dnote_ph = html.escape(d.get("notePlaceholder") or "Why this choice / notes on this decision (optional)")
         dec_blocks.append(
             f"<fieldset class='fs dec'><legend class='q'>{d_question}</legend>"
@@ -382,7 +385,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         doc_sections.append(
             f"<details class='spec-section card' id='doc-{n}'{open_attr}>"
             f"<summary>{section_name}</summary>"
-            f"<div>{rendered}</div>"
+            f"<div data-cite='md:{html.escape(doc_file)}'>{rendered}</div>"
             f"</details>"
         )
         doc_links.append(
@@ -450,6 +453,9 @@ def render_plan(plan, plans, theme_css, segments=()):
         )
 
     saved_notes = html.escape(fb.get("notes", ""))
+    if saved_notes.startswith("\n"):
+        saved_notes = "\n" + saved_notes
+    cite_state = json.dumps({k: fb[k] for k in ("citations", "citationSeq") if k in fb}).replace("<", r"\u003c")
     saved_priority = html.escape(str(fb.get("priority", "")))
     saved_assignee = html.escape(fb.get("assignee", ""))
 
@@ -478,6 +484,7 @@ def render_plan(plan, plans, theme_css, segments=()):
   </main>
   <aside class='panel sheet' id='review' aria-label='Review' tabindex='-1'>
     <form id='fbform' method='post'>
+      <script type="application/json" id="cite-state">{cite_state}</script>
       <div class='ph'><h2>Review</h2>{dec_count}</div>
       <div class='pb'>
         <input type='hidden' name='planId' value='{html.escape(key)}'>
@@ -647,7 +654,7 @@ def render_audit(audit, theme_css):
   </div>
   {stats_html}
   {why_html}
-  <div class='anno-content' data-srckey='{html.escape(aid)}' data-srclabel='{html.escape(audit['title'])}'>{''.join(sections_html) or "<div class='empty-state'><h2>No findings</h2><p>This audit has no findings yet.</p></div>"}</div>
+  <div class='anno-content' data-cite='audit:{html.escape(aid)}' data-srckey='{html.escape(aid)}' data-srclabel='{html.escape(audit['title'])}'>{''.join(sections_html) or "<div class='empty-state'><h2>No findings</h2><p>This audit has no findings yet.</p></div>"}</div>
   <footer class='footer'>Generated {today} · audit <code>{html.escape(aid)}</code> · {summary}</footer>
 </main>"""
 
@@ -676,7 +683,7 @@ def render_doc(doc, theme_css):
       <h1 class='page-title'>{html.escape(doc['title'])}</h1>
       {'<p class="lead">'+inline_md(doc['tagline'])+'</p>' if doc['tagline'] else ''}
     </div>
-    <div class='prose anno-content' data-srckey='{html.escape(doc['id'])}' data-srclabel='{html.escape(doc['title'])}'>{rendered}</div>
+    <div class='prose anno-content' data-cite='research:{html.escape(doc['id'])}' data-srckey='{html.escape(doc['id'])}' data-srclabel='{html.escape(doc['title'])}'>{rendered}</div>
     <footer class='footer'>{html.escape(CFG.get('title') or 'Plan Review Hub')} · <a href='/'>hub</a></footer>
   </main>
 </div>"""

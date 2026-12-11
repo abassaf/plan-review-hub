@@ -13,6 +13,7 @@ import threading
 import uuid
 
 from . import tokens
+from .cite import preserve_ids
 from .config import CFG, _abs, read_text
 
 
@@ -133,9 +134,11 @@ def save_feedback(key, data, rev=None):
     (True, the saved review's rev), or (False, the stored review's rev), changing
     nothing, when rev is given and the stored review is no longer the one it names."""
     with _feedback_lock:
-        current = review_rev(get_feedback(key, strict=True))
+        previous = get_feedback(key, strict=True)
+        current = review_rev(previous)
         if rev is not None and rev != current:
             return False, current
+        preserve_ids(previous, data)
         preserve_shared_feedback(key)
         _replace_file(feedback_file_path(key), json.dumps(data, indent=2))
         # Keep hub index badge in sync: progress.json is what the badge prefers
@@ -566,6 +569,7 @@ def load_removed(key):
                     "gend": ev.get("gend"),
                     "reason": ev.get("reason", ""),
                     "ts": ev.get("ts", ""),
+                    **({"anchor": ev["anchor"]} if "anchor" in ev else {}),
                 }
             elif op == "remove":
                 items.pop(i, None)
