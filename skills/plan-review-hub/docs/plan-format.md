@@ -352,7 +352,8 @@ The page reads only the plan folder: it never runs git.
   The diff compares blocks: headings, paragraphs, list items, table rows, fenced code,
   quotes, rules and frontmatter. An edited block is paired with its old version when at
   least half their words match (list items pair this way, in order), and then its words
-  are compared. An edited fence or frontmatter block shows its lines instead.
+  are compared. Simple frontmatter in a new or unchanged block shows as a card.
+  An edited fence or frontmatter block shows its line diff.
 - **Any other text file** has the same four views of a line diff. Changes is a unified
   diff with old and new line numbers, `@@` hunk headers and the changed characters of an
   edited line highlighted. Runs of unchanged lines fold behind "N hidden lines". Side by
