@@ -18,8 +18,8 @@ from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file
 from .mockups import render_mock_frame, render_mockups_card
 from .review import (file_entries, generation as review_generation, review_status, revision_fields,
                      section as review_section, tick as review_tick)
-from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
-                    render_progress_card)
+from .shell import (PROGRESS_STATE_CHIP, STATE_UNAVAILABLE, VERDICT_CHIP, chip, crumbs, hub_crumbs,
+                    icon, page_hub_id, page_shell, render_progress_card)
 from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_annotations,
                     load_removed, review_rev)
 
@@ -458,6 +458,8 @@ def render_plan(plan, plans, theme_css, segments=()):
     cite_state = json.dumps({k: fb[k] for k in ("citations", "citationSeq") if k in fb}).replace("<", r"\u003c")
     saved_priority = html.escape(str(fb.get("priority", "")))
     saved_assignee = html.escape(fb.get("assignee", ""))
+    identity = page_hub_id()
+    disabled_fields = "<fieldset class='fs' disabled style='opacity:.55;cursor:not-allowed'>"
 
     body = f"""
 <div class='zones'>
@@ -491,6 +493,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         <input type='hidden' id='plan-version' value='{version}'>
         <input type='hidden' name='rev' value='{rev}'>
         <input type='hidden' name='title' value='{html.escape(plan['title'])}'>
+        {"" if identity else disabled_fields}
         <fieldset class='fs'><legend class='q'>Verdict</legend>
           <div class='verdict-grid'>{verdict_html}</div>{generation_notice}</fieldset>
         {''.join(dec_blocks)}
@@ -502,12 +505,13 @@ def render_plan(plan, plans, theme_css, segments=()):
           <label class='q'>Assignee
             <input type='text' name='assignee' value='{saved_assignee}' placeholder='e.g. alice'></label>
         </div>
+        {"" if identity else "</fieldset>"}
       </div>
       <div class='pf'>
         <p class='xs muted' id='dec-warn' hidden></p>
         <button class='btn' type='submit' disabled>Submit feedback</button>
         {next_plan}
-        <div id='receipt' class='receipt' role='status'></div>
+        <div id='receipt' class='receipt' role='status'>{"" if identity else STATE_UNAVAILABLE}</div>
       </div>
     </form>
   </aside>
@@ -516,7 +520,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     trail = (hub_crumbs(segments, leaf_label=f"Plan {plan['num']}") if segments
              else crumbs(("Hub", "/"), (f"Plan {plan['num']}", None)))
     return page_shell(f"{plan['title']} — Plan Review Hub", trail, body, theme_css, page_key=key,
-                      menu=True, bar=True, review=review,
+                      menu=True, bar=True, review=review, hub_identity=identity,
                       card=CARD in files_html or any(CARD in s for s in doc_sections))
 
 

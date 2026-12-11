@@ -1,6 +1,7 @@
 """Contained hub assets shared by the HTTP route, Markdown and the version poll."""
 import collections
 import contextlib
+import errno
 import hashlib
 import os
 import stat
@@ -27,6 +28,29 @@ HUB_ASSET_TYPES = {
 }
 _DIR_FD = (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
            and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"))
+_warning_lock = threading.Lock()
+_warn_after = float("-inf")
+
+
+def _warn_unopenable_directory(error):
+    # A hub may have no asset root, and a directory may disappear during a scan.
+    # The no-follow checks also deliberately refuse links.
+    if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        return
+    global _warn_after
+    with _warning_lock:
+        now = monotonic()
+        if now >= _warn_after:
+            _warn_after = now + 60
+            print("  [warning] asset folder could not be opened or listed")
+
+
+def _open_directory(path, parent=None, access=os.O_RDONLY):
+    try:
+        return os.open(path, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except OSError as error:
+        _warn_unopenable_directory(error)
+        raise
 
 
 def _asset_root(plans=None):
@@ -88,7 +112,7 @@ def hub_asset_file(rel, *, inline=False, root=None, entry=None, directory=None):
 def _asset_directory(path, parent=None):
     """Pin the directory before scanning it, and refuse links at each descent."""
     if _DIR_FD:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        fd = _open_directory(path, parent)
         try:
             yield fd
         finally:
@@ -110,7 +134,9 @@ def _asset_directory(path, parent=None):
         # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
         handle = create(full, 0x01, 3, None, 3, 0x02200000, None)
         if handle == wintypes.HANDLE(-1).value:
-            raise OSError("could not open asset directory")
+            error = ctypes.WinError()
+            _warn_unopenable_directory(error)
+            raise error
         try:
             st = os.lstat(full)
             if not stat.S_ISDIR(st.st_mode) or st.st_file_attributes & 0x400:
@@ -128,9 +154,9 @@ def _asset_root_directory(root):
     if _DIR_FD:
         # Search permission on the hub's parent is enough to open a known child.
         search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
-        parent = os.open(parent_path, search | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = _open_directory(parent_path, access=search)
         try:
-            directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            directory = _open_directory(name, parent)
         finally:
             os.close(parent)
         try:
@@ -151,7 +177,7 @@ def _asset_location(root, full, directory):
         parent = directory
         try:
             for part in parts[:-1]:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                child = _open_directory(part, parent)
                 if parent != directory:
                     os.close(parent)
                 parent = child
@@ -243,7 +269,8 @@ def _asset_versions(root, directory, root_stat):
                                 yield rel, found[2]
                     except (OSError, ValueError):
                         continue
-        except OSError:
+        except OSError as error:
+            _warn_unopenable_directory(error)
             return
 
     yield from walk(directory, "", (root_stat.st_dev, root_stat.st_ino), 0)
@@ -327,7 +354,7 @@ def asset_fingerprint():
                     digest = hashlib.sha1(repr((name, version)).encode()).digest()
                     combined ^= int.from_bytes(digest, "big")
                 fingerprint = combined.to_bytes(20, "big")
-                _asset_cache = key, now + _ASSET_TTL, fingerprint
+                _asset_cache = key, monotonic() + _ASSET_TTL, fingerprint
                 return fingerprint
     except (OSError, ValueError):
         return bytes(20)

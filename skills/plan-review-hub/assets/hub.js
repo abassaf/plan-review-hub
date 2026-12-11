@@ -140,7 +140,7 @@ if (ticks.length) {
 
 const form = byId('fbform');
 let citeValues, citeSaved, citeLock;
-if (form) {
+if (form && !form.notes.matches(':disabled')) {
   const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
   var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
   var values = () => {

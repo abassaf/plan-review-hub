@@ -1817,17 +1817,35 @@ class InlineHtml(ProjectCase):
                     self.assertIsNone(inline_html_problem(render(source)))
 
     def test_deep_nesting_takes_linear_work(self):
-        def best(n):
+        markdown = sys.modules["prh.markdown"]
+
+        def comparisons(n):
+            count = 0
+
+            class Tag(str):
+                def __eq__(self, other):
+                    nonlocal count
+                    count += 1
+                    return super().__eq__(other)
+
+                __hash__ = str.__hash__
+
+            class MeasuringHtml(markdown._InlineHtml):
+                def handle_starttag(self, tag, attrs):
+                    super().handle_starttag(Tag(tag), attrs)
+
+            # The mismatched end tags would scan the open and skipped stacks
+            # in full if their membership checks stopped using tag counts.
             source = "<li>" * n + "</i>" * n + "<svg>" * n + "</math>" * n
-            times = []
-            for _ in range(3):
-                start = time.perf_counter()
+            with mock.patch.object(markdown, "_InlineHtml", MeasuringHtml):
                 serve.sanitise_html(source)
-                times.append(time.perf_counter() - start)
-            return min(times)
+            return count
+
         # four times the input: about 4 times the work when linear, 16 when quadratic
-        ratio = best(8000) / best(2000)
-        self.assertLess(ratio, 8, f"{ratio:.1f} times slower for 4 times the input")
+        small = comparisons(200)
+        self.assertGreater(small, 0)
+        ratio = comparisons(800) / small
+        self.assertLess(ratio, 8, f"{ratio:.1f} times as many comparisons for 4 times the input")
 
     def test_fuzzed_tag_soup_is_always_safe_and_well_formed(self):
         rng = random.Random(20261208)
@@ -3321,6 +3339,72 @@ class InProcess(ProjectCase):
                 with self.subTest(path=path, encoding=encoding), self.assertRaises(OSError):
                     within(2, config.read_text, path, encoding)
 
+    def test_unwritable_state_keeps_pages_read_only_and_saves_answered(self):
+        write(self.plans, "alpha/plan.json", {"title": "Alpha plan", "docs": ["proposal.md"]})
+        write(self.plans, "alpha/proposal.md", "Alpha body.")
+        write(self.plans, "team/plan.json", {})
+        write(self.plans, "team/plans/leaf/plan.json", {"title": "Leaf plan"})
+        write(self.root, "research/notes.md", "# Research notes\n\nfinding one")
+        write(self.root, "audits/check.json", {"title": "Audit check", "findings": []})
+        serve.CFG["auditsDir"] = os.path.join(self.root, "audits")
+        _, port = self.quiet_server()
+        makedirs = os.makedirs
+
+        def deny_state(path, *args, **kwargs):
+            if path == self.state or path.startswith(self.state + os.sep):
+                raise PermissionError("state folder is unwritable")
+            return makedirs(path, *args, **kwargs)
+
+        with mock.patch.object(os, "makedirs", side_effect=deny_state):
+            for path, text in (("/", "Alpha plan"), ("/plan/alpha", "Alpha body."),
+                               ("/hub/team/plan/leaf", "Leaf plan"), ("/audit/check", "Audit check"),
+                               ("/docs/notes", "finding one")):
+                with self.subTest(path=path):
+                    status, _, body = fetch(port, path)
+                    self.assertEqual(status, 200)
+                    self.assertIn(text, body)
+                    self.assertRegex(body, r"<p class='alert alert-warning'[^>]*"
+                                           r"style='margin-inline:var\(--space-4\)'>"
+                                           r"Notes and verdicts cannot be saved")
+                    self.assertIn('data-hub=""', body)
+                    if "/plan/" in path:
+                        self.assertRegex(body, r"<fieldset class='fs' disabled[^>]*style='[^']*opacity:")
+                        self.assertRegex(body, r"<div id='receipt'[^>]*>Notes and verdicts cannot be saved")
+                    self.assertNotIn("data-sheet='cut-tray'", body)
+                    self.assertNotIn('data-sheet="cut-tray"', body)
+                    self.assertNotIn("/assets/sync.js", body)
+            for path, body in (("/submit", self.SUBMIT[2]),
+                               ("/anno-feedback-add", "page=alpha&comment=a+note"),
+                               ("/anno-removed-add", "page=alpha&id=c1&text=a+cut")):
+                with self.subTest(path=path):
+                    status, _, reply = fetch(port, path, "POST", body=body)
+                    self.assertEqual((status, json.loads(reply)),
+                                     (500, {"ok": False, "error": "could not save"}))
+        self.assertFalse(os.path.exists(self.state))
+        self.assertNotIn("Notes and verdicts cannot be saved", fetch(port, "/plan/alpha")[2])
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                     "needs Unix directory permissions")
+    def test_existing_read_only_state_keeps_the_plan_readable(self):
+        write(self.plans, "alpha/plan.json", {"title": "Alpha plan"})
+        _, port = self.quiet_server()
+        path = "/plan/alpha"
+        self.assertRegex(fetch(port, path)[2], r'data-hub="[0-9a-f]{16}"')
+        os.chmod(self.state, 0o555)
+        try:
+            status, _, page = fetch(port, path)
+            self.assertEqual(status, 200)
+            self.assertIn("Alpha plan", page)
+            self.assertRegex(page, r"<div id='receipt'[^>]*>Notes and verdicts cannot be saved")
+            self.assertNotIn("/assets/sync.js", page)
+            for route, body in (("/submit", self.SUBMIT[2]),
+                                ("/anno-feedback-add", "page=alpha&comment=a+note")):
+                status, _, reply = fetch(port, route, "POST", body=body)
+                self.assertEqual((status, json.loads(reply)), (500, {"ok": False, "error": "could not save"}))
+        finally:
+            os.chmod(self.state, 0o700)
+        self.assertNotIn("Notes and verdicts cannot be saved", fetch(port, path)[2])
+
     def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
         write(self.plans, "alpha/plan.json", {})
         _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))
@@ -3813,6 +3897,52 @@ with mock.patch("prh.hub_assets.monotonic", return_value=monotonic() + 2):
             self.assertEqual(fetch(port, "/version?plan=a")[2], before)
             now.return_value = 102
             self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                     "needs Unix directory permissions")
+    def test_unlistable_asset_folders_warn_at_most_once_a_minute(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/sub/i.png", "image")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        warning = "asset folder could not be opened or listed"
+        with mock.patch.object(assets, "monotonic", return_value=time.monotonic()) as now, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            for index, folder in enumerate(("assets/sub", "assets"), 1):
+                with self.subTest(folder=folder):
+                    path = os.path.join(self.root, folder)
+                    os.chmod(path, 0o311)
+                    self.addCleanup(os.chmod, path, 0o755)
+                    self.assertEqual(fetch(port, "/version?plan=a")[0], 200)
+                    self.assertEqual(fetch(port, "/hub-assets/sub/i.png")[0], 404)
+                    now.return_value += 3  # the next scan also finds the denied folder
+                    self.assertEqual(fetch(port, "/version?plan=a")[0], 200)
+                    self.assertEqual(out.getvalue().count(warning), index)
+                    os.chmod(path, 0o755)
+                    now.return_value += 60
+
+    def test_slow_asset_scan_gets_two_seconds_of_cache_after_finishing(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/i.png", "original")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        scan = assets._asset_versions
+        clock = [100]
+
+        def slow_scan(*args):
+            yield from scan(*args)
+            clock[0] += 3
+
+        with mock.patch.object(assets, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(assets, "_asset_versions", side_effect=slow_scan) as scanned:
+            before = fetch(port, "/version?plan=a")[2]
+            write(self.root, "assets/i.png", "edited image")
+            clock[0] = 104.999
+            self.assertEqual(fetch(port, "/version?plan=a")[2], before)
+            scanned.assert_called_once()
+            clock[0] = 105
+            self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
+            self.assertEqual(scanned.call_count, 2)
 
     def test_asset_cache_is_scoped_to_the_hub_and_directory_identity(self):
         path = write(self.plans, "a/plan.json", {})
@@ -5668,6 +5798,54 @@ class Runner(unittest.TestCase):
                 self.assertEqual(len({runs[0][0] for runs in notes.values()}), 3)  # three processes
                 self.assertEqual({(prefix, cpus) for [(_, prefix, cpus)] in notes.values()},
                                  {(os.path.join(caller, "cache"), "3")})
+
+    def test_the_skill_smoke_closes_http_errors(self):
+        # Keep errors alive so Python versions that close them on collection
+        # without a ResourceWarning still have to pass the same check.
+        done = subprocess.run([sys.executable, "-W", "error::ResourceWarning", "-c", """
+import urllib.error
+import urllib.parse
+import urllib.request
+import validate_skill
+
+errors = []
+urlopen = urllib.request.urlopen
+
+def track_errors(url, **kwargs):
+    parts = urllib.parse.urlsplit(url)
+    if parts.path == failed_probe:
+        url = parts._replace(path="/missing-smoke-probe").geturl()
+    try:
+        return urlopen(url, **kwargs)
+    except urllib.error.HTTPError as error:
+        errors.append(error)
+        raise
+
+urllib.request.urlopen = track_errors
+failed_probe = None
+status = validate_skill.main()
+if status:
+    raise SystemExit(status)
+
+def count_open():
+    unclosed = sum(not error.fp.closed for error in errors)
+    errors.clear()
+    return unclosed
+
+unclosed = {"asset probes": count_open()}
+for failed_probe in ("/healthz", "/", "/plan/api-versioning", "/audit/operator-precedence-sweep"):
+    try:
+        validate_skill.smoke_server()
+    except urllib.error.HTTPError as error:
+        assert error.code == 404
+    else:
+        raise AssertionError(f"Failing {failed_probe} did not raise HTTPError")
+    unclosed[failed_probe] = count_open()
+if any(unclosed.values()):
+    raise SystemExit(f"Smoke left HTTPError responses open: {unclosed}")
+""", "--smoke", "--no-tests"], cwd=HERE, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("ResourceWarning", done.stderr)
 
     def test_the_skill_smoke_runs_every_test_file(self):
         spec = importlib.util.spec_from_file_location("validate_skill", os.path.join(HERE, "validate_skill.py"))

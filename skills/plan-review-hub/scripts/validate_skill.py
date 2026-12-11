@@ -196,13 +196,16 @@ def run_bench() -> None:
 
 
 def fetch_json(url: str) -> object:
-    with urllib.request.urlopen(url, timeout=3) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return json.loads(fetch_text(url))
 
 
 def fetch_text(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=3) as response:
-        return response.read().decode("utf-8")
+    try:
+        with urllib.request.urlopen(url, timeout=3) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
 
 
 def smoke_server() -> None:
