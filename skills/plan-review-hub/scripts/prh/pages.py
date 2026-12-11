@@ -296,8 +296,10 @@ def render_plan(plan, plans, theme_css, segments=()):
                 f"<span>{html.escape(o['label'])}{rec_badge}</span></label>"
             )
             if o.get("preview"):
-                frames.append(f"<div class='mock-cell'><div class='mock-title'>{html.escape(o['label'])}</div>"
-                              f"{render_mock_frame(key, o['preview'], o.get('label', ''))}</div>")
+                frame = render_mock_frame(key, o["preview"], o.get("label", ""))
+                if frame:
+                    frames.append(f"<div class='mock-cell'><div class='mock-title'>{html.escape(o['label'])}</div>"
+                                  f"{frame}</div>")
         mocks_at = ""
         if frames:
             mocks_at = "<div class='help-text'>Its mockups are near the top of the plan.</div>"

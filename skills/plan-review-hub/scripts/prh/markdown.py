@@ -274,10 +274,12 @@ def contained_file(root, rel):
     if (not rel or rel.startswith("/") or "\\" in rel or "\0" in rel
             or ".." in rel.split("/")):
         return None
-    full = os.path.realpath(os.path.join(root, rel))
-    if not _within(root, full) or not os.path.isfile(full):
+    try:
+        full = os.path.realpath(os.path.join(root, rel))
+        if _within(root, full) and os.path.isfile(full):
+            return full
+    except (OSError, ValueError):
         return None
-    return full
 
 
 def hub_asset_file(rel):

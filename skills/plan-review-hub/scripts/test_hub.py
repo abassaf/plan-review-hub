@@ -3480,6 +3480,35 @@ class InProcess(ProjectCase):
             self.assertEqual((self.get_status(address, "/plan/a"), self.get_status(address, "/version?plan=a")),
                              (200, 200), ascii(name))
 
+    def test_a_mockup_with_a_lone_surrogate_does_not_drop_the_page(self):
+        write(self.plans, "a/plan.json", {
+            "mockups": ["bad\ud800.html", "good.html"],
+            "decisions": [{"id": "d", "options": [{"label": "Choice", "preview": "bad\udcff.html"}]}]})
+        write(self.plans, "a/good.html", "<p>Good mockup</p>")
+        _, port = self.quiet_server()
+        status, _, page = fetch(port, "/plan/a")
+        self.assertEqual(status, 200)
+        self.assertIn("/mock/a/-/good.html", page)
+        self.assertEqual(page.count("<iframe "), 1)
+
+    def test_contained_file_refuses_an_unencodable_name_during_realpath(self):
+        markdown = sys.modules["prh.markdown"]
+        folder = os.path.join(self.plans, "a")
+        write(folder, "previews/good.html", "<p>Good mockup</p>")
+        os.symlink("previews", os.path.join(folder, "linked"))
+        bad = "linked/bad\ud800.html"
+        realpath = os.path.realpath
+
+        def rejecting(path, *args, **kwargs):
+            if path == os.path.join(folder, bad):
+                # Python versions differ in whether realpath surfaces this.
+                os.fsencode(path)
+            return realpath(path, *args, **kwargs)
+
+        with mock.patch.object(os.path, "realpath", rejecting):
+            self.assertIsNone(markdown.contained_file(folder, bad))
+            self.assertIsNotNone(markdown.contained_file(folder, "linked/good.html"))
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
     def test_metadata_that_is_no_file_is_never_opened(self):
         # opening a FIFO waits for a writer: optional OpenSpec metadata like that is passed over

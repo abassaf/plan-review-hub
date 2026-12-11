@@ -51,7 +51,13 @@ def file_security_headers(ext):
 
 
 def mock_url(key, rel):
-    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"))
+    rel = str(rel).lstrip("/")
+    if "\0" in rel:
+        return ""
+    try:
+        return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(rel)
+    except UnicodeEncodeError:
+        return ""
 
 
 def resolve_mock_path(plan_dir, rel):
@@ -77,7 +83,10 @@ def render_mock_frame(key, rel, label="", height=320):
     sandbox='allow-scripts' ONLY — never add allow-same-origin next to it, or
     mockup JS runs in the hub's origin and can read its cookies and state.
     """
-    src = html.escape(mock_url(key, rel))
+    url = mock_url(key, rel)
+    if not url:
+        return ""
+    src = html.escape(url)
     return (
         "<div class='mock-frame'>"
         f"<iframe src='{src}' sandbox='allow-scripts' loading='lazy' "
@@ -98,7 +107,9 @@ def render_mockups_card(key, mockups):
         caption = (m.get("caption") or "") if isinstance(m, dict) else ""
         head = f"<div class='mock-title'>{html.escape(title)}</div>" if title else ""
         cap = f"<div class='mock-cap'>{html.escape(caption)}</div>" if caption else ""
-        cells.append(f"<div class='mock-cell'>{head}{render_mock_frame(key, rel, title, 420)}{cap}</div>")
+        frame = render_mock_frame(key, rel, title, 420)
+        if frame:
+            cells.append(f"<div class='mock-cell'>{head}{frame}{cap}</div>")
     if not cells:
         return ""
     return f"<div class='card'><h2>Proposed UI</h2><div class='mock-grid'>{''.join(cells)}</div></div>"
