@@ -294,7 +294,7 @@ pre.lines{padding:8px 0}
   .zones{display:block}
   .centre{padding:20px var(--space-4) 48px}
   .menu{display:inline-flex}
-  .tabbar{position:fixed;inset:auto 0 0;z-index:30;display:grid;grid-template-columns:repeat(3,1fr);padding-bottom:env(safe-area-inset-bottom);border-top:1px solid var(--border);background:var(--background)}
+  .tabbar{position:fixed;inset:auto 0 0;z-index:30;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;padding-bottom:env(safe-area-inset-bottom);border-top:1px solid var(--border);background:var(--background)}
   .tabbar button{height:58px;margin-top:-1px;border:0;border-top:2px solid transparent;background:0 0;color:var(--muted-foreground);font:500 14px/1 var(--font-sans);cursor:pointer}
   .tabbar [aria-pressed=true]{border-top-color:var(--primary);color:var(--foreground);font-weight:600}
   .has-bar .topbar .notes,.keys-open,.brand span+span,#notes-label{display:none}

@@ -3301,6 +3301,47 @@ class InProcess(ProjectCase):
                 with self.subTest(path=path, encoding=encoding), self.assertRaises(OSError):
                     within(2, config.read_text, path, encoding)
 
+    def test_unwritable_state_keeps_pages_read_only_and_saves_answered(self):
+        write(self.plans, "alpha/plan.json", {"title": "Alpha plan", "docs": ["proposal.md"]})
+        write(self.plans, "alpha/proposal.md", "Alpha body.")
+        write(self.plans, "team/plan.json", {})
+        write(self.plans, "team/plans/leaf/plan.json", {"title": "Leaf plan"})
+        write(self.root, "research/notes.md", "# Research notes\n\nfinding one")
+        write(self.root, "audits/check.json", {"title": "Audit check", "findings": []})
+        serve.CFG["auditsDir"] = os.path.join(self.root, "audits")
+        _, port = self.quiet_server()
+        makedirs = os.makedirs
+
+        def deny_state(path, *args, **kwargs):
+            if path == self.state or path.startswith(self.state + os.sep):
+                raise PermissionError("state folder is unwritable")
+            return makedirs(path, *args, **kwargs)
+
+        with mock.patch.object(os, "makedirs", side_effect=deny_state):
+            for path, text in (("/", "Alpha plan"), ("/plan/alpha", "Alpha body."),
+                               ("/hub/team/plan/leaf", "Leaf plan"), ("/audit/check", "Audit check"),
+                               ("/docs/notes", "finding one")):
+                with self.subTest(path=path):
+                    status, _, body = fetch(port, path)
+                    self.assertEqual(status, 200)
+                    self.assertIn(text, body)
+                    self.assertIn("Notes and verdicts cannot be saved", body)
+                    self.assertIn('data-hub=""', body)
+                    if "/plan/" in path:
+                        self.assertIn("<fieldset class='fs' disabled>", body)
+                    self.assertNotIn("data-sheet='cut-tray'", body)
+                    self.assertNotIn('data-sheet="cut-tray"', body)
+                    self.assertNotIn("/assets/sync.js", body)
+            for path, body in (("/submit", self.SUBMIT[2]),
+                               ("/anno-feedback-add", "page=alpha&comment=a+note"),
+                               ("/anno-removed-add", "page=alpha&id=c1&text=a+cut")):
+                with self.subTest(path=path):
+                    status, _, reply = fetch(port, path, "POST", body=body)
+                    self.assertEqual((status, json.loads(reply)),
+                                     (500, {"ok": False, "error": "could not save"}))
+        self.assertFalse(os.path.exists(self.state))
+        self.assertNotIn("Notes and verdicts cannot be saved", fetch(port, "/plan/alpha")[2])
+
     def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
         write(self.plans, "alpha/plan.json", {})
         _, port = self.serve_in_process(type("Quiet", (serve.HubHandler,), {"log_message": lambda *args: None}))

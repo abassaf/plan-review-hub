@@ -206,8 +206,10 @@ KEYS_BTN = ("<button class='btn btn-ghost btn-icon keys-open' type='button' "
 TAB_BAR = """<nav class="tabbar" aria-label="Plan sections">
   <button type="button" data-sheet="" aria-pressed="true">Read</button>
   <button type="button" data-sheet="review" aria-pressed="false">Review</button>
-  <button type="button" data-sheet="cut-tray" aria-pressed="false">Notes (<span class="anno-total">0</span>)</button>
+  {notes}
 </nav>"""
+NOTES_TAB = ('<button type="button" data-sheet="cut-tray" aria-pressed="false">'
+             'Notes (<span class="anno-total">0</span>)</button>')
 
 
 def asset_url(name):
@@ -217,30 +219,44 @@ def asset_url(name):
         return f"/assets/{name}?v={hashlib.sha1(f.read()).hexdigest()[:8]}"
 
 
+def page_hub_id():
+    try:
+        return hub_id()
+    except OSError:
+        print("  [state] could not load or create the hub identity")
+        return ""
+
+
 def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode="full",
-               menu=False, bar=False, review=False, card=False):
+               menu=False, bar=False, review=False, card=False, hub_identity=None):
     """menu: the page has an #outline that folds into a menu on a small screen.
     bar: the page has a review panel, so a small screen gets the bottom bar.
     review: a review plan's page, which alone loads the diff views' style and script.
     card: a document on the page opens with a frontmatter card, so it loads its style."""
     hub = html.escape(CFG.get('title') or 'Plan Review Hub')
+    identity = page_hub_id() if hub_identity is None else hub_identity
+    notice = ("" if identity else
+              "<p class='alert alert-warning' role='status'>Notes and verdicts cannot be saved. "
+              "The hub's state folder is unavailable.</p>")
+    annotations = bool(page_key and identity)
     menu_btn = ("<button class='btn btn-ghost btn-icon menu' type='button' data-sheet='outline' "
                 f"aria-pressed='false' aria-label='Outline'>{icon('menu')}</button>") if menu else ""
     # a narrow screen hides the label; the button is still named "Notes" and its count
     # the outbox and drafts, only on a page that saves notes
-    sync = f'\n<script src="{asset_url("sync.js")}" defer></script>' if page_key else ""
+    sync = f'\n<script src="{asset_url("sync.js")}" defer></script>' if annotations else ""
     notes_btn = ("<button class='btn btn-ghost btn-sm notes' type='button' data-sheet='cut-tray' "
                  f"aria-pressed='false' aria-labelledby='notes-label notes-total'>{icon('message')}"
-                 "<span id='notes-label'>Notes</span> <span class='anno-total' id='notes-total'>0</span></button>") if page_key else ""
+                 "<span id='notes-label'>Notes</span> <span class='anno-total' id='notes-total'>0</span></button>") if annotations else ""
     content = f"""<header class="topbar">
   {menu_btn}<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">P</span><span>{hub}</span></a>
   <nav class="breadcrumb" aria-label="Breadcrumb">{crumbs_html}</nav>
   <span class="spacer"></span>
   {notes_btn}{KEYS_BTN}{THEME_TOGGLE}
 </header>
+{notice}
 {body_html}
-{annotation_ui_html(anno_mode) if page_key else ""}
-{TAB_BAR if bar else ""}
+{annotation_ui_html(anno_mode) if annotations else ""}
+{TAB_BAR.format(notes=NOTES_TAB if annotations else "") if bar else ""}
 {SHORTCUTS}"""
     review_css = f"\n<link rel=\"stylesheet\" href=\"{asset_url('review.css')}\">" if review else ""
     review_js = f"\n<script src=\"{asset_url('review.js')}\" defer></script>" if review else ""
@@ -257,7 +273,7 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
 </style>
 <link rel="stylesheet" href="{asset_url('hub.css')}">{review_css}{card_css}
 </head>
-<body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}" data-hub="{html.escape(hub_id())}"{' class="has-bar"' if bar else ''}>
+<body data-page="{html.escape(page_key)}" data-anno-mode="{html.escape(anno_mode)}" data-hub="{html.escape(identity)}"{' class="has-bar"' if bar else ''}>
 <a class="skip" href="#main">Skip to content</a>
 {sprite(content)}
 {content}
