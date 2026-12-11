@@ -87,3 +87,17 @@ test('every short single splice avoids other untouched capture-time occurrences'
     }
   }
 });
+
+test('quote links are bounded UTF-8 hints scoped to the page and hub', () => {
+  const L = require('../assets/cite-link.js'), hub = '0123456789abcdef', page = 'sub/leaf';
+  const anchor = take('open 字😀 here', '字😀'), hash = L.encode(hub, page, anchor);
+  assert.deepEqual(L.decode(hash, hub, page), anchor);
+  for (const invalid of [hash + '=', '#q=_', '#q=____', '#q=' + 'a'.repeat(48001), '#q=!!', '#q=ew']) {
+    assert.equal(L.decode(invalid, hub, page), null);
+  }
+  assert.equal(L.decode(hash, 'fedcba9876543210', page), null);
+  assert.equal(L.decode(hash, hub, 'leaf'), null);
+  assert.equal(L.encode(hub, page, {...anchor, exact: '\ud800'}), null);
+  assert.equal(L.encode(hub, page, take('\u0001'.repeat(8000), '\u0001'.repeat(8000))), null);
+  assert.ok(L.encode(hub, page, take('字'.repeat(8000), '字'.repeat(8000))));
+});

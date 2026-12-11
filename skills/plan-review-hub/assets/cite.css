@@ -29,3 +29,5 @@
 .cite-dialog-actions{display:flex;gap:8px;flex-wrap:wrap}
 .cite-changed{color:var(--warning)}
 .cite-move{max-width:100%}
+.cite-copy{flex-basis:100%;display:flex;gap:8px;align-items:center;min-width:0}
+.cite-copy-field{min-width:0;width:min(34rem,72vw);font-size:16px}

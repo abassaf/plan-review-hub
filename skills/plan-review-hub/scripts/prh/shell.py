@@ -233,7 +233,7 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
         scripts.append("anchors.js")
         if bar:
             scripts.extend(("cite-editor.js", "cite-chips.js"))
-        scripts.extend(("anno-anchors.js", "sync.js"))
+        scripts.extend(("anno-anchors.js", "cite-link.js", "sync.js"))
     if review:
         scripts.append("review.js")
     script_tags = "\n".join(f'<script src="{asset_url(name)}" defer></script>' for name in scripts)

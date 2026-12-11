@@ -74,7 +74,8 @@ def _components(theme):
         _part("Selection actions", """<div class='cite-toolbar' role='toolbar' aria-label='Example selection actions'>
   <button class='btn btn-sm btn-ghost' type='button'>Comment</button>
   <button class='btn btn-sm btn-ghost' type='button'>Cite</button>
-  <button class='btn btn-sm btn-ghost cite-cut' type='button'>Cut</button></div>"""),
+  <button class='btn btn-sm btn-ghost cite-cut' type='button'>Cut</button>
+  <button class='btn btn-sm btn-ghost' type='button'>Copy link</button></div>"""),
         _part("Inline citation", """<span class='cite-chip'><button class='cite-chip-button' type='button'>
   Proposal › Rollout · “Keep the original setting for the first release.”</button></span>"""),
         _part("Toast", """<div class='popover toast' role='status' style='max-width:420px'><span>This plan was updated by the agent</span>

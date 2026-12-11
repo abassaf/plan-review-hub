@@ -222,6 +222,45 @@ def rich(browser, name, hub, plans):
     assert not errors, (name, errors)
     context.close()
 
+
+
+def links(browser, name, hub, plans):
+    write_doc(plans)
+    context = browser.new_context(viewport={"width": 360, "height": 740})
+    context.add_init_script("""(() => {
+      window.clipboardAccepted = true;
+      Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+        writeText(text) {
+          if (!window.clipboardAccepted) return Promise.reject(new Error('clipboard refused'));
+          window.copied = text;
+          return Promise.resolve();
+        }
+      }});
+    })()""")
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    page.goto(hub.base + "/plan/alpha?source=plain")
+    select(page, "rollback plan")
+    page.get_by_role("button", name="Copy link").click()
+    page.get_by_text("Link copied", exact=True).wait_for()
+    link = page.evaluate("window.copied")
+    assert link.startswith(hub.base + "/plan/alpha#q="), (name, "clean URL")
+    page.evaluate("window.clipboardAccepted = false")
+    select(page, QUOTED)
+    page.get_by_role("button", name="Copy link").click()
+    field = page.get_by_role("textbox", name="Passage link")
+    field.wait_for()
+    assert field.evaluate("(f) => f.readOnly && f.selectionStart === 0 && f.selectionEnd === f.value.length"), name
+    fallback = field.input_value()
+    page.goto(fallback)
+    page.wait_for_function("Boolean(CSS.highlights?.get('prh-cite') || document.querySelector('.cite-pulse'))")
+    page.evaluate("location.hash = '#q=invalid='")
+    page.get_by_text("This link names no passage here", exact=True).wait_for()
+    signed_out = browser.new_context()
+    assert signed_out.new_page().goto(link).status == 401, name
+    signed_out.close()
+    context.close()
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", choices=("chromium", "webkit"))
@@ -237,6 +276,7 @@ def main():
                     legacy(browser, name, hub, plans, False)
                     legacy(browser, name, hub, plans, True)
                     rich(browser, name, hub, plans)
+                    links(browser, name, hub, plans)
                 finally:
                     browser.close()
                     hub.stop()
