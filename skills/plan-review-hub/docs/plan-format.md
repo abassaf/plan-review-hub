@@ -562,6 +562,34 @@ Location: `<stateDir>/feedback/<id>.json`
 
 ---
 
+### Citations
+
+Notes and decision notes are strings. A citation is a complete inline token
+such as `[Proposal · “Keep the first deadline.”](#cite=c1)`. The optional
+`citations` map associates `c1` with its `anchor`, display `label`, `target`
+(`notes` or `decisionNotes.<id>`) and the opening bracket's UTF-16 offset `at`.
+`citationSeq` is the highest issued id number, including retired ids.
+With saved citations the hub includes `citationRules` for readers of the JSON.
+
+The v1 anchor names the document or review side in `doc` and gives the
+heading breadcrumb in `section`. After normalising the rendered document
+text, `exact` is the selected text, `start` and `end` are its UTF-16 offsets
+and `prefix` and `suffix` are the adjacent clips of up to 32 units each.
+`rev` combines normalised length and a fingerprint. `apart` records whether
+every other occurrence differed on both sides at capture.
+
+Use offsets only on the matching snapshot, after checking the quote and
+clips. On a changed snapshot, require `apart: true`, one occurrence matching
+both clips and every other occurrence differing on both sides. When
+the evidence cannot establish a passage, keep the saved quote as context
+and leave the location unresolved. See [the v1 index and resolver](../references/cite-design.md#anchor-v1-and-resolution).
+
+`#cite=` names a saved review citation on that plan. A `#q=` link carries
+the quote and context in the fragment and uses the regular hub sign-in.
+Share it with people who may read that passage.
+
+---
+
 ## progress.json (input — updated on verdict submit + as implementation lands)
 
 Location: `<stateDir>/progress.json`

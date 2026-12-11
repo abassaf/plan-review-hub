@@ -308,6 +308,8 @@ def render_plan(plan, plans, theme_css, segments=()):
         dnotes = fb.get("decisionNotes")
         dnote = dnotes.get(d["id"]) if isinstance(dnotes, dict) else None
         saved_dnote = html.escape(dnote if isinstance(dnote, str) else "")
+        if saved_dnote.startswith("\n"):
+            saved_dnote = "\n" + saved_dnote  # HTML consumes the first textarea newline
         dnote_ph = html.escape(d.get("notePlaceholder") or "Why this choice / notes on this decision (optional)")
         dec_blocks.append(
             f"<fieldset class='fs dec'><legend class='q'>{d_question}</legend>"
@@ -437,6 +439,8 @@ def render_plan(plan, plans, theme_css, segments=()):
         )
 
     saved_notes = html.escape(fb.get("notes", ""))
+    if saved_notes.startswith("\n"):
+        saved_notes = "\n" + saved_notes
     cite_state = json.dumps({k: fb[k] for k in ("citations", "citationSeq") if k in fb}).replace("<", r"\u003c")
     saved_priority = html.escape(str(fb.get("priority", "")))
     saved_assignee = html.escape(fb.get("assignee", ""))

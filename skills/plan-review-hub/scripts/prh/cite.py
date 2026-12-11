@@ -7,6 +7,12 @@ WHITESPACE = re.compile(r"[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028\u
 ID = re.compile(r"c[1-9][0-9]{0,5}")
 TOKEN = re.compile(r"\[((?:\\[\[\]\\]|[^\[\]\\\r\n\u2028\u2029])+)\]\(#cite=(c[1-9][0-9]{0,5})\)")
 ANCHOR = {"v", "doc", "rev", "section", "start", "end", "exact", "prefix", "suffix", "apart"}
+CITATION_RULES = (
+    "Resolve each anchor in its named document. Use start/end only after verifying an identical "
+    "normalised rendered-text rev and matching the quote and both clips. For a changed or unverified rev, "
+    "require apart=true, one full exact match with both saved clips, and every other occurrence to differ "
+    "on both sides. Otherwise mark the location unresolved and keep the saved quote as context."
+)
 
 
 def units(s, errors="surrogatepass"):
@@ -70,6 +76,7 @@ def tokens(s):
 
 
 def validate_review(data, decisions):
+    data.pop("citationRules", None)
     if "citationSeq" in data and not integer(data["citationSeq"], 0, 999_999):
         raise ValueError("invalid citation sequence")
     if "citations" not in data:
@@ -103,6 +110,8 @@ def validate_review(data, decisions):
                 raise ValueError("invalid citation position")
             kept[cid] = {**citation, "at": int(offset)}
     data["citations"] = kept
+    if kept:
+        data["citationRules"] = CITATION_RULES
 
 
 def preserve_ids(previous, data):

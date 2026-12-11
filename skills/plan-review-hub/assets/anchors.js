@@ -143,7 +143,11 @@ const CitePage = typeof document !== 'undefined' && (() => {
     const selected = new Map();
     for (const [node, from, to] of slices(range)) {
       if (!Anchors.normalise(node.data.slice(from, to))) continue;
-      const owner = node.parentElement.closest('[data-cite]');
+      const parent = node.parentElement, owner = parent.closest('[data-cite]');
+      const closed = parent.closest('details:not([open])');
+      if (closed && !owner?.matches('.rs') && !closed.querySelector(':scope > summary')?.contains(node)) continue;
+      const summary = !owner && parent.closest('summary');
+      if (summary && getComputedStyle(summary).userSelect === 'none') continue;
       if (!owner || root && root !== owner) { invalid = true; break; }
       root = owner;
       selected.set(node, [from, to]);
@@ -157,20 +161,26 @@ const CitePage = typeof document !== 'undefined' && (() => {
       }
     }
     const {runs, text, rev} = index(root);
-    let first, start, end;
+    let first, last, start, end;
     for (const run of runs) {
       const bounds = selected.get(run.node);
       if (!bounds) continue;
       const from = Math.max(run.offset, bounds[0]), to = Math.min(run.offset + run.end - run.start, bounds[1]);
       if (to <= from) continue;
       if (!first) { first = run.node; start = run.start + from - run.offset; }
+      last = run.node;
       end = run.start + to - run.offset;
     }
     if (!first) return {};
-    if (end - start > Anchors.MAX) return {long: true};
+    // A browser can end a paragraph selection at the following element,
+    // outside the legacy container, without selecting any of its characters.
+    const clipped = doc.createRange();
+    clipped.setStart(first, selected.get(first)[0]);
+    clipped.setEnd(last, selected.get(last)[1]);
+    if (end - start > Anchors.MAX) return {long: true, clipped};
     const anchor = Anchors.capture(root.dataset.cite, text, start, end, section(root, first), rev);
     const rootName = root.dataset.srclabel || root.parentElement.querySelector(':scope > summary')?.textContent || root.dataset.cite;
-    return {anchor, label: Anchors.short(Anchors.normalise([rootName, anchor?.section].filter(Boolean).join(' › ')), 320)};
+    return {anchor, clipped, label: Anchors.short(Anchors.normalise([rootName, anchor?.section].filter(Boolean).join(' › ')), 320)};
   }
   function locate(anchor) {
     if (!Anchors.valid(anchor)) return null;
@@ -212,10 +222,14 @@ const CitePage = typeof document !== 'undefined' && (() => {
     if (marked.length) invalidate();
   }
   const native = CSS.highlights && typeof Highlight === 'function';
-  let timer, afterPulse, pulse = [];
+  let timer, fade, afterPulse, pulse = [];
   function clearPulse() {
     clearTimeout(timer);
-    if (native) CSS.highlights.delete('prh-cite');
+    clearTimeout(fade);
+    if (native) {
+      CSS.highlights.delete('prh-cite');
+      CSS.highlights.delete('prh-cite-fade');
+    }
     if (pulse.length) { unwrap(pulse); afterPulse?.(); }
     pulse = [];
   }
@@ -244,6 +258,12 @@ const CitePage = typeof document !== 'undefined' && (() => {
     if (rect) scrollBy(0, rect.top - 120);
     if (native) CSS.highlights.set('prh-cite', new Highlight(range));
     else { pulse = wrap(range, () => el('span', 'cite-pulse')); afterPulse?.(); }
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) fade = setTimeout(() => {
+      if (native) {
+        CSS.highlights.set('prh-cite-fade', CSS.highlights.get('prh-cite'));
+        CSS.highlights.delete('prh-cite');
+      } else for (const span of pulse) span.classList.add('cite-pulse-fade');
+    }, 2600);
     timer = setTimeout(clearPulse, 3200);
     return true;
   }
@@ -285,16 +305,20 @@ const CitePage = typeof document !== 'undefined' && (() => {
   }
   const evaluate = evaluateSelection;
   evaluateSelection = target => {
+    if (target && (POP.contains(target) || target.closest?.('.toasts'))) return;
+    if (doc.activeElement?.closest?.('#keep-pop, #cut-tray')) return;
+    const selection = getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return hidePop();
+    const range = selection.getRangeAt(0), found = capture(range);
     const before = snap;
-    evaluate(target);
+    evaluate(target, container(range.commonAncestorContainer) ? null : found.clipped);
     if (!snap || snap === before) return;
     POP.classList.remove('cite-commenting');
     comment.setAttribute('aria-expanded', 'false');
-    const range = getSelection().getRangeAt(0);
-    candidate = capture(range);
+    candidate = found;
     openedY = scrollY;
     if (POP.style.top) {
-      const visible = [...range.getClientRects()].filter(r => r.bottom > 0 && r.top < innerHeight).at(-1);
+      const visible = [...(found.clipped || range).getClientRects()].filter(r => r.bottom > 0 && r.top < innerHeight).at(-1);
       if (visible) under(POP, {left: visible.left, bottom: Math.min(visible.bottom, innerHeight - POP.offsetHeight - 16)}, 8);
     }
   };

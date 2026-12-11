@@ -431,7 +431,7 @@ class DesignSystem(unittest.TestCase):
     def test_css_and_js_stay_within_their_budget(self):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
-        self.assertLessEqual(sum(sizes.values()), 51580, sizes)
+        self.assertLessEqual(sum(sizes.values()), 51642, sizes)
         # the outbox and drafts: its own file, on the pages that save, with its own cap
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 16000)
         # review pages alone load review.css and review.js (test_review_page checks the links)
@@ -439,7 +439,7 @@ class DesignSystem(unittest.TestCase):
         self.assertLessEqual(sum(review.values()), 10000, review)
         # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
-        for asset, cap in (("anchors.js", 15000), ("anno-anchors.js", 6500), ("cite-chips.js", 8000), ("cite-editor.js", 9000), ("cite-link.js", 3500), ("cite.css", 3000)):
+        for asset, cap in (("anchors.js", 16500), ("anno-anchors.js", 6500), ("cite-chips.js", 8000), ("cite-editor.js", 9000), ("cite-link.js", 3500), ("cite.css", 3000)):
             self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, asset)), cap, asset)
         self.assertEqual(sorted(os.listdir(ASSETS)),
                          ["anchors.js", "anno-anchors.js", "card.css", "cite-chips.js", "cite-editor.js", "cite-link.js", "cite.css", "hub.css", "hub.js",
@@ -3953,9 +3953,11 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(self.submit({**review, "citations": {"c1": {**cite, "at": 2}}})[0], 400)
         self.assertEqual(self.submit(review)[0], 200)
         self.assertEqual(self.get_json("/feedback")["alpha"]["citations"], review["citations"])
+        self.assertIn("require apart=true", self.get_json("/feedback")["alpha"]["citationRules"])
         self.assertIn('id="cite-state"', self.page("/plan/alpha"))
         self.assertEqual(self.submit({**review, "notes": ""})[0], 200)
         self.assertEqual(self.get_json("/feedback")["alpha"]["citations"], {})
+        self.assertNotIn("citationRules", self.get_json("/feedback")["alpha"])
         self.assertEqual(self.submit(review)[0], 400)
         self.assertEqual(self.get_json("/feedback")["alpha"]["citationSeq"], 1)
 

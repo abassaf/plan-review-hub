@@ -310,12 +310,12 @@ function under(node, rect, gap) {
   node.style.top = rect.bottom + scrollY + gap + 'px';
 }
 const hidePop = () => { POP.hidden = true; snap = null; };
-function evaluateSelection(target) {
+function evaluateSelection(target, clipped) {
   if (target && (POP.contains(target) || target.closest?.('.toasts'))) return;
   if (doc.activeElement?.closest?.('#keep-pop, #cut-tray')) return;
   const sel = getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) return hidePop();
-  const range = sel.getRangeAt(0), c = container(range.commonAncestorContainer);
+  const range = clipped || sel.getRangeAt(0), c = container(range.commonAncestorContainer);
   if (!c) return hidePop();
   let a = offsetOf(c, range.startContainer, range.startOffset), b = offsetOf(c, range.endContainer, range.endOffset);
   if (b < a) [a, b] = [b, a];
@@ -465,7 +465,7 @@ if (POP) {
     clearTimeout(selTimer);
     selTimer = setTimeout(() => {
       const sel = getSelection();
-      if (sel && !sel.isCollapsed && sel.rangeCount && container(sel.getRangeAt(0).commonAncestorContainer)) evaluateSelection(null);
+      if (sel && !sel.isCollapsed && sel.rangeCount) evaluateSelection(null);
     }, 350);
   });
   on('keydown', e => {

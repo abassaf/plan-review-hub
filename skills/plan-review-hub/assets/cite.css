@@ -11,6 +11,8 @@
 .cite-notice small{white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
 ::highlight(prh-cite){background:var(--warning-soft);color:var(--foreground)}
 .cite-pulse{background:var(--warning-soft);color:var(--foreground)}
+::highlight(prh-cite-fade){background:color-mix(in srgb,var(--warning-soft) 45%,transparent)}
+.cite-pulse-fade{background:transparent;transition:background-color .6s}
 ::highlight(prh-comment){background:var(--info-soft)}
 ::highlight(prh-cut){background:var(--destructive-soft);text-decoration:line-through}
 ::highlight(prh-pending){text-decoration:underline dotted}

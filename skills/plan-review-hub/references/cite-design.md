@@ -335,10 +335,10 @@ reconcile against its saved map and high-water mark before resubmitting.
 Renumber drafts that would reuse a published or retired id and update the
 token offsets together. If a concurrent save makes that evidence stale,
 keep the draft and require the newer-review comparison again. The saved
-revision covers the map and sequence. Update the Phase B skill instructions and plan
-format for the token, evidence fields and unresolved status. An agent with only
-the feedback JSON and plan data should use the exact quote and contexts where
-the evidence agrees, and ask about an unresolved source when placement matters.
+revision covers the map and sequence. Feedback with citations includes a
+hub-generated `citationRules` field so readers with only JSON and plan data
+can interpret `apart` and understand when offsets are usable. The skill and
+plan format point agents to the same rules for unresolved sources.
 
 ## Toolbar, chips and fragment links
 
@@ -400,79 +400,69 @@ show the status in the popover.
 
 ## Asset budget
 
-Estimates are uncompressed bytes. The inline theme is already included in
-the HTML estimates below. The current figures are measured on the Phase A base.
+Measured uncompressed bytes on Phase B. The shared files total 50,642 B.
+The owner-approved cap is 51,642 B, a 1,000 B margin within the 60,000 B ceiling.
 
-| File | Current | Estimated | Cap or rule |
-|---|---:|---:|---|
-| `hub.css` | 22,654 | 22,654 | Shared cap |
-| `hub.js` | 25,435 | 25,945 | Shared cap, about 510 B for form and annotation hooks |
-| `themes/default.css` | 2,301 | 2,301 | Shared cap, inlined |
-| Shared total | 50,390 | 50,900 | Replace 50,400 with measured Phase B total + 1,000 B, at most 60,000 B. Estimate 51,900 B |
-| `sync.js` | 15,981 | 15,970 | Retain 16,000 B. Use the existing field builders and move the inline popup range-building logic to the annotation module to pay for the anchor and draft hooks |
-| `review.css` | 5,039 | 5,039 | Review pair at most 10,000 B |
-| `review.js` | 347 | 347 | Review pair at most 10,000 B |
-| `card.css` | 487 | 487 | Retain 600 B |
-| `anchors.js`, new | — | 11,300 | 13,000 B, pages with annotation UI |
-| `cite-editor.js`, new | — | 6,000 | 7,500 B, plans with a review form |
-| `cite.css`, new | — | 2,200 | 3,000 B, annotation pages and style guide |
+| File | Measured B | Cap or rule |
+|---|---:|---|
+| `hub.css` | 22,609 | Shared total |
+| `hub.js` | 25,732 | Shared total |
+| `themes/default.css` | 2,301 | Shared total, inlined |
+| `sync.js` | 15,332 | 16,000 B |
+| `review.css` | 5,107 | Review pair at most 10,000 B |
+| `review.js` | 347 | Review pair at most 10,000 B |
+| `card.css` | 487 | 600 B |
+| `anchors.js`, new | 16,427 | 16,500 B. DOM index, resolver, selection toolbar and jump |
+| `anno-anchors.js`, new | 5,486 | 6,500 B. Annotation painting, replay and popup restoration |
+| `cite-editor.js`, new | 8,055 | 9,000 B. Form targeting, plain-token insertion, draft reconciliation and saved links |
+| `cite-chips.js`, new | 6,875 | 8,000 B. The inline editor and chip dialogue |
+| `cite-link.js`, new | 3,090 | 3,500 B. Copy link, fragment validation and HTTP fallback |
+| `cite.css`, new | 2,339 | 3,000 B. Annotation pages and style guide |
 
-In `anchors.js` allow roughly 3,900 B for the DOM index and range mapping,
-1,900 B for validation and resolution, 1,600 B for annotation and popup
-integration, 1,700 B for selection toolbar behaviour and 2,200 B for
-navigation and Copy link. In `cite-editor.js`, allow 4,200 B for the inline
-editor and token handling, 1,200 B for last-focus, caret and target movement,
-and 600 B for form and draft wiring. Allocate 900 B of `cite.css` to the
-desktop and docked toolbar, 750 B to chips, and 550 B to highlights and
-notices. These are allocations to measure in Phase B. Keep runtime sources
-readable and within the caps.
+The shared cap replaces the former 50,400 B. The Phase A allowances for
+`anchors.js` and `cite-editor.js` rose from 13,000 and 7,500 B respectively.
+The annotation, chip and Copy link modules get their own caps so their
+integration stays local to the pages that use them.
 
-Use the existing cache-busted asset URLs. On annotation pages defer
-`hub.js`, `anchors.js`, the form-only `cite-editor.js`, then `sync.js`
-so saved form state and annotation hooks are installed before draft and queue
-restore. Keep `review.js` last where present. A missing form keeps the
-review editor script off the page. `cite.css` loads after the existing styles.
-The style guide loads it for its static toolbar and chip samples.
+Use cache-busted URLs. Load `hub.js` then `anchors.js`. With a review
+form, load `cite-editor.js` and `cite-chips.js` next. Annotation pages
+then load `anno-anchors.js`, `cite-link.js` and `sync.js`. `review.js`
+runs last on review pages. `cite.css` loads after the existing styles.
+The style guide loads that CSS for its static samples.
 
-If `sync.js` reaches 16,000 B, keep slot ownership, queue transitions and storage
-checks there. Put annotation range restoration and settlement painting in
-`anchors.js`, and citation draft hydration and token reconciliation in
-`cite-editor.js`. Reuse the existing hooks to call them. After simplification
-and moving page-specific logic, spend headroom in the Cite-only caps first.
-If measured code still needs room, review any Cite-only cap increase first,
-then use the owner-approved shared formula for genuinely shared hooks.
-Discuss an outbox cap increase with the conductor last, with measured bytes
-and the failing gate. Preserve the outbox checks and the review and card caps.
+If `sync.js` reaches its cap, keep slot ownership, queue transitions and storage
+checks there. Keep range restoration and settlement painting in `anno-anchors.js`
+and citation draft hydration and token reconciliation in `cite-editor.js`.
+Reuse the existing hooks to call them. After simplification and moving
+page-specific logic, spend headroom in Cite-only caps first. If measured
+code needs room, review a Cite-only cap increase first, then use the
+owner-approved shared formula for genuinely shared hooks. Discuss an outbox
+cap increase with the conductor last. Preserve outbox checks and review and
+card caps.
 
-| Page | Sample HTML on main → estimate | Linked files beyond `hub.css` and `hub.js` | Estimated linked bytes in all |
+| Page | Sample HTML B | Linked files beyond `hub.css` and `hub.js` | All linked B |
 |---|---:|---|---:|
-| Top and nested indexes | 8,828 → 8,828 | — | 48,599 |
-| Plan, including scoped plans | 19,347 → 20,000 | `sync.js`, `anchors.js`, `cite-editor.js`, `cite.css` | 84,069 |
-| Review plan with card | 13,291 → 14,100 | Plan files plus `review.css`, `review.js`, `card.css` | 89,942 |
-| Research with card | 8,708 → 9,000 | `sync.js`, `anchors.js`, `cite.css`, `card.css` | 78,556 |
-| Audit | 8,087 → 8,400 | `sync.js`, `anchors.js`, `cite.css` | 78,069 |
-| Style guide | 28,958 → 29,600 | `cite.css` | 50,799 |
-| Authenticated 404 | About 5,200 → 5,200 | — | 48,599 |
-| Sign-in error, data routes and sandboxed mockup documents | Content-dependent | No hub bundles or Cite files | — |
+| Top index | 9,167 | — | 48,341 |
+| Nested index | 7,004 | — | 48,341 |
+| Plan | 19,914 | `cite.css`, `anchors.js`, `cite-editor.js`, `cite-chips.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 105,945 |
+| Nested plan | 19,529 | Same files as a plan | 105,945 |
+| Review plan with a card | 13,833 | Plan files plus `review.css`, `review.js`, `card.css` | 111,886 |
+| Research with a card | 8,982 | `card.css`, `cite.css`, `anchors.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 91,502 |
+| Audit | 8,358 | `cite.css`, `anchors.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 91,015 |
+| Style guide | 30,245 | `cite.css` | 50,680 |
+| Authenticated 404 | 5,247 | — | 48,341 |
+| Sign-in error, data routes and sandboxed mockup documents | Content-dependent | No hub bundles | 0 |
 
-Samples use the shipped API versioning plan, a small review with one changed
-Markdown file and a summary card, a research card and an empty audit.
-The HTML estimates assume no saved chips. Each root adds its escaped lookup
-key and about 13 B of attribute syntax. Each page adds its asset tags and
-toolbar markup. Saved citation metadata, authored content, custom themes, images and iframe assets vary
-with the hub. A page with a frontmatter card adds 487 B of linked CSS
-where the sample has none, and a review or research page without a card
-saves those bytes.
+Sample HTML includes the default theme and uses the shipped API versioning
+plan, a small review with one changed Markdown file and a summary card, a
+research card and an empty audit. A card adds 487 B of linked CSS where
+present. Review contents, saved citations, theme, images and iframe assets
+vary with the hub.
 
-Update `test_css_and_js_stay_within_their_budget` with the three new caps,
-inventory and the measured shared cap. Keep the outbox, review and card
-limits. Assert tags and order on plain and scoped plans, review, audit and
-research, with and without a card where supported. Assert only the new CSS on
-the style guide and no Cite assets on index, 404 and mockup frames. Assert
-that each span fallback CSS rule has no selector list shared with a
-`::highlight()` selector. Extend the text-only DOM guard to the new
-files, allowing the secure clipboard call only in the isolated Copy link
-path. Keep the existing shared and sync guards.
+`test_css_and_js_stay_within_their_budget` checks the caps and file inventory.
+Page tests check conditional tags and order. The source guard checks the new
+files use text and restricts clipboard access to Copy link. It also checks
+that span fallback rules share no selector list with `::highlight()` rules.
 
 ## Tests and evidence for Phase B
 
@@ -619,5 +609,5 @@ cross-plan insertion, external publishing and citing inside iframe mockups
 fall outside that evidence and the current review form. Existing hub auth,
 routing, renderers and persistence are reused. Runtime remains stdlib Python
 3.9+ and browser code with zero package dependencies. Phase A ships this
-design for review. Runtime changes, device runs and the owner phone check
-belong to the approved implementation phase.
+design for review. Runtime changes and device runs belong to Phase B. The
+owner phone check follows merge.

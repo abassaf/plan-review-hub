@@ -91,6 +91,8 @@ jobs:
         run: python .github/scripts/test_outbox_smoke.py
       - name: The outbox and drafts in both browsers, at 360 and 1,280 px
         run: python .github/scripts/outbox_smoke.py
+      - name: Cite and annotation ranges in both browsers
+        run: python .github/scripts/cite_smoke.py
       # The control, read as above: with an empty sync.js every check must report the one
       # outbox assertion it names, and hub.js must otherwise behave as it does without it.
       - name: Each of those checks fails its outbox assertion, and no other, with an empty sync.js

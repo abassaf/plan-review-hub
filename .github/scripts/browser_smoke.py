@@ -226,6 +226,8 @@ OPEN = "document.querySelectorAll('details').forEach(d => { d.open = true; })"
 TEXT = "[...document.querySelectorAll('[data-srckey]')].map(e => e.textContent)"
 # selects [from, to) of the documents' text, with a range as a reader's would be, and saves it
 SAVE = """([from, to]) => {
+  // This comparison pins the legacy matcher and the saved flat offsets.
+  if (typeof annoWire !== 'undefined') annoWire = undefined;
   const c = document.querySelector('.anno-content'), walk = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
   const r = document.createRange();
   for (let pos = 0, n, started = false; (n = walk.nextNode()); pos += n.nodeValue.length) {

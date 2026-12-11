@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from statistics import median, quantiles
 
 from playwright.sync_api import sync_playwright
 
@@ -15,6 +16,7 @@ ITEM = "Confirm the rollback plan with the on-call engineer"
 QUOTED = "The selected passage keeps its context."
 MARGIN = "Keep these words on both sides of the selected passage for the context."
 LONG = ("long word " * 850).rstrip() + "."
+EVIDENCE = None
 
 
 def write_doc(plans, copies=3, moved=False):
@@ -87,33 +89,44 @@ def core(browser, name, hub, plans):
     page.evaluate("() => sheet('review')")
     submit(page)
     data = context.request.get(hub.base + "/feedback").json()["alpha"]
+    if EVIDENCE and name == "chromium":
+        page.screenshot(path=EVIDENCE / "saved-references.png")
     assert not data["citations"]["c1"]["anchor"]["apart"], name
     assert data["citations"]["c2"]["anchor"]["exact"] == QUOTED, name
     write_doc(plans, copies=2, moved=True)
     navigate(page, hub)
     page.evaluate("location.hash = '#cite=c1'")
     page.get_by_text("Text changed", exact=True).wait_for()
+    if EVIDENCE and name == "chromium":
+        page.screenshot(path=EVIDENCE / "deleted-twin.png")
     assert not page.evaluate("Boolean(CSS.highlights?.get('prh-cite'))"), name
     page.evaluate("location.hash = '#cite=c2'")
     page.wait_for_function("() => Boolean(CSS.highlights?.get('prh-cite') || document.querySelector('.cite-pulse'))")
+    if EVIDENCE and name == "chromium":
+        page.screenshot(path=EVIDENCE / "moved-passage.png")
+        inputs = EVIDENCE / "agent-inputs"
+        inputs.mkdir(exist_ok=True)
+        (inputs / "feedback.json").write_text(json.dumps(data, indent=2))
+        for file in ("plan.json", "a.md", "b.md"):
+            (inputs / file).write_text((Path(plans) / "alpha" / file).read_text())
     assert not errors, (name, errors)
     context.close()
 
 
 
 
-def legacy(browser, name, hub, plans, fallback):
+def legacy(browser, name, hub, plans, fallback, width=1280):
     write_doc(plans)
     path = Path(plans) / "alpha" / "a.md"
     doc = path.read_text()
     path.write_text(doc.replace(LONG, LONG[:4250] + "**" + LONG[4250:] + "**"))
     pinned = Path(__file__).resolve().parents[2] / "skills/plan-review-hub/scripts/testdata/hub_324bf89.js"
-    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    context = browser.new_context(viewport={"width": width, "height": 900})
     context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
     if fallback:
         context.add_init_script("window.Highlight = undefined")
     assert hub.post("/anno-feedback-add", {"page": "alpha", "srckey": "alpha", "text": QUOTED,
-                                          "comment": "old", "cid": ("c" if fallback else "d") * 24})[0] == 200
+                                          "comment": "old", "cid": ("c" if fallback else "d") * 20 + f"{width:04x}"})[0] == 200
     base = browser.new_context()
     base.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
     base.route("**/assets/hub.js?*", lambda route: route.fulfill(path=pinned, content_type="text/javascript"))
@@ -262,9 +275,14 @@ def links(browser, name, hub, plans):
     context.close()
 
 def main():
+    global EVIDENCE
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", choices=("chromium", "webkit"))
+    parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
+    EVIDENCE = args.evidence
+    if EVIDENCE:
+        EVIDENCE.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         for name in (args.browser,) if args.browser else ("chromium", "webkit"):
             with tempfile.TemporaryDirectory() as scratch:
@@ -273,14 +291,126 @@ def main():
                 browser = getattr(pw, name).launch()
                 try:
                     core(browser, name, hub, plans)
-                    legacy(browser, name, hub, plans, False)
-                    legacy(browser, name, hub, plans, True)
+                    for width in (360, 1280):
+                        legacy(browser, name, hub, plans, False, width)
+                        legacy(browser, name, hub, plans, True, width)
                     rich(browser, name, hub, plans)
                     links(browser, name, hub, plans)
+                    keyboard_and_selection(browser, name, hub, plans)
+                    if EVIDENCE:
+                        typing(browser, name, hub)
                 finally:
                     browser.close()
                     hub.stop()
             print("CITE-DONE", name, flush=True)
+
+
+def keyboard_and_selection(browser, name, hub, plans):
+    path = Path(plans) / "alpha" / "a.md"
+    last_text = "Last paragraph stays inside this document."
+    path.write_text("# " + "字" * 2001 + "\n\n" + last_text + "\n")
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    navigate(page, hub)
+    last = page.locator('[data-cite="md:a.md"] > p')
+    last.click(click_count=3, position={"x": 50, "y": 10})
+    toolbar = page.get_by_role("toolbar", name="Selection actions")
+    toolbar.wait_for()
+    for key, label in (("Tab", "Comment"), ("ArrowLeft", "Copy link"), ("ArrowRight", "Comment")):
+        page.keyboard.press(key)
+        assert toolbar.get_by_text(label, exact=True).evaluate("b => b === document.activeElement"), (name, key)
+    toolbar.get_by_text("Cite", exact=True).click()
+    captures = page.evaluate("values().citations")
+    captured = next(c for c in captures.values() if c["anchor"]["exact"] == last_text)
+    assert len(captured["anchor"]["section"]) == 256 and len(captured["label"]) <= 320, name
+    submit(page)
+
+    select(page, "Last paragraph")
+    page.evaluate("""() => {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowLeft',bubbles:true}));
+      getSelection().collapseToStart();
+      document.dispatchEvent(new Event('selectionchange'));
+    }""")
+    toolbar.wait_for(state="hidden")
+    select(page, "Last paragraph")
+    page.evaluate("""() => {
+      document.body.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));
+      getSelection().collapseToStart();
+      document.dispatchEvent(new Event('selectionchange'));
+    }""")
+    assert toolbar.is_visible(), name
+    page.keyboard.press("Escape")
+    source, target = page.locator("#doc-0 > summary"), page.locator('[data-cite="md:a.md"] > .md-h')
+    source.evaluate("""s => {
+      s.parentElement.open = true;
+      s.style.userSelect = 'text';
+      s.textContent = 'Selection starts in the document title';
+    }""")
+    source.scroll_into_view_if_needed()
+    head = source.evaluate("""s => {
+      const r = new Range();
+      r.setStart(s.firstChild, 1); r.setEnd(s.firstChild, 2);
+      const b = r.getBoundingClientRect(); return {x:b.x, y:b.y, height:b.height};
+    }""")
+    body = target.bounding_box()
+    page.mouse.move(head["x"], head["y"] + head["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(body["x"] + 70, body["y"] + 15, steps=12)
+    page.mouse.up()
+    assert page.evaluate("POP.hidden || !CitePage.selectedAnchor()"), (name, "title drag")
+    context.close()
+
+
+def typing(browser, name, hub):
+    path = hub.base + "/plan/beta"
+
+    def open_page():
+        ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+        ctx.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+        p = ctx.new_page()
+        p.goto(path)
+        p.evaluate("() => sheet('review')")
+        return ctx, p
+
+    def measure(page, selector):
+        page.locator(selector).focus()
+        page.evaluate("""sel => {
+          window.timings = [];
+          const field = document.querySelector(sel);
+          field.addEventListener('input', () => {
+            const began = performance.now();
+            requestAnimationFrame(() => window.timings.push(performance.now() - began));
+          }, true);
+        }""", selector)
+        for i in range(50):
+            page.keyboard.insert_text("x")
+            page.wait_for_function("(count) => window.timings.length >= count", arg=i + 1)
+        return page.evaluate("window.timings")
+
+    context, page = open_page()
+    anchor = page.evaluate("""() => {
+      const r = new Range();
+      r.selectNodeContents(document.querySelector('[data-cite] p'));
+      return CitePage.capture(r).anchor;
+    }""")
+    assert anchor, name
+    plain = measure(page, "#notes")
+    context.close()
+
+    tokens, data = "", {}
+    for i in range(1, 201):
+        name_id = f"c{i}"
+        data[name_id] = dict(anchor=anchor, label="Fixture", target="notes", at=len(tokens))
+        tokens += f"[Fixture](#cite={name_id}) "
+    assert hub.post("/submit", {"planId": "beta", "notes": tokens, "citations": data,
+                                "citationSeq": 200}, as_json=True)[0] == 200
+    context, page = open_page()
+    assert page.locator(".cite-chip").count() == 200, name
+    chips = measure(page, "#notes + .cite-composer")
+    print(f"CITE-TYPING {name} plain median={median(plain):.1f} p95={quantiles(plain,n=20)[18]:.1f} ms "
+          f"200 chips median={median(chips):.1f} p95={quantiles(chips,n=20)[18]:.1f} ms", flush=True)
+    context.close()
 
 
 if __name__ == "__main__":
