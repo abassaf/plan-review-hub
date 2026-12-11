@@ -202,10 +202,11 @@ def _load(pdir, rel, take=None):
 
 def snapshot_versions(pdir, entry):
     """Stats for the snapshots the review section reads."""
-    if entry.get("invalid") or entry["status"] in ("binary", "D"):
+    if entry.get("invalid") or entry["status"] == "binary":
         return ()
     versions = []
-    for side in ("after",) if entry["status"] == "A" else ("after", "before"):
+    sides = {"A": ("after",), "D": ("before",)}.get(entry["status"], ("after", "before"))
+    for side in sides:
         st = _load(pdir, entry.get(side), lambda fh: os.fstat(fh.fileno()))
         if st is None:
             return ()
@@ -286,15 +287,19 @@ def body(pdir, entry, key, n):
                 "has the wrong type or value), so its file can't be shown.</p>")
     if s == "binary":
         return "<p class='muted'>A binary file or a submodule: it has no text to show.</p>"
-    if s == "D":
-        return "<p class='muted'>This file was deleted.</p>"
+    if s in ("A", "D"):
+        deleted = s == "D"
+        notice = "<p class='muted'>This file was deleted.</p>" if deleted else ""
+        text = _load(pdir, entry.get("before" if deleted else "after"))
+        if text is None:
+            return notice + MISSING
+        if isinstance(text, tuple):
+            return notice + (_too_large(text, None) if deleted else _too_large(None, text))
+        draw = _new if len(text) <= 1 << 20 else _new.__wrapped__
+        return notice + draw(path, text, key, "b" if deleted else "a")
     after = _load(pdir, entry.get("after"))
     if after is None:
         return MISSING
-    if s == "A":
-        if isinstance(after, tuple):
-            return _too_large(None, after)
-        return (_new if len(after) <= 1 << 20 else _new.__wrapped__)(path, after, key)
     before = _load(pdir, entry.get("before"))
     if before is None:
         return MISSING
@@ -395,24 +400,25 @@ def _views(path, before, after, key, n):
 
 
 @functools.lru_cache(maxsize=32)
-def _new(path, after, key):
-    """A new file's text in one root: a Markdown file drawn block by block, as the
-    After view of a changed one is, on a budget of its own; any other file, or a
-    Markdown file the budget can't pay for, as plain text."""
+def _new(path, text, key, side="a"):
+    """One side of an added or deleted file. Draw Markdown block by block, as the
+    After view of a changed file, on a budget of its own. Draw other files and
+    Markdown that exhausts its budget as plain text."""
     notice = ""
+    attrs = root(key, side, path)
     if path.lower().endswith(_MARKDOWN):
-        budget, rows = _budget(after), []
+        budget, rows = _budget(text), []
         try:
-            blocks = diff.parse_blocks(after, budget)
+            blocks = diff.parse_blocks(text, budget)
             budget.charge(_ROW * len(blocks))
             heads = _headers(blocks)
             for i, b in enumerate(blocks):
                 _keep(rows, budget, "", _wrap(b, _inner(b, budget), "", i in heads))
-            return f"<div class='rd'><div class='rs ra'{root(key, 'a', path)}>{''.join(r[1] for r in rows)}</div></div>"
+            return f"<div class='rd'><div class='rs r{side}'{attrs}>{''.join(r[1] for r in rows)}</div></div>"
         except diff.Spent:
             notice = ("<p class='alert alert-warning'>This file is shown as plain text: its Markdown would "
                       "take too long to draw.</p>")
-    return f"{notice}<pre class='code-block'{root(key, 'a', path)}><code>{esc(_shown(after), False)}</code></pre>"
+    return f"{notice}<pre class='code-block'{attrs}><code>{esc(_shown(text), False)}</code></pre>"
 
 
 # ─── inline word diffs ─────────────────────────────────────────────────────────

@@ -20,6 +20,7 @@ the largest pages) are then fetched from a server on a loopback port, with gzip
 and without: a fallback's budget is for the whole request.
 
 Pass --version to measure warm /version requests at several asset counts.
+Pass --deleted to measure a review page with many deleted files.
 """
 import contextlib
 import gzip
@@ -362,15 +363,16 @@ def build_hub(root):
         for i, quote in enumerate(quotes[:60])))
 
 
-def requests(root, plan, path):
+def requests(root, plan, path=None):
     """{encoding: (median ms, bytes sent)} of the whole request for the review page
     of one changed file, whose snapshots are in root/plan: the page read, drawn,
     tagged, packed and sent over a loopback port, with nothing cached."""
-    for name, text in (("summary.md", "# Review summary\n\nOne file changed.\n"), ("plan.json", json.dumps({
-            "id": plan, "kind": "review", "title": "Review: t3/file", "docs": ["summary.md", {
-                "path": path, "status": "M", "before": "before/" + path, "after": "after/" + path}]}))):
-        with open(os.path.join(root, plan, name), "w", encoding="utf-8") as fh:
-            fh.write(text)
+    if path is not None:
+        for name, text in (("summary.md", "# Review summary\n\nOne file changed.\n"), ("plan.json", json.dumps({
+                "id": plan, "kind": "review", "title": "Review: t3/file", "docs": ["summary.md", {
+                    "path": path, "status": "M", "before": "before/" + path, "after": "after/" + path}]}))):
+            with open(os.path.join(root, plan, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
     quiet = type("Quiet", (handler.HubHandler,), {"log_message": lambda *args: None})
     sent = {}
 
@@ -556,5 +558,30 @@ def main():
     return 1 if missed else 0
 
 
+def deleted_bench():
+    with tempfile.TemporaryDirectory(prefix="prh-bench-deleted-") as root:
+        CFG.update(plansDir=root, stateDir=os.path.join(root, "state"), source="generic", token=None)
+        pdir = os.path.join(root, "many")
+        os.makedirs(os.path.join(pdir, "before"))
+        entries = []
+        rng = random.Random(5)
+        at_cap = "&" * (review.MAX_BYTES - 4) + "😀"
+        for n in range(203):
+            name = f"{n:03}.md"
+            text = document(rng, name, 25) if n < 200 else at_cap
+            rel = "before/" + name
+            with open(os.path.join(pdir, rel), "w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+            entries.append({"path": name, "status": "D", "before": rel, "after": None})
+        with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
+            json.dump({"id": "many", "kind": "review", "title": "Many deleted files", "docs": entries}, fh)
+        results = requests(root, "many")
+        print(f"Python {sys.version.split()[0]}, 200 small and three at-cap deletions, median of five requests")
+        for encoding, (elapsed, size) in results.items():
+            print(f"  {encoding}: {elapsed:.1f} ms, {size:,} bytes (target 350 ms, ceiling 500 ms)")
+        return int(any(elapsed > 500 for elapsed, _ in results.values()))
+
+
 if __name__ == "__main__":
-    raise SystemExit(version_bench() if sys.argv[1:] == ["--version"] else main())
+    bench = {"--version": version_bench, "--deleted": deleted_bench}.get(" ".join(sys.argv[1:]), main)
+    raise SystemExit(bench())

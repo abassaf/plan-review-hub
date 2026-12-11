@@ -362,12 +362,12 @@ The page reads only the plan folder: it never runs git.
 - **A new file** shows as a document (Markdown) or a code block, under a New badge. A new
   Markdown file is drawn by the review renderer, on the same budget as a changed file (see
   below), not by the renderer of plan pages.
-- **A deleted file shows only its badge.** Its section has the Deleted badge and the line
-  "This file was deleted."; its old text is not shown, for Markdown or any other file. A
-  binary file is listed without text too, and a mode-only change says there is no change
-  to the text.
+- **A deleted file** starts collapsed with a Deleted badge. Opening it shows the
+  before text in one column with the same Markdown and code limits as a new file.
+  Binary files are listed without text, and a mode-only change says there is no
+  change to the text.
 - **A file too large to review is not diffed.** A file over 20,000 lines or 2,000,000 bytes
-  on either side (a new file's one side included) shows only "Too large to review here: N
+  on either side (including a new or deleted file's one side) shows "Too large to review here: N
   lines before, M after. Review it with git." Its size is checked before anything is
   diffed; a side over the byte limit is only counted, a chunk at a time. A count reads up
   to 64 MiB: a file that ends by then gets its exact count (a last line with no newline
@@ -493,7 +493,7 @@ path URL-encoded (`/` kept). So:
     spent) has only its `#u:` root, the unified diff, so a note made before on `#a:` or
     `#b:` has no root;
   - a file too large to review has no root at all;
-  - a file that is now deleted, binary or invalid has none either.
+  - a binary or invalid file has no root. A deleted text file has only its `#b:` root.
 
   A new Markdown file that is shown plain keeps its `#a:` root, so its notes show wherever
   their quoted words are found.
