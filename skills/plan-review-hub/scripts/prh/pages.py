@@ -9,13 +9,15 @@ import re
 import sys
 
 from .config import CFG, _abs
+from .review import DeletedTextBudget
 from .frontmatter import CARD
 from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audits,
                      load_research_docs, plan_doc_html, plan_url, plan_version, scoped_key)
 from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file_to_html,
                        sanitise_html, slugify)
 from .mockups import render_mock_frame, render_mockups_card
-from .review import file_entries, section as review_section, tick as review_tick
+from .review import (file_entries, generation as review_generation, review_status, revision_fields,
+                     section as review_section, tick as review_tick)
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
 from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_annotations,
@@ -351,6 +353,13 @@ def render_plan(plan, plans, theme_css, segments=()):
         ("reject",               "Reject", "do not build"),
     ]
     saved_v = fb.get("verdict")
+    generation_notice = ""
+    if review:
+        notice = review_status(plan, fb)["reviewRevisionNotice"]
+        generation_notice = "".join(f"<input type='hidden' data-review-revision name='{name}' value='{value}'>"
+                                    for name, value in revision_fields(plan).items() if value)
+        generation_notice += (f"<p class='xs muted' id='review-generation-notice'{'' if notice else ' hidden'}>"
+                              f"{html.escape(notice)}</p>")
     verdict_html = "".join(
         "<label class='opt'>"
         f"<input type='radio' name='verdict' value='{v}' {'checked' if saved_v==v else ''}>"
@@ -362,13 +371,15 @@ def render_plan(plan, plans, theme_css, segments=()):
     doc_sections = []
     doc_links = []
     prefixes = _doc_prefixes(plan.get("docs", []))
+    summary_path = review_generation(plan).get("summary")
     for doc_file in plan.get("docs", []):
         rendered = plan_doc_html(plan, doc_file)
         if rendered is None:
             continue
         n = len(doc_sections)
         rendered, heads = _outline(rendered, prefixes[doc_file])
-        section_name = html.escape(doc_file.replace(".md", "").replace("-", " ").title())
+        section_name = ("Branch summary" if doc_file == summary_path
+                        else html.escape(doc_file.replace(".md", "").replace("-", " ").title()))
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""
         doc_sections.append(
@@ -383,9 +394,10 @@ def render_plan(plan, plans, theme_css, segments=()):
             f"<a href='#doc-{n}'>{section_name}</a></div>{heads}</li>")
     # a review's changed files, after its documents, each with two text roots of its own
     files = []
+    deleted_budget = DeletedTextBudget() if review else None
     for entry in file_entries(plan) if review else ():
         n = len(doc_sections) + len(files)
-        label, section_html = review_section(plan, entry, n, key)
+        label, section_html = review_section(plan, entry, n, key, deleted_budget)
         files.append(section_html)
         doc_links.append(
             f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(review_tick(entry))}' "
@@ -480,7 +492,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         <input type='hidden' name='rev' value='{rev}'>
         <input type='hidden' name='title' value='{html.escape(plan['title'])}'>
         <fieldset class='fs'><legend class='q'>Verdict</legend>
-          <div class='verdict-grid'>{verdict_html}</div></fieldset>
+          <div class='verdict-grid'>{verdict_html}</div>{generation_notice}</fieldset>
         {''.join(dec_blocks)}
         <label class='q' for='notes'>Notes</label>
         <textarea id='notes' name='notes' placeholder='Guidance, caveats, decision rationale…'>{saved_notes}</textarea>

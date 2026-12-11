@@ -28,9 +28,11 @@ python3 scripts/review_branch.py --repo ~/code/site --base origin/main --head t3
   and only warn. The generator turns git's ambiguity warning on whatever
   the repository's config says, and refuses any head or base that git warns
   about. Give the full ref instead, such as `refs/heads/t3/feature`.
-- `--id` sets the plan id and needs exactly one head. Use it when the default
-  id's folder already exists (see [First run only](#first-run-only)). The
-  title is not an option: edit `title` in `plan.json`.
+- `--id` sets the plan id and needs exactly one head. Keep the same id to refresh a review. Choose a
+  different id to make a separate review. Edit `title` in `plan.json`.
+- `--from-repo PATH` adopts a shared-ref review from a moved checkout or an
+  older plan without a common Git directory. Pass the exact stored
+  `review.repo` value. A pinned full head commit id also permits explicit adoption.
 - The diff runs from the merge-base of `--base` and each head to that head, the
   same changes a pull request shows.
 - The repository is only read: `rev-parse`, `merge-base`, `diff`, `cat-file`
@@ -127,37 +129,28 @@ refused (see [Path safety](#path-safety)).
 `before`/`after` entry, are defined in
 [docs/plan-format.md](../docs/plan-format.md#review-plans).
 
-### First run only
+### Creating and refreshing
 
-The generator creates a plan folder once. Refreshing an existing plan is not
-supported yet (see [Known limits](#known-limits)).
+Run the same command again to refresh the same plan. The generator prints
+`created <path>` or `refreshed <path>` for each head. A batch can contain both.
+A failed plan stops the batch. Earlier successful plans remain published.
 
-1. **An existing folder is refused.** If `<plans>/<id>` exists in any form
-   (a folder, even an empty one or one left by an interrupted run, a file or
-   a link) the run stops with: "`<path>` already exists. Refresh isn't
-   supported yet: use a new `--id`, or move the old folder away." It checks
-   this before running git, and never reads, moves or deletes anything
-   inside the existing folder.
-2. **Checks, then the folder.** Git is read and every path is checked (see
-   [Path safety](#path-safety)) before anything is created. The folder is
-   then made with `os.mkdir`, which fails if anything appeared there in the
-   meantime; the run then refuses with the same message.
-3. **Write order.** Every snapshot and `summary.md` is created new (a file
-   that already exists is never opened for writing). `plan.json` comes last:
-   it is written to `plan.json.tmp` in the new folder, then published with a
-   hard link to `plan.json`, which never replaces a file, and the temp name
-   is removed. If a `plan.json` appeared there during the run, it is left
-   untouched, the generated plan stays in `plan.json.tmp`, and the run says
-   so: use a new `--id`. Where hard links fail, Windows uses `os.rename`,
-   which also refuses an existing file; elsewhere the run stops with an
-   error rather than risk replacing one.
+- An absent plan folder is created. Files are created exclusively, with
+  `plan.json` published last. An interrupted first run without `plan.json`
+  remains incomplete. Move it aside or use another id.
+- An existing plan must match the exact stored head and repository. A
+  shared named ref can also refresh from a linked checkout with the same
+  `review.commonDir`. Per-worktree refs such as `HEAD` require the original
+  checkout. Existing plan ids, author fields, authored documents and saved
+  review state are retained.
+- The refresh writes new snapshots and a branch summary under a new
+  `snapshots-<id>/` directory, then replaces `plan.json` in one step.
+  An open page offers **Reload**. The review panel names head or base commits changed since the saved verdict.
+- Writers of `plan.json` must hold the per-plan `.prh-refresh-lock` directory
+  or edit outside a refresh. If a killed run leaves the lock behind, confirm
+  all writers have stopped before removing that exact empty, ordinary directory.
 
-**Interrupted runs.** A run that is killed or fails part way leaves a folder
-without `plan.json`. The hub lists only folders with a `plan.json`, so it
-ignores this one, and the next run for the same id refuses it. Use a new
-`--id`, or move the folder aside. A run killed between the hard link and
-removing the temp name leaves a complete `plan.json` with an identical
-`plan.json.tmp` beside it.
+See the [04c design](refresh-design.md) for ownership, publication and recovery.
 
 ### Path safety
 
@@ -339,36 +332,16 @@ are unchanged, and each root draws its own side's text.
 
 ## Known limits
 
-- **A deleted file's text is not shown.** Its section has the Deleted badge
-  and the line "This file was deleted.", whatever the file's type. Showing the
-  deleted text is left to a later change (04c).
-- **Refresh is deferred.** Re-running for an existing `--id` refuses. Until
-  then, move the old folder out of the plans folder (or delete it) and run
-  again with the same `--id`: notes attach again where the same path and side
-  still render a text root, as their keys are the plan id, the side and each
-  file's path. A changed file that is now shown plain has only its unified
-  diff's root, and one too large to review has none: a note without its root
-  stays in the Notes panel, with no highlight (see "Notes on a review plan" in
-  [plan-format.md](../docs/plan-format.md)). Hand edits to the old folder are
-  not carried over. Plan 04's refresh behaviour (re-running keeps verdicts and
-  annotations) moves to a follow-up change, "04c refresh". Its design must answer every refresh
-  finding from the 04a review:
-  - files at paths a manifest or ownership list claims, which may be
-    hand-written;
-  - Windows junctions met during cleanup;
-  - hand-written `docs` entries that point into generated snapshot folders
-    (`./snapshots/…` and other aliases of the same path);
-  - fields you own in `plan.json`, and other writers of `plan.json` (the hub
-    saving decisions) during a run;
-  - hardlinked hand-written files;
-  - pending claims left by an interrupted run;
-  - cleanup of a staging folder.
 - **An interrupted first run** leaves a folder without `plan.json`. The hub
   ignores it; use a new `--id`, or move the folder aside.
 - **No crash guarantee on power loss.** Nothing is `fsync`ed, so the
   write-order guarantee covers a killed process, not a power cut.
 - **Non-UTF-8 paths are refused** until renamed, both changed files and the
   repository path. So is a repository path that contains a line feed.
+- **Disk use grows with refreshes.** Previous snapshots and interrupted
+  generations are kept so authored references and in-flight requests can
+  still read them. A refresh writes another full set of snapshots. Pruning is
+  deferred.
 - **Any warning from git refuses a name.** A broken ref that shares a short
   name (a malformed `refs/tags/main`, say) makes git warn, so `main` is
   refused even though git could resolve the branch. The message shows git's
@@ -376,6 +349,6 @@ are unchanged, and each root draws its own side's text.
 - **A failed clean-up is reported as a failed run.** If the temp name
   cannot be removed after `plan.json` is published, the error says the run
   left no `plan.json`, though `plan.json` is in place.
-- **Verified on macOS only.** Windows and Linux behaviour rests on the
-  Python and git docs, and on tests that run the Windows path rules through
-  `ntpath`.
+- **Native Windows refresh is unverified.** The evidence covers `ntpath` and
+  simulated junction tests. Real junctions and sharing violations remain
+  untested. Windows Python lacks a descriptor-relative walk.

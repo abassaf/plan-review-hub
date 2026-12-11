@@ -373,7 +373,7 @@ def plan_for_version(key):
 
 def plan_version(plan):
     """Hash the plan's metadata and the local files its page can show."""
-    from .review import file_entries, snapshot_versions
+    from .review import file_entries, revision, snapshot_versions
 
     pdir = plan["_dir"]
     files = {}
@@ -410,6 +410,9 @@ def plan_version(plan):
         for option in decision.get("options", []):
             mockup(option.get("preview"))
     if plan.get("kind") == "review":
+        # Comes from the metadata this request loaded, even if plan.json has
+        # already switched by the time we stat that path above.
+        files[("review", "revision")] = revision(plan)
         for n, entry in enumerate(file_entries(plan)):
             for side, st in snapshot_versions(pdir, entry):
                 files[("snapshot", n, side)] = file_version(st)

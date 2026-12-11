@@ -66,6 +66,8 @@ jobs:
       # Test-only: Playwright never ships with the skill, which stays stdlib only.
       - name: Install Playwright
         run: python -m pip install playwright==1.65.3
+      - name: Refresh a review in desktop and phone tabs
+        run: python .github/scripts/review_refresh_smoke.py
       - name: The control's output check, without a browser
         run: python .github/scripts/test_browser_smoke.py
       - name: Load the hub's pages in both browsers
@@ -102,3 +104,5 @@ jobs:
           python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log
       - name: Each rule broken in sync.js fails its named check
         run: python .github/scripts/outbox_smoke.py --mutations
+      - name: Read deleted review files on a phone
+        run: python .github/scripts/review_deleted_smoke.py
