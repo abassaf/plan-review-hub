@@ -94,6 +94,14 @@ def landscape_cite(browser, name, hub):
     assert toolbar.evaluate("pop => getComputedStyle(pop).position") == "fixed", (name, "landscape toolbar must dock")
     toolbar.get_by_text("Cite", exact=True).tap()
     assert page.get_by_text("Citation added", exact=True).is_visible(), name
+    select(page, LONG)
+    for action in ("Cite", "Copy link"):
+        toolbar.get_by_text(action, exact=True).tap()
+        notice = page.get_by_text("Select 8,000 characters or fewer", exact=True)
+        assert notice.evaluate("""async text => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return text.closest('.cite-notice').getBoundingClientRect().bottom <= POP.getBoundingClientRect().top;
+        }"""), (name, action, "refusal must stay above the landscape toolbar")
     context.close()
 
 

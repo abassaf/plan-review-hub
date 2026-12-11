@@ -198,7 +198,7 @@ const banner = () => {
 stack.prepend(live);
 // the stack scrolls in the viewport, above the tab bar and a docked popup
 const lift = () => {
-  const up = POP.hidden || POP.style.top ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
+  const up = POP.hidden || getComputedStyle(POP).position !== 'fixed' ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
   stack.style.cssText = `display:grid;gap:8px;overflow:auto;bottom:calc(${up});max-height:calc(100dvh - (${up}) - 16px)`;
   // a full-width sheet ends above the stack
   const h = innerWidth > 900 ? 0 : stack.offsetHeight;
