@@ -1279,22 +1279,26 @@ class PlanDiscovery(ProjectCase):
 
         with mock.patch.object(loader.os, "scandir", junctions), contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual([p["id"] for p in serve.load_plans()], ["real"])
-            self.assertIsNone(loader.plan_dir("junction"))
+            self.assertIsNone(version_folder("junction"))
         self.assertIn("junction: resolves outside", err.getvalue())
 
 
+def version_folder(key):
+    return (sys.modules["prh.loader"].plan_for_version(key) or {}).get("_dir")
+
+
 class VersionLookup(ProjectCase):
-    """plan_dir, the version poll's lookup, reads what find_plan reads, every poll."""
+    """The version poll's lookup reads what find_plan reads, every poll."""
 
     def test_the_poll_follows_every_change_to_a_level(self):
         loader = sys.modules["prh.loader"]
         a, b, c = (os.path.join(self.plans, n) for n in "abc")
         write(self.plans, "a/plan.json", {"id": "alpha"})
         write(self.plans, "b/plan.json", {"id": "beta"})
-        self.assertEqual((loader.plan_dir("alpha"), loader.plan_dir("beta"), loader.plan_dir("a")), (a, b, None))
+        self.assertEqual((version_folder("alpha"), version_folder("beta"), version_folder("a")), (a, b, None))
         # text it has seen is not parsed again
         misses = loader._parsed.cache_info().misses
-        self.assertEqual(loader.plan_dir("beta"), b)
+        self.assertEqual(version_folder("beta"), b)
         self.assertEqual(loader._parsed.cache_info().misses, misses)
         # an id changed in place, at the same size and with its old mtime
         path = os.path.join(b, "plan.json")
@@ -1303,25 +1307,25 @@ class VersionLookup(ProjectCase):
             fh.write(json.dumps({"id": "betb"}))
         os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
         self.assertEqual((os.stat(path).st_size, os.stat(path).st_mtime_ns), (old.st_size, old.st_mtime_ns))
-        self.assertEqual((loader.plan_dir("beta"), loader.plan_dir("betb")), (None, b))
+        self.assertEqual((version_folder("beta"), version_folder("betb")), (None, b))
         # a plan added, one removed, and a leaf that becomes a sub-hub
         write(self.plans, "c/plan.json", {})
-        self.assertEqual(loader.plan_dir("c"), c)
+        self.assertEqual(version_folder("c"), c)
         shutil.rmtree(a)
-        self.assertIsNone(loader.plan_dir("alpha"))
+        self.assertIsNone(version_folder("alpha"))
         write(self.plans, "c/plans/x/plan.json", {})
-        self.assertEqual((loader.plan_dir("c"), loader.plan_dir("c/x")), (None, os.path.join(c, "plans", "x")))
+        self.assertEqual((version_folder("c"), version_folder("c/x")), (None, os.path.join(c, "plans", "x")))
         write(self.plans, "c/plans/x/plan.json", {"id": "y"})
-        self.assertEqual((loader.plan_dir("c/x"), loader.plan_dir("c/y")), (None, os.path.join(c, "plans", "x")))
+        self.assertEqual((version_folder("c/x"), version_folder("c/y")), (None, os.path.join(c, "plans", "x")))
 
     def test_the_poll_follows_an_edit_stat_cannot_see(self):
         # a timestamp a second or two coarse, say: the poll goes by what the files say
         loader = sys.modules["prh.loader"]
         path = write(self.plans, "b/plan.json", {"id": "alpha"})
         with mock.patch.object(loader, "file_version", lambda st: 0):
-            self.assertEqual(loader.plan_dir("alpha"), os.path.dirname(path))
+            self.assertEqual(version_folder("alpha"), os.path.dirname(path))
             write(self.plans, "b/plan.json", {"id": "bravo"})
-            self.assertEqual((loader.plan_dir("alpha"), loader.plan_dir("bravo")), (None, os.path.dirname(path)))
+            self.assertEqual((version_folder("alpha"), version_folder("bravo")), (None, os.path.dirname(path)))
 
     def test_a_failed_read_is_not_remembered(self):
         loader = sys.modules["prh.loader"]
@@ -1329,8 +1333,8 @@ class VersionLookup(ProjectCase):
         read = loader.read_text
         flaky = lambda p, *args: (_ for _ in ()).throw(OSError("busy")) if p == path else read(p, *args)
         with mock.patch.object(loader, "read_text", flaky):
-            self.assertIsNone(loader.plan_dir("beta"))
-        self.assertEqual(loader.plan_dir("beta"), os.path.dirname(path))
+            self.assertIsNone(version_folder("beta"))
+        self.assertEqual(version_folder("beta"), os.path.dirname(path))
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs folder permissions")
     def test_a_forced_openspec_source_leaves_the_plans_folder_alone(self):
@@ -1340,16 +1344,16 @@ class VersionLookup(ProjectCase):
         os.chmod(self.plans, 0)
         self.addCleanup(os.chmod, self.plans, 0o700)
         with mock.patch.object(loader, "REPO", self.root):
-            self.assertEqual(loader.plan_dir("demo"), os.path.join(self.root, "openspec", "changes", "demo"))
+            self.assertEqual(version_folder("demo"), os.path.join(self.root, "openspec", "changes", "demo"))
 
     def test_large_metadata_is_not_kept(self):
         loader = sys.modules["prh.loader"]
         write(self.plans, "a/plan.json", {"tagline": "x" * 20000})
         size = loader._parsed.cache_info().currsize
-        self.assertEqual(loader.plan_dir("a"), os.path.join(self.plans, "a"))
+        self.assertEqual(version_folder("a"), os.path.join(self.plans, "a"))
         self.assertEqual(loader._parsed.cache_info().currsize, size)
         write(self.plans, "a/plan.json", {"tagline": "x"})
-        loader.plan_dir("a")
+        version_folder("a")
         self.assertEqual(loader._parsed.cache_info().currsize, min(size + 1, 256))
 
     def test_the_metadata_limit_counts_bytes(self):
@@ -1357,7 +1361,7 @@ class VersionLookup(ProjectCase):
         # 5,000 characters and 20,000 bytes of UTF-8
         write(self.plans, "a/plan.json", json.dumps({"tagline": "\U0001F600" * 5000}, ensure_ascii=False))
         loader._parsed.cache_clear()
-        self.assertEqual(loader.plan_dir("a"), os.path.join(self.plans, "a"))
+        self.assertEqual(version_folder("a"), os.path.join(self.plans, "a"))
         self.assertEqual(loader._parsed.cache_info().currsize, 0)
 
     def test_metadata_that_is_not_an_object_is_skipped(self):
@@ -1368,7 +1372,7 @@ class VersionLookup(ProjectCase):
             with self.subTest(text=text):
                 write(self.plans, "bad/plan.json", text)
                 write(self.plans, "hub/plan.json", text)
-                self.assertEqual((loader.plan_dir("bad"), loader.plan_dir("good")),
+                self.assertEqual((version_folder("bad"), version_folder("good")),
                                  (None, os.path.join(self.plans, "good")))
                 self.assertEqual([p["id"] for p in serve.load_plans()], ["good", "hub"])
                 write(self.root, "openspec/changes/demo/plan.json", text)
@@ -1469,12 +1473,11 @@ class LinkedFiles(ProjectCase):
 
     def test_a_linked_plan_json_loads_from_inside_or_outside(self):
         # plan.json only describes a plan, so it is read through any link; its documents must stay inside
-        loader = sys.modules["prh.loader"]
         self.link(write(self.plans, "a/meta/plan.json", {"title": "Linked inside"}), "plans/a/plan.json")
         self.link(write(self.root, "outside/plan.json", {"title": "Linked outside"}), "plans/b/plan.json")
         plans = serve.load_plans()
         self.assertEqual([p["title"] for p in plans], ["Linked inside", "Linked outside"])
-        self.assertEqual((loader.plan_dir("a"), loader.plan_dir("b")),
+        self.assertEqual((version_folder("a"), version_folder("b")),
                          (os.path.join(self.plans, "a"), os.path.join(self.plans, "b")))
         for plan in plans:
             self.assertIn(plan["title"], serve.render_plan(plan, plans, ""))
@@ -1517,7 +1520,7 @@ class OtherSpellings(ProjectCase):
         os.symlink(os.path.join(self.root, variant, target), path)
 
     def test_links_that_stay_inside_still_work(self):
-        loader, mockups, markdown = (sys.modules["prh." + name] for name in ("loader", "mockups", "markdown"))
+        loader, mockups, assets = (sys.modules["prh." + name] for name in ("loader", "mockups", "hub_assets"))
         write(self.home, "plans/alpha/plan.json", {})
         write(self.home, "plans/alpha/doc.md", "Own words.\n")
         write(self.home, "plans/alpha/mock.html", "<p>mock</p>")
@@ -1542,7 +1545,7 @@ class OtherSpellings(ProjectCase):
                 self.assertIn(f"hub-{kind}", [p["id"] for p in serve.load_plans()])
                 self.assertIn(kind, [d["id"] for d in loader.load_research_docs()])
                 self.assertIn(kind, [a["id"] for a in serve.load_audits()])
-                self.assertIsNotNone(markdown.hub_asset_file(f"{kind}.svg"))
+                self.assertIsNotNone(assets.hub_asset_file(f"{kind}.svg"))
                 linked = loader.find_plan(f"same-{kind}")
                 self.assertEqual(loader.plan_doc_html(linked, "doc.md"), "<p>Own words.</p>")
                 self.assertIsNotNone(mockups.resolve_mock_path(linked["_dir"], "mock.html"))
@@ -2987,15 +2990,15 @@ class InProcess(ProjectCase):
         doc = write(self.plans, "a/doc.md", "# Doc\n\nDoc words.\n")
         write(self.plans, "a/other.md", "# Other\n\nOther words.\n")
         address = self.quiet_server()
-        getsize, removed = os.path.getsize, []
+        real_stat, removed = os.stat, []
 
-        def remove_then_size(path):
-            if path == doc:
+        def remove_then_stat(path, *args, **kwargs):
+            if path == doc and not removed:
                 os.unlink(path)
                 removed.append(path)
-            return getsize(path)
+            return real_stat(path, *args, **kwargs)
 
-        with mock.patch.object(os.path, "getsize", remove_then_size):
+        with mock.patch.object(os, "stat", remove_then_stat):
             status, page = self.get_page(address, "/plan/a")
         self.assertEqual((status, removed), (200, [doc]))
         self.assertIn("Other words.", page)
@@ -3336,7 +3339,7 @@ class InProcess(ProjectCase):
         denied = PermissionError(errno.EACCES, "Permission denied", named)
         unread = sys.modules["prh.state"].UnreadableReview()
         return (
-            (self.VERSION, "plan_dir", eio, 500, "could not read the plans", ""),
+            (self.VERSION, "plan_for_version", eio, 500, "could not read the plans", ""),
             (self.SUBMIT, "load_plans", denied, 400, str(denied), ""),
             (self.SUBMIT, "save_feedback", unread, 500, "could not read the saved review",
              "  [feedback] could not read the saved review\n"),
@@ -3479,6 +3482,335 @@ class InProcess(ProjectCase):
             write(self.plans, "a/plan.json", json.dumps({"docs": ["doc.md", name]}))
             self.assertEqual((self.get_status(address, "/plan/a"), self.get_status(address, "/version?plan=a")),
                              (200, 200), ascii(name))
+
+    def test_a_mockup_with_a_lone_surrogate_does_not_drop_the_page(self):
+        write(self.plans, "a/plan.json", {
+            "mockups": ["bad\ud800.html", "good.html"],
+            "decisions": [{"id": "d", "options": [{"label": "Choice", "preview": "bad\udcff.html"}]}]})
+        write(self.plans, "a/good.html", "<p>Good mockup</p>")
+        _, port = self.quiet_server()
+        status, _, page = fetch(port, "/plan/a")
+        self.assertEqual(status, 200)
+        self.assertIn("/mock/a/-/good.html", page)
+        self.assertEqual(page.count("<iframe "), 1)
+
+    def test_version_follows_hidden_documents_mockups_previews_and_review_snapshots(self):
+        write(self.plans, "a/plan.json", {
+            "kind": "review", "docs": ["docs/own.md", {"path": "a.txt", "after": ".review/a.txt"}],
+            "mockups": [{"file": "unused/../.mock/main.html"}],
+            "decisions": [{"id": "d", "options": [{"label": "Choice", "preview": "/.mock/choice.html"}]}]})
+        doc = write(self.plans, "a/.draft/own.md", "# Hidden document")
+        snap = write(self.plans, "a/.review/a.txt", "Review snapshot")
+        first = write(self.plans, "a/.mock/main.html", "<p>Main</p>")
+        choice = write(self.plans, "a/.mock/choice.html", "<p>Choice</p>")
+        os.symlink(".draft", os.path.join(self.plans, "a/docs"))
+        _, port = self.quiet_server()
+        _, _, page = fetch(port, "/plan/a")
+        for word in ("Hidden document", "Review snapshot", "/mock/a/-/.mock/choice.html"):
+            self.assertIn(word, page)
+        self.assertEqual(fetch(port, "/mock/a/-/.mock/main.html")[0], 200)
+        for path in (doc, snap, first, choice):
+            with self.subTest(path=os.path.basename(path)):
+                version = fetch(port, "/version?plan=a")[2]
+                old = read(path)
+                os.unlink(path)
+                removed = fetch(port, "/version?plan=a")[2]
+                self.assertNotEqual(removed, version)
+                write(os.path.dirname(path), os.path.basename(path), old + "\n")
+                added = fetch(port, "/version?plan=a")[2]
+                self.assertNotEqual(added, removed)
+                write(os.path.dirname(path), os.path.basename(path), old + "\nEdit")
+                self.assertNotEqual(fetch(port, "/version?plan=a")[2], added)
+
+    def test_version_ignores_unlisted_unreadable_and_non_regular_plan_files(self):
+        write(self.plans, "a/plan.json", {"docs": ["linked.md", "gone.md", "pipe.md", "no-read.md", "bad\0.md"]})
+        outside = write(self.root, "outside/doc.md", "Outside")
+        write(self.plans, "a/notes.md", "Unlisted")
+        unreadable = write(self.plans, "a/no-read.md", "Unreadable")
+        folder = os.path.join(self.plans, "a")
+        os.symlink(outside, os.path.join(folder, "linked.md"))
+        os.symlink("missing", os.path.join(folder, "gone.md"))
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(folder, "pipe.md"))
+        _, port = self.quiet_server()
+        can_deny = not hasattr(os, "geteuid") or os.geteuid() != 0
+        if can_deny:
+            os.chmod(unreadable, 0)
+        status, _, version = fetch(port, "/version?plan=a")
+        self.assertEqual(status, 200)
+        write(os.path.dirname(outside), "doc.md", "Changed outside")
+        write(folder, "notes.md", "Changed unlisted")
+        if can_deny:
+            os.utime(unreadable, None)
+        self.assertEqual(fetch(port, "/version?plan=a")[2], version)
+
+    def test_version_follows_the_openspec_proposal_used_to_infer_the_title(self):
+        proposal = "openspec/changes/demo/proposal.md"
+        write(self.root, "openspec/changes/demo/plan.json", {"docs": ["tasks.md"]})
+        write(self.root, proposal, "# First title\n\nA tagline.")
+        serve.CFG["source"] = "openspec"
+        loader = sys.modules["prh.loader"]
+        with mock.patch.object(loader, "REPO", self.root):
+            _, port = self.quiet_server()
+            self.assertIn("First title", fetch(port, "/plan/demo")[2])
+            status, _, version = fetch(port, "/version?plan=demo")
+            self.assertEqual(status, 200)
+            write(self.root, proposal, "# Revised title\n\nA tagline.")
+            self.assertIn("Revised title", fetch(port, "/plan/demo")[2])
+            self.assertNotEqual(fetch(port, "/version?plan=demo")[2], version)
+
+    def test_contained_file_refuses_an_unencodable_name_during_realpath(self):
+        markdown = sys.modules["prh.markdown"]
+        folder = os.path.join(self.plans, "a")
+        write(folder, "previews/good.html", "<p>Good mockup</p>")
+        os.symlink("previews", os.path.join(folder, "linked"))
+        bad = "linked/bad\ud800.html"
+        realpath = os.path.realpath
+
+        def rejecting(path, *args, **kwargs):
+            if path == os.path.join(folder, bad):
+                # Python versions differ in whether realpath surfaces this.
+                os.fsencode(path)
+            return realpath(path, *args, **kwargs)
+
+        with mock.patch.object(os.path, "realpath", rejecting):
+            self.assertIsNone(markdown.contained_file(folder, bad))
+            self.assertIsNotNone(markdown.contained_file(folder, "linked/good.html"))
+
+    def asset_poll(self, port):
+        """Poll after the asset cache expires, with no real delay."""
+        assets = sys.modules["prh.hub_assets"]
+        self.asset_time = getattr(self, "asset_time", time.monotonic()) + 2
+        with mock.patch.object(assets, "monotonic", return_value=self.asset_time):
+            return fetch(port, "/version?plan=a")
+
+    def test_version_follows_a_case_insensitive_asset_alias(self):
+        write(self.plans, "a/plan.json", {"docs": ["own.md"]})
+        write(self.plans, "a/own.md", "![Fold](/hub-assets/fold.svg)\n\n"
+              "![Dots](/hub-assets/...svg?inline)\n\n![Link](/hub-assets/other.svg?inline)")
+        folded = write(self.root, "assets/fold.ſvg", SVG)
+        dots = write(self.root, "assets/...SVG", SVG)
+        hidden = write(self.root, "assets/sub/.svg", SVG)
+        os.symlink("sub/.svg", os.path.join(self.root, "assets", "OTHER.SVG"))
+        if not os.path.isfile(os.path.join(self.root, "assets", "fold.svg")):
+            self.skipTest("this volume distinguishes s from long s")
+        _, port = self.quiet_server()
+        self.assertEqual(fetch(port, "/hub-assets/fold.svg")[0], 200)
+        self.assertEqual(fetch(port, "/plan/a")[2].count("<figure class='md-svg'>"), 3)
+        for path in (folded, dots, hidden):
+            with self.subTest(path=os.path.basename(path)):
+                version = self.asset_poll(port)[2]
+                write(os.path.dirname(path), os.path.basename(path), SVG + "\n")
+                self.assertNotEqual(self.asset_poll(port)[2], version)
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                     "needs Unix directory permissions")
+    def test_assets_work_through_a_search_only_parent(self):
+        write(self.plans, "a/plan.json", {"docs": ["own.md"]})
+        write(self.plans, "a/own.md", "![Diagram](/hub-assets/i.svg)")
+        write(self.root, "assets/i.svg", SVG)
+        _, port = self.quiet_server()
+        before = self.asset_poll(port)[2]
+        os.chmod(self.root, 0o311)
+        self.addCleanup(os.chmod, self.root, 0o700)
+        self.assertEqual(fetch(port, "/hub-assets/i.svg")[0], 200)
+        self.assertIn("<figure class='md-svg'>", fetch(port, "/plan/a")[2])
+        self.assertEqual(self.asset_poll(port)[2], before)
+
+    @unittest.skipUnless(os.scandir in os.supports_fd, "needs descriptor-relative directories")
+    def test_deep_assets_work_under_a_256_descriptor_limit(self):
+        rel = "d/" * 300 + "i.svg"
+        write(self.root, "assets/" + rel, SVG)
+        result = subprocess.run([sys.executable, "-c", """
+import os
+import resource
+import sys
+from prh.config import CFG
+from prh.hub_assets import monotonic, read_hub_asset
+from prh.loader import plan_version
+from unittest import mock
+
+root, rel = sys.argv[1:]
+resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+CFG["plansDir"] = os.path.join(root, "plans")
+assert read_hub_asset(rel)[0] == ".svg"
+plan = {"_dir": os.path.join(root, "plans", "a")}
+before = plan_version(plan)
+os.unlink(os.path.join(root, "assets", rel))
+with mock.patch("prh.hub_assets.monotonic", return_value=monotonic() + 2):
+    assert plan_version(plan) != before
+""", self.root, rel], cwd=HERE, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_version_follows_inline_svg_named_dot_dot_svg_or_linked_to_dot_svg(self):
+        write(self.plans, "a/plan.json", {"docs": ["own.md"]})
+        write(self.plans, "a/own.md", "![dots](/hub-assets/..svg?inline)\n\n![link](/hub-assets/icon.svg?inline)")
+        first = write(self.root, "assets/..svg", SVG)
+        second = write(self.root, "assets/sub/.svg", SVG)
+        os.symlink("sub/.svg", os.path.join(self.root, "assets", "icon.svg"))
+        _, port = self.quiet_server()
+        self.assertEqual(fetch(port, "/plan/a")[2].count("<figure class='md-svg'>"), 2)
+        for path in (first, second):
+            with self.subTest(path=os.path.basename(path)):
+                version = self.asset_poll(port)[2]
+                write(os.path.dirname(path), os.path.basename(path), SVG + "\n")
+                self.assertNotEqual(self.asset_poll(port)[2], version)
+
+    @unittest.skipUnless(os.scandir in os.supports_fd, "needs descriptor-relative directory traversal")
+    def test_version_does_not_scan_an_asset_root_swapped_for_an_outside_link(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/own.png", "inside")
+        outside = os.path.dirname(write(self.root, "outside/other.png", "outside"))
+        assets = os.path.join(self.root, "assets")
+        _, port = self.quiet_server()
+        with_assets = self.asset_poll(port)[2]
+        opened, scanned = [], []
+        real_open, real_scandir = os.open, os.scandir
+
+        def swap_at_open(path, flags, *args, **kwargs):
+            if os.path.basename(path) == "assets" and not opened:
+                opened.append(path)
+                os.rename(assets, assets + "-old")
+                os.symlink(outside, assets)
+            return real_open(path, flags, *args, **kwargs)
+
+        def track_scan(path):
+            st = os.fstat(path) if isinstance(path, int) else os.stat(path)
+            scanned.append(st)
+            return real_scandir(path)
+
+        with mock.patch.object(os, "open", swap_at_open), mock.patch.object(os, "scandir", track_scan):
+            status, _, version = self.asset_poll(port)
+        self.assertEqual(status, 200)
+        self.assertTrue(opened, "the poll never attempted to open the assets directory")
+        self.assertFalse(any(os.path.samestat(st, os.stat(outside)) for st in scanned))
+        self.assertNotEqual(version, with_assets)
+        self.assertEqual(version, self.asset_poll(port)[2])
+
+    def test_version_follows_asset_additions_and_removals_and_ignores_unservable_assets(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/plain.txt", "not served")
+        outside = write(self.root, "outside/lost.svg", SVG)
+        os.symlink(outside, os.path.join(self.root, "assets", "lost.svg"))
+        _, port = self.quiet_server()
+        version = self.asset_poll(port)[2]
+        art = write(self.root, "assets/.draft/sub/chart.svg", SVG)
+        with_art = self.asset_poll(port)[2]
+        self.assertNotEqual(with_art, version)
+        write(self.root, "assets/plain.txt", "changed")
+        write(self.root, "outside/lost.svg", SVG + "\n")
+        self.assertEqual(self.asset_poll(port)[2], with_art)
+        os.unlink(art)
+        self.assertEqual(self.asset_poll(port)[2], version)
+
+    def swap_asset_during_read(self, replacement):
+        asset = write(self.root, "assets/i.svg", SVG)
+        _, port = self.quiet_server()
+        self.assertEqual(fetch(port, "/hub-assets/i.svg")[0], 200)
+        real_open = os.open
+        swapped, opened = [], []
+
+        def swap_before_open(path, flags, *args, **kwargs):
+            candidate = path == "i.svg" and kwargs.get("dir_fd") is not None
+            if candidate and not swapped:
+                os.replace(replacement, asset)
+                swapped.append(asset)
+            fd = real_open(path, flags, *args, **kwargs)
+            if candidate:
+                opened.append(os.fstat(fd))
+            return fd
+
+        with mock.patch.object(os, "open", swap_before_open):
+            self.assertEqual(fetch(port, "/hub-assets/i.svg")[0], 404)
+        self.assertEqual(swapped, [asset])
+        return opened
+
+    @unittest.skipUnless(os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"),
+                         "needs descriptor-relative no-follow opens")
+    def test_asset_file_swapped_for_an_outside_link_is_never_opened(self):
+        outside = write(self.root, "outside/i.svg", SVG)
+        replacement = os.path.join(self.root, "replacement.svg")
+        os.symlink(outside, replacement)
+        self.assertEqual(self.swap_asset_during_read(replacement), [])
+
+    @unittest.skipUnless(os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"),
+                         "needs descriptor-relative no-follow opens")
+    def test_asset_file_swapped_for_a_different_regular_file_is_refused(self):
+        replacement = write(self.root, "assets/replacement.svg", SVG + "\n")
+        st = os.stat(replacement)
+        opened = self.swap_asset_during_read(replacement)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(os.path.samestat(opened[0], st))
+
+    def test_version_follows_a_retargeted_asset_directory_link(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/first/i.svg", SVG)
+        write(self.root, "assets/second/i.svg", SVG + "\n")
+        link = os.path.join(self.root, "assets/current")
+        os.symlink("first", link)
+        _, port = self.quiet_server()
+        before = self.asset_poll(port)[2]
+        os.unlink(link)
+        os.symlink("second", link)
+        self.assertNotEqual(self.asset_poll(port)[2], before)
+
+    def test_concurrent_version_polls_share_one_asset_scan(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/i.png", "image")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        handler = sys.modules["prh.handler"]
+        barrier = threading.Barrier(2)
+        plan_version = handler.plan_version
+        asset_type = assets._asset_type
+
+        def start_together(plan):
+            barrier.wait(timeout=2)
+            return plan_version(plan)
+
+        def count_asset(*args):
+            time.sleep(0.05)  # overlap the requests even when the asset tree is tiny
+            return asset_type(*args)
+
+        with mock.patch.object(handler, "plan_version", side_effect=start_together), \
+                mock.patch.object(assets, "_asset_type", side_effect=count_asset) as scanned, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(fetch, port, "/version?plan=a") for _ in range(2)]
+            replies = [request.result() for request in requests]
+        self.assertEqual([reply[0] for reply in replies], [200, 200])
+        self.assertEqual(replies[0][2], replies[1][2])
+        self.assertEqual(scanned.call_count, 1)
+
+    def test_asset_edit_is_seen_on_the_first_poll_at_the_two_second_expiry(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/i.png", "original")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        with mock.patch.object(assets, "monotonic", return_value=100) as now:
+            before = fetch(port, "/version?plan=a")[2]
+            write(self.root, "assets/i.png", "edited image")
+            now.return_value = 101.999
+            self.assertEqual(fetch(port, "/version?plan=a")[2], before)
+            now.return_value = 102
+            self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
+
+    def test_asset_cache_is_scoped_to_the_hub_and_directory_identity(self):
+        path = write(self.plans, "a/plan.json", {})
+        plan = {"_dir": os.path.dirname(path)}
+        loader = sys.modules["prh.loader"]
+        assets = sys.modules["prh.hub_assets"]
+        write(self.root, "assets/i.png", "original")
+        alternate_plans = os.path.join(self.root, "other-plans")
+        os.mkdir(alternate_plans)
+        with mock.patch.object(assets, "monotonic", return_value=100):
+            original = loader.plan_version(plan)
+            write(self.root, "assets/i.png", "edited")
+            with mock.patch.dict(serve.CFG, plansDir=alternate_plans):
+                edited = loader.plan_version(plan)
+                self.assertNotEqual(edited, original)
+                os.rename(os.path.join(self.root, "assets"), os.path.join(self.root, "retired-assets"))
+                write(self.root, "assets/i.png", "replacement root")
+                self.assertNotEqual(loader.plan_version(plan), edited)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
     def test_metadata_that_is_no_file_is_never_opened(self):
@@ -4452,6 +4784,10 @@ class HttpSmoke(unittest.TestCase):
     # ── live updates ──
 
     def test_version(self):
+        meta = os.path.join(self.root, "plans/alpha/plan.json")
+        plan = json.loads(read(meta))
+        plan["mockups"].append("mockups/c.html")
+        write(os.path.dirname(meta), "plan.json", plan)
         self.assertEqual(self.get("/version?plan=alpha", auth=False)[0], 401)
         version = self.get_json("/version?plan=alpha")["version"]
         self.assertRegex(version, r"^[0-9a-f]{12}$")

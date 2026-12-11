@@ -4,6 +4,7 @@ import os
 import urllib.parse
 
 from .config import CFG, REPO, _abs
+from .hub_assets import HUB_ASSET_TYPES
 from .markdown import _within, contained_file
 
 
@@ -17,20 +18,7 @@ from .markdown import _within, contained_file
 # URL: /mock/<scoped-key>/-/<relpath>. The '/-/' separates the (slash-bearing)
 # plan key from the (slash-bearing) file path.
 
-MOCK_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".css":  "text/css; charset=utf-8",
-    ".svg":  "image/svg+xml",
-    ".png":  "image/png",
-    ".jpg":  "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif":  "image/gif",
-}
-
-
-# /hub-assets/ serves images and stylesheets only, never documents
-HUB_ASSET_TYPES = {k: v for k, v in MOCK_TYPES.items() if k != ".html"}
+MOCK_TYPES = {".html": "text/html; charset=utf-8", **HUB_ASSET_TYPES}
 
 
 # The iframe sandbox attribute does not apply when a file is opened directly
@@ -50,8 +38,30 @@ def file_security_headers(ext):
     return headers
 
 
+def mock_relative(rel):
+    """The path the browser requests after removing dot segments from the iframe URL."""
+    rel = str(rel).lstrip("/")
+    if "\0" in rel:
+        return ""
+    parts = []
+    for part in rel.split("/"):
+        if part == "..":
+            if not parts:
+                return ""
+            parts.pop()
+        elif part != ".":
+            parts.append(part)
+    return "/".join(parts).rstrip("/")
+
+
 def mock_url(key, rel):
-    return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(str(rel).lstrip("/"))
+    rel = mock_relative(rel)
+    if not rel:
+        return ""
+    try:
+        return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(rel)
+    except UnicodeEncodeError:
+        return ""
 
 
 def resolve_mock_path(plan_dir, rel):
@@ -66,7 +76,7 @@ def resolve_mock_path(plan_dir, rel):
     if not _within(os.path.realpath(root), os.path.dirname(base)):  # strictly inside it
         return None
     full = contained_file(base, str(rel or ""))
-    if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES:
+    if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES or not os.access(full, os.R_OK):
         return None
     return full
 
@@ -77,7 +87,10 @@ def render_mock_frame(key, rel, label="", height=320):
     sandbox='allow-scripts' ONLY — never add allow-same-origin next to it, or
     mockup JS runs in the hub's origin and can read its cookies and state.
     """
-    src = html.escape(mock_url(key, rel))
+    url = mock_url(key, rel)
+    if not url:
+        return ""
+    src = html.escape(url)
     return (
         "<div class='mock-frame'>"
         f"<iframe src='{src}' sandbox='allow-scripts' loading='lazy' "
@@ -98,7 +111,9 @@ def render_mockups_card(key, mockups):
         caption = (m.get("caption") or "") if isinstance(m, dict) else ""
         head = f"<div class='mock-title'>{html.escape(title)}</div>" if title else ""
         cap = f"<div class='mock-cap'>{html.escape(caption)}</div>" if caption else ""
-        cells.append(f"<div class='mock-cell'>{head}{render_mock_frame(key, rel, title, 420)}{cap}</div>")
+        frame = render_mock_frame(key, rel, title, 420)
+        if frame:
+            cells.append(f"<div class='mock-cell'>{head}{frame}{cap}</div>")
     if not cells:
         return ""
     return f"<div class='card'><h2>Proposed UI</h2><div class='mock-grid'>{''.join(cells)}</div></div>"

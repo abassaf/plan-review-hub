@@ -256,7 +256,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     pid = plan["id"]
     key = scoped_key(segments, pid)
     # taken before any document is read, so an edit made while rendering still shows
-    version = plan_version(plan["_dir"])
+    version = plan_version(plan)
     progress = get_progress()
     fb = get_feedback(key)
     rev = review_rev(fb)  # /submit refuses the form once another review replaces this one
@@ -296,8 +296,10 @@ def render_plan(plan, plans, theme_css, segments=()):
                 f"<span>{html.escape(o['label'])}{rec_badge}</span></label>"
             )
             if o.get("preview"):
-                frames.append(f"<div class='mock-cell'><div class='mock-title'>{html.escape(o['label'])}</div>"
-                              f"{render_mock_frame(key, o['preview'], o.get('label', ''))}</div>")
+                frame = render_mock_frame(key, o["preview"], o.get("label", ""))
+                if frame:
+                    frames.append(f"<div class='mock-cell'><div class='mock-title'>{html.escape(o['label'])}</div>"
+                                  f"{frame}</div>")
         mocks_at = ""
         if frames:
             mocks_at = "<div class='help-text'>Its mockups are near the top of the plan.</div>"

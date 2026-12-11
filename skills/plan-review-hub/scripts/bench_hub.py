@@ -18,6 +18,8 @@ budgets, and the worst of each kind is printed against its target. The files
 whose fallbacks cost most (one that spends the whole budget, and those that make
 the largest pages) are then fetched from a server on a loopback port, with gzip
 and without: a fallback's budget is for the whole request.
+
+Pass --version to measure warm /version requests at several asset counts.
 """
 import contextlib
 import gzip
@@ -38,6 +40,7 @@ from prh.config import CFG  # noqa: E402
 from prh.loader import load_plans  # noqa: E402
 from prh.pages import render_index, render_plan  # noqa: E402
 from prh.shell import load_theme_css  # noqa: E402
+from unittest import mock
 
 RUNS = 15
 # what a single file may take, by what it shows: (the budget this script fails on, the
@@ -401,6 +404,62 @@ def median_ms(fn, runs=RUNS):
     return statistics.median(times)
 
 
+def version_bench():
+    """Warm /version over loopback, with and without a shared asset inventory."""
+    quiet = type("Quiet", (handler.HubHandler,), {"log_message": lambda *args: None})
+    with tempfile.TemporaryDirectory(prefix="prh-version-") as root:
+        build_hub(root)
+        CFG.update(plansDir=os.path.join(root, "plans"), stateDir=os.path.join(root, "state"),
+                   source="generic", token=None)
+        directory = os.path.join(root, "assets")
+        assets = sys.modules.get("prh.hub_assets")
+        now = 0
+        with handler.HubServer(("127.0.0.1", 0), quiet) as server:
+            loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            loop.start()
+            conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+
+            def poll():
+                conn.request("GET", "/version?plan=plan-00")
+                response = conn.getresponse()
+                assert response.status == 200, response.status
+                response.read()
+                conn.close()
+
+            def cold_poll():
+                nonlocal now
+                now += 2
+                poll()
+
+            try:
+                with contextlib.ExitStack() as stack:
+                    cached = assets is not None and hasattr(assets, "monotonic")
+                    if cached:
+                        stack.enter_context(mock.patch.object(assets, "monotonic", lambda: now))
+                    for count, folders in ((0, 0), (40, 0), (2000, 0), (2000, 100), (20000, 0)):
+                        shutil.rmtree(directory, ignore_errors=True)
+                        os.mkdir(directory)
+                        for n in range(folders):
+                            os.mkdir(os.path.join(directory, str(n)))
+                        for n in range(count):
+                            folder = os.path.join(directory, str(n % folders)) if folders else directory
+                            with open(os.path.join(folder, f"{n:05d}.png"), "wb"):
+                                pass
+                        cold_poll()
+                        warm = median_ms(poll, 51)
+                        label = f"{count:5} assets, {folders:3} subfolders"
+                        if cached:
+                            cold = median_ms(cold_poll, 31)
+                            print(f"{label}: warm {warm:.3f} ms, scan {cold - warm:.3f} ms, "
+                                  f"total on expiry {cold:.3f} ms", flush=True)
+                        else:
+                            print(f"{label}: {warm:.3f} ms", flush=True)
+            finally:
+                conn.close()
+                server.shutdown()
+                loop.join()
+
+
 def main():
     root = tempfile.mkdtemp(prefix="prh-bench-")
     try:
@@ -498,4 +557,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(version_bench() if sys.argv[1:] == ["--version"] else main())
