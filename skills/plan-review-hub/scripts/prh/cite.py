@@ -53,6 +53,10 @@ def valid_anchor(a):
     )
 
 
+def integer_offsets(anchor):
+    return {**anchor, "start": int(anchor["start"]), "end": int(anchor["end"])}
+
+
 def annotation_anchor(field):
     """A malformed optional anchor leaves an otherwise valid legacy note."""
     if not field or len(field) > 96 * 1024:
@@ -63,7 +67,7 @@ def annotation_anchor(field):
         anchor = json.loads(field)
     except (ValueError, RecursionError):
         return {}
-    return {"anchor": anchor} if valid_anchor(anchor) else {}
+    return {"anchor": integer_offsets(anchor)} if valid_anchor(anchor) else {}
 
 
 def tokens(s):
@@ -108,7 +112,7 @@ def validate_review(data, decisions):
         if positions:
             if offset not in positions:
                 raise ValueError("invalid citation position")
-            kept[cid] = {**citation, "at": int(offset)}
+            kept[cid] = {**citation, "anchor": integer_offsets(citation["anchor"]), "at": int(offset)}
     data["citations"] = kept
     if kept:
         data["citationRules"] = CITATION_RULES

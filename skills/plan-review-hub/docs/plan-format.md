@@ -575,6 +575,7 @@ The v1 anchor names the document or review side in `doc` and gives the
 heading breadcrumb in `section`. After normalising the rendered document
 text, `exact` is the selected text, `start` and `end` are its UTF-16 offsets
 and `prefix` and `suffix` are the adjacent clips of up to 32 units each.
+`exact` comes from rendered text, and `rev`, `start` and `end` refer to the browser's normalised text index, independent of Markdown source offsets.
 `rev` combines normalised length and a fingerprint. `apart` records whether
 every other occurrence differed on both sides at capture.
 

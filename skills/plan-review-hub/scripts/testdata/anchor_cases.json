@@ -25,6 +25,11 @@
       }
     },
     {
+      "name": "prefix cannot reach before the start of the index",
+      "valid": false,
+      "set": {"start": 1, "end": 6, "prefix": "ab"}
+    },
+    {
       "name": "boolean version",
       "valid": false,
       "set": {

@@ -34,6 +34,17 @@ class CitationContract(unittest.TestCase):
             with self.subTest(case=case["name"]):
                 self.assertEqual(list(cite.tokens(case["text"])), [tuple(t) for t in case["expected"]])
 
+    def test_integer_offsets_are_stored_for_annotations_and_reviews(self):
+        anchor = dict(FIXTURE["base"], v=1.0, start=1.0, end=6.0, prefix="a")
+        annotation = cite.annotation_anchor(json.dumps(anchor))
+        review = {"notes": "[Passage](#cite=c1)", "citations": {
+            "c1": dict(anchor=anchor, target="notes", label="Passage", at=0.0)}}
+        cite.validate_review(review, ())
+        for saved in (annotation["anchor"], review["citations"]["c1"]["anchor"]):
+            for key in ("start", "end"):
+                self.assertIs(type(saved[key]), int)
+                self.assertEqual(saved[key], anchor[key])
+
     @unittest.skipUnless(NODE, "Node is a test-time dependency")
     def test_browser_pure_functions(self):
         subprocess.run([NODE, "--test", str(HERE / "test_anchors.js")], check=True, cwd=HERE)

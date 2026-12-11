@@ -88,6 +88,29 @@ test('every short single splice avoids other untouched capture-time occurrences'
   }
 });
 
+test('single splices cannot transfer a clipped anchor onto a surviving twin', () => {
+  for (const [left, right] of [['c', 'd'], ['a', 'd'], ['c', 'b'], ['a', 'b']]) {
+    const word = 'a'.repeat(34) + '#' + 'b'.repeat(34) + left.repeat(34) + '#' + right.repeat(34);
+    const a = take(word, '#'), twin = word.lastIndexOf('#');
+    assert.equal(a.prefix.length, 32);
+    assert.equal(a.suffix.length, 32);
+    assert.equal(a.apart, left !== 'a' && right !== 'b');
+    let shifted = 0;
+    for (let lo = 0; lo <= word.length; lo++) for (let hi = lo; hi <= word.length; hi++) {
+      for (const put of ['', 'a', '#']) {
+        const after = word.slice(0, lo) + put + word.slice(hi);
+        if (after === word) continue;
+        const hit = A.resolve(after, a);
+        if (!hit) continue;
+        if (hit[0] !== a.start) shifted++;
+        if (twin < lo) assert.notEqual(hit[0], twin);
+        if (twin >= hi) assert.notEqual(hit[0], twin + put.length - hi + lo);
+      }
+    }
+    assert.equal(shifted > 0, a.apart);
+  }
+});
+
 test('quote links are bounded UTF-8 hints scoped to the page and hub', () => {
   const L = require('../assets/cite-link.js'), hub = '0123456789abcdef', page = 'sub/leaf';
   const anchor = take('open 字😀 here', '字😀'), hash = L.encode(hub, page, anchor);
