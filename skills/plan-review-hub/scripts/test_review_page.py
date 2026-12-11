@@ -137,6 +137,16 @@ class ReviewPageCase(unittest.TestCase):
 
 
 class ViewsTests(ReviewPageCase):
+    def test_new_markdown_frontmatter_is_a_card_with_the_same_note_text(self):
+        fields = 'title: "A new article"\ntags: [shell, git]\n'
+        page = self.page([self.entry("article.md", None, "---\n" + fields + "---\n\n# Body\n", status="A")])
+        section = self.section(page, 1)
+        self.assertIn("/card.css", page)
+        self.assertIn("<p class='fm'>", section)
+        self.assertEqual(section.count("class='fm-k'"), 2)
+        self.assertNotIn("<pre", section)
+        self.assertEqual(Roots(section).texts["ra"], [fields + "Body"])
+
     def test_markdown_views_golden(self):
         page = self.page([self.entry("n.md", SMALL_BEFORE, SMALL_AFTER)])
         rb, ra = re.search(r"<div class='rs rb'([^>]*)>", page).group(1), re.search(r"<div class='rs ra'([^>]*)>", page).group(1)
@@ -600,7 +610,7 @@ class CostTests(ReviewPageCase):
 
     def test_nested_lists_starts_and_frontmatter_never_reach_the_plan_renderer(self):
         # a changed file's views draw each item and the frontmatter as blocks of their own (#47):
-        # the plan renderer never runs, and the HTML and the units charged are main's (c4d3993)
+        # the plan renderer never runs, and drawing the views charges the file's budget.
         from prh import loader, markdown, pages, review
         before = "---\ntitle: \"Old\"\ntags: [a, b]\n---\n# T\n\n- one\n  - two\n    3. three\n1. x\n\n7. seven\n8. eight\n"
         after = before.replace("Old", "New").replace("two", "deux").replace("8. eight", "9. nine")
@@ -621,12 +631,14 @@ class CostTests(ReviewPageCase):
                    + li % (0, "&bull;", "one") + li % ("1 n", "&bull;", "deux") + "<div class='g' data-t='two'></div>"
                    + li % (2, "3.", "three") + li % (0, "1.", "x") + li % (0, "7.", "seven")
                    + li % ("0 n", "9.", "nine") + "<div class='g' data-t='eight'></div></div></div></div>")
-        new = ("<div class='rd'>" + side.format("a", "new.md", "") + "<pre class='code-block'><code>title: \"New\"\n"
-               "tags: [a, b]\n</code></pre><h3 class='md-h'>T</h3>" + li % (0, "&bull;", "one")
+        new = ("<div class='rd'>" + side.format("a", "new.md", "") + "<p class='fm'>"
+               "<span class='fm-k'>title:</span> <span class='fm-v fm-title'>&quot;New&quot;</span><br>\n"
+               "<span class='fm-k'>tags:</span> <span class='fm-v'>[a, b]</span>\n</p><h3 class='md-h'>T</h3>"
+               + li % (0, "&bull;", "one")
                + li % (1, "&bull;", "deux") + li % (2, "3.", "three") + li % (0, "1.", "x") + li % (0, "7.", "seven")
                + li % (0, "9.", "nine") + "</div></div>")
         for entry, golden, spent in ((self.entry("n.md", before, after), changed, 418542),
-                                     (dict(self.entry("new.md", None, after), status="A"), new, 97828)):
+                                     (dict(self.entry("new.md", None, after), status="A"), new, 99264)):
             with self.subTest(path=entry["path"]), Spy() as spy:
                 for p in patches:
                     p.start()
@@ -663,7 +675,7 @@ class CostTests(ReviewPageCase):
                                            "_read", "_pair", "_md_rows", "_line_items", "_keep"}),
                  ("f.py", code[0], code[1], {"_shared", "__init__", "find_longest_match", "_ratio", "_pair_in_order", "_word_diff",
                                              "_hunks", "_line_items", "_keep"}),
-                 ("n.md", None, after, {"parse_blocks", "_new", "_html", "_md", "_keep"}))
+                 ("n.md", None, after, {"parse_blocks", "_new", "_inner", "_html", "_md", "_keep"}))
         for path, a, b, steps in cases:
             if a is None:
                 draw = lambda: review._new.__wrapped__(path, b, "rev")  # noqa: E731

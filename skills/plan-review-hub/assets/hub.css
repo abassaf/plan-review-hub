@@ -1,5 +1,4 @@
-/* Components, shown on /_styleguide. This light palette reads an older theme's names first; a
-   theme's :root outranks it. */
+/* Component defaults. Themes can override these tokens. */
 html{color-scheme:light;
 --background:var(--bg,#fff);--foreground:var(--ink-900,#09090b);
 --card:var(--surface,#fff);--popover:var(--surface,#fff);
@@ -137,7 +136,7 @@ dialog h2{margin:0 0 12px;font-size:var(--text-lg)}
 .filter[aria-pressed=true]{border-color:var(--primary);background:var(--primary);color:var(--primary-foreground)}
 .filter[aria-pressed=true] b{color:inherit;opacity:.8}
 .search{flex:1 1 180px;height:36px}
-.index-row{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:4px 12px;margin:0 0 8px;padding:14px 16px}
+.index-row{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:4px 12px;margin:0 0 8px;padding:14px 16px;overflow-wrap:anywhere}
 .index-row:hover{border-color:var(--input)}
 .index-row .num{font:600 var(--text-sm)/1.6 var(--font-mono)}
 .index-row h2{margin:0 0 2px;font-size:var(--text-base);line-height:1.35}

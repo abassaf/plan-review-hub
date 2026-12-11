@@ -17,7 +17,7 @@ import re
 import stat
 import urllib.parse
 
-from . import diff
+from . import diff, frontmatter
 from .loader import _doc_in_plan, plan_listing
 from .markdown import _CHECKBOX, inline_md
 from .names import label
@@ -507,7 +507,14 @@ def _cells(cells):
 def _inner(b, budget):
     """A block's inner HTML on its own (not compared with another block)."""
     t = b["type"]
-    if t in ("fence", "frontmatter"):
+    if t == "frontmatter":
+        text = _shown(b["content"])
+        budget.charge(_TEXT * len(text))
+        fields = frontmatter.fields(text.removesuffix("\n").split("\n"))
+        if fields:
+            return frontmatter.CARD + frontmatter.spans(fields, "<br>\n") + "\n</p>"
+        return esc(text, False)
+    if t == "fence":
         return esc(_shown(b["content"]), False)
     if t == "table_row":
         return "" if b["separator"] else _cells(_html(b, budget))
@@ -545,6 +552,8 @@ def _wrap(b, inner, cls, header):
     if t == "table_row":
         kind = "tr sep" if b["separator"] else "tr th" if header else "tr"
         return f"<div class='{kind}{c}'>{inner}</div>"
+    if t == "frontmatter" and inner.startswith(frontmatter.CARD):
+        return f"<div class='{cls}'>{inner}</div>" if cls else inner
     if t in ("fence", "frontmatter"):
         return f"<pre class='code-block{c}'><code>{inner}</code></pre>"
     if t == "quote":
