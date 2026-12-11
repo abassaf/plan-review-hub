@@ -500,8 +500,8 @@ path URL-encoded (`/` kept). So:
 - **Refreshing a review.** Re-run `review_branch.py` with the same head and id.
   The hub keeps feedback and notes attached to the scoped plan key. Reload
   shows the new generation and highlights notes whose quotes still match in
-  the same roots. The panel shows when a saved verdict was given on an older
-  generation. [Refresh and recovery](../references/review-mode.md#creating-and-refreshing)
+  the same roots. The panel names any head or base commit changed since the
+  saved verdict. [Refresh and recovery](../references/review-mode.md#creating-and-refreshing)
 - The page owns the keys that start with its plan id, then `#a:`, `#b:` or `#u:`, then a
   path. In a log shared with other pages (a top-level plan whose id is a plain name keeps
   its notes in one shared file), another plan's page doesn't show these notes and can't
@@ -510,8 +510,8 @@ path URL-encoded (`/` kept). So:
   characters) accepts any source key into that log, as it did before review pages; only
   that page reads it.
 
-`assets/review.css` and `assets/review.js` load only on review pages. The script only keeps
-the two copies of a fold of hidden lines open or closed together.
+`assets/review.css` and `assets/review.js` load only on review pages. The script sends
+review provenance with feedback and keeps the two copies of a fold in sync.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
@@ -552,6 +552,20 @@ Location: `<stateDir>/feedback/<id>.json`
   "ua":          "Mozilla/5.0 …"   // user-agent string (diagnostic only)
 }
 ```
+
+### Review feedback
+
+For a review plan, `/submit` stores the `reviewGeneration`, `reviewHeadSha` and
+`reviewBaseSha` from the page the reviewer saw. The first run uses its head
+commit as the generation. An open tab keeps the commits it originally loaded.
+
+`/feedback` returns the saved fields and adds `currentReviewGeneration`,
+`currentReviewHeadSha` and `currentReviewBaseSha` from the current plan. The
+export's `reviewMatchesCurrent` is true only when both saved commit IDs match
+the current ones. `reviewRevisionNotice` names any known commit differences and
+is empty where there are none to show. A review with older feedback that lacks
+commit IDs needs re-review before dispatch. A plan with no feedback still returns
+`null`.
 
 ---
 

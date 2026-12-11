@@ -251,6 +251,10 @@ class GeneratorTests(unittest.TestCase):
             self.build(head=head, plan_id=review_branch.slug(head))
             with self.assertRaisesRegex(review_branch.ReviewError, "original checkout"):
                 self.build(repo=worktree, head=head, from_repo=self.repo)
+        run_git(worktree, "update-ref", "refs/worktree/private", "main")
+        self.build(head="worktree/private", plan_id="short-local-head")
+        with self.assertRaisesRegex(review_branch.ReviewError, "original checkout"):
+            self.build(repo=worktree, head="worktree/private", plan_id="short-local-head", from_repo=self.repo)
 
     def test_legacy_checkout_adoption_needs_the_exact_path(self):
         plan_dir = self.build()
@@ -263,6 +267,71 @@ class GeneratorTests(unittest.TestCase):
             self.build(repo=moved, from_repo=self.repo + " ")
         self.assertEqual(self.build(repo=moved, from_repo=self.repo), plan_dir)
         self.assertEqual(self.load(plan_dir)["review"]["repo"], moved)
+
+    def test_a_separate_checkout_cannot_adopt_a_shared_ref_implicitly(self):
+        plan_dir = self.build()
+        other = os.path.join(self.tmp, "separate-clone")
+        shutil.copytree(self.repo, other)
+        before = self.read(plan_dir, "plan.json", "rb")
+        with self.assertRaisesRegex(review_branch.ReviewError, "repository differs"):
+            self.build(repo=other)
+        self.assertEqual(self.read(plan_dir, "plan.json", "rb"), before)
+
+    def test_legacy_row_with_only_an_extra_field_stays_authored(self):
+        plan_dir = self.build()
+        plan = self.load(plan_dir)
+        row = next(d for d in plan["docs"] if isinstance(d, dict) and d["path"] == "edit.md")
+        row["context"] = "Keep this authored field"
+        self.write_file(plan_dir, "plan.json", json.dumps(plan))
+        run_git(self.repo, "update-ref", "refs/heads/t3/feature", "main")
+        self.build()
+        self.assertIn(row, self.load(plan_dir)["docs"])
+
+    def test_refresh_exclusively_creates_snapshot_files(self):
+        plan_dir = self.build()
+        before = self.read(plan_dir, "plan.json", "rb")
+        real_open = os.open
+
+        def collision(path, flags, mode=0o777, *, dir_fd=None):
+            if os.path.basename(path) == "added.md" and flags & os.O_CREAT:
+                fd = real_open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=dir_fd)
+                with os.fdopen(fd, "wb") as file:
+                    file.write(b"An authored file at the new path\n")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "open", collision), \
+                self.assertRaisesRegex(review_branch.ReviewError, "File exists"):
+            self.build()
+        stage, = [name for name in os.listdir(plan_dir) if name.startswith("snapshots-")]
+        self.assertEqual(self.read(plan_dir, stage + "/after/added.md"), "An authored file at the new path\n")
+        self.assertEqual(self.read(plan_dir, "plan.json", "rb"), before)
+
+    def test_refresh_reports_the_original_error_if_lock_release_fails(self):
+        plan_dir = self.build()
+        before = self.read(plan_dir, "plan.json", "rb")
+        with mock.patch.object(os, "replace", side_effect=OSError("initial publication error")), \
+                mock.patch.object(os, "rmdir", side_effect=OSError("injected cleanup error")), \
+                self.assertRaisesRegex(review_branch.ReviewError, "injected cleanup error.*initial publication error"):
+            self.build()
+        self.assertEqual(self.read(plan_dir, "plan.json", "rb"), before)
+
+    def test_refresh_updates_only_the_previous_default_tagline(self):
+        plan_dir = self.build()
+        plan = self.load(plan_dir)
+        plan["review"].pop("defaultTagline", None)  # a shipped legacy folder
+        self.write_file(plan_dir, "plan.json", json.dumps(plan))
+        run_git(self.repo, "update-ref", "refs/heads/t3/feature", "main")
+        self.build()
+        current = self.load(plan_dir)
+        self.assertTrue(current["tagline"].startswith("0 files changed, +0 −0,"))
+        self.assertEqual(current["tagline"], current["review"]["defaultTagline"])
+        current["tagline"] += " "  # even a one-byte author edit is kept
+        self.write_file(plan_dir, "plan.json", json.dumps(current))
+        self.plumbing_commit("t3/feature", [(b"100644", "blob", b"new\n", b"new.md")])
+        self.build()
+        latest = self.load(plan_dir)
+        self.assertEqual(latest["tagline"], current["tagline"])
+        self.assertTrue(latest["review"]["defaultTagline"].startswith("1 file changed, +1 −0,"))
 
     def test_refuses_false_manifest_claims_and_keeps_author_edits(self):
         plan_dir = self.build()
@@ -508,7 +577,7 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(rv["mergeBase"], run_git(self.repo, "merge-base", "main", "t3/feature").strip())
         self.assertEqual((rv["base"], rv["head"], rv["pr"]), ("main", "t3/feature", "https://github.com/o/r/pull/17"))
         self.assertEqual(rv["repo"], os.path.realpath(self.repo))
-        self.assertEqual(sorted(rv), ["base", "baseSha", "commonDir", "head", "headSha", "mergeBase", "pr", "repo"])
+        self.assertEqual(sorted(rv), ["base", "baseSha", "commonDir", "defaultTagline", "head", "headSha", "mergeBase", "pr", "repo"])
         self.assertEqual(plan["docs"][0], "summary.md")
         entries = {e["path"]: e for e in plan["docs"][1:]}
         self.assertEqual(entries["added.md"], {"path": "added.md", "status": "A", "before": None,
@@ -828,6 +897,13 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual(review_branch.main(["--repo", self.repo, "--base", "main", "--branches", branches,
                                                  "--plans", self.plans]), 0)
         self.assertEqual([line.split()[0] for line in out.getvalue().splitlines()], ["refreshed", "created"])
+        moved = os.path.join(self.tmp, "earlier-checkout")
+        existing = os.path.join(self.plans, "fresh")
+        plan = self.load(existing)
+        plan["review"].update(repo=moved, commonDir=os.path.join(moved, ".git"))
+        self.write_file(existing, "plan.json", json.dumps(plan))
+        self.assertEqual(review_branch.main(["--repo", self.repo, "--base", "main", "--branches", branches,
+                                             "--plans", self.plans, "--from-repo", moved]), 0)
         rc = review_branch.main(["--repo", self.repo, "--base", "main", "--head",
                                  "t3/feature=https://github.com/o/r/pull/10", "--plans", self.plans,
                                  "--id", "site-refresh"])

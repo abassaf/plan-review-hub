@@ -8,8 +8,11 @@ document.addEventListener('toggle', e => {
 
 const reviewForm = document.getElementById('fbform');
 const reviewNotice = document.getElementById('review-generation-notice');
-if (reviewNotice) reviewForm.reviewSaved = ({verdict}, {currentReviewGeneration: current}) => {
-  const given = reviewForm.reviewGeneration.value;
-  reviewNotice.hidden = !(verdict && current && given !== current);
-  reviewNotice.textContent = reviewNotice.hidden ? '' : 'Given on ' + given + '; the head is now ' + current;
-};
+if (reviewNotice) {
+  reviewForm.reviewRevision = () => Object.fromEntries(
+    [...reviewForm.querySelectorAll('[data-review-revision]')].map(input => [input.name, input.value]));
+  reviewForm.reviewSaved = ({reviewRevisionNotice: notice}) => {
+    reviewNotice.hidden = !notice;
+    reviewNotice.textContent = notice || '';
+  };
+}

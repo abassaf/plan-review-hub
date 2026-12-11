@@ -14,8 +14,8 @@ from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audit
 from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file_to_html,
                        sanitise_html, slugify)
 from .mockups import render_mock_frame, render_mockups_card
-from .review import (file_entries, generation as review_generation, revision as review_revision,
-                     section as review_section, tick as review_tick, valid_revision)
+from .review import (file_entries, generation as review_generation, review_status, revision_fields,
+                     section as review_section, tick as review_tick)
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
 from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_annotations,
@@ -349,16 +349,13 @@ def render_plan(plan, plans, theme_css, segments=()):
         ("reject",               "Reject", "do not build"),
     ]
     saved_v = fb.get("verdict")
-    revision = review_revision(plan)
-    given = fb.get("reviewGeneration")
     generation_notice = ""
-    if revision:
-        stale = bool(saved_v and valid_revision(given) and revision != given)
-        generation_notice = (
-            f"<input type='hidden' name='reviewGeneration' value='{revision}'>"
-            f"<p class='xs muted' id='review-generation-notice'{'' if stale else ' hidden'}>"
-            + (f"Given on {given}; the head is now {revision}" if stale else "") + "</p>"
-        )
+    if review:
+        notice = review_status(plan, fb)["reviewRevisionNotice"]
+        generation_notice = "".join(f"<input type='hidden' data-review-revision name='{name}' value='{value}'>"
+                                    for name, value in revision_fields(plan).items() if value)
+        generation_notice += (f"<p class='xs muted' id='review-generation-notice'{'' if notice else ' hidden'}>"
+                              f"{html.escape(notice)}</p>")
     verdict_html = "".join(
         "<label class='opt'>"
         f"<input type='radio' name='verdict' value='{v}' {'checked' if saved_v==v else ''}>"

@@ -23,7 +23,7 @@ from .hub_assets import HUB_ASSET_TYPES, read_hub_asset
 from .markdown import UnreadableDocument
 from .mockups import MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
-from .review import revision as review_revision, valid_revision
+from .review import review_status, valid_commit, valid_revision
 from .shell import crumbs, load_theme_css, page_shell
 from .state import (UnreadableReview, _append_removed_event, _shallow, append_annotation,
                     edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
@@ -113,8 +113,7 @@ def nested_feedback(plans, segments=(), seen=()):
 
 def plan_feedback(plan, key):
     saved = get_feedback(key)
-    current = review_revision(plan)
-    return dict(saved, currentReviewGeneration=current) if saved is not None and current else saved
+    return dict(saved, **review_status(plan, saved)) if saved is not None else None
 
 
 def _json_text(data, **kw):
@@ -609,7 +608,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             shown = data.get("reviewGeneration")
             if "reviewGeneration" in data and not valid_revision(shown):
                 raise ValueError("reviewGeneration must be a review generation or commit id")
-            current = review_revision(plan)
+            for field in ("reviewHeadSha", "reviewBaseSha"):
+                if field in data and not valid_commit(data[field]):
+                    raise ValueError(f"{field} must be a full commit id")
             notes = data.get("decisionNotes")
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
@@ -640,10 +641,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._json(409, {"ok": False, "rev": rev, "error": "a newer review of this "
                                     "plan has been saved since this page loaded"})
         print("  [feedback] saved")  # no planId: the log keeps no submitted field
-        reply = {"ok": True, "planId": pid, "rev": rev}
-        if current:
-            reply["currentReviewGeneration"] = current
-        return self._json(200, reply)
+        return self._json(200, {"ok": True, "planId": pid, "rev": rev, **review_status(plan, data)})
 
     def send_error(self, code, message=None, explain=None):
         # The stdlib's parser errors quote the request line, ?token= and all, in the

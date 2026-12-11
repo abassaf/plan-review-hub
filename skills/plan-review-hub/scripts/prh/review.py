@@ -37,6 +37,10 @@ def valid_revision(value):
     return isinstance(value, str) and _REVIEW_REVISION.fullmatch(value) is not None
 
 
+def valid_commit(value):
+    return valid_revision(value) and len(value) in (40, 64)
+
+
 def generation(plan):
     review = plan.get("review") if plan.get("kind") == "review" else None
     record = review.get("generation") if isinstance(review, dict) else None
@@ -51,6 +55,38 @@ def revision(plan):
         if valid_revision(value):
             return value
     return None
+
+
+def revision_fields(plan):
+    """Provenance of the document this request loaded, for the review form."""
+    fields = {"reviewGeneration": revision(plan)}
+    review = plan.get("review")
+    if plan.get("kind") == "review" and isinstance(review, dict):
+        for field, name in (("headSha", "reviewHeadSha"), ("baseSha", "reviewBaseSha")):
+            if valid_commit(review.get(field)):
+                fields[name] = review[field]
+    return fields
+
+
+def review_status(plan, saved):
+    """Compare the reviewed commits once for the panel, submit reply and dispatch export."""
+    if plan.get("kind") != "review":
+        return {}
+    current = revision_fields(plan)
+    matches, notices = True, []
+    for name, prefix in (("Head", "Given on head"), ("Base", "Given against base")):
+        field = "review" + name + "Sha"
+        old, new = saved.get(field), current.get(field)
+        if not new or old != new:
+            matches = False
+            if saved.get("verdict") and new and valid_commit(old):
+                # Keep the two revisions distinct even if their short forms match.
+                shown = (old, new) if old[:7] == new[:7] else (old[:7], new[:7])
+                notices.append(f"{prefix} {shown[0]}; the {name.lower()} is now {shown[1]}.")
+    return {"currentReviewGeneration": current["reviewGeneration"],
+            "currentReviewHeadSha": current.get("reviewHeadSha"),
+            "currentReviewBaseSha": current.get("reviewBaseSha"),
+            "reviewMatchesCurrent": matches, "reviewRevisionNotice": " ".join(notices)}
 
 
 def esc(text, quote=True):

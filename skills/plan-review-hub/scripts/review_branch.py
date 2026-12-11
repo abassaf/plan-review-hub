@@ -403,6 +403,22 @@ def review_commits(repo, merge_base, head_sha):
     return [tuple(line.split("\0", 1)) for line in log.split("\n") if "\0" in line]
 
 
+def default_tagline(review, files):
+    added = sum(f["added"] or 0 for f in files)
+    removed = sum(f["removed"] or 0 for f in files)
+    return "%d file%s changed, +%d −%d, %s against %s." % (
+        len(files), "" if len(files) == 1 else "s", added, removed, label(review["head"]), label(review["base"]))
+
+
+def previous_tagline(repo, review):
+    if "defaultTagline" in review:
+        return review["defaultTagline"]
+    try:
+        return default_tagline(review, changed_files(repo, review["mergeBase"], review["headSha"]))
+    except ReviewError:
+        return None  # the previous commits or paths can be unavailable in this checkout
+
+
 def review_output(repo, base, head, pr, plan_dir, plan_id, top, common):
     head_sha = resolve(repo, head)
     base_sha = resolve(repo, base)
@@ -440,8 +456,7 @@ def review_output(repo, base, head, pr, plan_dir, plan_id, top, common):
                           "git -C %s fetch origin %s) and run again." % (exc, repo, repo, head))
     review = {"repo": top, "commonDir": common, "base": base, "baseSha": base_sha, "head": head,
               "headSha": head_sha, "mergeBase": merge_base, "pr": pr}
-    added = sum(f["added"] or 0 for f in files)
-    removed = sum(f["removed"] or 0 for f in files)
+    review["defaultTagline"] = default_tagline(review, files)
     entries = []
     for f in files:
         e = {"path": f["path"], "status": "binary" if f["binary"] else f["status"]}
@@ -459,8 +474,7 @@ def review_output(repo, base, head, pr, plan_dir, plan_id, top, common):
         e["generated"] = True
         entries.append(e)
     plan = {"id": plan_id, "kind": "review", "title": "Review: %s" % label(head),
-            "tagline": "%d file%s changed, +%d −%d, %s against %s." % (
-                len(files), "" if len(files) == 1 else "s", added, removed, label(head), label(base)),
+            "tagline": review["defaultTagline"],
             "branch": label(head), "review": review, "generatedAt": _now(),
             "docs": ["summary.md"] + entries, "decisions": []}
     outputs["summary.md"] = summary_md(review, files, commits).encode("utf-8")
@@ -628,13 +642,12 @@ def load_review(data, plan_id, repo, top, common, head, from_repo):
         raise ReviewError("plan.json uses an earlier draft review layout; use a new --id")
     if old["head"] != head:
         raise ReviewError("head differs from the original review; use the original head or a new --id")
-    if from_repo is not None and from_repo != old["repo"]:
-        raise ReviewError("--from-repo must exactly match the stored review.repo")
     if old["repo"] != top:
-        pinned = from_repo is not None and head == old["headSha"]
+        adopted = from_repo == old["repo"]
+        pinned = adopted and head == old["headSha"]
         if not pinned and not shared_ref(repo, head):
             raise ReviewError("this head requires the original checkout; use a new --id for a different one")
-        if old.get("commonDir") != common and from_repo is None:
+        if old.get("commonDir") != common and not adopted:
             raise ReviewError("repository differs; use the original checkout, --from-repo with the exact stored "
                               "path to adopt this plan, or a new --id")
     return plan
@@ -741,7 +754,7 @@ def author_docs(folder, repo, old, new, summary_bytes):
         if docs.count("summary.md") == 1 and docs[0] == "summary.md":
             try:
                 same_review = all(review.get(key) == value for key, value in new["review"].items()
-                                  if key != "commonDir")
+                                  if key not in ("commonDir", "defaultTagline"))
                 if same_review:
                     expected = summary_bytes
                 else:
@@ -785,6 +798,7 @@ def refresh_review(root, plan_id, repo, base, head, pr, top, common, from_repo):
                               "an empty, ordinary lock directory") from None
         lock = os.lstat(folder.target(_LOCK), dir_fd=folder.fd)
         published = False
+        original_error = None
         try:
             try:
                 original, info = folder.read("plan.json")
@@ -794,6 +808,8 @@ def refresh_review(root, plan_id, repo, base, head, pr, top, common, from_repo):
             pr = old["review"].get("pr") if pr is None else pr
             fresh, outputs = review_output(repo, base, head, pr, folder.path, plan_id, top, common)
             hand, messages = author_docs(folder, repo, old, fresh, outputs["summary.md"])
+            if isinstance(old.get("tagline"), str) and old["tagline"] == previous_tagline(repo, old["review"]):
+                old["tagline"] = fresh["tagline"]
 
             gid = uuid.uuid4().hex
             name = "snapshots-" + gid
@@ -828,13 +844,17 @@ def refresh_review(root, plan_id, repo, base, head, pr, top, common, from_repo):
                 published = True
             for message in messages:
                 print(f"review_branch: {folder.path}: {message}", file=sys.stderr)
+        except BaseException as exc:
+            original_error = exc
+            raise
         finally:
             try:
                 check_lock(folder, lock)
                 os.rmdir(folder.target(_LOCK), dir_fd=folder.fd)
             except (OSError, ReviewError) as exc:
                 state = "refresh published" if published else "refresh stopped before publishing"
-                raise ReviewError(f"{state}; lock could not be released: {exc}") from exc
+                cause = f"; original error: {original_error}" if original_error is not None else ""
+                raise ReviewError(f"{state}; lock could not be released: {exc}{cause}") from exc
 
 
 def check_lock(folder, lock):

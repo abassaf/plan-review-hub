@@ -191,6 +191,11 @@ Interpret each file:
 - `assignee`: optional routing hint
 
 Plans with `approve` or `approve_with_changes` proceed to dispatch.
+For a `kind: "review"` plan, read `/feedback` even in a flat hub. Dispatch an
+approval only when its entry has `reviewMatchesCurrent: true`. Otherwise report
+that the plan needs re-review and keep it out of dispatch. Use
+`reviewRevisionNotice` for the reason when present, or say the approval lacks
+commit provenance. See [the review feedback fields](docs/plan-format.md#review-feedback).
 Plans with `hold` wait for further discussion.
 Plans with `reject` are dropped from the queue.
 

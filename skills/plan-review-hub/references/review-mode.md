@@ -145,8 +145,7 @@ A failed plan stops the batch. Earlier successful plans remain published.
   review state are retained.
 - The refresh writes new snapshots and a branch summary under a new
   `snapshots-<id>/` directory, then replaces `plan.json` in one step.
-  An open page offers **Reload**. A saved verdict shows the generation it
-  was given on if the review has since changed.
+  An open page offers **Reload**. The review panel names head or base commits changed since the saved verdict.
 - Writers of `plan.json` must hold the per-plan `.prh-refresh-lock` directory
   or edit outside a refresh. If a killed run leaves the lock behind, confirm
   all writers have stopped before removing that exact empty, ordinary directory.
@@ -350,6 +349,6 @@ are unchanged, and each root draws its own side's text.
 - **A failed clean-up is reported as a failed run.** If the temp name
   cannot be removed after `plan.json` is published, the error says the run
   left no `plan.json`, though `plan.json` is in place.
-- **Windows refresh.** The path rules are exercised through `ntpath`.
-  Windows Python lacks a descriptor-relative walk, so refresh requires an
-  operator-controlled plan tree on a local file system.
+- **Native Windows refresh is unverified.** The evidence covers `ntpath` and
+  simulated junction tests. Real junctions and sharing violations remain
+  untested. Windows Python lacks a descriptor-relative walk.

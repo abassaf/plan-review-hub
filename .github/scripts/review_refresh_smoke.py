@@ -22,12 +22,13 @@ def check(browser):
         metadata = folder / "plan.json"
         plan = json.loads(metadata.read_text())
         old = plan["review"]["headSha"]
+        base = plan["review"]["baseSha"]
         plan["decisions"] = [{"id": "go", "q": "Go?", "options": [{"v": "yes", "label": "Yes"}]}]
         metadata.write_text(json.dumps(plan))
         hub = Hub(str(plans), str(root / "state"))
         try:
             assert hub.post("/submit", {"planId": key, "verdict": "approve", "decisions": {"go": "yes"},
-                                        "reviewGeneration": old}, as_json=True)[0] == 200
+                                        "reviewGeneration": old, "reviewHeadSha": old, "reviewBaseSha": base}, as_json=True)[0] == 200
             anchor = {"page": key, "srckey": key + "#a:added.md", "srclabel": "added.md", "text": "new file"}
             assert hub.post("/anno-feedback-add", dict(anchor, comment="Saved note"))[0] == 200
             assert hub.post("/anno-removed-add", dict(anchor, id="cut-1", reason="Saved cut"))[0] == 200
@@ -43,12 +44,16 @@ def check(browser):
                 run_git(str(repo), "add", "next.md")
                 run_git(str(repo), "commit", "-qm", "next")
                 build_review(repo, "main", ref, None, plans)
-                current = json.loads(metadata.read_text())["review"]["generation"]["id"]
+                updated = json.loads(metadata.read_text())["review"]
+                current = updated["generation"]["id"]
+                notice = f"Given on head {old[:7]}; the head is now {updated['headSha'][:7]}."
 
                 desktop.bring_to_front()
                 desktop.locator("input[name=verdict][value=hold]").evaluate("e => e.click()")
                 desktop.get_by_role("button", name="Submit feedback").click()
-                desktop.get_by_text(f"Given on {old}; the head is now {current}").wait_for()
+                desktop.get_by_text(notice).wait_for()
+                saved = desktop.evaluate("async key => (await (await fetch('/feedback')).json())[key]", key)
+                assert (saved["reviewGeneration"], saved["reviewHeadSha"], saved["reviewBaseSha"]) == (old, old, base)
                 for page in (desktop, phone):
                     page.bring_to_front()
                     page.get_by_role("button", name="Reload", exact=True).click()
@@ -56,7 +61,7 @@ def check(browser):
                     assert page.locator("input[name=reviewGeneration]").input_value() == current
                     assert page.locator("input[name=verdict][value=hold]").is_checked()
                     assert page.locator("input[name=dec__go][value=yes]").is_checked()
-                    assert page.locator("#review-generation-notice").text_content().endswith(current)
+                    assert page.locator("#review-generation-notice").text_content() == notice
                     page.locator("[data-anno-id]").first.wait_for(state="attached")
                 assert len(hub.records(key)) == len(hub.records(key, cut=True)) == 1
             finally:
