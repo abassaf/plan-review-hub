@@ -1797,17 +1797,35 @@ class InlineHtml(ProjectCase):
                     self.assertIsNone(inline_html_problem(render(source)))
 
     def test_deep_nesting_takes_linear_work(self):
-        def best(n):
+        markdown = sys.modules["prh.markdown"]
+
+        def comparisons(n):
+            count = 0
+
+            class Tag(str):
+                def __eq__(self, other):
+                    nonlocal count
+                    count += 1
+                    return super().__eq__(other)
+
+                __hash__ = str.__hash__
+
+            class MeasuringHtml(markdown._InlineHtml):
+                def handle_starttag(self, tag, attrs):
+                    super().handle_starttag(Tag(tag), attrs)
+
+            # The mismatched end tags would scan the open and skipped stacks
+            # in full if their membership checks stopped using tag counts.
             source = "<li>" * n + "</i>" * n + "<svg>" * n + "</math>" * n
-            times = []
-            for _ in range(3):
-                start = time.perf_counter()
+            with mock.patch.object(markdown, "_InlineHtml", MeasuringHtml):
                 serve.sanitise_html(source)
-                times.append(time.perf_counter() - start)
-            return min(times)
+            return count
+
         # four times the input: about 4 times the work when linear, 16 when quadratic
-        ratio = best(8000) / best(2000)
-        self.assertLess(ratio, 8, f"{ratio:.1f} times slower for 4 times the input")
+        small = comparisons(200)
+        self.assertGreater(small, 0)
+        ratio = comparisons(800) / small
+        self.assertLess(ratio, 8, f"{ratio:.1f} times as many comparisons for 4 times the input")
 
     def test_fuzzed_tag_soup_is_always_safe_and_well_formed(self):
         rng = random.Random(20261208)
