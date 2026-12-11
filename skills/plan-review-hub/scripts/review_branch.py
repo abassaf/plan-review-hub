@@ -603,10 +603,11 @@ def unique_json(data):
 def shared_ref(repo, head):
     # A symbolic revision such as HEAD or @{upstream} can expand to a shared
     # branch while still using this worktree's state to pick the branch.
-    if head in ("HEAD", "@") or "@{" in head or head.startswith(("main-worktree/", "worktrees/")):
+    local = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
+    if head in ("HEAD", "@") or "@{" in head or head.startswith((*local, "main-worktree/", "worktrees/")):
         return False
     ref = git(repo, "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", head, quiet=True)
-    return ref.startswith("refs/") and not ref.startswith(("refs/bisect/", "refs/worktree/", "refs/rewritten/"))
+    return ref.startswith("refs/") and not ref.startswith(local)
 
 
 def load_review(data, plan_id, repo, top, common, head, from_repo):
@@ -700,7 +701,7 @@ def published_entries(folder, plan_id, review):
     if hashlib.sha256(contents).hexdigest() != digest:
         raise ReviewError("the published manifest does not match plan.json")
     manifest = unique_json(contents)
-    if (not isinstance(manifest, dict) or manifest.get("schema") != 1
+    if (not isinstance(manifest, dict) or type(manifest.get("schema")) is not int or manifest["schema"] != 1
             or manifest.get("plan") != plan_id or manifest.get("id") != gid
             or manifest.get("repo") != review["repo"] or manifest.get("head") != review["head"]):
         raise ReviewError("invalid published manifest identity")
