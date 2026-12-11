@@ -1279,22 +1279,26 @@ class PlanDiscovery(ProjectCase):
 
         with mock.patch.object(loader.os, "scandir", junctions), contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual([p["id"] for p in serve.load_plans()], ["real"])
-            self.assertIsNone(loader.plan_dir("junction"))
+            self.assertIsNone(version_folder("junction"))
         self.assertIn("junction: resolves outside", err.getvalue())
 
 
+def version_folder(key):
+    return (sys.modules["prh.loader"].plan_for_version(key) or {}).get("_dir")
+
+
 class VersionLookup(ProjectCase):
-    """plan_dir, the version poll's lookup, reads what find_plan reads, every poll."""
+    """The version poll's lookup reads what find_plan reads, every poll."""
 
     def test_the_poll_follows_every_change_to_a_level(self):
         loader = sys.modules["prh.loader"]
         a, b, c = (os.path.join(self.plans, n) for n in "abc")
         write(self.plans, "a/plan.json", {"id": "alpha"})
         write(self.plans, "b/plan.json", {"id": "beta"})
-        self.assertEqual((loader.plan_dir("alpha"), loader.plan_dir("beta"), loader.plan_dir("a")), (a, b, None))
+        self.assertEqual((version_folder("alpha"), version_folder("beta"), version_folder("a")), (a, b, None))
         # text it has seen is not parsed again
         misses = loader._parsed.cache_info().misses
-        self.assertEqual(loader.plan_dir("beta"), b)
+        self.assertEqual(version_folder("beta"), b)
         self.assertEqual(loader._parsed.cache_info().misses, misses)
         # an id changed in place, at the same size and with its old mtime
         path = os.path.join(b, "plan.json")
@@ -1303,25 +1307,25 @@ class VersionLookup(ProjectCase):
             fh.write(json.dumps({"id": "betb"}))
         os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
         self.assertEqual((os.stat(path).st_size, os.stat(path).st_mtime_ns), (old.st_size, old.st_mtime_ns))
-        self.assertEqual((loader.plan_dir("beta"), loader.plan_dir("betb")), (None, b))
+        self.assertEqual((version_folder("beta"), version_folder("betb")), (None, b))
         # a plan added, one removed, and a leaf that becomes a sub-hub
         write(self.plans, "c/plan.json", {})
-        self.assertEqual(loader.plan_dir("c"), c)
+        self.assertEqual(version_folder("c"), c)
         shutil.rmtree(a)
-        self.assertIsNone(loader.plan_dir("alpha"))
+        self.assertIsNone(version_folder("alpha"))
         write(self.plans, "c/plans/x/plan.json", {})
-        self.assertEqual((loader.plan_dir("c"), loader.plan_dir("c/x")), (None, os.path.join(c, "plans", "x")))
+        self.assertEqual((version_folder("c"), version_folder("c/x")), (None, os.path.join(c, "plans", "x")))
         write(self.plans, "c/plans/x/plan.json", {"id": "y"})
-        self.assertEqual((loader.plan_dir("c/x"), loader.plan_dir("c/y")), (None, os.path.join(c, "plans", "x")))
+        self.assertEqual((version_folder("c/x"), version_folder("c/y")), (None, os.path.join(c, "plans", "x")))
 
     def test_the_poll_follows_an_edit_stat_cannot_see(self):
         # a timestamp a second or two coarse, say: the poll goes by what the files say
         loader = sys.modules["prh.loader"]
         path = write(self.plans, "b/plan.json", {"id": "alpha"})
         with mock.patch.object(loader, "file_version", lambda st: 0):
-            self.assertEqual(loader.plan_dir("alpha"), os.path.dirname(path))
+            self.assertEqual(version_folder("alpha"), os.path.dirname(path))
             write(self.plans, "b/plan.json", {"id": "bravo"})
-            self.assertEqual((loader.plan_dir("alpha"), loader.plan_dir("bravo")), (None, os.path.dirname(path)))
+            self.assertEqual((version_folder("alpha"), version_folder("bravo")), (None, os.path.dirname(path)))
 
     def test_a_failed_read_is_not_remembered(self):
         loader = sys.modules["prh.loader"]
@@ -1329,8 +1333,8 @@ class VersionLookup(ProjectCase):
         read = loader.read_text
         flaky = lambda p, *args: (_ for _ in ()).throw(OSError("busy")) if p == path else read(p, *args)
         with mock.patch.object(loader, "read_text", flaky):
-            self.assertIsNone(loader.plan_dir("beta"))
-        self.assertEqual(loader.plan_dir("beta"), os.path.dirname(path))
+            self.assertIsNone(version_folder("beta"))
+        self.assertEqual(version_folder("beta"), os.path.dirname(path))
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs folder permissions")
     def test_a_forced_openspec_source_leaves_the_plans_folder_alone(self):
@@ -1340,16 +1344,16 @@ class VersionLookup(ProjectCase):
         os.chmod(self.plans, 0)
         self.addCleanup(os.chmod, self.plans, 0o700)
         with mock.patch.object(loader, "REPO", self.root):
-            self.assertEqual(loader.plan_dir("demo"), os.path.join(self.root, "openspec", "changes", "demo"))
+            self.assertEqual(version_folder("demo"), os.path.join(self.root, "openspec", "changes", "demo"))
 
     def test_large_metadata_is_not_kept(self):
         loader = sys.modules["prh.loader"]
         write(self.plans, "a/plan.json", {"tagline": "x" * 20000})
         size = loader._parsed.cache_info().currsize
-        self.assertEqual(loader.plan_dir("a"), os.path.join(self.plans, "a"))
+        self.assertEqual(version_folder("a"), os.path.join(self.plans, "a"))
         self.assertEqual(loader._parsed.cache_info().currsize, size)
         write(self.plans, "a/plan.json", {"tagline": "x"})
-        loader.plan_dir("a")
+        version_folder("a")
         self.assertEqual(loader._parsed.cache_info().currsize, min(size + 1, 256))
 
     def test_the_metadata_limit_counts_bytes(self):
@@ -1357,7 +1361,7 @@ class VersionLookup(ProjectCase):
         # 5,000 characters and 20,000 bytes of UTF-8
         write(self.plans, "a/plan.json", json.dumps({"tagline": "\U0001F600" * 5000}, ensure_ascii=False))
         loader._parsed.cache_clear()
-        self.assertEqual(loader.plan_dir("a"), os.path.join(self.plans, "a"))
+        self.assertEqual(version_folder("a"), os.path.join(self.plans, "a"))
         self.assertEqual(loader._parsed.cache_info().currsize, 0)
 
     def test_metadata_that_is_not_an_object_is_skipped(self):
@@ -1368,7 +1372,7 @@ class VersionLookup(ProjectCase):
             with self.subTest(text=text):
                 write(self.plans, "bad/plan.json", text)
                 write(self.plans, "hub/plan.json", text)
-                self.assertEqual((loader.plan_dir("bad"), loader.plan_dir("good")),
+                self.assertEqual((version_folder("bad"), version_folder("good")),
                                  (None, os.path.join(self.plans, "good")))
                 self.assertEqual([p["id"] for p in serve.load_plans()], ["good", "hub"])
                 write(self.root, "openspec/changes/demo/plan.json", text)
@@ -1469,12 +1473,11 @@ class LinkedFiles(ProjectCase):
 
     def test_a_linked_plan_json_loads_from_inside_or_outside(self):
         # plan.json only describes a plan, so it is read through any link; its documents must stay inside
-        loader = sys.modules["prh.loader"]
         self.link(write(self.plans, "a/meta/plan.json", {"title": "Linked inside"}), "plans/a/plan.json")
         self.link(write(self.root, "outside/plan.json", {"title": "Linked outside"}), "plans/b/plan.json")
         plans = serve.load_plans()
         self.assertEqual([p["title"] for p in plans], ["Linked inside", "Linked outside"])
-        self.assertEqual((loader.plan_dir("a"), loader.plan_dir("b")),
+        self.assertEqual((version_folder("a"), version_folder("b")),
                          (os.path.join(self.plans, "a"), os.path.join(self.plans, "b")))
         for plan in plans:
             self.assertIn(plan["title"], serve.render_plan(plan, plans, ""))
@@ -3540,6 +3543,21 @@ class InProcess(ProjectCase):
         if can_deny:
             os.utime(unreadable, None)
         self.assertEqual(fetch(port, "/version?plan=a")[2], version)
+
+    def test_version_follows_the_openspec_proposal_used_to_infer_the_title(self):
+        proposal = "openspec/changes/demo/proposal.md"
+        write(self.root, "openspec/changes/demo/plan.json", {"docs": ["tasks.md"]})
+        write(self.root, proposal, "# First title\n\nA tagline.")
+        serve.CFG["source"] = "openspec"
+        loader = sys.modules["prh.loader"]
+        with mock.patch.object(loader, "REPO", self.root):
+            _, port = self.quiet_server()
+            self.assertIn("First title", fetch(port, "/plan/demo")[2])
+            status, _, version = fetch(port, "/version?plan=demo")
+            self.assertEqual(status, 200)
+            write(self.root, proposal, "# Revised title\n\nA tagline.")
+            self.assertIn("Revised title", fetch(port, "/plan/demo")[2])
+            self.assertNotEqual(fetch(port, "/version?plan=demo")[2], version)
 
     def test_contained_file_refuses_an_unencodable_name_during_realpath(self):
         markdown = sys.modules["prh.markdown"]

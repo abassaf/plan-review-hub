@@ -348,11 +348,6 @@ def find_plan(key):
 _parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB of UTF-8 at most; read-only results
 
 
-def plan_dir(key):
-    """find_plan(key)'s folder."""
-    return (plan_for_version(key) or {}).get("_dir")
-
-
 def plan_for_version(key):
     """Find just the polled plan, using the same metadata checks as find_plan."""
     hub_raw, sep, leaf = key.rpartition("/")
