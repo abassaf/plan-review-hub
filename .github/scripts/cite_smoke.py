@@ -181,23 +181,38 @@ def legacy(browser, name, hub, plans, fallback, width=1280):
     context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
     if fallback:
         context.add_init_script("window.Highlight = undefined")
-    assert hub.post("/anno-feedback-add", {"page": "alpha", "srckey": "alpha", "text": QUOTED,
-                                          "comment": "old", "cid": ("c" if fallback else "d") * 20 + f"{width:04x}"})[0] == 200
     base = browser.new_context()
     base.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    def legacy_only(route):
+        reply = route.fetch()
+        data = reply.json()
+        data["items"] = [item for item in data["items"] if "anchor" not in item]
+        route.fulfill(response=reply, json=data)
+
+    for feed in ("feedback", "removed"):
+        base.route(f"**/anno-{feed}?page=alpha", legacy_only)
     base.route("**/assets/hub.js?*", lambda route: route.fulfill(path=pinned, content_type="text/javascript"))
     base.route("**/assets/*?*", lambda route: (route.fulfill(status=200, body="", content_type="text/javascript")
-              if any("/" + f + ".js?" in route.request.url for f in ("anchors", "anno-anchors", "cite-editor", "cite-chips", "sync"))
+              if any("/" + f + ".js?" in route.request.url for f in (
+                  "anchors", "anno-anchors", "cite-editor", "cite-chips", "cite-link", "sync"))
               else route.fallback()))
     old = base.new_page()
     navigate(old, hub)
+    duplicate = old.evaluate("""() => textOf(one('[data-srckey="alpha"]')).lastIndexOf('rollback plan')""")
+    assert duplicate > 0, name
+    for i, (quote, label, start) in enumerate((
+            (QUOTED, "old", 0), ("rollback plan with", "overlapping legacy", 0),
+            ("rollback plan", "last duplicate", duplicate), ("rollback plan", "stale duplicate", 0))):
+        cid = ("c" if fallback else "d") * 19 + str(i) + f"{width:04x}"
+        assert hub.post("/anno-feedback-add", {"page": "alpha", "srckey": "alpha", "text": quote,
+                        "comment": label, "cid": cid, "gstart": start, "gend": start + len(quote)})[0] == 200
+    navigate(old, hub)
     segments = """() => [...document.querySelectorAll('span.anno')].map(s =>
-      [s.dataset.annoId, s.dataset.annoKind, s.textContent])"""
+      [s.dataset.annoId, s.dataset.annoKind, s.textContent, offsetOf(container(s), s, 0)])"""
     ids = {x["id"] for route in ("/anno-feedback", "/anno-removed")
            for x in base.request.get(hub.base + route + "?page=alpha").json()["items"] if "anchor" not in x}
     expected = [x for x in old.evaluate(segments) if x[0] in ids]
     assert expected, (name, "legacy fixture")
-    base.close()
 
     page = context.new_page()
     errors = []
@@ -215,28 +230,35 @@ def legacy(browser, name, hub, plans, fallback, width=1280):
     new = next(x for x in context.request.get(hub.base + "/anno-feedback?page=alpha").json()["items"]
                if x["text"] == "new anchored note")
     assert new["anchor"]["exact"] == QUOTED
-    page.evaluate("() => sheet('cut-tray')")
-    row = page.locator(".fb-item").filter(has_text="old").first
-    with page.expect_response(lambda r: r.url.endswith("/anno-feedback-remove") and r.ok):
-        row.get_by_role("button", name="Remove").click()
+    old.route("**/anno-feedback-remove", lambda route: route.fulfill(json={"ok": True}))
+    for tab in (old, page):
+        tab.evaluate("() => sheet('cut-tray')")
+        row = tab.locator(".fb-item").filter(has=tab.get_by_text("old", exact=True))
+        with tab.expect_response(lambda r: r.url.endswith("/anno-feedback-remove") and r.ok):
+            row.get_by_role("button", name="Remove").click()
+        row.wait_for(state="detached")
+    assert [x for x in page.evaluate(segments) if x[0] in ids] == [
+        x for x in old.evaluate(segments) if x[0] in ids], (name, "pinned legacy paint after Remove")
+    base.close()
     paint = """([id, fallback]) => fallback
       ? [...document.querySelectorAll('[data-anno-id="' + id + '"]')].map(s => s.textContent).join('')
       : [...(CSS.highlights.get('prh-comment') || [])].map(r => r.toString()).find(t => t.includes('selected passage'))"""
     assert page.evaluate(paint, [new["id"], fallback]) == QUOTED, (name, "overlap", fallback)
 
-    page.evaluate("""() => {
-      sheet('');
-      const p = document.querySelector('[data-cite="md:a.md"] > p:last-child');
-      p.scrollIntoView({block:'center'});
+    page.evaluate("() => { sheet(''); document.activeElement.blur(); }")
+    long_paragraph = page.locator('[data-cite="md:a.md"] > p:last-child')
+    long_paragraph.scroll_into_view_if_needed()
+    long_paragraph.evaluate("""p => {
       const r = new Range();
       r.selectNodeContents(p);
       getSelection().removeAllRanges();
       getSelection().addRange(r);
       p.dispatchEvent(new MouseEvent('mouseup', {bubbles:true}));
     }""")
-    page.locator("#keep-pop:not([hidden])").wait_for()
-    page.locator(".cite-toolbar").get_by_text("Cite", exact=True).click()
-    page.get_by_text("Select 8,000 characters or fewer", exact=True).wait_for()
+    assert page.evaluate("!POP.hidden"), (name, "long range selection toolbar")
+    for label in ("Cite", "Copy link"):
+        page.locator(".cite-toolbar").get_by_text(label, exact=True).click()
+        assert page.get_by_text("Select 8,000 characters or fewer", exact=True).is_visible(), (name, label, "long range limit")
     with page.expect_response(lambda r: r.url.endswith("/anno-removed-add") and r.ok):
         page.locator(".cite-cut").click()
     cut = context.request.get(hub.base + "/anno-removed?page=alpha").json()["items"][-1]
