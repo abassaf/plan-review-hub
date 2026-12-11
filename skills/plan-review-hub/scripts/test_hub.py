@@ -3578,6 +3578,43 @@ class InProcess(ProjectCase):
                 write(os.path.dirname(path), os.path.basename(path), SVG + "\n")
                 self.assertNotEqual(fetch(port, "/version?plan=a")[2], version)
 
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                     "needs Unix directory permissions")
+    def test_assets_work_through_a_search_only_parent(self):
+        write(self.plans, "a/plan.json", {"docs": ["own.md"]})
+        write(self.plans, "a/own.md", "![Diagram](/hub-assets/i.svg)")
+        write(self.root, "assets/i.svg", SVG)
+        _, port = self.quiet_server()
+        before = fetch(port, "/version?plan=a")[2]
+        os.chmod(self.root, 0o311)
+        self.addCleanup(os.chmod, self.root, 0o700)
+        self.assertEqual(fetch(port, "/hub-assets/i.svg")[0], 200)
+        self.assertIn("<figure class='md-svg'>", fetch(port, "/plan/a")[2])
+        self.assertEqual(fetch(port, "/version?plan=a")[2], before)
+
+    @unittest.skipUnless(os.scandir in os.supports_fd, "needs descriptor-relative directories")
+    def test_deep_assets_work_under_a_256_descriptor_limit(self):
+        rel = "d/" * 300 + "i.svg"
+        write(self.root, "assets/" + rel, SVG)
+        result = subprocess.run([sys.executable, "-c", """
+import os
+import resource
+import sys
+from prh.config import CFG
+from prh.hub_assets import read_hub_asset
+from prh.loader import plan_version
+
+root, rel = sys.argv[1:]
+resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+CFG["plansDir"] = os.path.join(root, "plans")
+assert read_hub_asset(rel)[0] == ".svg"
+plan = {"_dir": os.path.join(root, "plans", "a")}
+before = plan_version(plan)
+os.unlink(os.path.join(root, "assets", rel))
+assert plan_version(plan) != before
+""", self.root, rel], cwd=HERE, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_version_follows_inline_svg_named_dot_dot_svg_or_linked_to_dot_svg(self):
         write(self.plans, "a/plan.json", {"docs": ["own.md"]})
         write(self.plans, "a/own.md", "![dots](/hub-assets/..svg?inline)\n\n![link](/hub-assets/icon.svg?inline)")

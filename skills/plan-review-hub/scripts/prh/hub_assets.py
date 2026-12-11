@@ -84,14 +84,6 @@ def hub_asset_file(rel, *, inline=False, root=None, entry=None, directory=None):
 @contextlib.contextmanager
 def _asset_directory(path, parent=None):
     """Pin the directory before scanning it, and refuse links at each descent."""
-    drive, rest = os.path.splitdrive(path)
-    if parent is None and rest != os.sep:
-        with contextlib.ExitStack() as dirs:
-            directory = dirs.enter_context(_asset_directory(drive + os.sep))
-            for part in rest.lstrip(os.sep).split(os.sep):
-                directory = dirs.enter_context(_asset_directory(part, directory))
-            yield directory
-        return
     if _DIR_FD:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
@@ -128,10 +120,43 @@ def _asset_directory(path, parent=None):
 
 
 @contextlib.contextmanager
+def _asset_root_directory(root):
+    parent_path, name = os.path.split(root)
+    if _DIR_FD:
+        # Search permission on the hub's parent is enough to open a known child.
+        search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+        parent = os.open(parent_path, search | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            yield directory
+        finally:
+            os.close(directory)
+    else:
+        with _asset_directory(parent_path) as parent, _asset_directory(name, parent) as directory:
+            yield directory
+
+
+@contextlib.contextmanager
 def _asset_location(root, full, directory):
     # Containment has already been checked. A different spelling of the root
     # on a case-insensitive volume has the same number of path components.
     parts = full.split(os.sep)[len(root.split(os.sep)):]
+    if isinstance(directory, int):
+        parent = directory
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                if parent != directory:
+                    os.close(parent)
+                parent = child
+            yield parent, parts[-1] if parts else "."
+        finally:
+            if parent != directory:
+                os.close(parent)
+        return
     with contextlib.ExitStack() as dirs:
         for part in parts[:-1]:
             directory = dirs.enter_context(_asset_directory(part, directory))
@@ -149,7 +174,7 @@ def read_hub_asset(rel, *, inline=False):
     """Read a resolved file from the pinned asset root, with its checked type."""
     try:
         root = _asset_root()
-        with _asset_directory(root) as directory:
+        with _asset_root_directory(root) as directory:
             found = hub_asset_file(rel, inline=inline, root=root, directory=directory)
             if not found:
                 return None
@@ -176,7 +201,7 @@ def hub_asset_versions():
     parents = collections.defaultdict(list)
     populated = set()
 
-    def walk(directory, prefix, identity):
+    def walk(directory, prefix, identity, subdirs):
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -188,11 +213,7 @@ def hub_asset_versions():
                                 follow_symlinks=False).st_file_attributes & 0x400):
                             pending.append((identity, rel))
                         elif entry.is_dir(follow_symlinks=False):
-                            with _asset_directory(entry.name, directory) as child:
-                                child_stat = os.fstat(child) if isinstance(child, int) else os.stat(child)
-                                child_id = (child_stat.st_dev, child_stat.st_ino)
-                                parents[child_id].append(identity)
-                                yield from walk(child, rel + "/", child_id)
+                            subdirs.append((rel, identity))
                         else:
                             found = hub_asset_file(rel, inline=None, entry=entry)
                             if not found:
@@ -211,9 +232,22 @@ def hub_asset_versions():
             return
 
     try:
-        with _asset_directory(root) as directory:
+        with _asset_root_directory(root) as directory:
             st = os.fstat(directory) if isinstance(directory, int) else os.stat(directory)
-            yield from walk(directory, "", (st.st_dev, st.st_ino))
+            subdirs = []
+            yield from walk(directory, "", (st.st_dev, st.st_ino), subdirs)
+            while subdirs:
+                rel, identity = subdirs.pop()
+                full = os.path.join(root, *rel.split("/"))
+                try:
+                    with _asset_location(root, full, directory) as (parent, name):
+                        with _asset_directory(name, parent) as child:
+                            st = os.fstat(child) if isinstance(child, int) else os.stat(child)
+                            child_id = (st.st_dev, st.st_ino)
+                            parents[child_id].append(identity)
+                            yield from walk(child, rel + "/", child_id, subdirs)
+                except OSError:
+                    continue
             aliases = []
             for identity, rel in pending:
                 found = hub_asset_file(rel, inline=None, root=root, directory=directory)
