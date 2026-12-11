@@ -9,8 +9,13 @@
   const ranges = new Map();
   let marks = [], queued = false, hit = '';
   const names = ['prh-comment', 'prh-cut', 'prh-pending'];
+  const narrow = matchMedia('(max-width:900px)');
   function paintNative() {
     if (!native) return;
+    if (narrow.matches && BODY.classList.contains('sheet-open')) {
+      names.forEach(name => CSS.highlights.delete(name));
+      return;
+    }
     const [comments, cuts, pending] = names.map(() => new Highlight());
     for (const {item, range} of ranges.values()) {
       (item._cut ? cuts : comments).add(range);
@@ -20,6 +25,10 @@
       if (mark.size) CSS.highlights.set(names[i], mark);
       else CSS.highlights.delete(names[i]);
     });
+  }
+  if (native) {
+    new MutationObserver(paintNative).observe(BODY, {attributeFilter: ['class']});
+    narrow.addEventListener('change', paintNative);
   }
   function repaint() {
     queued = false;

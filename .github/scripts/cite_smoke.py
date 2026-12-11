@@ -160,10 +160,12 @@ def core(browser, name, hub, plans):
 
 
 
-def late_annotations(browser, name, hub, plans):
+def late_annotations(browser, name, hub, plans, fallback):
     write_doc(plans)
     context = browser.new_context()
     context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    if fallback:
+        context.add_init_script("window.Highlight = undefined")
     page = context.new_page()
     navigate(page, hub)
     for quote, label in (("rollback plan", "deleted twin"), (QUOTED, "stable source")):
@@ -185,14 +187,43 @@ def late_annotations(browser, name, hub, plans):
     page.evaluate("() => loaded")
     span = page.locator(f'span.anno[data-anno-id="{twin["id"]}"]')
     painted_early = span.count()
-    gate.release()
     page.evaluate("() => sheet('cut-tray')")
     page.get_by_text("deleted twin", exact=True).wait_for()
     row = page.locator(".fb-item").filter(has_text="deleted twin")
+    changed = row.get_by_text("Text changed", exact=True)
+    assert not changed.is_visible(), (name, "tray must open before the delayed script")
+    gate.release()
+    page.wait_for_load_state("domcontentloaded")
     assert painted_early == 0 and span.count() == 0, (name, "legacy paint landed on the surviving twin")
-    assert row.get_by_text("Text changed", exact=True).is_visible(), (name, "late script did not mark the twin unresolved")
-    assert page.evaluate("""() => [...(CSS.highlights.get('prh-comment') || [])].map(r => r.toString())""") == [QUOTED], (
-        name, "late script did not paint the stable source")
+    assert changed.is_visible(), (name, "late script did not re-render the open tray")
+    if fallback:
+        painted = "".join(page.locator(f'span.anno[data-anno-id="{stable["id"]}"]').all_text_contents())
+    else:
+        painted = page.evaluate("""() => [...(CSS.highlights.get('prh-comment') || [])].map(r => r.toString()).join('')""")
+    assert painted == QUOTED, (name, fallback, "late script did not paint the stable source")
+    context.close()
+    for item in (twin, stable):
+        assert hub.post("/anno-feedback-remove", {"page": "alpha", "id": item["id"]})[0] == 200
+
+
+def native_sheet_paint(browser, hub):
+    context = browser.new_context(viewport={"width": 393, "height": 740}, has_touch=True, is_mobile=True)
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    navigate(page, hub)
+    select(page, QUOTED)
+    with page.expect_response(lambda r: r.url.endswith("/anno-removed-add") and r.ok) as saved:
+        page.locator(".cite-cut").tap()
+    tray = page.locator("#cut-tray")
+    assert tray.get_by_text("Notes", exact=True).is_visible()
+    assert tray.get_by_text(QUOTED, exact=True).is_visible()
+    assert page.evaluate("""() => ['prh-comment', 'prh-cut', 'prh-pending'].every(name => !CSS.highlights.has(name))"""), (
+        "WebKit must clear native paint while the Notes heading is visible")
+    tray.get_by_role("button", name="Close notes").tap()
+    assert page.evaluate("""q => [...(CSS.highlights.get('prh-cut') || [])].some(range =>
+      range.toString() === q && range.startContainer.parentElement.closest('main') !== null)""", QUOTED), (
+        "WebKit must restore native paint on the source after closing Notes")
+    assert hub.post("/anno-removed-undo", {"page": "alpha", "id": saved.value.json()["id"]})[0] == 200
     context.close()
 
 
@@ -265,12 +296,12 @@ def legacy(browser, name, hub, plans, fallback, width=1280):
     assert [x for x in page.evaluate(segments) if x[0] in ids] == [
         x for x in old.evaluate(segments) if x[0] in ids], (name, "pinned legacy paint after Remove")
     base.close()
+    page.evaluate("() => { sheet(''); document.activeElement.blur(); }")
     paint = """([id, fallback]) => fallback
       ? [...document.querySelectorAll('[data-anno-id="' + id + '"]')].map(s => s.textContent).join('')
       : [...(CSS.highlights.get('prh-comment') || [])].map(r => r.toString()).find(t => t.includes('selected passage'))"""
     assert page.evaluate(paint, [new["id"], fallback]) == QUOTED, (name, "overlap", fallback)
 
-    page.evaluate("() => { sheet(''); document.activeElement.blur(); }")
     long_paragraph = page.locator('[data-cite="md:a.md"] > p:last-child')
     long_paragraph.scroll_into_view_if_needed()
     long_paragraph.evaluate("""p => {
@@ -430,7 +461,10 @@ def main():
                         comment_scroll(browser, name, hub, plans, width)
                     landscape_cite(browser, name, hub)
                     core(browser, name, hub, plans)
-                    late_annotations(browser, name, hub, plans)
+                    for fallback in (False, True):
+                        late_annotations(browser, name, hub, plans, fallback)
+                    if name == "webkit":
+                        native_sheet_paint(browser, hub)
                     for width in (360, 1280):
                         legacy(browser, name, hub, plans, False, width)
                         legacy(browser, name, hub, plans, True, width)
