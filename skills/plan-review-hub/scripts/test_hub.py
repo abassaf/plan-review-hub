@@ -3336,7 +3336,7 @@ class InProcess(ProjectCase):
         denied = PermissionError(errno.EACCES, "Permission denied", named)
         unread = sys.modules["prh.state"].UnreadableReview()
         return (
-            (self.VERSION, "plan_dir", eio, 500, "could not read the plans", ""),
+            (self.VERSION, "plan_for_version", eio, 500, "could not read the plans", ""),
             (self.SUBMIT, "load_plans", denied, 400, str(denied), ""),
             (self.SUBMIT, "save_feedback", unread, 500, "could not read the saved review",
              "  [feedback] could not read the saved review\n"),
@@ -3490,6 +3490,56 @@ class InProcess(ProjectCase):
         self.assertEqual(status, 200)
         self.assertIn("/mock/a/-/good.html", page)
         self.assertEqual(page.count("<iframe "), 1)
+
+    def test_version_follows_hidden_documents_mockups_previews_and_review_snapshots(self):
+        write(self.plans, "a/plan.json", {
+            "kind": "review", "docs": ["docs/own.md", {"path": "a.txt", "after": ".review/a.txt"}],
+            "mockups": [{"file": "unused/../.mock/main.html"}],
+            "decisions": [{"id": "d", "options": [{"label": "Choice", "preview": "/.mock/choice.html"}]}]})
+        doc = write(self.plans, "a/.draft/own.md", "# Hidden document")
+        snap = write(self.plans, "a/.review/a.txt", "Review snapshot")
+        first = write(self.plans, "a/.mock/main.html", "<p>Main</p>")
+        choice = write(self.plans, "a/.mock/choice.html", "<p>Choice</p>")
+        os.symlink(".draft", os.path.join(self.plans, "a/docs"))
+        _, port = self.quiet_server()
+        _, _, page = fetch(port, "/plan/a")
+        for word in ("Hidden document", "Review snapshot", "/mock/a/-/.mock/choice.html"):
+            self.assertIn(word, page)
+        self.assertEqual(fetch(port, "/mock/a/-/.mock/main.html")[0], 200)
+        for path in (doc, snap, first, choice):
+            with self.subTest(path=os.path.basename(path)):
+                version = fetch(port, "/version?plan=a")[2]
+                old = read(path)
+                os.unlink(path)
+                removed = fetch(port, "/version?plan=a")[2]
+                self.assertNotEqual(removed, version)
+                write(os.path.dirname(path), os.path.basename(path), old + "\n")
+                added = fetch(port, "/version?plan=a")[2]
+                self.assertNotEqual(added, removed)
+                write(os.path.dirname(path), os.path.basename(path), old + "\nEdit")
+                self.assertNotEqual(fetch(port, "/version?plan=a")[2], added)
+
+    def test_version_ignores_unlisted_unreadable_and_non_regular_plan_files(self):
+        write(self.plans, "a/plan.json", {"docs": ["linked.md", "gone.md", "pipe.md", "no-read.md", "bad\0.md"]})
+        outside = write(self.root, "outside/doc.md", "Outside")
+        write(self.plans, "a/notes.md", "Unlisted")
+        unreadable = write(self.plans, "a/no-read.md", "Unreadable")
+        folder = os.path.join(self.plans, "a")
+        os.symlink(outside, os.path.join(folder, "linked.md"))
+        os.symlink("missing", os.path.join(folder, "gone.md"))
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(folder, "pipe.md"))
+        _, port = self.quiet_server()
+        can_deny = not hasattr(os, "geteuid") or os.geteuid() != 0
+        if can_deny:
+            os.chmod(unreadable, 0)
+        status, _, version = fetch(port, "/version?plan=a")
+        self.assertEqual(status, 200)
+        write(os.path.dirname(outside), "doc.md", "Changed outside")
+        write(folder, "notes.md", "Changed unlisted")
+        if can_deny:
+            os.utime(unreadable, None)
+        self.assertEqual(fetch(port, "/version?plan=a")[2], version)
 
     def test_contained_file_refuses_an_unencodable_name_during_realpath(self):
         markdown = sys.modules["prh.markdown"]
@@ -4481,6 +4531,10 @@ class HttpSmoke(unittest.TestCase):
     # ── live updates ──
 
     def test_version(self):
+        meta = os.path.join(self.root, "plans/alpha/plan.json")
+        plan = json.loads(read(meta))
+        plan["mockups"].append("mockups/c.html")
+        write(os.path.dirname(meta), "plan.json", plan)
         self.assertEqual(self.get("/version?plan=alpha", auth=False)[0], 401)
         version = self.get_json("/version?plan=alpha")["version"]
         self.assertRegex(version, r"^[0-9a-f]{12}$")

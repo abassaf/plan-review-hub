@@ -50,9 +50,25 @@ def file_security_headers(ext):
     return headers
 
 
-def mock_url(key, rel):
+def mock_relative(rel):
+    """The path the browser requests after removing dot segments from the iframe URL."""
     rel = str(rel).lstrip("/")
     if "\0" in rel:
+        return ""
+    parts = []
+    for part in rel.split("/"):
+        if part == "..":
+            if not parts:
+                return ""
+            parts.pop()
+        elif part != ".":
+            parts.append(part)
+    return "/".join(parts).rstrip("/")
+
+
+def mock_url(key, rel):
+    rel = mock_relative(rel)
+    if not rel:
         return ""
     try:
         return "/mock/" + urllib.parse.quote(key) + "/-/" + urllib.parse.quote(rel)
@@ -72,7 +88,7 @@ def resolve_mock_path(plan_dir, rel):
     if not _within(os.path.realpath(root), os.path.dirname(base)):  # strictly inside it
         return None
     full = contained_file(base, str(rel or ""))
-    if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES:
+    if not full or os.path.splitext(full)[1].lower() not in MOCK_TYPES or not os.access(full, os.R_OK):
         return None
     return full
 

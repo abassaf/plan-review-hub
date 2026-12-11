@@ -5,10 +5,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
+import urllib.parse
 
 from .config import CFG, REPO, _abs, read_text
 from .markdown import _within, md_file_to_html
+from .mockups import mock_url, resolve_mock_path
 from .state import state_dir
 
 
@@ -310,6 +313,7 @@ def _load_openspec(changes_dir):
         # infer title/tagline from proposal.md if not set
         proposal_path = os.path.join(cdir, "proposal.md")
         if "title" not in p or "tagline" not in p:
+            p["_infer_from_proposal"] = True
             proposal_text = ""
             if os.path.isfile(proposal_path) and _doc_in_plan(cdir, proposal_path):
                 try:
@@ -344,15 +348,18 @@ _parsed = functools.lru_cache(maxsize=256)(json.loads)  # by text, 16 KiB of UTF
 
 
 def plan_dir(key):
-    """find_plan(key)'s folder, for the version poll that every open plan sends every
-    few seconds. It reads the level's plan.json files as find_plan does, but parses
-    only text it has not seen before and builds no plans."""
+    """find_plan(key)'s folder."""
+    return (plan_for_version(key) or {}).get("_dir")
+
+
+def plan_for_version(key):
+    """Find just the polled plan, using the same metadata checks as find_plan."""
     hub_raw, sep, leaf = key.rpartition("/")
     segs = resolve_hub(hub_raw) if sep else ()
     if segs is None:
         return None
     if segs or CFG["source"] != "openspec":
-        dirs, listed = {}, False
+        plan, listed = None, False
         for name, pdir, is_hub in _entries(hub_plans_dir(segs)):
             if not is_hub:
                 try:
@@ -360,11 +367,12 @@ def plan_dir(key):
                     p = _metadata(_parsed(text) if len(text.encode("utf-8")) <= 16384 else json.loads(text))
                 except Exception:  # skipped, as _load_generic skips it
                     continue
-                dirs[p.get("id", name)] = pdir  # the last of an id wins, as in leaf_plans
+                if p.get("id", name) == leaf:  # the last of an id wins, as in leaf_plans
+                    plan = dict(_plan_containers(p), _dir=pdir)
             listed = True
         if listed or segs or CFG["source"] == "generic":
-            return dirs.get(leaf)
-    return (find_plan(key) or {}).get("_dir")  # the root's OpenSpec plans
+            return plan
+    return find_plan(key)  # the root's OpenSpec plans
 
 
 def file_version(st):
@@ -375,22 +383,46 @@ def file_version(st):
     return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
 
 
-def plan_version(plan_dir):
-    """Short hash of the names and file versions in a plan folder (dot files aside),
-    so an open page can tell that the plan changed without rendering it."""
-    seen = []
-    for root, dirs, files in os.walk(plan_dir):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-        for name in sorted(files):
-            if name.startswith("."):
-                continue
-            path = os.path.join(root, name)
+def plan_version(plan):
+    """Hash the plan's metadata and the local files its page can show."""
+    from .review import file_entries, snapshot_versions
+
+    pdir = plan["_dir"]
+    files = {}
+
+    def add(label, path):
+        if path:
             try:
                 st = os.stat(path)
-            except OSError:
-                continue
-            seen.append(f"{os.path.relpath(path, plan_dir)} {file_version(st)}")
-    return hashlib.sha1("\n".join(seen).encode("utf-8", "surrogateescape")).hexdigest()[:12]
+                if stat.S_ISREG(st.st_mode):
+                    files[label] = file_version(st)
+            except (OSError, ValueError):
+                pass
+
+    # plan.json may itself be linked, as in plan discovery.
+    add(("metadata", ""), os.path.join(pdir, "plan.json"))
+    docs = plan.get("docs", [])
+    if plan.get("_infer_from_proposal"):
+        docs = [*docs, "proposal.md"]
+    for name in docs:
+        if isinstance(name, str):
+            add(("doc", name), resolve_plan_doc(pdir, name))
+
+    def mockup(name):
+        rel = urllib.parse.unquote(mock_url("", name).partition("/-/")[2]) if name else ""
+        if rel:
+            add(("mock", rel), resolve_mock_path(pdir, rel))
+
+    for entry in plan.get("mockups", []):
+        mockup(entry.get("file") if isinstance(entry, dict) else entry)
+    for decision in plan.get("decisions", []):
+        for option in decision.get("options", []):
+            mockup(option.get("preview"))
+    if plan.get("kind") == "review":
+        for n, entry in enumerate(file_entries(plan)):
+            for side, st in snapshot_versions(pdir, entry):
+                files[("snapshot", n, side)] = file_version(st)
+    return hashlib.sha1(repr(sorted(files.items())).encode()).hexdigest()[:12]
 
 
 def plan_listing(pdir):
@@ -406,18 +438,25 @@ def _doc_in_plan(pdir, path):
     return _within(os.path.realpath(plan_listing(pdir)), folder) and _within(folder, os.path.realpath(path))
 
 
+def resolve_plan_doc(pdir, filename):
+    if not pdir or not isinstance(filename, str):
+        return None
+    try:
+        path = os.path.join(pdir, filename)
+        if _doc_in_plan(pdir, path) and os.path.isfile(path) and os.path.getsize(path) and os.access(path, os.R_OK):
+            return path
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def plan_doc_html(plan, filename):
     """A plan document rendered, or None if it is missing, empty or unreadable, or resolves
     outside its plan folder, or the entry is not a file name (a review plan's
     before/after entry, which only a review-mode page can show)."""
-    pdir = plan.get("_dir", "")
-    if not isinstance(filename, str):
-        return None
-    path = os.path.join(pdir, filename)
+    path = resolve_plan_doc(plan.get("_dir", ""), filename)
     try:
-        if not pdir or not os.path.isfile(path) or not os.path.getsize(path) or not _doc_in_plan(pdir, path):
-            return None
-        return md_file_to_html(path)
+        return md_file_to_html(path) if path else None
     except OSError:  # gone or not a regular file since a check, or undecodable: left out as missing
         return None
 

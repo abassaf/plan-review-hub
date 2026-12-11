@@ -18,7 +18,7 @@ import urllib.parse
 from . import VERSION, cookie_value
 from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
-                     load_research_docs, plan_dir, plan_version, resolve_hub, scoped_key)
+                     load_research_docs, plan_for_version, plan_version, resolve_hub, scoped_key)
 from .markdown import UnreadableDocument, hub_asset_file
 from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
@@ -329,14 +329,15 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         if path == "/version":
             failed = False
             try:
-                folder = plan_dir(params.get("plan", [""])[0])
+                plan = plan_for_version(params.get("plan", [""])[0])
+                version = plan_version(plan) if plan else None
             except OSError:  # an unreadable plans folder, say
                 failed = True
             if failed:  # replied to out here, as for /docs/
                 return self._json(500, {"ok": False, "error": "could not read the plans"})
-            if not folder:
+            if not version:
                 return self._json(404, {"ok": False, "error": "unknown plan"})
-            return self._json(200, {"version": plan_version(folder)})
+            return self._json(200, {"version": version})
 
         if path == "/feedback":
             # sub-hubs are not reviewable: a verdict left from before a plan became

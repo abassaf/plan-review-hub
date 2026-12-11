@@ -154,10 +154,12 @@ def _take(fh):
         count, read, last = count + chunk.count(b"\n"), read + len(chunk), chunk[-1:]
 
 
-def _load(pdir, rel):
+def _load(pdir, rel, take=None):
     """A snapshot's exact text (no newline translation), or (line count, stopped
     early) when it is too large to diff; None when rel is not a regular file inside
     the plan folder reached without a link, or is not UTF-8."""
+    if take is None:
+        take = _take
     parts = _parts(rel)
     if parts is None or not pdir:
         return None
@@ -169,12 +171,25 @@ def _load(pdir, rel):
         if folder[0] in (os.curdir, os.pardir):
             return None
         if _WALK:
-            data = _read_walk(listing, folder + parts, _take)
+            data = _read_walk(listing, folder + parts, take)
         else:
-            data = _read_checked(listing, folder + parts, _take, pdir)
+            data = _read_checked(listing, folder + parts, take, pdir)
         return data.decode("utf-8") if isinstance(data, bytes) else data
     except (OSError, ValueError):  # a path the file system can't take; not UTF-8
         return None
+
+
+def snapshot_versions(pdir, entry):
+    """Stats for the snapshots the review section reads."""
+    if entry.get("invalid") or entry["status"] in ("binary", "D"):
+        return ()
+    versions = []
+    for side in ("after",) if entry["status"] == "A" else ("after", "before"):
+        st = _load(pdir, entry.get(side), lambda fh: os.fstat(fh.fileno()))
+        if st is None:
+            return ()
+        versions.append((side, st))
+    return versions
 
 
 def snapshot(pdir, rel):

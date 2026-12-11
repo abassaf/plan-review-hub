@@ -256,7 +256,7 @@ def render_plan(plan, plans, theme_css, segments=()):
     pid = plan["id"]
     key = scoped_key(segments, pid)
     # taken before any document is read, so an edit made while rendering still shows
-    version = plan_version(plan["_dir"])
+    version = plan_version(plan)
     progress = get_progress()
     fb = get_feedback(key)
     rev = review_rev(fb)  # /submit refuses the form once another review replaces this one
