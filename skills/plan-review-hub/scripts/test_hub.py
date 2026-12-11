@@ -3694,6 +3694,57 @@ assert plan_version(plan) != before
         os.unlink(art)
         self.assertEqual(fetch(port, "/version?plan=a")[2], version)
 
+    def swap_asset_during_read(self, replacement):
+        asset = write(self.root, "assets/i.svg", SVG)
+        _, port = self.quiet_server()
+        self.assertEqual(fetch(port, "/hub-assets/i.svg")[0], 200)
+        real_open = os.open
+        swapped, opened = [], []
+
+        def swap_before_open(path, flags, *args, **kwargs):
+            candidate = path == "i.svg" and kwargs.get("dir_fd") is not None
+            if candidate and not swapped:
+                os.replace(replacement, asset)
+                swapped.append(asset)
+            fd = real_open(path, flags, *args, **kwargs)
+            if candidate:
+                opened.append(os.fstat(fd))
+            return fd
+
+        with mock.patch.object(os, "open", swap_before_open):
+            self.assertEqual(fetch(port, "/hub-assets/i.svg")[0], 404)
+        self.assertEqual(swapped, [asset])
+        return opened
+
+    @unittest.skipUnless(os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"),
+                         "needs descriptor-relative no-follow opens")
+    def test_asset_file_swapped_for_an_outside_link_is_never_opened(self):
+        outside = write(self.root, "outside/i.svg", SVG)
+        replacement = os.path.join(self.root, "replacement.svg")
+        os.symlink(outside, replacement)
+        self.assertEqual(self.swap_asset_during_read(replacement), [])
+
+    @unittest.skipUnless(os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"),
+                         "needs descriptor-relative no-follow opens")
+    def test_asset_file_swapped_for_a_different_regular_file_is_refused(self):
+        replacement = write(self.root, "assets/replacement.svg", SVG + "\n")
+        st = os.stat(replacement)
+        opened = self.swap_asset_during_read(replacement)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(os.path.samestat(opened[0], st))
+
+    def test_version_follows_a_retargeted_asset_directory_link(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/first/i.svg", SVG)
+        write(self.root, "assets/second/i.svg", SVG + "\n")
+        link = os.path.join(self.root, "assets/current")
+        os.symlink("first", link)
+        _, port = self.quiet_server()
+        before = fetch(port, "/version?plan=a")[2]
+        os.unlink(link)
+        os.symlink("second", link)
+        self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
     def test_metadata_that_is_no_file_is_never_opened(self):
         # opening a FIFO waits for a writer: optional OpenSpec metadata like that is passed over
