@@ -11,7 +11,7 @@ import re
 
 from .config import CFG, REPO, _abs, read_text
 from .loader import hub_title, hub_url
-from .state import hub_id
+from .state import hub_id, state_dir
 
 
 # ─── theming ───────────────────────────────────────────────────────────────────
@@ -219,12 +219,16 @@ def asset_url(name):
         return f"/assets/{name}?v={hashlib.sha1(f.read()).hexdigest()[:8]}"
 
 
+STATE_UNAVAILABLE = "Notes and verdicts cannot be saved. The hub's state folder is unavailable."
+
+
 def page_hub_id():
     try:
-        return hub_id()
+        identity = hub_id()
     except OSError:
         print("  [state] could not load or create the hub identity")
         return ""
+    return identity if os.access(state_dir(), os.W_OK) else ""
 
 
 def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode="full",
@@ -236,8 +240,8 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
     hub = html.escape(CFG.get('title') or 'Plan Review Hub')
     identity = page_hub_id() if hub_identity is None else hub_identity
     notice = ("" if identity else
-              "<p class='alert alert-warning' role='status'>Notes and verdicts cannot be saved. "
-              "The hub's state folder is unavailable.</p>")
+              "<p class='alert alert-warning' role='status' style='margin-inline:var(--space-4)'>"
+              f"{STATE_UNAVAILABLE}</p>")
     annotations = bool(page_key and identity)
     menu_btn = ("<button class='btn btn-ghost btn-icon menu' type='button' data-sheet='outline' "
                 f"aria-pressed='false' aria-label='Outline'>{icon('menu')}</button>") if menu else ""

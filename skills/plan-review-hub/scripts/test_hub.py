@@ -3343,10 +3343,13 @@ class InProcess(ProjectCase):
                     status, _, body = fetch(port, path)
                     self.assertEqual(status, 200)
                     self.assertIn(text, body)
-                    self.assertIn("Notes and verdicts cannot be saved", body)
+                    self.assertRegex(body, r"<p class='alert alert-warning'[^>]*"
+                                           r"style='margin-inline:var\(--space-4\)'>"
+                                           r"Notes and verdicts cannot be saved")
                     self.assertIn('data-hub=""', body)
                     if "/plan/" in path:
-                        self.assertIn("<fieldset class='fs' disabled>", body)
+                        self.assertRegex(body, r"<fieldset class='fs' disabled[^>]*style='[^']*opacity:")
+                        self.assertRegex(body, r"<div id='receipt'[^>]*>Notes and verdicts cannot be saved")
                     self.assertNotIn("data-sheet='cut-tray'", body)
                     self.assertNotIn('data-sheet="cut-tray"', body)
                     self.assertNotIn("/assets/sync.js", body)
@@ -3359,6 +3362,28 @@ class InProcess(ProjectCase):
                                      (500, {"ok": False, "error": "could not save"}))
         self.assertFalse(os.path.exists(self.state))
         self.assertNotIn("Notes and verdicts cannot be saved", fetch(port, "/plan/alpha")[2])
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                     "needs Unix directory permissions")
+    def test_existing_read_only_state_keeps_the_plan_readable(self):
+        write(self.plans, "alpha/plan.json", {"title": "Alpha plan"})
+        _, port = self.quiet_server()
+        path = "/plan/alpha"
+        self.assertRegex(fetch(port, path)[2], r'data-hub="[0-9a-f]{16}"')
+        os.chmod(self.state, 0o555)
+        try:
+            status, _, page = fetch(port, path)
+            self.assertEqual(status, 200)
+            self.assertIn("Alpha plan", page)
+            self.assertRegex(page, r"<div id='receipt'[^>]*>Notes and verdicts cannot be saved")
+            self.assertNotIn("/assets/sync.js", page)
+            for route, body in (("/submit", self.SUBMIT[2]),
+                                ("/anno-feedback-add", "page=alpha&comment=a+note")):
+                status, _, reply = fetch(port, route, "POST", body=body)
+                self.assertEqual((status, json.loads(reply)), (500, {"ok": False, "error": "could not save"}))
+        finally:
+            os.chmod(self.state, 0o700)
+        self.assertNotIn("Notes and verdicts cannot be saved", fetch(port, path)[2])
 
     def test_a_submit_that_cannot_read_the_hub_id_is_answered(self):
         write(self.plans, "alpha/plan.json", {})
