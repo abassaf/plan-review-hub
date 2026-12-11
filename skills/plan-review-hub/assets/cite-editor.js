@@ -4,7 +4,7 @@ const CiteEditor = (() => {
   const target = t => t === form.notes ? 'notes' : 'decisionNotes.' + t.name.slice(9);
   const byTarget = new Map(fields.map(t => [target(t), t]));
   const prior = new Map();
-  let citations = {}, published = {}, seq = 0, publishedSeq = 0, focused;
+  let citations = {}, published = {}, seq = 0, publishedSeq = 0, focused, rich;
   const sameAnchor = (a, b) => b && Object.keys(a).every(k => a[k] === b[k]);
   const validCite = (id, c) => Anchors.id(id) && Anchors.fields(c, ['anchor', 'label', 'target', 'at']) &&
     Anchors.valid(c.anchor) && Anchors.text(c.label, 320) && Anchors.normalise(c.label) === c.label &&
@@ -79,6 +79,7 @@ const CiteEditor = (() => {
       form.notes.value += '\n' + v.decisionNotes[k];
     }
     init(v, moved, replace);
+    for (const f of fields) paint(f);
     form.onchange?.();
   }
   function nextId() {
@@ -87,10 +88,27 @@ const CiteEditor = (() => {
     if (n < 999999) return 'c' + (seq = n + 1);
   }
   function put(field, id, c, text) {
-    const at = field === focused ? field.selectionStart : field.value.length;
+    const at = field === focused ? rich?.caret(field) ?? field.selectionStart : field.value.length;
     field.setRangeText(text, at, at, 'end');
     refresh(field);
     citations[id] = {...c, target: target(field), at};
+    paint(field, at + text.length);
+    field.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+  function paint(field, caret) {
+    rich?.paint(field, Object.entries(citations).filter(([, c]) => c.target === target(field)), caret);
+  }
+  function focus(field) {
+    if (!rich?.focus(field)) field.focus();
+  }
+  function accept(field, text, positions) {
+    field.value = text;
+    prior.set(field, field.value);
+    for (const [id, c] of Object.entries(citations)) {
+      if (c.target !== target(field)) continue;
+      if (positions.has(id)) c.at = positions.get(id);
+      else delete citations[id];
+    }
     field.dispatchEvent(new Event('input', {bubbles: true}));
   }
   function insert({anchor, label}, keyboard) {
@@ -105,7 +123,7 @@ const CiteEditor = (() => {
     getSelection().removeAllRanges();
     sheet('review');
     put(field, id, {anchor, label}, text);
-    field.focus();
+    focus(field);
     if (fields.length < 2) { CitePage.message('Citation added'); return; }
     const move = el('select', 'input cite-move');
     move.setAttribute('aria-label', 'Move citation');
@@ -125,9 +143,10 @@ const CiteEditor = (() => {
       const raw = field.value.slice(t.at, t.end);
       field.setRangeText('', t.at, t.end);
       refresh(field);
+      paint(field, t.at);
       put(to, id, c, raw);
       notice.hidden = true;
-      to.focus();
+      focus(to);
     };
     if (keyboard) move.focus();
   }
@@ -151,5 +170,12 @@ const CiteEditor = (() => {
   }
   addEventListener('hashchange', fragment);
   if (location.hash.startsWith('#cite=')) setTimeout(fragment, 0);
-  return {fill};
+  return {fill, accept, use(editor) {
+    rich = editor;
+    citeLock = rich.lock;
+    for (const field of fields) {
+      rich.attach(field, () => { focused = field; });
+      paint(field);
+    }
+  }};
 })();

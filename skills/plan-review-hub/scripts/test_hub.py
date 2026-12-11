@@ -439,10 +439,10 @@ class DesignSystem(unittest.TestCase):
         self.assertLessEqual(sum(review.values()), 10000, review)
         # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
-        for asset, cap in (("anchors.js", 15000), ("anno-anchors.js", 6500), ("cite-editor.js", 7500), ("cite.css", 3000)):
+        for asset, cap in (("anchors.js", 15000), ("anno-anchors.js", 6500), ("cite-chips.js", 8000), ("cite-editor.js", 9000), ("cite.css", 3000)):
             self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, asset)), cap, asset)
         self.assertEqual(sorted(os.listdir(ASSETS)),
-                         ["anchors.js", "anno-anchors.js", "card.css", "cite-editor.js", "cite.css", "hub.css", "hub.js",
+                         ["anchors.js", "anno-anchors.js", "card.css", "cite-chips.js", "cite-editor.js", "cite.css", "hub.css", "hub.js",
                           "review.css", "review.js", "sync.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
@@ -992,11 +992,11 @@ class PageFrame(ProjectCase):
             # after hub.js, whose names it uses
             expected = ["hub.js", "anchors.js"]
             if view == "plan":
-                expected.append("cite-editor.js")
+                expected.extend(("cite-editor.js", "cite-chips.js"))
             self.assertEqual(tags(page), [*expected, "anno-anchors.js", "sync.js"], view)
         # a frontmatter card changes neither (#47)
         write(self.plans, "x/a.md", FrontmatterCard.NOTE)
-        for page, editor in ((serve.render_plan(plans[0], plans, ""), ["cite-editor.js"]),
+        for page, editor in ((serve.render_plan(plans[0], plans, ""), ["cite-editor.js", "cite-chips.js"]),
                              (pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, ""), [])):
             self.assertEqual((page.count(CARD), tags(page)), (1, ["hub.js", "anchors.js", *editor, "anno-anchors.js", "sync.js"]))
         for view, page in (("index", serve.render_index(plans, "")),
@@ -4480,7 +4480,7 @@ class HttpSmoke(unittest.TestCase):
         urls = re.findall(r'(?:href|src)="(/assets/[a-z-]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
         self.assertEqual([u.split("?")[0] for u in urls],
                          ["/assets/hub.css", "/assets/cite.css", "/assets/hub.js", "/assets/anchors.js",
-                          "/assets/cite-editor.js", "/assets/anno-anchors.js", "/assets/sync.js"])
+                          "/assets/cite-editor.js", "/assets/cite-chips.js", "/assets/anno-anchors.js", "/assets/sync.js"])
         for url in urls:
             self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
         for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):

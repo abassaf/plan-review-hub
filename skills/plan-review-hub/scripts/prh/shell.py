@@ -232,7 +232,7 @@ def page_shell(title, crumbs_html, body_html, theme_css, page_key="", anno_mode=
     if page_key:
         scripts.append("anchors.js")
         if bar:
-            scripts.append("cite-editor.js")
+            scripts.extend(("cite-editor.js", "cite-chips.js"))
         scripts.extend(("anno-anchors.js", "sync.js"))
     if review:
         scripts.append("review.js")

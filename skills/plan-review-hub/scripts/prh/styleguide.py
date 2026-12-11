@@ -71,6 +71,12 @@ def _components(theme):
   <button class='btn btn-sm btn-destructive' type='button'>{icon('x')}Cut</button></div></div>"""),
         _part("Tooltip", "<p><span class='tooltip' style='display:inline-block'>"
                          "<span class='anno-tip-kind'>Feedback</span>Who owns the audit?</span></p>"),
+        _part("Selection actions", """<div class='cite-toolbar' role='toolbar' aria-label='Example selection actions'>
+  <button class='btn btn-sm btn-ghost' type='button'>Comment</button>
+  <button class='btn btn-sm btn-ghost' type='button'>Cite</button>
+  <button class='btn btn-sm btn-ghost cite-cut' type='button'>Cut</button></div>"""),
+        _part("Inline citation", """<span class='cite-chip'><button class='cite-chip-button' type='button'>
+  Proposal › Rollout · “Keep the original setting for the first release.”</button></span>"""),
         _part("Toast", """<div class='popover toast' role='status' style='max-width:420px'><span>This plan was updated by the agent</span>
   <span class='spacer'><button class='btn btn-sm' type='button'>Reload</button>
   <button class='btn btn-sm btn-outline' type='button'>Later</button></span>
@@ -112,4 +118,5 @@ def render_styleguide(theme_css):
   </div>
   <div class='sg'>{panes}</div>
 </main>"""
-    return page_shell("Style guide", crumbs(("Hub", "/"), ("Style guide", None)), body, theme_css)
+    return page_shell("Style guide", crumbs(("Hub", "/"), ("Style guide", None)), body, theme_css,
+                      cite_samples=True)

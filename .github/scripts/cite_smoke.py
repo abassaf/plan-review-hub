@@ -181,6 +181,47 @@ def legacy(browser, name, hub, plans, fallback):
     assert not errors, (name, errors)
     context.close()
 
+
+
+def rich(browser, name, hub, plans):
+    write_doc(plans)
+    context = browser.new_context(viewport={"width": 360, "height": 740})
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    navigate(page, hub)
+    field = page.locator("textarea[name=decnote__d1]")
+    page.evaluate("() => sheet('review')")
+    field.fill("Use this reference: ")
+    add_cite(page, QUOTED)
+    chip = page.locator("textarea[name=decnote__d1] + .cite-composer .cite-chip")
+    chip.wait_for()
+    assert "(#cite=c3)" in field.input_value(), name
+
+    page.reload()
+    page.evaluate("() => sheet('review')")
+    page.get_by_text("Unsent draft from", exact=False).wait_for()
+    chip.get_by_role("button").click()
+    page.get_by_role("button", name="Go to source").click()
+    page.wait_for_function("Boolean(CSS.highlights?.get('prh-cite') || document.querySelector('.cite-pulse'))")
+    page.evaluate("() => sheet('review')")
+    composer = page.locator("textarea[name=decnote__d1] + .cite-composer")
+    composer.focus()
+    page.evaluate("""() => {
+      const node = document.querySelector('textarea[name=decnote__d1] + .cite-composer .cite-chip');
+      const r = new Range();
+      r.setStartAfter(node); r.collapse(true);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+    }""")
+    page.keyboard.press("Backspace")
+    assert chip.count() == 0 and field.input_value() == "Use this reference: ", name
+    page.keyboard.insert_text("Typed text")
+    assert field.input_value() == "Use this reference: Typed text", name
+    submit(page)
+    assert not errors, (name, errors)
+    context.close()
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", choices=("chromium", "webkit"))
@@ -195,6 +236,7 @@ def main():
                     core(browser, name, hub, plans)
                     legacy(browser, name, hub, plans, False)
                     legacy(browser, name, hub, plans, True)
+                    rich(browser, name, hub, plans)
                 finally:
                     browser.close()
                     hub.stop()

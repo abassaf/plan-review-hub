@@ -19,3 +19,13 @@
   .cite-toolbar .btn{flex:1;min-height:44px;padding:0 4px}
   .kp-comment{font-size:16px}
 }
+.cite-composer{min-height:5em;padding:8px 10px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card);border:1px solid var(--input);border-radius:var(--radius-sm)}
+.cite-composer[contenteditable="false"]{opacity:.7}
+.cite-chip{display:inline-flex;vertical-align:middle;max-width:100%;border:1px solid var(--border);border-radius:999px;background:var(--secondary)}
+.cite-chip-changed{border-color:var(--warning)}
+.cite-chip-button{background:transparent;border:0;padding:2px 9px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.cite-dialog{width:min(32rem,calc(100% - 24px));max-height:85dvh}
+.cite-dialog blockquote{margin:8px 0 16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40dvh;overflow:auto}
+.cite-dialog-actions{display:flex;gap:8px;flex-wrap:wrap}
+.cite-changed{color:var(--warning)}
+.cite-move{max-width:100%}
