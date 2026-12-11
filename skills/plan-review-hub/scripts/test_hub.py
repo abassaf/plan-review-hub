@@ -2987,15 +2987,15 @@ class InProcess(ProjectCase):
         doc = write(self.plans, "a/doc.md", "# Doc\n\nDoc words.\n")
         write(self.plans, "a/other.md", "# Other\n\nOther words.\n")
         address = self.quiet_server()
-        getsize, removed = os.path.getsize, []
+        real_stat, removed = os.stat, []
 
-        def remove_then_size(path):
-            if path == doc:
+        def remove_then_stat(path, *args, **kwargs):
+            if path == doc and not removed:
                 os.unlink(path)
                 removed.append(path)
-            return getsize(path)
+            return real_stat(path, *args, **kwargs)
 
-        with mock.patch.object(os.path, "getsize", remove_then_size):
+        with mock.patch.object(os, "stat", remove_then_stat):
             status, page = self.get_page(address, "/plan/a")
         self.assertEqual((status, removed), (200, [doc]))
         self.assertIn("Other words.", page)

@@ -405,9 +405,12 @@ def plan_version(plan):
     docs = plan.get("docs", [])
     if plan.get("_infer_from_proposal"):
         docs = [*docs, "proposal.md"]
-    for name in docs:
-        if isinstance(name, str):
-            add(("doc", name), resolve_plan_doc(pdir, name))
+    folder = _plan_folder(pdir) if docs else None
+    if folder:
+        for name in docs:
+            doc = resolve_plan_doc(pdir, name, folder=folder)
+            if doc:
+                files[("doc", name)] = file_version(doc[1])
 
     def mockup(name):
         rel = urllib.parse.unquote(mock_url("", name).partition("/-/")[2]) if name else ""
@@ -444,17 +447,27 @@ def plan_listing(pdir):
 def _doc_in_plan(pdir, path):
     """True when a plan's document, links resolved, is inside its plan folder, and
     that folder inside the directory the plan is listed from, as for mockups."""
+    folder = _plan_folder(pdir)
+    return folder and _within(folder, os.path.realpath(path))
+
+
+def _plan_folder(pdir):
     folder = os.path.realpath(pdir)
-    return _within(os.path.realpath(plan_listing(pdir)), folder) and _within(folder, os.path.realpath(path))
+    return folder if _within(os.path.realpath(plan_listing(pdir)), folder) else None
 
 
-def resolve_plan_doc(pdir, filename):
+def resolve_plan_doc(pdir, filename, *, folder=None):
+    """Path and stat for a plan document the page can read."""
     if not pdir or not isinstance(filename, str):
         return None
     try:
+        filename.encode("utf-8")
+        folder = folder or _plan_folder(pdir)
         path = os.path.join(pdir, filename)
-        if _doc_in_plan(pdir, path) and os.path.isfile(path) and os.path.getsize(path) and os.access(path, os.R_OK):
-            return path
+        if folder and _within(folder, os.path.realpath(path)):
+            st = os.stat(path)
+            if stat.S_ISREG(st.st_mode) and st.st_size and os.access(path, os.R_OK):
+                return path, st
     except (OSError, ValueError):
         pass
     return None
@@ -464,9 +477,9 @@ def plan_doc_html(plan, filename):
     """A plan document rendered, or None if it is missing, empty or unreadable, or resolves
     outside its plan folder, or the entry is not a file name (a review plan's
     before/after entry, which only a review-mode page can show)."""
-    path = resolve_plan_doc(plan.get("_dir", ""), filename)
+    doc = resolve_plan_doc(plan.get("_dir", ""), filename)
     try:
-        return md_file_to_html(path) if path else None
+        return md_file_to_html(doc[0]) if doc else None
     except OSError:  # gone or not a regular file since a check, or undecodable: left out as missing
         return None
 
