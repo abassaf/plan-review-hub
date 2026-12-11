@@ -196,13 +196,16 @@ def run_bench() -> None:
 
 
 def fetch_json(url: str) -> object:
-    with urllib.request.urlopen(url, timeout=3) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return json.loads(fetch_text(url))
 
 
 def fetch_text(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=3) as response:
-        return response.read().decode("utf-8")
+    try:
+        with urllib.request.urlopen(url, timeout=3) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
 
 
 def smoke_server() -> None:
@@ -249,9 +252,8 @@ def smoke_server() -> None:
             try:
                 fetch_text(base + probe)
             except urllib.error.HTTPError as exc:
-                with exc:
-                    if exc.code == 404:
-                        continue
+                if exc.code == 404:
+                    continue
             raise CheckError(f"Smoke {probe} did not return 404 (path traversal)")
         with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
             sock.sendall(b"GET /assets/x\x00y HTTP/1.1\r\nHost: x\r\n\r\n")

@@ -5744,27 +5744,45 @@ class Runner(unittest.TestCase):
         # without a ResourceWarning still have to pass the same check.
         done = subprocess.run([sys.executable, "-W", "error::ResourceWarning", "-c", """
 import urllib.error
+import urllib.parse
 import urllib.request
 import validate_skill
 
 errors = []
 urlopen = urllib.request.urlopen
 
-def track_errors(*args, **kwargs):
+def track_errors(url, **kwargs):
+    parts = urllib.parse.urlsplit(url)
+    if parts.path == failed_probe:
+        url = parts._replace(path="/missing-smoke-probe").geturl()
     try:
-        return urlopen(*args, **kwargs)
+        return urlopen(url, **kwargs)
     except urllib.error.HTTPError as error:
         errors.append(error)
         raise
 
 urllib.request.urlopen = track_errors
+failed_probe = None
 status = validate_skill.main()
-if not status:
+if status:
+    raise SystemExit(status)
+
+def count_open():
     unclosed = sum(not error.fp.closed for error in errors)
     errors.clear()
-    if unclosed:
-        raise SystemExit(f"Smoke left {unclosed} HTTPError responses open")
-raise SystemExit(status)
+    return unclosed
+
+unclosed = {"asset probes": count_open()}
+for failed_probe in ("/healthz", "/", "/plan/api-versioning", "/audit/operator-precedence-sweep"):
+    try:
+        validate_skill.smoke_server()
+    except urllib.error.HTTPError as error:
+        assert error.code == 404
+    else:
+        raise AssertionError(f"Failing {failed_probe} did not raise HTTPError")
+    unclosed[failed_probe] = count_open()
+if any(unclosed.values()):
+    raise SystemExit(f"Smoke left HTTPError responses open: {unclosed}")
 """, "--smoke", "--no-tests"], cwd=HERE, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertNotIn("ResourceWarning", done.stderr)
