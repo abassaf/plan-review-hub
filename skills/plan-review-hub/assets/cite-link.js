@@ -46,8 +46,8 @@ if (typeof document !== 'undefined') {
   const copy = ({anchor}) => {
     const hash = CiteLinks.encode(HUB, PAGE, anchor);
     if (!hash) return CitePage.message(form ? 'Use Cite to save this passage' : 'This passage is too large for a link');
-    const url = new URL(location.href);
-    url.search = '';
+    const url = new URL(location.origin);
+    url.pathname = location.pathname;
     url.hash = hash;
     const link = url.href;
     hidePop();

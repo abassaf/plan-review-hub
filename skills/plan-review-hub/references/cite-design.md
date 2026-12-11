@@ -416,7 +416,7 @@ The owner-approved cap is 51,642 B, a 1,000 B margin within the 60,000 B ceiling
 | `anno-anchors.js`, new | 5,486 | 6,500 B. Annotation painting, replay and popup restoration |
 | `cite-editor.js`, new | 8,055 | 9,000 B. Form targeting, plain-token insertion, draft reconciliation and saved links |
 | `cite-chips.js`, new | 6,875 | 8,000 B. The inline editor and chip dialogue |
-| `cite-link.js`, new | 3,090 | 3,500 B. Copy link, fragment validation and HTTP fallback |
+| `cite-link.js`, new | 3,109 | 3,500 B. Copy link, fragment validation and HTTP fallback |
 | `cite.css`, new | 2,339 | 3,000 B. Annotation pages and style guide |
 
 The shared cap replaces the former 50,400 B. The Phase A allowances for
@@ -444,11 +444,11 @@ card caps.
 |---|---:|---|---:|
 | Top index | 9,167 | — | 48,341 |
 | Nested index | 7,004 | — | 48,341 |
-| Plan | 19,914 | `cite.css`, `anchors.js`, `cite-editor.js`, `cite-chips.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 105,945 |
-| Nested plan | 19,529 | Same files as a plan | 105,945 |
-| Review plan with a card | 13,833 | Plan files plus `review.css`, `review.js`, `card.css` | 111,886 |
-| Research with a card | 8,982 | `card.css`, `cite.css`, `anchors.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 91,502 |
-| Audit | 8,358 | `cite.css`, `anchors.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 91,015 |
+| Plan | 19,914 | `cite.css`, `anchors.js`, `cite-editor.js`, `cite-chips.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 105,964 |
+| Nested plan | 19,529 | Same files as a plan | 105,964 |
+| Review plan with a card | 13,833 | Plan files plus `review.css`, `review.js`, `card.css` | 111,905 |
+| Research with a card | 8,982 | `card.css`, `cite.css`, `anchors.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 91,521 |
+| Audit | 8,358 | `cite.css`, `anchors.js`, `anno-anchors.js`, `cite-link.js`, `sync.js` | 91,034 |
 | Style guide | 30,245 | `cite.css` | 50,680 |
 | Authenticated 404 | 5,247 | — | 48,341 |
 | Sign-in error, data routes and sandboxed mockup documents | Content-dependent | No hub bundles | 0 |
