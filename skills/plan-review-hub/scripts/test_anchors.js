@@ -1,0 +1,89 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const A = require('../assets/anchors.js');
+
+const key = 'md:proposal.md';
+const take = (s, q, nth = 0) => {
+  const start = [...A.matches(s, q)][nth];
+  return A.capture(key, s, start, start + q.length, '');
+};
+
+test('a remaining list item cannot inherit the deleted first item’s context', () => {
+  const intro = 'Intro line that ends here.';
+  const item = 'Confirm the rollback plan with the on-call engineer';
+  const s = [intro, item, item, item].join(' ');
+  const q = 'rollback plan', a = take(s, q);
+  assert.equal(a.apart, false);
+  assert.deepEqual(A.resolve(s, a), [a.start, a.end]);
+  assert.equal(A.resolve([intro, item, item].join(' '), a), null);
+});
+
+test('distinct clips on both sides permit relocation and block reused offsets', () => {
+  const first = 'a'.repeat(40) + 'quote' + 'b'.repeat(40);
+  const second = 'c'.repeat(40) + 'quote' + 'd'.repeat(40);
+  const s = first + ' ' + second;
+  const a = take(s, 'quote');
+  assert.equal(a.apart, true);
+  assert.deepEqual(A.resolve('extra ' + s, a), [a.start + 6, a.end + 6]);
+  assert.equal(A.resolve(second, a), null);
+  assert.equal(A.resolve(s + ' ' + first, a), null);
+  assert.equal(A.resolve(s + ' ' + 'a'.repeat(40) + 'quote' + 'z'.repeat(40), a), null);
+});
+
+test('anchor contract enforces UTF-16, clipped headings and the full limit', () => {
+  const s = '前'.repeat(31) + '😀' + 'quote' + ' after';
+  const a = A.capture(key, s, 33, 38, '字'.repeat(2001));
+  assert.equal(a.section, '字'.repeat(255) + '…');
+  assert.equal(a.prefix.length, 32);
+  assert.ok(A.valid(a));
+  assert.equal(A.valid({...a, exact: '\ud800uote'}), false);
+  assert.ok(take('a'.repeat(8000), 'a'.repeat(8000)));
+  assert.equal(take('a'.repeat(8001), 'a'.repeat(8001)), null);
+  assert.equal(A.normalise('\u0085a\u001c\ufeff\u200b\u0085'), 'a\u001c\ufeff\u200b');
+});
+
+test('a token offset counts astral characters and lone surrogates in plain notes', () => {
+  const text = '😀\ud800[label\\[a\\]](#cite=c1)';
+  assert.deepEqual([...A.tokens(text)].map(x => [x.id, x.at]), [['c1', 3]]);
+  for (const sep of ['\r', '\u2028', '\u2029']) assert.equal([...A.tokens('[x' + sep + '](#cite=c1)')].length, 0);
+});
+
+test('shared anchor and token contract', () => {
+  const fixture = require('./testdata/anchor_cases.json');
+  for (const {name, valid, set = {}, drop = []} of fixture.anchors) {
+    const a = {...fixture.base};
+    for (const [k, v] of Object.entries(set)) a[k] = v && typeof v === 'object' && v.repeat ? v.repeat.repeat(v.count) : v;
+    for (const key of drop) delete a[key];
+    assert.equal(Boolean(A.valid(a)), valid, name);
+  }
+  for (const {name, text, expected} of fixture.tokens) {
+    assert.deepEqual([...A.tokens(text)].map(x => [x.id, x.at]), expected, name);
+  }
+});
+
+test('every short single splice avoids other untouched capture-time occurrences', () => {
+  let level = [''];
+  const words = [...level];
+  for (let n = 1; n <= 6; n++) {
+    level = level.flatMap(s => [s + 'a', s + 'b']);
+    words.push(...level);
+  }
+  for (const word of words.slice(1)) {
+    const v = A.rev(word);
+    for (let start = 0; start < word.length; start++) for (let end = start + 1; end <= word.length; end++) {
+      const a = A.capture(key, word, start, end, '', v);
+      const other = [...A.matches(word, a.exact)].filter(i => i !== start);
+      if (!other.length) continue;
+      for (let lo = 0; lo <= word.length; lo++) for (let hi = lo; hi <= word.length; hi++) {
+        for (const put of words.slice(0, 7)) {
+          const after = word.slice(0, lo) + put + word.slice(hi), hit = A.resolve(after, a);
+          if (!hit || after === word) continue;
+          for (const i of other) {
+            if (i + a.exact.length <= lo) assert.notEqual(hit[0], i);
+            if (i >= hi) assert.notEqual(hit[0], i + put.length - hi + lo);
+          }
+        }
+      }
+    }
+  }
+});

@@ -212,7 +212,9 @@ evaluateSelection = t => {
   evaluate(t);
   const d = parse(P);
   if (!d || t?.closest?.('.toasts')) return;
-  if (snap && !POP.hidden && snap.srckey === d.s.srckey && snap.text === d.s.text && snap.gstart === d.s.gstart) COMMENT.value ||= d.t;
+  if (snap && !POP.hidden && snap.srckey === d.s.srckey && snap.text === d.s.text && snap.gstart === d.s.gstart) {
+    COMMENT.value ||= d.t; CitePage.openComment(false);
+  }
   // set aside; a slot that cannot be removed is its own card
   else if (del(P) || !POP.hidden) lose(d.s.text, d.t);
 };
@@ -249,20 +251,10 @@ drain();
 
 if (form) {
   const submit = form.onsubmit, rec = kept.get(D), d = parse(D);
-  const receipt = byId('receipt'), lock = off => { for (const f of form.elements) f.disabled = off; };
+  const receipt = byId('receipt'), lock = off => { for (const f of form.elements) f.disabled = off; citeLock?.(off); };
   // shown: the saved review's rev; main moves the form's own on a conflict
   let shown = form.rev.value, base = d ? d.base : shown;
-  const fill = v => {
-    for (const f of form.elements) {
-      const n = f.name;
-      if (f.type === 'radio') f.checked = f.value === (n === 'verdict' ? v.verdict : v.decisions[n.slice(5)]);
-      else if (n.startsWith('decnote__')) f.value = v.decisionNotes[n.slice(9)] || '';
-      else if (n in v) f.value = v[n];
-    }
-    // text for a decision the plan no longer has
-    for (const k in v.decisionNotes) if (!form['decnote__' + k]) form.notes.value += '\n' + v.decisionNotes[k];
-    form.onchange?.();
-  };
+  const {fill} = CiteEditor;
   // base: the saved review the text was written against
   keep = () => {
     if (form.notes.disabled) return;
@@ -285,7 +277,7 @@ if (form) {
       lock(true);
       say(' err', 'You have an unsent draft from ' + at + ', written before the review shown here was saved. ',
         btn('Show my draft', 'btn btn-sm', () => {
-          lock(false); fill(d.v); say('');
+          lock(false); fill(d.v, true); say('');
           form.querySelector('[type=submit]').textContent = 'Replace the saved review';
         }), ' ', btn('Discard the draft from ' + at, 'btn btn-sm btn-outline', drop));
     }

@@ -13,8 +13,9 @@ The outline's read checkbox keeps `data-doc="doc-N"` for navigation. Reuse
 `slugify` and `heading_ids` for the outline and heading labels. Keep the
 page-wide `data-srckey` container for legacy offsets and log ownership.
 
-The renderer adds `data-cite` to each existing root, with an opaque key scoped
-to the current page. Build the lookup from these renderer-owned elements.
+Mark each existing root with `data-cite`, an opaque key scoped to the
+current page. Build the lookup from renderer-owned elements. For review
+files the page script derives the key from the existing side root.
 A key shared by multiple roots is ineligible.
 
 | Content | Key and existing root |

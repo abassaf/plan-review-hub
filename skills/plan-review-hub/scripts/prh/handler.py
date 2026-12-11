@@ -16,6 +16,7 @@ import time
 import urllib.parse
 
 from . import VERSION, cookie_value
+from .cite import validate_review
 from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
                      load_research_docs, plan_dir, plan_version, resolve_hub, scoped_key)
@@ -596,7 +597,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if segs is None:
                 status = 404
                 raise ValueError(f"unknown hub for planId '{pid}'")
-            if leaf not in leaf_plans(load_plans(segs)):
+            plan = leaf_plans(load_plans(segs)).get(leaf)
+            if plan is None:
                 raise ValueError(f"unknown planId '{pid}'")
             notes = data.get("decisionNotes")
             if notes is not None and not (isinstance(notes, dict)
@@ -604,6 +606,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("decisionNotes must map strings to strings")
             if not _shallow(data):  # get_feedback could not read it back
                 raise ValueError("the review is nested too deep")
+            validate_review(data, {d["id"] for d in plan.get("decisions", ())})
             # sent by the plan page, and not part of the saved review
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
@@ -617,6 +620,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 saved, rev = save_feedback(pid, data, rev)
         except UnreadableReview:  # replacing it would lose a review nobody has seen
             failed = "could not read the saved review"
+        except ValueError as e:
+            return self._json(400, {"ok": False, "error": str(e)})
         except OSError:  # the default traceback would print a path named after the plan
             failed = "could not save"
         if failed:

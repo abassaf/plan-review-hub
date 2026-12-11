@@ -1,0 +1,18 @@
+/* Selection actions, citation chips and jump feedback. */
+.keep-pop:has(.cite-toolbar){width:max-content;max-width:calc(100vw - 16px)}
+.cite-toolbar{display:flex;gap:4px;align-items:center}
+.cite-toolbar .btn{white-space:nowrap}
+.cite-toolbar .cite-cut{color:var(--destructive)}
+.keep-pop:has(.cite-toolbar) .kp-comment,
+.keep-pop:has(.cite-toolbar) .kp-row{display:none}
+.keep-pop.cite-commenting .kp-comment{display:block;margin-top:8px}
+.keep-pop.cite-commenting .kp-row{display:flex}
+.keep-pop:has(.cite-toolbar) .kp-remove{display:none}
+.cite-notice small{white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
+::highlight(prh-cite){background:var(--warning-soft);color:var(--foreground)}
+.cite-pulse{background:var(--warning-soft);color:var(--foreground)}
+@media(max-width:640px){
+  .keep-pop:has(.cite-toolbar){width:auto}
+  .cite-toolbar .btn{flex:1;min-height:44px;padding:0 4px}
+  .kp-comment{font-size:16px}
+}

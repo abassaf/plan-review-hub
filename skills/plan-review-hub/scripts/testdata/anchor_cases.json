@@ -1,0 +1,672 @@
+{
+  "base": {
+    "v": 1,
+    "doc": "md:proposal.md",
+    "rev": "20000:0011223344556677",
+    "section": "Scope",
+    "start": 32,
+    "end": 37,
+    "exact": "quote",
+    "prefix": "prefix",
+    "suffix": "suffix",
+    "apart": true
+  },
+  "anchors": [
+    {
+      "name": "base",
+      "valid": true,
+      "set": {}
+    },
+    {
+      "name": "numeric version",
+      "valid": true,
+      "set": {
+        "v": 1.0
+      }
+    },
+    {
+      "name": "boolean version",
+      "valid": false,
+      "set": {
+        "v": true
+      }
+    },
+    {
+      "name": "fractional offset",
+      "valid": false,
+      "set": {
+        "end": 37.5
+      }
+    },
+    {
+      "name": "non-finite by decoding exponent",
+      "valid": false,
+      "set": {
+        "end": "1e309"
+      }
+    },
+    {
+      "name": "negative offset",
+      "valid": false,
+      "set": {
+        "start": -1
+      }
+    },
+    {
+      "name": "unknown root",
+      "valid": false,
+      "set": {
+        "doc": "other:proposal.md"
+      }
+    },
+    {
+      "name": "empty root",
+      "valid": false,
+      "set": {
+        "doc": "md:"
+      }
+    },
+    {
+      "name": "bad digest",
+      "valid": false,
+      "set": {
+        "rev": "20000:0011223344556677\n"
+      }
+    },
+    {
+      "name": "length out of range",
+      "valid": false,
+      "set": {
+        "rev": "100000001:0011223344556677"
+      }
+    },
+    {
+      "name": "length before end",
+      "valid": false,
+      "set": {
+        "rev": "36:0011223344556677"
+      }
+    },
+    {
+      "name": "flag type",
+      "valid": false,
+      "set": {
+        "apart": null
+      }
+    },
+    {
+      "name": "unknown key",
+      "valid": false,
+      "set": {
+        "extra": 1
+      }
+    },
+    {
+      "name": "empty section and clips",
+      "valid": true,
+      "set": {
+        "section": "",
+        "prefix": "",
+        "suffix": ""
+      }
+    },
+    {
+      "name": "missing clip",
+      "valid": false,
+      "drop": [
+        "prefix"
+      ]
+    },
+    {
+      "name": "raw long heading",
+      "valid": false,
+      "set": {
+        "section": {
+          "repeat": "\u5b57",
+          "count": 2001
+        }
+      }
+    },
+    {
+      "name": "clipped long heading",
+      "valid": true,
+      "set": {
+        "section": "\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u2026"
+      }
+    },
+    {
+      "name": "astral clipped heading",
+      "valid": true,
+      "set": {
+        "section": "\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u2026"
+      }
+    },
+    {
+      "name": "selection 7999",
+      "valid": true,
+      "set": {
+        "exact": {
+          "repeat": "x",
+          "count": 7999
+        },
+        "end": 8031
+      }
+    },
+    {
+      "name": "selection 8000",
+      "valid": true,
+      "set": {
+        "exact": {
+          "repeat": "x",
+          "count": 8000
+        },
+        "end": 8032
+      }
+    },
+    {
+      "name": "selection 8001",
+      "valid": false,
+      "set": {
+        "exact": {
+          "repeat": "x",
+          "count": 8001
+        },
+        "end": 8033
+      }
+    },
+    {
+      "name": "selection 8500",
+      "valid": false,
+      "set": {
+        "exact": {
+          "repeat": "x",
+          "count": 8500
+        },
+        "end": 8532
+      }
+    },
+    {
+      "name": "astral quote",
+      "valid": true,
+      "set": {
+        "exact": "\u5b57\ud83d\ude00",
+        "end": 35
+      }
+    },
+    {
+      "name": "short astral interval",
+      "valid": false,
+      "set": {
+        "exact": "\u5b57\ud83d\ude00",
+        "end": 34
+      }
+    },
+    {
+      "name": "32-unit prefix",
+      "valid": true,
+      "set": {
+        "prefix": "\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\ud83d\ude00"
+      }
+    },
+    {
+      "name": "33-unit prefix",
+      "valid": false,
+      "set": {
+        "prefix": "\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\ud83d\ude00"
+      }
+    },
+    {
+      "name": "exact U+001C left",
+      "valid": true,
+      "set": {
+        "exact": "\u001cquote",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+001C right",
+      "valid": true,
+      "set": {
+        "exact": "quote\u001c",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+0085 left",
+      "valid": false,
+      "set": {
+        "exact": "\u0085quote",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+0085 right",
+      "valid": false,
+      "set": {
+        "exact": "quote\u0085",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+FEFF left",
+      "valid": true,
+      "set": {
+        "exact": "\ufeffquote",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+FEFF right",
+      "valid": true,
+      "set": {
+        "exact": "quote\ufeff",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+200B left",
+      "valid": true,
+      "set": {
+        "exact": "\u200bquote",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+200B right",
+      "valid": true,
+      "set": {
+        "exact": "quote\u200b",
+        "end": 38
+      }
+    },
+    {
+      "name": "section U+001C left",
+      "valid": true,
+      "set": {
+        "section": "\u001cScope"
+      }
+    },
+    {
+      "name": "section U+001C right",
+      "valid": true,
+      "set": {
+        "section": "Scope\u001c"
+      }
+    },
+    {
+      "name": "section U+0085 left",
+      "valid": false,
+      "set": {
+        "section": "\u0085Scope"
+      }
+    },
+    {
+      "name": "section U+0085 right",
+      "valid": false,
+      "set": {
+        "section": "Scope\u0085"
+      }
+    },
+    {
+      "name": "section U+FEFF left",
+      "valid": true,
+      "set": {
+        "section": "\ufeffScope"
+      }
+    },
+    {
+      "name": "section U+FEFF right",
+      "valid": true,
+      "set": {
+        "section": "Scope\ufeff"
+      }
+    },
+    {
+      "name": "section U+200B left",
+      "valid": true,
+      "set": {
+        "section": "\u200bScope"
+      }
+    },
+    {
+      "name": "section U+200B right",
+      "valid": true,
+      "set": {
+        "section": "Scope\u200b"
+      }
+    },
+    {
+      "name": "prefix U+001C left",
+      "valid": true,
+      "set": {
+        "prefix": "\u001cprefix"
+      }
+    },
+    {
+      "name": "prefix U+001C right",
+      "valid": true,
+      "set": {
+        "prefix": "prefix\u001c"
+      }
+    },
+    {
+      "name": "prefix U+0085 left",
+      "valid": false,
+      "set": {
+        "prefix": "\u0085prefix"
+      }
+    },
+    {
+      "name": "prefix U+0085 right",
+      "valid": false,
+      "set": {
+        "prefix": "prefix\u0085"
+      }
+    },
+    {
+      "name": "prefix U+FEFF left",
+      "valid": true,
+      "set": {
+        "prefix": "\ufeffprefix"
+      }
+    },
+    {
+      "name": "prefix U+FEFF right",
+      "valid": true,
+      "set": {
+        "prefix": "prefix\ufeff"
+      }
+    },
+    {
+      "name": "prefix U+200B left",
+      "valid": true,
+      "set": {
+        "prefix": "\u200bprefix"
+      }
+    },
+    {
+      "name": "prefix U+200B right",
+      "valid": true,
+      "set": {
+        "prefix": "prefix\u200b"
+      }
+    },
+    {
+      "name": "suffix U+001C left",
+      "valid": true,
+      "set": {
+        "suffix": "\u001csuffix"
+      }
+    },
+    {
+      "name": "suffix U+001C right",
+      "valid": true,
+      "set": {
+        "suffix": "suffix\u001c"
+      }
+    },
+    {
+      "name": "suffix U+0085 left",
+      "valid": false,
+      "set": {
+        "suffix": "\u0085suffix"
+      }
+    },
+    {
+      "name": "suffix U+0085 right",
+      "valid": false,
+      "set": {
+        "suffix": "suffix\u0085"
+      }
+    },
+    {
+      "name": "suffix U+FEFF left",
+      "valid": true,
+      "set": {
+        "suffix": "\ufeffsuffix"
+      }
+    },
+    {
+      "name": "suffix U+FEFF right",
+      "valid": true,
+      "set": {
+        "suffix": "suffix\ufeff"
+      }
+    },
+    {
+      "name": "suffix U+200B left",
+      "valid": true,
+      "set": {
+        "suffix": "\u200bsuffix"
+      }
+    },
+    {
+      "name": "suffix U+200B right",
+      "valid": true,
+      "set": {
+        "suffix": "suffix\u200b"
+      }
+    },
+    {
+      "name": "exact U+D800",
+      "valid": false,
+      "set": {
+        "exact": "quote\ud800",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+DC00",
+      "valid": false,
+      "set": {
+        "exact": "quote\udc00",
+        "end": 38
+      }
+    },
+    {
+      "name": "exact U+1F600",
+      "valid": true,
+      "set": {
+        "exact": "quote\ud83d\ude00",
+        "end": 39
+      }
+    },
+    {
+      "name": "doc U+D800",
+      "valid": false,
+      "set": {
+        "doc": "md:proposal.md\ud800"
+      }
+    },
+    {
+      "name": "doc U+DC00",
+      "valid": false,
+      "set": {
+        "doc": "md:proposal.md\udc00"
+      }
+    },
+    {
+      "name": "doc U+1F600",
+      "valid": true,
+      "set": {
+        "doc": "md:proposal.md\ud83d\ude00"
+      }
+    },
+    {
+      "name": "rev U+D800",
+      "valid": false,
+      "set": {
+        "rev": "20000:0011223344556677\ud800"
+      }
+    },
+    {
+      "name": "rev U+DC00",
+      "valid": false,
+      "set": {
+        "rev": "20000:0011223344556677\udc00"
+      }
+    },
+    {
+      "name": "rev U+1F600",
+      "valid": false,
+      "set": {
+        "rev": "20000:0011223344556677\ud83d\ude00"
+      }
+    },
+    {
+      "name": "section U+D800",
+      "valid": false,
+      "set": {
+        "section": "Scope\ud800"
+      }
+    },
+    {
+      "name": "section U+DC00",
+      "valid": false,
+      "set": {
+        "section": "Scope\udc00"
+      }
+    },
+    {
+      "name": "section U+1F600",
+      "valid": true,
+      "set": {
+        "section": "Scope\ud83d\ude00"
+      }
+    },
+    {
+      "name": "prefix U+D800",
+      "valid": false,
+      "set": {
+        "prefix": "prefix\ud800"
+      }
+    },
+    {
+      "name": "prefix U+DC00",
+      "valid": false,
+      "set": {
+        "prefix": "prefix\udc00"
+      }
+    },
+    {
+      "name": "prefix U+1F600",
+      "valid": true,
+      "set": {
+        "prefix": "prefix\ud83d\ude00"
+      }
+    },
+    {
+      "name": "suffix U+D800",
+      "valid": false,
+      "set": {
+        "suffix": "suffix\ud800"
+      }
+    },
+    {
+      "name": "suffix U+DC00",
+      "valid": false,
+      "set": {
+        "suffix": "suffix\udc00"
+      }
+    },
+    {
+      "name": "suffix U+1F600",
+      "valid": true,
+      "set": {
+        "suffix": "suffix\ud83d\ude00"
+      }
+    }
+  ],
+  "tokens": [
+    {
+      "name": "astral",
+      "text": "\ud83d\ude00[scope](#cite=c1)",
+      "expected": [
+        [
+          "c1",
+          2
+        ]
+      ]
+    },
+    {
+      "name": "lone surrogate in notes",
+      "text": "\ud83d\ude00\ud800[scope](#cite=c1)",
+      "expected": [
+        [
+          "c1",
+          3
+        ]
+      ]
+    },
+    {
+      "name": "escaped bracket and slash",
+      "text": "[a\\[b\\]\\\\](#cite=c999999)",
+      "expected": [
+        [
+          "c999999",
+          0
+        ]
+      ]
+    },
+    {
+      "name": "line terminator U+000D, escape False",
+      "text": "[a\r](#cite=c1)",
+      "expected": []
+    },
+    {
+      "name": "line terminator U+000D, escape True",
+      "text": "[a\\\r](#cite=c1)",
+      "expected": []
+    },
+    {
+      "name": "line terminator U+2028, escape False",
+      "text": "[a\u2028](#cite=c1)",
+      "expected": []
+    },
+    {
+      "name": "line terminator U+2028, escape True",
+      "text": "[a\\\u2028](#cite=c1)",
+      "expected": []
+    },
+    {
+      "name": "line terminator U+2029, escape False",
+      "text": "[a\u2029](#cite=c1)",
+      "expected": []
+    },
+    {
+      "name": "line terminator U+2029, escape True",
+      "text": "[a\\\u2029](#cite=c1)",
+      "expected": []
+    },
+    {
+      "name": "invalid c0",
+      "text": "[a](#cite=c0)",
+      "expected": []
+    },
+    {
+      "name": "invalid c001",
+      "text": "[a](#cite=c001)",
+      "expected": []
+    },
+    {
+      "name": "invalid c\u0661",
+      "text": "[a](#cite=c\u0661)",
+      "expected": []
+    },
+    {
+      "name": "invalid c1234567",
+      "text": "[a](#cite=c1234567)",
+      "expected": []
+    },
+    {
+      "name": "text around complete token",
+      "text": "[a](#cite=c1)\n",
+      "expected": [
+        [
+          "c1",
+          0
+        ]
+      ]
+    }
+  ]
+}

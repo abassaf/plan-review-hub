@@ -431,7 +431,7 @@ class DesignSystem(unittest.TestCase):
     def test_css_and_js_stay_within_their_budget(self):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
-        self.assertLess(sum(sizes.values()), 50400, sizes)
+        self.assertLessEqual(sum(sizes.values()), 51580, sizes)
         # the outbox and drafts: its own file, on the pages that save, with its own cap
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 16000)
         # review pages alone load review.css and review.js (test_review_page checks the links)
@@ -439,8 +439,11 @@ class DesignSystem(unittest.TestCase):
         self.assertLessEqual(sum(review.values()), 10000, review)
         # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
+        for asset, cap in (("anchors.js", 15000), ("cite-editor.js", 7500), ("cite.css", 3000)):
+            self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, asset)), cap, asset)
         self.assertEqual(sorted(os.listdir(ASSETS)),
-                         ["card.css", "hub.css", "hub.js", "review.css", "review.js", "sync.js", "themes"])
+                         ["anchors.js", "card.css", "cite-editor.js", "cite.css", "hub.css", "hub.js",
+                          "review.css", "review.js", "sync.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
         page = serve.render_index([], "")
@@ -982,16 +985,20 @@ class PageFrame(ProjectCase):
         self.state_file("audits/a.json", {"id": "a", "title": "A"})
         plans = serve.load_plans()
         pages = sys.modules["prh.pages"]
-        tags = lambda page: re.findall(r'<script src="/assets/([a-z]+\.js)\?v=[0-9a-f]{8}" defer></script>', page)
+        tags = lambda page: re.findall(r'<script src="/assets/([a-z-]+\.js)\?v=[0-9a-f]{8}" defer></script>', page)
         for view, page in (("plan", serve.render_plan(plans[0], plans, "")),
                            ("audit", serve.render_audit(serve.load_audits()[0], "")),
                            ("research", pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, ""))):
             # after hub.js, whose names it uses
-            self.assertEqual(tags(page), ["hub.js", "sync.js"], view)
+            expected = ["hub.js", "anchors.js"]
+            if view == "plan":
+                expected.append("cite-editor.js")
+            self.assertEqual(tags(page), [*expected, "sync.js"], view)
         # a frontmatter card changes neither (#47)
         write(self.plans, "x/a.md", FrontmatterCard.NOTE)
-        for page in (serve.render_plan(plans[0], plans, ""), pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, "")):
-            self.assertEqual((page.count(CARD), tags(page)), (1, ["hub.js", "sync.js"]))
+        for page, editor in ((serve.render_plan(plans[0], plans, ""), ["cite-editor.js"]),
+                             (pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, ""), [])):
+            self.assertEqual((page.count(CARD), tags(page)), (1, ["hub.js", "anchors.js", *editor, "sync.js"]))
         for view, page in (("index", serve.render_index(plans, "")),
                            ("style guide", sys.modules["prh.styleguide"].render_styleguide(""))):
             self.assertEqual(tags(page), ["hub.js"], view)
@@ -3924,6 +3931,21 @@ class HttpSmoke(unittest.TestCase):
         self.assertIn("chip chip-approve", self.page("/"))
         self.assertEqual(self.submit({"planId": "team/deep/core", "verdict": "hold"})[0], 200)
 
+    def test_citations_save_with_token_offsets_and_retired_ids(self):
+        anchor = {"v": 1, "doc": "md:proposal.md", "rev": "20:0011223344556677", "section": "",
+                  "start": 0, "end": 5, "exact": "quote", "prefix": "", "suffix": "", "apart": True}
+        cite = {"anchor": anchor, "target": "notes", "label": "Scope", "at": 3}
+        review = {"planId": "alpha", "notes": "😀\ud800[Scope](#cite=c1)",
+                  "citations": {"c1": cite}, "citationSeq": 1}
+        self.assertEqual(self.submit({**review, "citations": {"c1": {**cite, "at": 2}}})[0], 400)
+        self.assertEqual(self.submit(review)[0], 200)
+        self.assertEqual(self.get_json("/feedback")["alpha"]["citations"], review["citations"])
+        self.assertIn('id="cite-state"', self.page("/plan/alpha"))
+        self.assertEqual(self.submit({**review, "notes": ""})[0], 200)
+        self.assertEqual(self.get_json("/feedback")["alpha"]["citations"], {})
+        self.assertEqual(self.submit(review)[0], 400)
+        self.assertEqual(self.get_json("/feedback")["alpha"]["citationSeq"], 1)
+
     def test_submit_mirrors_the_verdict_into_progress(self):
         path = os.path.join(self.state, "progress.json")
         for seeded in (("alpha", "team/leaf"), ("team/leaf", "alpha")):
@@ -4434,8 +4456,10 @@ class HttpSmoke(unittest.TestCase):
             self.assertEqual((headers["Cache-Control"], "ETag" in headers), ("no-store", False), path)
 
     def test_assets_are_immutable_only_under_their_own_hash(self):
-        urls = re.findall(r'(?:href|src)="(/assets/[a-z]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
-        self.assertEqual([u.split("?")[0] for u in urls], ["/assets/hub.css", "/assets/hub.js", "/assets/sync.js"])
+        urls = re.findall(r'(?:href|src)="(/assets/[a-z-]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
+        self.assertEqual([u.split("?")[0] for u in urls],
+                         ["/assets/hub.css", "/assets/cite.css", "/assets/hub.js", "/assets/anchors.js",
+                          "/assets/cite-editor.js", "/assets/sync.js"])
         for url in urls:
             self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
         for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):

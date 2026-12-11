@@ -139,6 +139,7 @@ if (ticks.length) {
 }
 
 const form = byId('fbform');
+let citeValues, citeSaved, citeLock;
 if (form) {
   const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
   var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
@@ -147,7 +148,7 @@ if (form) {
                decisionNotes: {}, notes: form.notes.value, priority: form.priority.value, assignee: form.assignee.value};
     form.querySelectorAll('input[name^="dec__"]:checked').forEach(r => { v.decisions[r.name.slice(5)] = r.value; });
     form.querySelectorAll('textarea[name^="decnote__"]').forEach(t => { if (t.value.trim()) v.decisionNotes[t.name.slice(9)] = t.value; });
-    return v;
+    return citeValues?.(v) || v;
   };
   const decs = form.querySelectorAll('.dec'), warn = byId('dec-warn');
   const tally = () => {
@@ -161,7 +162,7 @@ if (form) {
   if (decs.length) form.onchange = tally, tally();
   var saved = JSON.stringify(values()), busy = false;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
-  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; };
+  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; citeLock?.(on); };
   form.onsubmit = e => {
     e.preventDefault();
     if (busy) return;
@@ -174,16 +175,20 @@ if (form) {
       const why = problem(status, reply);
       if (!why) {
         form.rev.value = reply.rev;  // what a resubmit replaces
+        citeSaved?.(v);
         saved = JSON.stringify(v); button.textContent = label;
         say(' ok', '✓ Saved — verdict: ' + (v.verdict || 'none') + '. You can revise and resubmit anytime.');
         const next = byId('next-plan');
         if (v.verdict && next.dataset.done) next.textContent = next.dataset.done;
         next.hidden = false; next.focus();
       } else if (status === 409 && reply.rev) {
-        form.rev.value = reply.rev; button.textContent = 'Replace the saved review';
+        if (!v.citationSeq) {
+          form.rev.value = reply.rev; button.textContent = 'Replace the saved review';
+        }
         say(' err', 'Not saved: a newer review of this plan was saved since this page loaded. ',
             Object.assign(el('a', '', 'Open it in a new tab'), {href: location.pathname, target: '_blank', rel: 'noopener'}),
-            ' to compare. Your text is still here; submit again to replace the saved review with it.');
+            v.citationSeq ? ' to compare. Reload this tab to reconcile your citation draft.' :
+              ' to compare. Your text is still here; submit again to replace the saved review with it.');
       } else {
         say(' err', 'Not saved: ' + (status === 409
           ? 'this page came from a different hub (perhaps it was restarted with a new state folder). '
