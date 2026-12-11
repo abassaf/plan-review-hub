@@ -8,7 +8,7 @@ from statistics import median, quantiles
 
 from playwright.sync_api import sync_playwright
 
-from outbox_smoke import Hub, build_project
+from outbox_smoke import Gate, Hub, build_project
 
 
 INTRO = "Intro line that ends here."
@@ -238,6 +238,21 @@ def rich(browser, name, hub, plans):
     chip.get_by_role("button").click()
     page.get_by_role("button", name="Go to source").click()
     page.wait_for_function("Boolean(CSS.highlights?.get('prh-cite') || document.querySelector('.cite-pulse'))")
+
+    source = Path(plans) / "alpha" / "a.md"
+    original = source.read_text()
+    source.write_text(original.replace(QUOTED, "This passage was rewritten."))
+    page.reload()
+    page.evaluate("() => sheet('review')")
+    chip.get_by_role("button").press("Enter")
+    dialog = page.get_by_role("dialog")
+    assert dialog.get_by_role("button", name="Go to source").is_disabled(), name
+    assert dialog.get_by_role("button", name="Close").evaluate("b => b === document.activeElement"), (
+        name, "changed citation must focus Close")
+    page.keyboard.press("Enter")
+    assert not dialog.is_visible() and chip.count() == 1, (name, "Enter closes without removing the citation")
+    source.write_text(original)
+    page.reload()
     page.evaluate("() => sheet('review')")
     composer = page.locator("textarea[name=decnote__d1] + .cite-composer")
     composer.focus()
@@ -251,7 +266,19 @@ def rich(browser, name, hub, plans):
     assert chip.count() == 0 and field.input_value() == "Use this reference: ", name
     page.keyboard.insert_text("Typed text")
     assert field.input_value() == "Use this reference: Typed text", name
-    submit(page)
+    gate = Gate()
+    gate.plan = ["hold"]
+    page.route("**/submit", gate.handle)
+    page.locator("#fbform button[type=submit]").click()
+    page.get_by_text("Saving…", exact=True).wait_for()
+    previous = page.evaluate("values().citations")
+    add_cite(page, QUOTED)
+    assert page.get_by_text("Open the draft before citing", exact=True).is_visible(), name
+    assert page.evaluate("values().citations") == previous and chip.count() == 0, (name, "Cite while saving")
+    assert field.input_value() == "Use this reference: Typed text", name
+    gate.release()
+    page.evaluate("() => sheet('review')")
+    page.locator("#receipt.ok").wait_for()
     assert not errors, (name, errors)
     context.close()
 

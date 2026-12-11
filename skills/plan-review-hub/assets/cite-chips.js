@@ -80,6 +80,7 @@
     actions.append(go, drop, dismiss);
     dialog.replaceChildren(title, changed ? el('p', 'cite-changed', 'Text changed') : '', quote, actions);
     dialog.showModal();
+    (changed ? dismiss : go).focus();
   }
   function attach(field, focused) {
     const ui = el('div', 'cite-composer');
