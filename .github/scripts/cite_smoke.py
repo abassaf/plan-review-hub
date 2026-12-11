@@ -1,5 +1,6 @@
 """Cite acceptance on the pinned test-only Chromium and WebKit."""
 import argparse
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -13,7 +14,7 @@ INTRO = "Intro line that ends here."
 ITEM = "Confirm the rollback plan with the on-call engineer"
 QUOTED = "The selected passage keeps its context."
 MARGIN = "Keep these words on both sides of the selected passage for the context."
-LONG = "x" * 8500
+LONG = ("long word " * 850).rstrip() + "."
 
 
 def write_doc(plans, copies=3, moved=False):
@@ -32,6 +33,7 @@ def select(page, quote):
       for (let n; n = w.nextNode();) {
         const i = n.data.indexOf(q);
         if (i < 0 || !n.parentElement.closest('[data-cite]')) continue;
+        n.parentElement.scrollIntoView({block: 'center'});
         const r = new Range();
         r.setStart(n, i);
         r.setEnd(n, i + q.length);
@@ -62,7 +64,6 @@ def submit(page):
 
 def core(browser, name, hub, plans):
     path = Path(plans) / "alpha" / "plan.json"
-    import json
     plan = json.loads(path.read_text())
     plan["docs"] = ["a.md", "b.md"]
     path.write_text(json.dumps(plan))
@@ -99,6 +100,87 @@ def core(browser, name, hub, plans):
     context.close()
 
 
+
+
+def legacy(browser, name, hub, plans, fallback):
+    write_doc(plans)
+    path = Path(plans) / "alpha" / "a.md"
+    doc = path.read_text()
+    path.write_text(doc.replace(LONG, LONG[:4250] + "**" + LONG[4250:] + "**"))
+    pinned = Path(__file__).resolve().parents[2] / "skills/plan-review-hub/scripts/testdata/hub_324bf89.js"
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    if fallback:
+        context.add_init_script("window.Highlight = undefined")
+    assert hub.post("/anno-feedback-add", {"page": "alpha", "srckey": "alpha", "text": QUOTED,
+                                          "comment": "old", "cid": ("c" if fallback else "d") * 24})[0] == 200
+    base = browser.new_context()
+    base.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    base.route("**/assets/hub.js?*", lambda route: route.fulfill(path=pinned, content_type="text/javascript"))
+    base.route("**/assets/*?*", lambda route: (route.fulfill(status=200, body="", content_type="text/javascript")
+              if any("/" + f + ".js?" in route.request.url for f in ("anchors", "anno-anchors", "cite-editor", "cite-chips", "sync"))
+              else route.fallback()))
+    old = base.new_page()
+    navigate(old, hub)
+    segments = """() => [...document.querySelectorAll('span.anno')].map(s =>
+      [s.dataset.annoId, s.dataset.annoKind, s.textContent])"""
+    ids = {x["id"] for route in ("/anno-feedback", "/anno-removed")
+           for x in base.request.get(hub.base + route + "?page=alpha").json()["items"] if "anchor" not in x}
+    expected = [x for x in old.evaluate(segments) if x[0] in ids]
+    assert expected, (name, "legacy fixture")
+    base.close()
+
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    navigate(page, hub)
+    # There may be an anchored fallback from an earlier fixture in this process.
+    before = [x for x in page.evaluate(segments) if x[0] in {y[0] for y in expected}]
+    assert before == expected, (name, "pinned legacy paint")
+
+    select(page, QUOTED)
+    page.locator(".cite-toolbar").get_by_text("Comment", exact=True).click()
+    page.locator(".kp-comment").fill("new anchored note")
+    with page.expect_response(lambda r: r.url.endswith("/anno-feedback-add") and r.ok):
+        page.locator(".kp-feedback").click()
+    new = next(x for x in context.request.get(hub.base + "/anno-feedback?page=alpha").json()["items"]
+               if x["text"] == "new anchored note")
+    assert new["anchor"]["exact"] == QUOTED
+    page.evaluate("() => sheet('cut-tray')")
+    row = page.locator(".fb-item").filter(has_text="old").first
+    with page.expect_response(lambda r: r.url.endswith("/anno-feedback-remove") and r.ok):
+        row.get_by_role("button", name="Remove").click()
+    paint = """([id, fallback]) => fallback
+      ? [...document.querySelectorAll('[data-anno-id="' + id + '"]')].map(s => s.textContent).join('')
+      : [...(CSS.highlights.get('prh-comment') || [])].map(r => r.toString()).find(t => t.includes('selected passage'))"""
+    assert page.evaluate(paint, [new["id"], fallback]) == QUOTED, (name, "overlap", fallback)
+
+    page.evaluate("""() => {
+      sheet('');
+      const p = document.querySelector('[data-cite="md:a.md"] > p:last-child');
+      p.scrollIntoView({block:'center'});
+      const r = new Range();
+      r.selectNodeContents(p);
+      getSelection().removeAllRanges();
+      getSelection().addRange(r);
+      p.dispatchEvent(new MouseEvent('mouseup', {bubbles:true}));
+    }""")
+    page.locator("#keep-pop:not([hidden])").wait_for()
+    page.locator(".cite-toolbar").get_by_text("Cite", exact=True).click()
+    page.get_by_text("Select 8,000 characters or fewer", exact=True).wait_for()
+    with page.expect_response(lambda r: r.url.endswith("/anno-removed-add") and r.ok):
+        page.locator(".cite-cut").click()
+    cut = context.request.get(hub.base + "/anno-removed?page=alpha").json()["items"][-1]
+    assert len(cut["text"]) == 8500 and "anchor" not in cut, (name, "long cut")
+    path.write_text("An edit above the long range.\
+\
+" + path.read_text())
+    navigate(page, hub)
+    painted = "".join(x[2] for x in page.evaluate(segments) if x[0] == cut["id"])
+    assert painted == LONG, (name, "full legacy interval after edit", len(painted))
+    assert not errors, (name, errors)
+    context.close()
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--browser", choices=("chromium", "webkit"))
@@ -111,6 +193,8 @@ def main():
                 browser = getattr(pw, name).launch()
                 try:
                     core(browser, name, hub, plans)
+                    legacy(browser, name, hub, plans, False)
+                    legacy(browser, name, hub, plans, True)
                 finally:
                     browser.close()
                     hub.stop()

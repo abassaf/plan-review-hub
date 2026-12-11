@@ -212,11 +212,11 @@ const CitePage = typeof document !== 'undefined' && (() => {
     if (marked.length) invalidate();
   }
   const native = CSS.highlights && typeof Highlight === 'function';
-  let timer, pulse = [];
+  let timer, afterPulse, pulse = [];
   function clearPulse() {
     clearTimeout(timer);
     if (native) CSS.highlights.delete('prh-cite');
-    unwrap(pulse);
+    if (pulse.length) { unwrap(pulse); afterPulse?.(); }
     pulse = [];
   }
   function reveal({root, range}) {
@@ -243,7 +243,7 @@ const CitePage = typeof document !== 'undefined' && (() => {
     const rect = range.getClientRects()[0];
     if (rect) scrollBy(0, rect.top - 120);
     if (native) CSS.highlights.set('prh-cite', new Highlight(range));
-    else pulse = wrap(range, () => el('span', 'cite-pulse'));
+    else { pulse = wrap(range, () => el('span', 'cite-pulse')); afterPulse?.(); }
     timer = setTimeout(clearPulse, 3200);
     return true;
   }
@@ -268,7 +268,7 @@ const CitePage = typeof document !== 'undefined' && (() => {
   const comment = btn('Comment', 'btn btn-sm btn-ghost', () => openComment(true));
   const cut = btn('Cut', 'btn btn-sm btn-ghost cite-cut', () => RM.click());
   cut.hidden = RM.hidden;
-  let candidate = {}, keyboard = false, insert;
+  let candidate = {}, keyboard = false, insert, openedY;
   const cite = btn('Cite', 'btn btn-sm btn-ghost', e => withAnchor(data => insert?.(data, e.detail === 0)));
   cite.hidden = !form;
   tools.append(comment, cite, cut);
@@ -290,7 +290,13 @@ const CitePage = typeof document !== 'undefined' && (() => {
     if (!snap || snap === before) return;
     POP.classList.remove('cite-commenting');
     comment.setAttribute('aria-expanded', 'false');
-    candidate = capture(getSelection().getRangeAt(0));
+    const range = getSelection().getRangeAt(0);
+    candidate = capture(range);
+    openedY = scrollY;
+    if (POP.style.top) {
+      const visible = [...range.getClientRects()].filter(r => r.bottom > 0 && r.top < innerHeight).at(-1);
+      if (visible) under(POP, {left: visible.left, bottom: Math.min(visible.bottom, innerHeight - POP.offsetHeight - 16)}, 8);
+    }
   };
   on('keydown', e => {
     if (e.key === 'Escape') clearPulse();
@@ -314,9 +320,10 @@ const CitePage = typeof document !== 'undefined' && (() => {
   on('focusout', e => {
     if (POP.contains(e.target) && e.relatedTarget && !POP.contains(e.relatedTarget) && !COMMENT.value) hidePop();
   });
-  addEventListener('scroll', () => { if (!POP.hidden && !COMMENT.value) hidePop(); }, {passive: true});
+  addEventListener('scroll', () => { if (!POP.hidden && !COMMENT.value && scrollY !== openedY) hidePop(); }, {passive: true});
   on('wheel', clearPulse, {passive: true});
   on('touchmove', clearPulse, {passive: true});
   return {capture, locate, invalidate, wrap, unwrap, native, jump, reveal, message, openComment,
-    tools, withAnchor, setInsert: fn => { insert = fn; }};
+    tools, withAnchor, setInsert: fn => { insert = fn; }, selectedAnchor: () => candidate.anchor,
+    afterSpanPulse: fn => { afterPulse = fn; }};
 })();

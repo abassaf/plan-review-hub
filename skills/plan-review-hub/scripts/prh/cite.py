@@ -1,4 +1,5 @@
 """Version 1 text-quote anchors and citation tokens."""
+import json
 import re
 
 
@@ -44,6 +45,19 @@ def valid_anchor(a):
         text(a["section"], 256) and text(a["prefix"], min(start, 32), outer=True) and
         text(a["suffix"], min(n - end, 32), outer=True)
     )
+
+
+def annotation_anchor(field):
+    """A malformed optional anchor leaves an otherwise valid legacy note."""
+    if not field or len(field) > 96 * 1024:
+        return {}
+    try:
+        if len(field.encode("utf-8")) > 96 * 1024:
+            return {}
+        anchor = json.loads(field)
+    except (ValueError, RecursionError):
+        return {}
+    return {"anchor": anchor} if valid_anchor(anchor) else {}
 
 
 def tokens(s):

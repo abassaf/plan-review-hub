@@ -439,10 +439,10 @@ class DesignSystem(unittest.TestCase):
         self.assertLessEqual(sum(review.values()), 10000, review)
         # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
-        for asset, cap in (("anchors.js", 15000), ("cite-editor.js", 7500), ("cite.css", 3000)):
+        for asset, cap in (("anchors.js", 15000), ("anno-anchors.js", 6500), ("cite-editor.js", 7500), ("cite.css", 3000)):
             self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, asset)), cap, asset)
         self.assertEqual(sorted(os.listdir(ASSETS)),
-                         ["anchors.js", "card.css", "cite-editor.js", "cite.css", "hub.css", "hub.js",
+                         ["anchors.js", "anno-anchors.js", "card.css", "cite-editor.js", "cite.css", "hub.css", "hub.js",
                           "review.css", "review.js", "sync.js", "themes"])
 
     def test_the_theme_is_applied_before_the_first_paint(self):
@@ -993,12 +993,12 @@ class PageFrame(ProjectCase):
             expected = ["hub.js", "anchors.js"]
             if view == "plan":
                 expected.append("cite-editor.js")
-            self.assertEqual(tags(page), [*expected, "sync.js"], view)
+            self.assertEqual(tags(page), [*expected, "anno-anchors.js", "sync.js"], view)
         # a frontmatter card changes neither (#47)
         write(self.plans, "x/a.md", FrontmatterCard.NOTE)
         for page, editor in ((serve.render_plan(plans[0], plans, ""), ["cite-editor.js"]),
                              (pages.render_doc({"id": "r", "title": "R", "tagline": "", "path": path}, ""), [])):
-            self.assertEqual((page.count(CARD), tags(page)), (1, ["hub.js", "anchors.js", *editor, "sync.js"]))
+            self.assertEqual((page.count(CARD), tags(page)), (1, ["hub.js", "anchors.js", *editor, "anno-anchors.js", "sync.js"]))
         for view, page in (("index", serve.render_index(plans, "")),
                            ("style guide", sys.modules["prh.styleguide"].render_styleguide(""))):
             self.assertEqual(tags(page), ["hub.js"], view)
@@ -3975,6 +3975,27 @@ class HttpSmoke(unittest.TestCase):
                 self.assertEqual((status, json.loads(body)["ok"]), (expected, False))
         self.assertEqual(os.listdir(os.path.join(self.state, "feedback")), [])
 
+    def test_add_replays_the_anchor_it_saved_and_accepts_invalid_anchors_as_legacy(self):
+        anchor = {"v": 1, "doc": "md:proposal.md", "rev": "20:0011223344556677", "section": "",
+                  "start": 0, "end": 5, "exact": "quote", "prefix": "", "suffix": "", "apart": True}
+        for kind in ("feedback", "removed"):
+            route = "/anno-" + kind
+            for n, supplied in enumerate((anchor, {**anchor, "exact": "\ud800uote"}, "", "{")):
+                with self.subTest(kind=kind, n=n):
+                    cid = ("%024x" % (10 + n))
+                    fields = {"page": "alpha", "cid": cid, "id": "r_" + cid, "srckey": "alpha",
+                              "text": "quote", "comment": "note",
+                              "anchor": json.dumps(supplied) if isinstance(supplied, dict) else supplied}
+                    status, saved = self.form(route + "-add", **fields)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(saved.get("anchor"), anchor if not n else None)
+                    # Replay returns the first stored outcome, even with different metadata.
+                    status, replay = self.form(route + "-add", **{**fields, "anchor": json.dumps({**anchor, "apart": False})})
+                    self.assertEqual((status, replay.get("anchor")), (200, anchor if not n else None))
+                    listed = self.get_json(route + "?page=alpha")["items"]
+                    self.assertEqual(len(listed), n + 1)
+                    self.assertEqual(listed[-1].get("anchor"), anchor if not n else None)
+
     def test_annotation_endpoints(self):
         for page in ("alpha", "team/leaf"):
             with self.subTest(page=page):
@@ -4459,7 +4480,7 @@ class HttpSmoke(unittest.TestCase):
         urls = re.findall(r'(?:href|src)="(/assets/[a-z-]+\.[a-z]+\?v=[0-9a-f]{8})"', self.page("/plan/alpha"))
         self.assertEqual([u.split("?")[0] for u in urls],
                          ["/assets/hub.css", "/assets/cite.css", "/assets/hub.js", "/assets/anchors.js",
-                          "/assets/cite-editor.js", "/assets/sync.js"])
+                          "/assets/cite-editor.js", "/assets/anno-anchors.js", "/assets/sync.js"])
         for url in urls:
             self.assertEqual(self.fetch(url)[1]["Cache-Control"], "private, max-age=31536000, immutable")
         for url in ("/assets/hub.js", "/assets/hub.js?v=00000000", "/assets/themes/default.css"):

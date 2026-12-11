@@ -263,6 +263,7 @@ if (version) {
 const POP = byId('keep-pop'), TIP = byId('anno-tip');
 const pop = q => POP?.querySelector(q), FB = pop('.kp-feedback'), RM = pop('.kp-remove'), COMMENT = pop('.kp-comment');
 let notes = [], snap, tipFor, selTimer;  // a cut is a note with _cut
+let annoWire, annoSettled, restorePopup;
 
 // highlights never change text, so it is read once per container
 const texts = new Map();
@@ -344,13 +345,14 @@ function sendAdd(item) {
   const {_cut: cut, id, srckey, srclabel, gstart, gend, text} = item;
   item._sync = 'saving'; delete item._why; render();
   post(cut ? '/anno-removed-add' : '/anno-feedback-add', {cid: id.slice(cut ? 2 : 3), srckey, srclabel, gstart, gend,
+    ...annoWire?.(item),
     ...cut ? {id, text, reason: item.reason} : {text: item.selection, comment: text}}
   ).then(([status, reply]) => {
     const why = problem(status, reply);
     // saved by an earlier try, then deleted in another tab
     if (!why && reply.deleted) return forget(id);
     if (why) item._sync = 'failed', item._why = 'Not saved: ' + why;
-    else delete item._sync;
+    else { delete item._sync; annoSettled?.(item, reply); }
     render();
   });
 }

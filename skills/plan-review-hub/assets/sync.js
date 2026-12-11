@@ -96,6 +96,7 @@ sendAdd = it => {
   } else {
     const k = 'q:' + (Date.now() + '').padStart(15, 0) + '-' + cid;
     put(k, JSON.stringify({u: cut ? CUT : ADD, at: location.pathname, b: {page: PAGE, hub: HUB, cid, srckey, srclabel, gstart, gend,
+      ...annoWire?.(it),
       ...cut ? {id, text, reason: it.reason} : {text: it.selection, comment: text}}}));
     q.set(k, entry(k, kept.get(k)));
     del(P);  // the outbox first, then the popup's text
@@ -143,7 +144,7 @@ const go = async now => {
         q.delete(e.k); done.add(e.id); del(e.k);
         // read first: saved by an earlier try, deleted since
         if (r.deleted === true) still(forget0, e.id);
-        else if (it) delete it._sync, delete it._why;
+        else if (it) { delete it._sync; delete it._why; annoSettled?.(it, r); }
       } else if (s === 401) return rest(AUTH, 16);
       else if (s === 409 && r.error === OTHER) return put('pause', '1'), rest('');
       else if (r.error && typeof r.error == 'string' && (s === 400 || s === 404 || s === 200 && r.ok === false)) put('e:' + e.cid, r.error);
@@ -287,16 +288,20 @@ if (form) {
 // once the notes are in: the popup and the editors, as stored
 loaded.then(() => {
   const d = parse(P);
-  try {
-    const c = one('[data-srckey="' + CSS.escape(d.s.srckey) + '"]'), len = d.s.text.length, txt = textOf(c), r = doc.createRange();
-    const a = txt.substr(d.s.gstart, len) === d.s.text ? d.s.gstart : txt.indexOf(d.s.text);
-    if (a !== d.s.gstart) d.s.gstart = a, put(P, JSON.stringify(d));
-    const at = n => { const w = doc.createTreeWalker(c, 4); let node; while ((node = w.nextNode()).length < n) n -= node.length; return [node, n]; };
-    r.setStart(...at(a)); r.setEnd(...at(a + len));
-    for (let p = c; p = p.parentElement?.closest('details');) p.open = true;
-    getSelection().removeAllRanges(); getSelection().addRange(r);
-  } catch {}
-  if (d) evaluateSelection();
+  if (d) {
+    let passage;
+    try { passage = restorePopup(d); } catch {}
+    if (passage) {
+      const before = kept.get(P);
+      d.s = passage;
+      if (before !== JSON.stringify(d)) put(P, JSON.stringify(d));
+    }
+    evaluateSelection();
+    if (passage && snap && COMMENT.value) {
+      const fresh = JSON.stringify({s: snap, t: COMMENT.value});
+      if (fresh !== kept.get(P)) put(P, fresh);
+    }
+  }
   for (const [id, t] of parse(E) || []) {
     const it = notes.find(x => x.id === id);
     if (it) it._editing = true, it._draft = t, sheet('cut-tray'), showTab(it._cut ? 'removed' : 'feedback');
