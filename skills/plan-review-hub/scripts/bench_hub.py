@@ -40,6 +40,7 @@ from prh.config import CFG  # noqa: E402
 from prh.loader import load_plans  # noqa: E402
 from prh.pages import render_index, render_plan  # noqa: E402
 from prh.shell import load_theme_css  # noqa: E402
+from unittest import mock
 
 RUNS = 15
 # what a single file may take, by what it shows: (the budget this script fails on, the
@@ -410,8 +411,9 @@ def version_bench():
         build_hub(root)
         CFG.update(plansDir=os.path.join(root, "plans"), stateDir=os.path.join(root, "state"),
                    source="generic", token=None)
-        assets = os.path.join(root, "assets")
-        os.mkdir(assets)
+        directory = os.path.join(root, "assets")
+        assets = sys.modules.get("prh.hub_assets")
+        now = 0
         with handler.HubServer(("127.0.0.1", 0), quiet) as server:
             loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
             loop.start()
@@ -424,18 +426,34 @@ def version_bench():
                 response.read()
                 conn.close()
 
+            def cold_poll():
+                nonlocal now
+                now += 2
+                poll()
+
             try:
-                previous = 0
-                for count in (0, 40, 2000, 20000):
-                    for n in range(previous, count):
-                        with open(os.path.join(assets, f"{n:05d}.png"), "wb"):
-                            pass
-                    previous = count
-                    poll()
-                    median = median_ms(poll, 51)
-                    if count == 0:
-                        empty = median
-                    print(f"{count:5} assets: {median:.3f} ms ({median - empty:+.3f} ms over empty)", flush=True)
+                with contextlib.ExitStack() as stack:
+                    cached = assets is not None and hasattr(assets, "monotonic")
+                    if cached:
+                        stack.enter_context(mock.patch.object(assets, "monotonic", lambda: now))
+                    for count, folders in ((0, 0), (40, 0), (2000, 0), (2000, 100), (20000, 0)):
+                        shutil.rmtree(directory, ignore_errors=True)
+                        os.mkdir(directory)
+                        for n in range(folders):
+                            os.mkdir(os.path.join(directory, str(n)))
+                        for n in range(count):
+                            folder = os.path.join(directory, str(n % folders)) if folders else directory
+                            with open(os.path.join(folder, f"{n:05d}.png"), "wb"):
+                                pass
+                        cold_poll()
+                        warm = median_ms(poll, 51)
+                        label = f"{count:5} assets, {folders:3} subfolders"
+                        if cached:
+                            cold = median_ms(cold_poll, 31)
+                            print(f"{label}: warm {warm:.3f} ms, scan {cold - warm:.3f} ms, "
+                                  f"total on expiry {cold:.3f} ms", flush=True)
+                        else:
+                            print(f"{label}: {warm:.3f} ms", flush=True)
             finally:
                 conn.close()
                 server.shutdown()

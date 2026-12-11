@@ -1,8 +1,11 @@
 """Contained hub assets shared by the HTTP route, Markdown and the version poll."""
 import collections
 import contextlib
+import hashlib
 import os
 import stat
+import threading
+from time import monotonic
 
 from .config import CFG, _abs
 from .markdown import _INLINE_SVG, _within
@@ -26,8 +29,8 @@ _DIR_FD = (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
            and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"))
 
 
-def _asset_root():
-    plans = _abs(CFG["plansDir"]).rstrip(os.sep) or os.sep
+def _asset_root(plans=None):
+    plans = (plans or _abs(CFG["plansDir"])).rstrip(os.sep) or os.sep
     return os.path.join(os.path.realpath(os.path.dirname(plans)), "assets")
 
 
@@ -194,14 +197,21 @@ def read_hub_asset(rel, *, inline=False):
     return None
 
 
-def hub_asset_versions():
+def _asset_versions(root, directory, root_stat):
     """The files addressable through /hub-assets and Markdown SVG inlining."""
-    root = _asset_root()
     pending = []
     parents = collections.defaultdict(list)
     populated = set()
+    subdirs = []
 
-    def walk(directory, prefix, identity, subdirs):
+    def visit(parent, name, rel, identity, depth):
+        with _asset_directory(name, parent) as child:
+            st = os.fstat(child) if isinstance(child, int) else os.stat(child)
+            child_id = (st.st_dev, st.st_ino)
+            parents[child_id].append(identity)
+            yield from walk(child, rel + "/", child_id, depth)
+
+    def walk(directory, prefix, identity, depth):
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -213,7 +223,12 @@ def hub_asset_versions():
                                 follow_symlinks=False).st_file_attributes & 0x400):
                             pending.append((identity, rel))
                         elif entry.is_dir(follow_symlinks=False):
-                            subdirs.append((rel, identity))
+                            if depth < 32:
+                                yield from visit(directory, entry.name, rel, identity, depth + 1)
+                            else:
+                                # Resume from the pinned root after releasing this
+                                # chain's directory and scandir descriptors.
+                                subdirs.append((rel, identity))
                         else:
                             found = hub_asset_file(rel, inline=None, entry=entry)
                             if not found:
@@ -231,59 +246,88 @@ def hub_asset_versions():
         except OSError:
             return
 
+    yield from walk(directory, "", (root_stat.st_dev, root_stat.st_ino), 0)
+    while subdirs:
+        rel, identity = subdirs.pop()
+        full = os.path.join(root, *rel.split("/"))
+        try:
+            with _asset_location(root, full, directory) as (parent, name):
+                yield from visit(parent, name, rel, identity, 0)
+        except OSError:
+            continue
+    aliases = []
+    for identity, rel in pending:
+        found = hub_asset_file(rel, inline=None, root=root, directory=directory)
+        if found:
+            populated.add(identity)
+            yield rel, found[2]
+        else:
+            try:
+                prefix, _, name = rel.rpartition("/")
+                alias = name.casefold()
+                if alias != name:
+                    spelling = "/".join(filter(None, (prefix, alias)))
+                    found = hub_asset_file(spelling, inline=None, root=root, directory=directory)
+                    if found and os.path.samestat(
+                            _asset_stat(root, os.path.join(root, rel), directory),
+                            _asset_stat(root, os.path.join(root, spelling), directory)):
+                        populated.add(identity)
+                        yield rel, found[2]
+                        continue
+                full = _asset_realpath(root, rel)
+                if full:
+                    st = _asset_stat(root, full, directory)
+                    if stat.S_ISDIR(st.st_mode):
+                        target = (st.st_dev, st.st_ino)
+                        parents[target].append(identity)
+                        aliases.append((target, rel))
+            except (OSError, ValueError):
+                continue
+    remaining = list(populated)
+    while remaining:
+        for parent in parents[remaining.pop()]:
+            if parent not in populated:
+                populated.add(parent)
+                remaining.append(parent)
+    for target, rel in aliases:
+        if target in populated:
+            yield rel + "/", target
+
+
+def file_version(st):
+    """What tells one version of a file from the next without reading it: a file
+    replaced with text of the same size and its old mtime has a new inode, and one
+    rewritten in place and given its old mtime back has a new ctime (not on Windows,
+    where ctime is when the file was made)."""
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+
+
+_ASSET_TTL = 2
+_asset_lock = threading.Lock()
+_asset_cache = None
+
+
+def asset_fingerprint():
+    """Cache the shared asset scan for two seconds for this hub and open root."""
+    global _asset_cache
+    plans = _abs(CFG["plansDir"])
+    root = _asset_root(plans)
     try:
         with _asset_root_directory(root) as directory:
             st = os.fstat(directory) if isinstance(directory, int) else os.stat(directory)
-            subdirs = []
-            yield from walk(directory, "", (st.st_dev, st.st_ino), subdirs)
-            while subdirs:
-                rel, identity = subdirs.pop()
-                full = os.path.join(root, *rel.split("/"))
-                try:
-                    with _asset_location(root, full, directory) as (parent, name):
-                        with _asset_directory(name, parent) as child:
-                            st = os.fstat(child) if isinstance(child, int) else os.stat(child)
-                            child_id = (st.st_dev, st.st_ino)
-                            parents[child_id].append(identity)
-                            yield from walk(child, rel + "/", child_id, subdirs)
-                except OSError:
-                    continue
-            aliases = []
-            for identity, rel in pending:
-                found = hub_asset_file(rel, inline=None, root=root, directory=directory)
-                if found:
-                    populated.add(identity)
-                    yield rel, found[2]
-                else:
-                    try:
-                        prefix, _, name = rel.rpartition("/")
-                        alias = name.casefold()
-                        if alias != name:
-                            spelling = "/".join(filter(None, (prefix, alias)))
-                            found = hub_asset_file(spelling, inline=None, root=root, directory=directory)
-                            if found and os.path.samestat(
-                                    _asset_stat(root, os.path.join(root, rel), directory),
-                                    _asset_stat(root, os.path.join(root, spelling), directory)):
-                                populated.add(identity)
-                                yield rel, found[2]
-                                continue
-                        full = _asset_realpath(root, rel)
-                        if full:
-                            st = _asset_stat(root, full, directory)
-                            if stat.S_ISDIR(st.st_mode):
-                                target = (st.st_dev, st.st_ino)
-                                parents[target].append(identity)
-                                aliases.append((target, rel))
-                    except (OSError, ValueError):
-                        continue
-            remaining = list(populated)
-            while remaining:
-                for parent in parents[remaining.pop()]:
-                    if parent not in populated:
-                        populated.add(parent)
-                        remaining.append(parent)
-            for target, rel in aliases:
-                if target in populated:
-                    yield rel + "/", target
+            key = plans, root, st.st_dev, st.st_ino, getattr(st, "st_birthtime", None)
+            with _asset_lock:
+                now = monotonic()
+                if _asset_cache and _asset_cache[0] == key and now < _asset_cache[1]:
+                    return _asset_cache[2]
+                # Combine hashes independently of enumeration order.
+                combined = 0
+                for name, value in _asset_versions(root, directory, st):
+                    version = file_version(value) if isinstance(value, os.stat_result) else value
+                    digest = hashlib.sha1(repr((name, version)).encode()).digest()
+                    combined ^= int.from_bytes(digest, "big")
+                fingerprint = combined.to_bytes(20, "big")
+                _asset_cache = key, now + _ASSET_TTL, fingerprint
+                return fingerprint
     except (OSError, ValueError):
-        return
+        return bytes(20)

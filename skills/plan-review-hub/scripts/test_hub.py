@@ -3577,6 +3577,13 @@ class InProcess(ProjectCase):
             self.assertIsNone(markdown.contained_file(folder, bad))
             self.assertIsNotNone(markdown.contained_file(folder, "linked/good.html"))
 
+    def asset_poll(self, port):
+        """Poll after the asset cache expires, with no real delay."""
+        assets = sys.modules["prh.hub_assets"]
+        self.asset_time = getattr(self, "asset_time", time.monotonic()) + 2
+        with mock.patch.object(assets, "monotonic", return_value=self.asset_time):
+            return fetch(port, "/version?plan=a")
+
     def test_version_follows_a_case_insensitive_asset_alias(self):
         write(self.plans, "a/plan.json", {"docs": ["own.md"]})
         write(self.plans, "a/own.md", "![Fold](/hub-assets/fold.svg)\n\n"
@@ -3592,9 +3599,9 @@ class InProcess(ProjectCase):
         self.assertEqual(fetch(port, "/plan/a")[2].count("<figure class='md-svg'>"), 3)
         for path in (folded, dots, hidden):
             with self.subTest(path=os.path.basename(path)):
-                version = fetch(port, "/version?plan=a")[2]
+                version = self.asset_poll(port)[2]
                 write(os.path.dirname(path), os.path.basename(path), SVG + "\n")
-                self.assertNotEqual(fetch(port, "/version?plan=a")[2], version)
+                self.assertNotEqual(self.asset_poll(port)[2], version)
 
     @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
                      "needs Unix directory permissions")
@@ -3603,12 +3610,12 @@ class InProcess(ProjectCase):
         write(self.plans, "a/own.md", "![Diagram](/hub-assets/i.svg)")
         write(self.root, "assets/i.svg", SVG)
         _, port = self.quiet_server()
-        before = fetch(port, "/version?plan=a")[2]
+        before = self.asset_poll(port)[2]
         os.chmod(self.root, 0o311)
         self.addCleanup(os.chmod, self.root, 0o700)
         self.assertEqual(fetch(port, "/hub-assets/i.svg")[0], 200)
         self.assertIn("<figure class='md-svg'>", fetch(port, "/plan/a")[2])
-        self.assertEqual(fetch(port, "/version?plan=a")[2], before)
+        self.assertEqual(self.asset_poll(port)[2], before)
 
     @unittest.skipUnless(os.scandir in os.supports_fd, "needs descriptor-relative directories")
     def test_deep_assets_work_under_a_256_descriptor_limit(self):
@@ -3619,8 +3626,9 @@ import os
 import resource
 import sys
 from prh.config import CFG
-from prh.hub_assets import read_hub_asset
+from prh.hub_assets import monotonic, read_hub_asset
 from prh.loader import plan_version
+from unittest import mock
 
 root, rel = sys.argv[1:]
 resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
@@ -3629,7 +3637,8 @@ assert read_hub_asset(rel)[0] == ".svg"
 plan = {"_dir": os.path.join(root, "plans", "a")}
 before = plan_version(plan)
 os.unlink(os.path.join(root, "assets", rel))
-assert plan_version(plan) != before
+with mock.patch("prh.hub_assets.monotonic", return_value=monotonic() + 2):
+    assert plan_version(plan) != before
 """, self.root, rel], cwd=HERE, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -3643,9 +3652,9 @@ assert plan_version(plan) != before
         self.assertEqual(fetch(port, "/plan/a")[2].count("<figure class='md-svg'>"), 2)
         for path in (first, second):
             with self.subTest(path=os.path.basename(path)):
-                version = fetch(port, "/version?plan=a")[2]
+                version = self.asset_poll(port)[2]
                 write(os.path.dirname(path), os.path.basename(path), SVG + "\n")
-                self.assertNotEqual(fetch(port, "/version?plan=a")[2], version)
+                self.assertNotEqual(self.asset_poll(port)[2], version)
 
     @unittest.skipUnless(os.scandir in os.supports_fd, "needs descriptor-relative directory traversal")
     def test_version_does_not_scan_an_asset_root_swapped_for_an_outside_link(self):
@@ -3654,7 +3663,7 @@ assert plan_version(plan) != before
         outside = os.path.dirname(write(self.root, "outside/other.png", "outside"))
         assets = os.path.join(self.root, "assets")
         _, port = self.quiet_server()
-        with_assets = fetch(port, "/version?plan=a")[2]
+        with_assets = self.asset_poll(port)[2]
         opened, scanned = [], []
         real_open, real_scandir = os.open, os.scandir
 
@@ -3671,12 +3680,12 @@ assert plan_version(plan) != before
             return real_scandir(path)
 
         with mock.patch.object(os, "open", swap_at_open), mock.patch.object(os, "scandir", track_scan):
-            status, _, version = fetch(port, "/version?plan=a")
+            status, _, version = self.asset_poll(port)
         self.assertEqual(status, 200)
         self.assertTrue(opened, "the poll never attempted to open the assets directory")
         self.assertFalse(any(os.path.samestat(st, os.stat(outside)) for st in scanned))
         self.assertNotEqual(version, with_assets)
-        self.assertEqual(version, fetch(port, "/version?plan=a")[2])
+        self.assertEqual(version, self.asset_poll(port)[2])
 
     def test_version_follows_asset_additions_and_removals_and_ignores_unservable_assets(self):
         write(self.plans, "a/plan.json", {})
@@ -3684,15 +3693,15 @@ assert plan_version(plan) != before
         outside = write(self.root, "outside/lost.svg", SVG)
         os.symlink(outside, os.path.join(self.root, "assets", "lost.svg"))
         _, port = self.quiet_server()
-        version = fetch(port, "/version?plan=a")[2]
+        version = self.asset_poll(port)[2]
         art = write(self.root, "assets/.draft/sub/chart.svg", SVG)
-        with_art = fetch(port, "/version?plan=a")[2]
+        with_art = self.asset_poll(port)[2]
         self.assertNotEqual(with_art, version)
         write(self.root, "assets/plain.txt", "changed")
         write(self.root, "outside/lost.svg", SVG + "\n")
-        self.assertEqual(fetch(port, "/version?plan=a")[2], with_art)
+        self.assertEqual(self.asset_poll(port)[2], with_art)
         os.unlink(art)
-        self.assertEqual(fetch(port, "/version?plan=a")[2], version)
+        self.assertEqual(self.asset_poll(port)[2], version)
 
     def swap_asset_during_read(self, replacement):
         asset = write(self.root, "assets/i.svg", SVG)
@@ -3740,10 +3749,68 @@ assert plan_version(plan) != before
         link = os.path.join(self.root, "assets/current")
         os.symlink("first", link)
         _, port = self.quiet_server()
-        before = fetch(port, "/version?plan=a")[2]
+        before = self.asset_poll(port)[2]
         os.unlink(link)
         os.symlink("second", link)
-        self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
+        self.assertNotEqual(self.asset_poll(port)[2], before)
+
+    def test_concurrent_version_polls_share_one_asset_scan(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/i.png", "image")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        handler = sys.modules["prh.handler"]
+        barrier = threading.Barrier(2)
+        plan_version = handler.plan_version
+        asset_type = assets._asset_type
+
+        def start_together(plan):
+            barrier.wait(timeout=2)
+            return plan_version(plan)
+
+        def count_asset(*args):
+            time.sleep(0.05)  # overlap the requests even when the asset tree is tiny
+            return asset_type(*args)
+
+        with mock.patch.object(handler, "plan_version", side_effect=start_together), \
+                mock.patch.object(assets, "_asset_type", side_effect=count_asset) as scanned, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(fetch, port, "/version?plan=a") for _ in range(2)]
+            replies = [request.result() for request in requests]
+        self.assertEqual([reply[0] for reply in replies], [200, 200])
+        self.assertEqual(replies[0][2], replies[1][2])
+        self.assertEqual(scanned.call_count, 1)
+
+    def test_asset_edit_is_seen_on_the_first_poll_at_the_two_second_expiry(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/i.png", "original")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        with mock.patch.object(assets, "monotonic", return_value=100) as now:
+            before = fetch(port, "/version?plan=a")[2]
+            write(self.root, "assets/i.png", "edited image")
+            now.return_value = 101.999
+            self.assertEqual(fetch(port, "/version?plan=a")[2], before)
+            now.return_value = 102
+            self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
+
+    def test_asset_cache_is_scoped_to_the_hub_and_directory_identity(self):
+        path = write(self.plans, "a/plan.json", {})
+        plan = {"_dir": os.path.dirname(path)}
+        loader = sys.modules["prh.loader"]
+        assets = sys.modules["prh.hub_assets"]
+        write(self.root, "assets/i.png", "original")
+        alternate_plans = os.path.join(self.root, "other-plans")
+        os.mkdir(alternate_plans)
+        with mock.patch.object(assets, "monotonic", return_value=100):
+            original = loader.plan_version(plan)
+            write(self.root, "assets/i.png", "edited")
+            with mock.patch.dict(serve.CFG, plansDir=alternate_plans):
+                edited = loader.plan_version(plan)
+                self.assertNotEqual(edited, original)
+                os.rename(os.path.join(self.root, "assets"), os.path.join(self.root, "retired-assets"))
+                write(self.root, "assets/i.png", "replacement root")
+                self.assertNotEqual(loader.plan_version(plan), edited)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
     def test_metadata_that_is_no_file_is_never_opened(self):
