@@ -515,6 +515,8 @@ def lost_reply(run):
     run.skip(1)
     run.must("replayed", lambda: len(run.gate.seen) == 2)
     run.must("same-request", run.gate.seen[0] == run.gate.seen[1])
+    sent = run.gate.seen[0].get("anchor")
+    run.must("full-anchor-replayed", bool(sent) and json.loads(sent)["exact"] == PASSAGES[1])
     run.must("saved", lambda: tab.saved("Reply lost."))
     run.must("one-record", sorted(run.hub.added("alpha").values()) == [1, 1])
     run.must("no-script-error", not tab.errors)
