@@ -374,6 +374,12 @@ def links(browser, name, hub, plans):
     page.wait_for_function("Boolean(CSS.highlights?.get('prh-cite') || document.querySelector('.cite-pulse'))")
     page.evaluate("location.hash = '#q=invalid='")
     page.get_by_text("This link names no passage here", exact=True).wait_for()
+    write_doc(plans, copies=2, moved=True)
+    page.goto(link)
+    page.reload()
+    notice = page.locator(".cite-notice").filter(has_text="Text changed")
+    notice.wait_for()
+    assert notice.inner_text() == "Text changed", (name, "unresolved fragment must omit its own quote")
     signed_out = browser.new_context()
     assert signed_out.new_page().goto(link).status == 401, name
     signed_out.close()

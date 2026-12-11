@@ -124,3 +124,17 @@ test('quote links are bounded UTF-8 hints scoped to the page and hub', () => {
   assert.equal(L.encode(hub, page, take('\u0001'.repeat(8000), '\u0001'.repeat(8000))), null);
   assert.ok(L.encode(hub, page, take('字'.repeat(8000), '字'.repeat(8000))));
 });
+
+test('quote links reject noncanonical padding bits and copy only origin and pathname', () => {
+  const L = require('../assets/cite-link.js'), hub = '0123456789abcdef';
+  const anchor = take('first quoted words here', 'quoted words');
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const [page, hash] = ['sub/leaf', 'sub/leaf2'].map(p => [p, L.encode(hub, p, anchor)])
+    .find(([, h]) => (h.length - 3) % 4 !== 0);
+  const alias = hash.slice(0, -1) + alphabet[alphabet.indexOf(hash.at(-1)) ^ 1];
+  assert.deepEqual(Buffer.from(alias.slice(3), 'base64url'), Buffer.from(hash.slice(3), 'base64url'));
+  assert.deepEqual(L.decode(hash, hub, page), anchor);
+  assert.equal(L.decode(alias, hub, page), null);
+  const location = new URL('http://test:ignored@127.0.0.1:18801/hub/sub/plan/a%20b?source=query#old');
+  assert.equal(L.forLocation(location, hash), 'http://127.0.0.1:18801/hub/sub/plan/a%20b' + hash);
+});

@@ -25,7 +25,13 @@ const CiteLinks = (() => {
         valid(hub, page, o.anchor) ? o.anchor : null;
     } catch { return null; }
   }
-  return {encode, decode};
+  function forLocation({origin, pathname}, hash) {
+    const url = new URL(origin);
+    url.pathname = pathname;
+    url.hash = hash;
+    return url.href;
+  }
+  return {encode, decode, forLocation};
 })();
 if (typeof module !== 'undefined') module.exports = CiteLinks;
 
@@ -46,10 +52,7 @@ if (typeof document !== 'undefined') {
   const copy = ({anchor}) => {
     const hash = CiteLinks.encode(HUB, PAGE, anchor);
     if (!hash) return CitePage.message(form ? 'Use Cite to save this passage' : 'This passage is too large for a link');
-    const url = new URL(location.origin);
-    url.pathname = location.pathname;
-    url.hash = hash;
-    const link = url.href;
+    const link = CiteLinks.forLocation(location, hash);
     hidePop();
     if (isSecureContext && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(link).then(() => CitePage.message('Link copied'), () => selectedLink(link));
@@ -58,7 +61,7 @@ if (typeof document !== 'undefined') {
   const fragment = () => {
     if (!location.hash.startsWith('#q=')) return;
     const hint = CiteLinks.decode(location.hash, HUB, PAGE);
-    if (hint) CitePage.jump(hint);
+    if (hint) CitePage.jump(hint, null);
     else CitePage.message('This link names no passage here');
   };
   CitePage.tools.append(btn('Copy link', 'btn btn-sm btn-ghost', () => CitePage.withAnchor(copy)));

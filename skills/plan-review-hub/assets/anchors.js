@@ -243,11 +243,11 @@ const CitePage = typeof document !== 'undefined' && (() => {
     }
     for (const fold of root.querySelectorAll('details')) if (range.intersectsNode(fold)) fold.open = true;
   }
-  function jump(anchor) {
+  function jump(anchor, detail = anchor?.exact) {
     clearPulse();
     const match = locate(anchor);
     if (!match) {
-      message('Text changed', anchor?.exact);
+      message('Text changed', detail);
       return false;
     }
     hidePop();
