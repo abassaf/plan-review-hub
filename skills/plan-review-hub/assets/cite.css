@@ -16,8 +16,8 @@
 ::highlight(prh-comment){background:var(--info-soft)}
 ::highlight(prh-cut){background:var(--destructive-soft);text-decoration:line-through}
 ::highlight(prh-pending){text-decoration:underline dotted}
-@media(max-width:640px){
-  .keep-pop:has(.cite-toolbar){width:auto}
+@media(max-width:640px),(max-width:1000px) and (orientation:landscape) and (pointer:coarse){
+  .keep-pop:has(.cite-toolbar){position:fixed;inset:auto max(8px,env(safe-area-inset-right)) calc(var(--bar) + 8px) max(8px,env(safe-area-inset-left))!important;width:auto}
   .cite-toolbar .btn{flex:1;min-height:44px;padding:0 4px}
   .kp-comment{font-size:16px}
 }

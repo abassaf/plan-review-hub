@@ -84,6 +84,19 @@ def comment_scroll(browser, name, hub, plans):
     context.close()
 
 
+def landscape_cite(browser, name, hub):
+    context = browser.new_context(viewport={"width": 874, "height": 402}, has_touch=True, is_mobile=True)
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    navigate(page, hub)
+    select(page, QUOTED)
+    toolbar = page.locator("#keep-pop")
+    assert toolbar.evaluate("pop => getComputedStyle(pop).position") == "fixed", (name, "landscape toolbar must dock")
+    toolbar.get_by_text("Cite", exact=True).tap()
+    assert page.get_by_text("Citation added", exact=True).is_visible(), name
+    context.close()
+
+
 def core(browser, name, hub, plans):
     path = Path(plans) / "alpha" / "plan.json"
     plan = json.loads(path.read_text())
@@ -406,6 +419,7 @@ def main():
                 browser = getattr(pw, name).launch()
                 try:
                     comment_scroll(browser, name, hub, plans)
+                    landscape_cite(browser, name, hub)
                     core(browser, name, hub, plans)
                     late_annotations(browser, name, hub, plans)
                     for width in (360, 1280):
