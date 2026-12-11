@@ -12,7 +12,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 
 from . import frontmatter
-from .config import CFG, _abs, read_text
+from .config import read_text
 
 
 # ─── markdown renderer ─────────────────────────────────────────────────────────
@@ -282,15 +282,6 @@ def contained_file(root, rel):
         return None
 
 
-def hub_asset_file(rel):
-    """File under <plansDir>/../assets, or None. The assets directory itself must
-    not be a symlink to somewhere else."""
-    root = os.path.join(os.path.realpath(os.path.dirname((_abs(CFG["plansDir"]).rstrip(os.sep) or os.sep))), "assets")
-    if os.path.realpath(root) != root:
-        return None
-    return contained_file(root, rel)
-
-
 _SVG_NS = "{http://www.w3.org/2000/svg}"
 _XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 
@@ -413,13 +404,15 @@ def inline_svg_asset(name):
     """Sanitised markup of a .svg from the hub assets dir, for INLINE injection
     (so it inherits page CSS / theme via currentColor). Same containment as
     _serve_hub_asset. Returns '' if anything is off — never raw file content."""
-    full = hub_asset_file(name)
-    if not full or not full.lower().endswith(".svg"):
+    from .hub_assets import read_hub_asset
+
+    found = read_hub_asset(name, inline=True)
+    if not found:
         return ""
     try:
-        with open(full, encoding="utf-8-sig") as f:
-            return sanitise_svg(f.read())
-    except (OSError, UnicodeError):
+        source = found[1].decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        return sanitise_svg(source)
+    except UnicodeError:
         return ""
 
 

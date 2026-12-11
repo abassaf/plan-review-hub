@@ -10,6 +10,7 @@ import sys
 import urllib.parse
 
 from .config import CFG, REPO, _abs, read_text
+from .hub_assets import hub_asset_versions
 from .markdown import _within, md_file_to_html
 from .mockups import mock_url, resolve_mock_path
 from .state import state_dir
@@ -422,7 +423,16 @@ def plan_version(plan):
         for n, entry in enumerate(file_entries(plan)):
             for side, st in snapshot_versions(pdir, entry):
                 files[("snapshot", n, side)] = file_version(st)
-    return hashlib.sha1(repr(sorted(files.items())).encode()).hexdigest()[:12]
+    version = hashlib.sha1(repr(sorted(files.items())).encode())
+    # Combine per-path hashes independently of enumeration order. Each asset is
+    # visited once and no sort or size cutoff is needed.
+    assets = 0
+    for name, st in hub_asset_versions():
+        fingerprint = file_version(st) if isinstance(st, os.stat_result) else st
+        digest = hashlib.sha1(repr((name, fingerprint)).encode()).digest()
+        assets ^= int.from_bytes(digest, "big")
+    version.update(assets.to_bytes(20, "big"))
+    return version.hexdigest()[:12]
 
 
 def plan_listing(pdir):

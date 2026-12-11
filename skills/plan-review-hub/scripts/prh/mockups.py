@@ -4,6 +4,7 @@ import os
 import urllib.parse
 
 from .config import CFG, REPO, _abs
+from .hub_assets import HUB_ASSET_TYPES
 from .markdown import _within, contained_file
 
 
@@ -17,20 +18,7 @@ from .markdown import _within, contained_file
 # URL: /mock/<scoped-key>/-/<relpath>. The '/-/' separates the (slash-bearing)
 # plan key from the (slash-bearing) file path.
 
-MOCK_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".css":  "text/css; charset=utf-8",
-    ".svg":  "image/svg+xml",
-    ".png":  "image/png",
-    ".jpg":  "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif":  "image/gif",
-}
-
-
-# /hub-assets/ serves images and stylesheets only, never documents
-HUB_ASSET_TYPES = {k: v for k, v in MOCK_TYPES.items() if k != ".html"}
+MOCK_TYPES = {".html": "text/html; charset=utf-8", **HUB_ASSET_TYPES}
 
 
 # The iframe sandbox attribute does not apply when a file is opened directly

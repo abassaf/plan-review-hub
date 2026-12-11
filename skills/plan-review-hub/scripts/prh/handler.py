@@ -19,8 +19,9 @@ from . import VERSION, cookie_value
 from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
                      load_research_docs, plan_for_version, plan_version, resolve_hub, scoped_key)
-from .markdown import UnreadableDocument, hub_asset_file
-from .mockups import HUB_ASSET_TYPES, MOCK_TYPES, file_security_headers, resolve_mock_path
+from .hub_assets import HUB_ASSET_TYPES, read_hub_asset
+from .markdown import UnreadableDocument
+from .mockups import MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
 from .shell import crumbs, load_theme_css, page_shell
 from .state import (UnreadableReview, _append_removed_event, _shallow, append_annotation,
@@ -475,12 +476,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
     def _serve_hub_asset(self, rel):
         # image assets from <plansDir>/../assets only; realpath-contained, ext-whitelisted
-        full = hub_asset_file(urllib.parse.unquote(rel))
-        ext = os.path.splitext(full or "")[1].lower()
-        if ext not in HUB_ASSET_TYPES:
+        found = read_hub_asset(urllib.parse.unquote(rel))
+        if not found:
             return self._send(404, "not found", "text/plain")
-        with open(full, "rb") as f:
-            body = f.read()
+        ext, body = found
         self._send(200, body, HUB_ASSET_TYPES[ext], file_security_headers(ext), cache=REVALIDATE)
 
     def do_POST(self):

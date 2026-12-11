@@ -18,6 +18,8 @@ budgets, and the worst of each kind is printed against its target. The files
 whose fallbacks cost most (one that spends the whole budget, and those that make
 the largest pages) are then fetched from a server on a loopback port, with gzip
 and without: a fallback's budget is for the whole request.
+
+Pass --version to measure warm /version requests at several asset counts.
 """
 import contextlib
 import gzip
@@ -401,6 +403,45 @@ def median_ms(fn, runs=RUNS):
     return statistics.median(times)
 
 
+def version_bench():
+    """Warm /version over loopback, with and without a shared asset inventory."""
+    quiet = type("Quiet", (handler.HubHandler,), {"log_message": lambda *args: None})
+    with tempfile.TemporaryDirectory(prefix="prh-version-") as root:
+        build_hub(root)
+        CFG.update(plansDir=os.path.join(root, "plans"), stateDir=os.path.join(root, "state"),
+                   source="generic", token=None)
+        assets = os.path.join(root, "assets")
+        os.mkdir(assets)
+        with handler.HubServer(("127.0.0.1", 0), quiet) as server:
+            loop = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            loop.start()
+            conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+
+            def poll():
+                conn.request("GET", "/version?plan=plan-00")
+                response = conn.getresponse()
+                assert response.status == 200, response.status
+                response.read()
+                conn.close()
+
+            try:
+                previous = 0
+                for count in (0, 40, 2000, 20000):
+                    for n in range(previous, count):
+                        with open(os.path.join(assets, f"{n:05d}.png"), "wb"):
+                            pass
+                    previous = count
+                    poll()
+                    median = median_ms(poll, 51)
+                    if count == 0:
+                        empty = median
+                    print(f"{count:5} assets: {median:.3f} ms ({median - empty:+.3f} ms over empty)", flush=True)
+            finally:
+                conn.close()
+                server.shutdown()
+                loop.join()
+
+
 def main():
     root = tempfile.mkdtemp(prefix="prh-bench-")
     try:
@@ -498,4 +539,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(version_bench() if sys.argv[1:] == ["--version"] else main())

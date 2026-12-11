@@ -1517,7 +1517,7 @@ class OtherSpellings(ProjectCase):
         os.symlink(os.path.join(self.root, variant, target), path)
 
     def test_links_that_stay_inside_still_work(self):
-        loader, mockups, markdown = (sys.modules["prh." + name] for name in ("loader", "mockups", "markdown"))
+        loader, mockups, assets = (sys.modules["prh." + name] for name in ("loader", "mockups", "hub_assets"))
         write(self.home, "plans/alpha/plan.json", {})
         write(self.home, "plans/alpha/doc.md", "Own words.\n")
         write(self.home, "plans/alpha/mock.html", "<p>mock</p>")
@@ -1542,7 +1542,7 @@ class OtherSpellings(ProjectCase):
                 self.assertIn(f"hub-{kind}", [p["id"] for p in serve.load_plans()])
                 self.assertIn(kind, [d["id"] for d in loader.load_research_docs()])
                 self.assertIn(kind, [a["id"] for a in serve.load_audits()])
-                self.assertIsNotNone(markdown.hub_asset_file(f"{kind}.svg"))
+                self.assertIsNotNone(assets.hub_asset_file(f"{kind}.svg"))
                 linked = loader.find_plan(f"same-{kind}")
                 self.assertEqual(loader.plan_doc_html(linked, "doc.md"), "<p>Own words.</p>")
                 self.assertIsNotNone(mockups.resolve_mock_path(linked["_dir"], "mock.html"))
@@ -3558,6 +3558,86 @@ class InProcess(ProjectCase):
         with mock.patch.object(os.path, "realpath", rejecting):
             self.assertIsNone(markdown.contained_file(folder, bad))
             self.assertIsNotNone(markdown.contained_file(folder, "linked/good.html"))
+
+    def test_version_follows_a_case_insensitive_asset_alias(self):
+        write(self.plans, "a/plan.json", {"docs": ["own.md"]})
+        write(self.plans, "a/own.md", "![Fold](/hub-assets/fold.svg)\n\n"
+              "![Dots](/hub-assets/...svg?inline)\n\n![Link](/hub-assets/other.svg?inline)")
+        folded = write(self.root, "assets/fold.ſvg", SVG)
+        dots = write(self.root, "assets/...SVG", SVG)
+        hidden = write(self.root, "assets/sub/.svg", SVG)
+        os.symlink("sub/.svg", os.path.join(self.root, "assets", "OTHER.SVG"))
+        if not os.path.isfile(os.path.join(self.root, "assets", "fold.svg")):
+            self.skipTest("this volume distinguishes s from long s")
+        _, port = self.quiet_server()
+        self.assertEqual(fetch(port, "/hub-assets/fold.svg")[0], 200)
+        self.assertEqual(fetch(port, "/plan/a")[2].count("<figure class='md-svg'>"), 3)
+        for path in (folded, dots, hidden):
+            with self.subTest(path=os.path.basename(path)):
+                version = fetch(port, "/version?plan=a")[2]
+                write(os.path.dirname(path), os.path.basename(path), SVG + "\n")
+                self.assertNotEqual(fetch(port, "/version?plan=a")[2], version)
+
+    def test_version_follows_inline_svg_named_dot_dot_svg_or_linked_to_dot_svg(self):
+        write(self.plans, "a/plan.json", {"docs": ["own.md"]})
+        write(self.plans, "a/own.md", "![dots](/hub-assets/..svg?inline)\n\n![link](/hub-assets/icon.svg?inline)")
+        first = write(self.root, "assets/..svg", SVG)
+        second = write(self.root, "assets/sub/.svg", SVG)
+        os.symlink("sub/.svg", os.path.join(self.root, "assets", "icon.svg"))
+        _, port = self.quiet_server()
+        self.assertEqual(fetch(port, "/plan/a")[2].count("<figure class='md-svg'>"), 2)
+        for path in (first, second):
+            with self.subTest(path=os.path.basename(path)):
+                version = fetch(port, "/version?plan=a")[2]
+                write(os.path.dirname(path), os.path.basename(path), SVG + "\n")
+                self.assertNotEqual(fetch(port, "/version?plan=a")[2], version)
+
+    @unittest.skipUnless(os.scandir in os.supports_fd, "needs descriptor-relative directory traversal")
+    def test_version_does_not_scan_an_asset_root_swapped_for_an_outside_link(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/own.png", "inside")
+        outside = os.path.dirname(write(self.root, "outside/other.png", "outside"))
+        assets = os.path.join(self.root, "assets")
+        _, port = self.quiet_server()
+        with_assets = fetch(port, "/version?plan=a")[2]
+        opened, scanned = [], []
+        real_open, real_scandir = os.open, os.scandir
+
+        def swap_at_open(path, flags, *args, **kwargs):
+            if os.path.basename(path) == "assets" and not opened:
+                opened.append(path)
+                os.rename(assets, assets + "-old")
+                os.symlink(outside, assets)
+            return real_open(path, flags, *args, **kwargs)
+
+        def track_scan(path):
+            st = os.fstat(path) if isinstance(path, int) else os.stat(path)
+            scanned.append(st)
+            return real_scandir(path)
+
+        with mock.patch.object(os, "open", swap_at_open), mock.patch.object(os, "scandir", track_scan):
+            status, _, version = fetch(port, "/version?plan=a")
+        self.assertEqual(status, 200)
+        self.assertTrue(opened, "the poll never attempted to open the assets directory")
+        self.assertFalse(any(os.path.samestat(st, os.stat(outside)) for st in scanned))
+        self.assertNotEqual(version, with_assets)
+        self.assertEqual(version, fetch(port, "/version?plan=a")[2])
+
+    def test_version_follows_asset_additions_and_removals_and_ignores_unservable_assets(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/plain.txt", "not served")
+        outside = write(self.root, "outside/lost.svg", SVG)
+        os.symlink(outside, os.path.join(self.root, "assets", "lost.svg"))
+        _, port = self.quiet_server()
+        version = fetch(port, "/version?plan=a")[2]
+        art = write(self.root, "assets/.draft/sub/chart.svg", SVG)
+        with_art = fetch(port, "/version?plan=a")[2]
+        self.assertNotEqual(with_art, version)
+        write(self.root, "assets/plain.txt", "changed")
+        write(self.root, "outside/lost.svg", SVG + "\n")
+        self.assertEqual(fetch(port, "/version?plan=a")[2], with_art)
+        os.unlink(art)
+        self.assertEqual(fetch(port, "/version?plan=a")[2], version)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
     def test_metadata_that_is_no_file_is_never_opened(self):
