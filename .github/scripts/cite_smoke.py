@@ -64,9 +64,9 @@ def submit(page):
     page.locator("#receipt.ok").wait_for()
 
 
-def comment_scroll(browser, name, hub, plans):
+def comment_scroll(browser, name, hub, plans, width):
     write_doc(plans)
-    context = browser.new_context(viewport={"width": 360, "height": 740})
+    context = browser.new_context(viewport={"width": width, "height": 740})
     context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
     page = context.new_page()
     navigate(page, hub)
@@ -77,10 +77,10 @@ def comment_scroll(browser, name, hub, plans):
     assert field.evaluate("f => f === document.activeElement"), name
     page.evaluate("""async () => {
       const scrolled = new Promise(resolve => addEventListener('scroll', resolve, {once: true}));
-      scrollBy(0, 100);
+      scrollTo(0, scrollY > 0 ? 0 : 100);
       await scrolled;
     }""")
-    assert field.is_visible(), (name, "scroll dismissed an expanded empty comment")
+    assert field.is_visible(), (name, width, "scroll dismissed an expanded empty comment")
     context.close()
 
 
@@ -426,7 +426,8 @@ def main():
                 hub = Hub(plans, os.path.join(scratch, "state"))
                 browser = getattr(pw, name).launch()
                 try:
-                    comment_scroll(browser, name, hub, plans)
+                    for width in (360, 1280):
+                        comment_scroll(browser, name, hub, plans, width)
                     landscape_cite(browser, name, hub)
                     core(browser, name, hub, plans)
                     late_annotations(browser, name, hub, plans)
