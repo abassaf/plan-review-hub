@@ -6,6 +6,7 @@ Standard library only. Run: python3 -m unittest skills/plan-review-hub/scripts/t
 
 import concurrent.futures
 import contextlib
+import hashlib
 import io
 import json
 import ntpath
@@ -66,7 +67,7 @@ def run_git(repo, *args, input=None):
 
 
 RENAMED = "".join("Line %d of a long document that keeps its content when renamed.\n" % i for i in range(30))
-REFUSED = "already exists. Refresh isn't supported yet: use a new --id, or move the old folder away."
+REFUSED = "existing folder has no plan.json"
 
 
 SAVED_PATH = []
@@ -174,6 +175,216 @@ class GeneratorTests(unittest.TestCase):
         entry = [e for e in self.load(plan_dir)["docs"] if isinstance(e, dict) and e["path"] == path][0]
         return self.read(plan_dir, entry[side])
 
+    def test_refresh_keeps_authored_docs_and_old_snapshots(self):
+        plan_dir = self.build()
+        plan = self.load(plan_dir)
+        plan["review"]["ticket"] = {"owner": "T"}
+        plan["title"] = "Authored title"
+        hand = ["./after/edit.md", {"path": "manual", "after": "after/./edit.md"}]
+        plan["docs"].extend(hand)
+        self.write_file(plan_dir, "plan.json", json.dumps(plan))
+        self.write_file(plan_dir, "summary.md", "# Authored summary\n")
+        self.write_file(plan_dir, ".review-staging/keep.md", "keep")
+        self.write_file(plan_dir, ".review-pending.json", "pending")
+        os.link(os.path.join(plan_dir, "after/edit.md"), os.path.join(plan_dir, "note.md"))
+        old = self.files(plan_dir)
+        self.plumbing_commit("t3/feature", [(b"100644", "blob", b"refreshed\n", b"edit.md")])
+
+        self.assertEqual(self.build(pr=None), plan_dir)
+        new = self.load(plan_dir)
+        record = new["review"]["generation"]
+        self.assertIsNone(record["previous"])
+        self.assertEqual(new["docs"][:4], [record["summary"], "summary.md", *hand])
+        self.assertEqual((new["title"], new["review"]["ticket"], new["review"]["pr"]),
+                         (plan["title"], plan["review"]["ticket"], plan["review"]["pr"]))
+        self.assertEqual(self.snap(plan_dir, "edit.md"), "refreshed\n")
+        observed = self.files(plan_dir)
+        self.assertEqual({name: observed[name] for name in old if name != "plan.json"},
+                         {name: data for name, data in old.items() if name != "plan.json"})
+        self.assertTrue(os.path.samefile(os.path.join(plan_dir, "after/edit.md"), os.path.join(plan_dir, "note.md")))
+
+        new["docs"] = [doc for doc in new["docs"] if not isinstance(doc, dict) or doc["path"] != "edit.md"]
+        self.write_file(plan_dir, "plan.json", json.dumps(new))
+        self.build()
+        next_plan = self.load(plan_dir)
+        self.assertEqual(next_plan["review"]["generation"]["previous"], record["id"])
+        self.assertEqual(self.snap(plan_dir, "edit.md"), "refreshed\n")
+        self.assertEqual(self.read(plan_dir, record["summary"]), observed[record["summary"]].decode())
+
+    def test_replace_failure_releases_the_lock_and_preserves_the_published_plan(self):
+        plan_dir = self.build()
+        before = self.read(plan_dir, "plan.json", "rb")
+        with mock.patch.object(review_branch.os, "replace", side_effect=OSError("injected replacement error")), \
+                self.assertRaisesRegex(review_branch.ReviewError, "injected replacement error"):
+            self.build()
+        self.assertEqual(self.read(plan_dir, "plan.json", "rb"), before)
+        self.assertFalse(os.path.lexists(os.path.join(plan_dir, ".prh-refresh-lock")))
+        self.assertEqual(self.build(), plan_dir)
+        self.assertNotEqual(self.read(plan_dir, "plan.json", "rb"), before)
+
+    def test_shared_ref_refreshes_from_a_linked_checkout(self):
+        plan_dir = self.build()
+        worktree = os.path.join(self.tmp, "worktree")
+        run_git(self.repo, "worktree", "add", "--detach", worktree, "main")
+        original = self.load(plan_dir)["review"]
+        self.assertEqual(self.build(repo=worktree), plan_dir)
+        current = self.load(plan_dir)["review"]
+        self.assertEqual(current["commonDir"], original["commonDir"])
+        self.assertEqual(current["repo"], worktree)
+        self.build(head="HEAD", plan_id="local-head")
+        with self.assertRaisesRegex(review_branch.ReviewError, "original checkout"):
+            self.build(repo=worktree, head="HEAD", plan_id="local-head", from_repo=self.repo)
+
+    def test_legacy_checkout_adoption_needs_the_exact_path(self):
+        plan_dir = self.build()
+        plan = self.load(plan_dir)
+        plan["review"].pop("commonDir", None)
+        self.write_file(plan_dir, "plan.json", json.dumps(plan))
+        moved = self.repo + " moved"
+        os.rename(self.repo, moved)
+        with self.assertRaisesRegex(review_branch.ReviewError, "--from-repo"):
+            self.build(repo=moved, from_repo=self.repo + " ")
+        self.assertEqual(self.build(repo=moved, from_repo=self.repo), plan_dir)
+        self.assertEqual(self.load(plan_dir)["review"]["repo"], moved)
+
+    def test_refuses_false_manifest_claims_and_keeps_author_edits(self):
+        plan_dir = self.build()
+        self.build()
+        plan = self.load(plan_dir)
+        record = plan["review"]["generation"]
+        prefix = "snapshots-" + record["id"] + "/"
+        manifest_path = prefix + "manifest.json"
+        actual = self.read(plan_dir, manifest_path, "rb")
+        manifest = json.loads(actual)
+        self.write_file(plan_dir, prefix + "after/manual/notes.md", "authored")
+        self.write_file(plan_dir, prefix + "after/edit.md", "replacement")
+        plan["docs"].append("./" + prefix + "after/edit.md")
+        plan["docs"].append({"path": "manual", "after": prefix + "after/manual/notes.md"})
+        for path in ("after/manual", "after/manual/notes.md", "../plan.json"):
+            claimed = dict(manifest, files=dict(manifest["files"], **{path: 0}))
+            forged = json.dumps(claimed).encode()
+            self.write_file(plan_dir, manifest_path, forged)
+            self.write_file(plan_dir, "plan.json", json.dumps(plan))
+            with self.assertRaisesRegex(review_branch.ReviewError, "manifest does not match"):
+                self.build()
+            record["manifestSha256"] = hashlib.sha256(forged).hexdigest()
+            self.write_file(plan_dir, "plan.json", json.dumps(plan))
+            with self.assertRaisesRegex(review_branch.ReviewError, "invalid published manifest inventory"):
+                self.build()
+            record["manifestSha256"] = hashlib.sha256(actual).hexdigest()
+        self.write_file(plan_dir, manifest_path, actual)
+        self.write_file(plan_dir, "plan.json", json.dumps(plan))
+        self.build()
+        self.assertEqual(self.read(plan_dir, prefix + "after/edit.md"), "replacement")
+        self.assertEqual(self.read(plan_dir, prefix + "after/manual/notes.md"), "authored")
+        self.assertEqual(self.load(plan_dir)["docs"][1:3], plan["docs"][-2:])
+
+    def test_refresh_cannot_follow_a_generation_link_or_remove_a_lock_link(self):
+        plan_dir = self.build()
+        self.build()
+        plan = self.load(plan_dir)
+        target = os.path.join(plan_dir, "snapshots-" + plan["review"]["generation"]["id"])
+        outside = os.path.join(self.tmp, "outside")
+        os.rename(target, outside)
+        os.symlink(outside, target, target_is_directory=True)
+        saved = self.files(outside)
+        with self.assertRaisesRegex(review_branch.ReviewError, "expected an ordinary directory"):
+            self.build()
+        lock = os.path.join(plan_dir, ".prh-refresh-lock")
+        os.symlink(outside, lock, target_is_directory=True)
+        with self.assertRaisesRegex(review_branch.ReviewError, "refresh lock is occupied"):
+            self.build()
+        self.assertTrue(os.path.islink(lock))
+        self.assertEqual(self.files(outside), saved)
+
+    def test_refresh_refuses_a_hardlinked_plan_or_manifest(self):
+        plan_dir = self.build()
+        meta = os.path.join(plan_dir, "plan.json")
+        alias = meta + ".tmp"
+        os.link(meta, alias)
+        with self.assertRaisesRegex(review_branch.ReviewError, r"plan\.json\.tmp.*no run is active"):
+            self.build()
+        self.assertTrue(os.path.samefile(meta, alias))
+        os.unlink(alias)
+        self.build()
+        gid = self.load(plan_dir)["review"]["generation"]["id"]
+        manifest = os.path.join(plan_dir, "snapshots-" + gid, "manifest.json")
+        os.link(manifest, alias)
+        with self.assertRaisesRegex(review_branch.ReviewError, "manifest.json.*multiple hard links"):
+            self.build()
+        self.assertTrue(os.path.samefile(manifest, alias))
+
+    def test_refresh_refuses_an_edit_or_other_refresh_during_staging(self):
+        plan_dir = self.build()
+        original = self.load(plan_dir)
+        original["review"]["ticket"] = "saved by an editor"
+        real = review_branch.ReviewDirectory.write
+
+        def editor(folder, name, content, mode=None):
+            if name == "plan.json.tmp":
+                with self.assertRaisesRegex(review_branch.ReviewError, "refresh lock is occupied"):
+                    self.build()
+                self.write_file(plan_dir, "plan.json", json.dumps(original))
+            return real(folder, name, content, mode)
+
+        with mock.patch.object(review_branch.ReviewDirectory, "write", editor), \
+                self.assertRaisesRegex(review_branch.ReviewError, "plan.json changed during refresh"):
+            self.build()
+        self.assertEqual(self.load(plan_dir), original)
+        self.assertFalse(os.path.lexists(os.path.join(plan_dir, ".prh-refresh-lock")))
+        self.assertEqual(self.build(), plan_dir)
+        self.assertEqual(self.load(plan_dir)["review"]["ticket"], "saved by an editor")
+
+    def test_refresh_interruption_keeps_the_old_view_and_never_reuses_the_stage(self):
+        plan_dir = self.build()
+        before = self.load(plan_dir)
+        child = r"""
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import review_branch
+replace = os.replace
+def interrupted(*args, **kwargs):
+    if sys.argv[4] == 'after':
+        replace(*args, **kwargs)
+    os._exit(9)
+os.replace = interrupted
+review_branch.build_review(sys.argv[2], 'main', 't3/feature', None, sys.argv[3])
+"""
+        for position in ("before", "after"):
+            old_names = set(os.listdir(plan_dir))
+            proc = subprocess.run([sys.executable, "-c", child, HERE, self.repo, self.plans, position],
+                                  capture_output=True)
+            self.assertEqual(proc.returncode, 9, proc.stderr.decode())
+            lock = os.path.join(plan_dir, ".prh-refresh-lock")
+            self.assertTrue(os.path.isdir(lock))
+            stage, = set(os.listdir(plan_dir)) - old_names - {".prh-refresh-lock"}
+            self.write_file(plan_dir, stage + "/hand.md", "stage content")
+            if position == "before":
+                self.assertEqual(self.load(plan_dir), before)
+            self.assertEqual(self.snap(plan_dir, "edit.md"), "# Edit\n\n- one\n- two, edited\n")
+            with self.assertRaisesRegex(review_branch.ReviewError, "lock is occupied"):
+                self.build()
+            os.rmdir(lock)
+            self.build()
+            self.assertEqual(self.read(plan_dir, stage + "/hand.md"), "stage content")
+            before = self.load(plan_dir)
+
+    def test_refresh_reader_can_finish_with_the_old_loaded_plan(self):
+        plan_dir = self.build()
+        self.build()
+        with mock.patch.dict(loader.CFG, {"plansDir": self.plans}):
+            old = loader.find_plan("t3-feature")
+            self.plumbing_commit("t3/feature", [(b"100644", "blob", b"New body\n", b"edit.md")])
+            self.build()
+            current = loader.find_plan("t3-feature")
+            self.assertNotEqual(loader.plan_version(old), loader.plan_version(current))
+            old_html = pages.render_plan(old, [old], "")
+            new_html = pages.render_plan(current, [current], "")
+            self.assertIn("edited", old_html)
+            self.assertNotIn("New body", old_html)
+            self.assertIn("New body", new_html)
+            self.assertEqual(loader.plan_version(current), loader.plan_version(loader.plan_for_version("t3-feature")))
+
     def tree(self, root):
         """root and everything under it, links not followed: mode, mtime in
         ns, and the bytes of each file (the target of each link)."""
@@ -231,7 +442,7 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(rv["mergeBase"], run_git(self.repo, "merge-base", "main", "t3/feature").strip())
         self.assertEqual((rv["base"], rv["head"], rv["pr"]), ("main", "t3/feature", "https://github.com/o/r/pull/17"))
         self.assertEqual(rv["repo"], os.path.realpath(self.repo))
-        self.assertEqual(sorted(rv), ["base", "baseSha", "head", "headSha", "mergeBase", "pr", "repo"])
+        self.assertEqual(sorted(rv), ["base", "baseSha", "commonDir", "head", "headSha", "mergeBase", "pr", "repo"])
         self.assertEqual(plan["docs"][0], "summary.md")
         entries = {e["path"]: e for e in plan["docs"][1:]}
         self.assertEqual(entries["added.md"], {"path": "added.md", "status": "A", "before": None,
@@ -356,27 +567,29 @@ class GeneratorTests(unittest.TestCase):
             os.makedirs(self.plans)
             os.symlink(os.path.join(self.tmp, "missing"), plan_dir)
 
-        for make in (empty, hand_written, partial, a_file, dangling_link):
+        cases = ((empty, REFUSED), (hand_written, "must describe a review"), (partial, REFUSED),
+                 (a_file, "expected an ordinary directory"), (dangling_link, "expected an ordinary directory"))
+        for make, message in cases:
             shutil.rmtree(self.plans, ignore_errors=True)
             make()
-            os.utime(plan_dir, ns=(1, 1), follow_symlinks=False)  # an mtime any write would change
             state = self.tree(self.plans)
-            with mock.patch.object(review_branch, "git", side_effect=AssertionError("git ran")), \
-                    self.assertRaises(review_branch.ReviewError, msg=make.__name__) as cm:
+            with self.assertRaisesRegex(review_branch.ReviewError, message):
                 self.build()
-            self.assertEqual(str(cm.exception), plan_dir + " " + REFUSED)
-            self.assertEqual(self.tree(self.plans), state, make.__name__)
-            # the same answer when the folder appears after the first check
+            after = self.tree(self.plans)
+            # Taking and releasing the lock changes the plan directory's own mtime.
+            mode, mtime, content = after["t3-feature"]
+            after["t3-feature"] = (mode, state["t3-feature"][1] if stat.S_ISDIR(mode) else mtime, content)
+            self.assertEqual(after, state, make.__name__)
+            before_race = self.tree(self.plans)
             with mock.patch.object(review_branch.os.path, "lexists", return_value=False), \
-                    self.assertRaises(review_branch.ReviewError, msg=make.__name__) as cm:
+                    self.assertRaisesRegex(review_branch.ReviewError, "appeared during creation"):
                 self.build()
-            self.assertIn(REFUSED, str(cm.exception))
-            self.assertEqual(self.tree(self.plans), state, make.__name__)
+            self.assertEqual(self.tree(self.plans), before_race, make.__name__)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(review_branch.main(["--repo", self.repo, "--base", "main", "--head", "t3/feature",
                                                  "--plans", self.plans]), 1)
-        self.assertEqual(err.getvalue(), "review_branch: %s %s\n" % (plan_dir, REFUSED))
+        self.assertIn("expected an ordinary directory", err.getvalue())
         self.assertNotIn("delete", err.getvalue().lower())
 
     def test_killed_first_run_has_no_plan_json_until_the_last_step(self):
@@ -420,7 +633,9 @@ class GeneratorTests(unittest.TestCase):
             with self.assertRaises(review_branch.ReviewError) as cm:
                 self.build(plans=plans)
             self.assertIn(REFUSED, str(cm.exception), where)
-            self.assertEqual(self.tree(plans), state, where)
+            after = self.tree(plans)
+            after["t3-feature"] = state["t3-feature"]
+            self.assertEqual(after, state, where)
         self.assertGreater(kill_at, 12)
         # plan.json appears at the link, the last step but one; the last removes the temp name
         self.assertEqual(finished, [kill_at - 2, kill_at - 1], "plan.json appeared before the link")

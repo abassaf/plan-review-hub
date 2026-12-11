@@ -30,6 +30,27 @@ _STATUS = {"A": ("badge-success", "New"), "D": ("badge-destructive", "Deleted"),
 _CHANGE = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed"}
 MISSING = ("<p class='muted'>This file's snapshot is missing, is not UTF-8 text, or is "
            "outside the plan folder or reached through a link, so it can't be shown.</p>")
+_REVIEW_REVISION = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def valid_revision(value):
+    return isinstance(value, str) and _REVIEW_REVISION.fullmatch(value) is not None
+
+
+def generation(plan):
+    review = plan.get("review") if plan.get("kind") == "review" else None
+    record = review.get("generation") if isinstance(review, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def revision(plan):
+    """The generation shown by a review page, or the first run's commit id."""
+    review = plan.get("review") if plan.get("kind") == "review" else None
+    if isinstance(review, dict):
+        value = generation(plan).get("id") or review.get("headSha")
+        if valid_revision(value):
+            return value
+    return None
 
 
 def esc(text, quote=True):

@@ -259,6 +259,7 @@ what it refuses and how it writes the folder. This section is what the hub reads
   "generatedAt": "2026-12-06T09:30:00Z",
   "review": {
     "repo": "/Users/me/code/site",      // the repository's top level, symlinks resolved
+    "commonDir": "/Users/me/code/site/.git", // shared across linked worktrees
     "base": "origin/main",              // the refs as given
     "baseSha": "…40 hex…",
     "head": "t3/refresh-site",
@@ -314,11 +315,11 @@ what it refuses and how it writes the folder. This section is what the hub reads
   executable, `120000` a symbolic link, `160000` a submodule. A side the file
   does not exist on is `null`. When only the mode changed, the entry is `M`
   and the two snapshots are the same.
-- `generated: true` marks an entry the generator wrote. A future refresh (see
-  [Known limits](../references/review-mode.md#known-limits)) will use it to tell
-  generated entries from yours.
-- `review` records where the review came from. Nothing reads it back yet; a
-  future refresh will need it.
+- `generated: true` marks an entry the generator wrote. Omit it on hand-written
+  entries.
+- `review` records the source and, after refresh, the generation in use. Its
+  `generation.summary` names the ordinary Markdown document shown as Branch summary.
+  Existing paths stay readable when a refresh publishes new ones.
 - A hand-written entry needs only `path`, `before` and `after`:
   `{"path": "content/about.md", "before": "before/content/about.md", "after": "after/content/about.md"}`.
   A missing `status` is read as `M`, or as `A` or `D` when one side is `null`.
@@ -496,19 +497,11 @@ path URL-encoded (`/` kept). So:
 
   A new Markdown file that is shown plain keeps its `#a:` root, so its notes show wherever
   their quoted words are found.
-- **Regenerating a review.** `review_branch.py` refuses a plan folder that already exists,
-  so it can't be run again over one. To regenerate, move the old folder out of the plans
-  folder (not to another name inside it: its `plan.json` still holds the same `id`), or
-  delete it. Then run `review_branch.py` again with the same `--id`. Notes are kept in the
-  hub's state folder under the plan id, not in the plan folder, and a root's key is the
-  plan id, the side and the path, so the notes attach again. A note on a file whose text
-  is unchanged shows where it was. A note on a file whose text changed shows wherever its
-  quoted words are found, as on other documents. Either way only while its root still
-  renders (see above).
-- **What doesn't work yet:** refreshing a plan in place, and keeping hand edits made to the
-  old `plan.json` or its snapshots. A regenerated plan is written fresh from git. Nothing
-  tells you that a file's text changed under a note. See Known limits in
-  [review-mode.md](../references/review-mode.md#known-limits).
+- **Refreshing a review.** Re-run `review_branch.py` with the same head and id.
+  The hub keeps feedback and notes attached to the scoped plan key. Reload
+  shows the new generation and highlights notes whose quotes still match in
+  the same roots. The panel shows when a saved verdict was given on an older
+  generation. [Refresh and recovery](../references/review-mode.md#creating-and-refreshing)
 - The page owns the keys that start with its plan id, then `#a:`, `#b:` or `#u:`, then a
   path. In a log shared with other pages (a top-level plan whose id is a plain name keeps
   its notes in one shared file), another plan's page doesn't show these notes and can't

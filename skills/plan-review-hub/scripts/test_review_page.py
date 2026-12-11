@@ -137,6 +137,21 @@ class ReviewPageCase(unittest.TestCase):
 
 
 class ViewsTests(ReviewPageCase):
+    def test_branch_summary_label_comes_only_from_plan_json(self):
+        name = "snapshots-" + "a" * 32
+        original = self.write(name + "/summary.md", "From the look-alike path\n")
+        self.write(name + "/manifest.json", '{"docs": ["' + name + '/summary.md"]}')
+        self.write("chosen.md", "Chosen in the plan\n")
+        plan = {"id": "rev", "kind": "review", "title": "Review", "docs": [name + "/summary.md", "chosen.md"],
+                "review": {"generation": {"id": "a" * 32, "summary": "chosen.md"}}}
+        self.write("plan.json", json.dumps(plan))
+        plans = loader._load_generic(self.plans)
+        page = pages.render_plan(plans[0], plans, "")
+        self.assertRegex(page, r"<summary>Branch summary</summary>\s*<div>.*Chosen in the plan")
+        self.assertIn("From the look-alike path", page)
+        self.assertEqual(page.count("<summary>Branch summary</summary>"), 1)
+        self.assertTrue(os.path.isfile(original))
+
     def test_new_markdown_frontmatter_is_a_card_with_the_same_note_text(self):
         fields = 'title: "A new article"\ntags: [shell, git]\n'
         page = self.page([self.entry("article.md", None, "---\n" + fields + "---\n\n# Body\n", status="A")])

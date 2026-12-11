@@ -16,8 +16,7 @@ variables are dropped, so --repo alone picks the repository. A shallow
 repository, one with a grafts file or alternates, and a --plans folder
 inside the repository's git storage are refused before anything is written.
 
-First run only: an existing <plans>/<id>/ is refused, whatever it holds.
-Refreshing a plan is not supported yet.
+Re-running for the same review publishes new snapshots under the same id.
 
 The folder's contract is in docs/plan-format.md (Review plans); the generator is
 documented in references/review-mode.md.
@@ -25,13 +24,18 @@ documented in references/review-mode.md.
 
 import argparse
 import datetime
+import hashlib
+import itertools
 import json
 import ntpath
 import os
 import re
+import stat
 import subprocess
 import sys
 import unicodedata
+import uuid
+from contextlib import contextmanager
 
 from prh.names import label, quote
 
@@ -50,6 +54,11 @@ _ASCII_WS = " \t\r\n\x0b\x0c"  # str.strip() and split() would also take U+00A0 
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _WIN_CHARS = re.compile(r'[<>:"|?*\\\x00-\x1f]')
 _WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {d + n for d in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
+_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_GENERATION_ID = re.compile(r"[0-9a-f]{32}")
+_LOCK = ".prh-refresh-lock"
+_DIR_FD = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+           and os.rename in os.supports_dir_fd)
 
 
 class ReviewError(Exception):
@@ -309,8 +318,8 @@ def _now():
 
 
 def refuse_existing(plan_dir):
-    return ReviewError("%s already exists. Refresh isn't supported yet: use a new --id, or move "
-                       "the old folder away." % plan_dir)
+    return ReviewError("%s appeared during creation. Retry for a matching review, use a new --id, "
+                       "or move the old folder aside." % plan_dir)
 
 
 def git_storage(repo):
@@ -388,25 +397,19 @@ def write_new(path, data):
         f.write(data)
 
 
-def build_review(repo, base, head, pr, plans, plan_id=None):
-    """Create one review plan folder and return its path. An existing folder
-    is refused and never read or changed."""
-    repo = os.path.abspath(repo)
-    plan_id = plan_id or slug(head)
-    if not _ID.match(plan_id):
-        raise ReviewError("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % plan_id)
-    plans = os.path.realpath(plans)  # resolved before anything is created; written only through it
-    plan_dir = os.path.join(plans, plan_id)
-    if os.path.lexists(plan_dir):
-        raise refuse_existing(plan_dir)
-    check_destination(plans, git_storage(repo))
+def review_commits(repo, merge_base, head_sha):
+    log = git(repo, "log", "--no-color", "--no-show-signature", "--encoding=UTF-8",
+              "--format=%H%x00%s", "%s..%s" % (merge_base, head_sha))
+    return [tuple(line.split("\0", 1)) for line in log.split("\n") if "\0" in line]
+
+
+def review_output(repo, base, head, pr, plan_dir, plan_id, top, common):
     head_sha = resolve(repo, head)
     base_sha = resolve(repo, base)
     try:
         merge_base = git(repo, "merge-base", base_sha, head_sha).strip()
     except ReviewError:
         raise ReviewError("%s and %s share no history" % (base, head))
-    top = repo_top(repo)
 
     try:
         files = changed_files(repo, merge_base, head_sha)
@@ -430,15 +433,12 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
                 outputs["before/" + f["old"]] = before
             if after is not None:
                 outputs["after/" + f["path"]] = after
-        log = git(repo, "log", "--no-color", "--no-show-signature", "--encoding=UTF-8",
-                  "--format=%H%x00%s", "%s..%s" % (merge_base, head_sha))
+        commits = review_commits(repo, merge_base, head_sha)
     except GitError as exc:
         raise ReviewError("%s\nIf %s is a partial clone, an object this review needs is missing from "
                           "the partial clone. Nothing is fetched, so fetch it first (for example "
                           "git -C %s fetch origin %s) and run again." % (exc, repo, repo, head))
-    commits = [tuple(l.split("\0", 1)) for l in log.split("\n") if "\0" in l]  # LF only: %s has none
-
-    review = {"repo": top, "base": base, "baseSha": base_sha, "head": head,
+    review = {"repo": top, "commonDir": common, "base": base, "baseSha": base_sha, "head": head,
               "headSha": head_sha, "mergeBase": merge_base, "pr": pr}
     added = sum(f["added"] or 0 for f in files)
     removed = sum(f["removed"] or 0 for f in files)
@@ -464,7 +464,10 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
             "branch": label(head), "review": review, "generatedAt": _now(),
             "docs": ["summary.md"] + entries, "decisions": []}
     outputs["summary.md"] = summary_md(review, files, commits).encode("utf-8")
+    return plan, outputs
 
+
+def create_review(plans, plan_dir, plan, outputs):
     os.makedirs(plans, exist_ok=True)
     try:
         os.mkdir(plan_dir)  # fails if anything is there now, even an empty folder
@@ -477,11 +480,393 @@ def build_review(repo, base, head, pr, plans, plan_id=None):
             write_new(path, outputs[rel])
         # plan.json last: until it is in place the hub ignores the folder
         tmp = os.path.join(plan_dir, "plan.json.tmp")
-        write_new(tmp, (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+        write_new(tmp, plan_bytes(plan))
         publish(tmp, os.path.join(plan_dir, "plan.json"))
     except OSError as exc:
         raise ReviewError("%s\nThe run stopped part way and left %s without a plan.json, so the hub "
                           "ignores it. Use a new --id, or move the folder aside." % (exc, plan_dir))
+
+
+def plan_bytes(plan):
+    return (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
+
+
+class ReviewDirectory:
+    """A checked directory. On POSIX operations use its open descriptor."""
+
+    def __init__(self, path, fd, info, parent, name):
+        self.path, self.fd, self.info = path, fd, info
+        self.parent, self.name = parent, name
+
+    @classmethod
+    @contextmanager
+    def opened(cls, path, parent=None, name=None):
+        full = path if parent is None else os.path.join(parent.path, name)
+        target = path if parent is None else parent.target(name)
+        parent_fd = None if parent is None else parent.fd
+        info = os.lstat(target, dir_fd=parent_fd)
+        if not plain(info, stat.S_ISDIR):
+            raise ReviewError(f"{full}: expected an ordinary directory")
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd) if _DIR_FD else None
+        try:
+            if fd is not None and not os.path.samestat(info, os.fstat(fd)):
+                raise ReviewError(f"{full}: directory changed while opening it")
+            yield cls(full, fd, info, parent, name)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def recheck(self):
+        if self.parent is None:
+            info = os.lstat(self.path)
+        else:
+            self.parent.recheck()
+            target = self.name if self.parent.fd is not None else self.path
+            info = os.lstat(target, dir_fd=self.parent.fd)
+        if not plain(info, stat.S_ISDIR) or not os.path.samestat(info, self.info):
+            raise ReviewError(f"{self.path}: directory changed during refresh")
+
+    def target(self, name):
+        if self.fd is not None:
+            return name
+        self.recheck()
+        return os.path.join(self.path, name)
+
+    def child(self, name):
+        return self.opened(None, self, name)
+
+    def mkdir(self, name):
+        os.mkdir(self.target(name), dir_fd=self.fd)
+
+    def read(self, name, *, limit=-1):
+        path = os.path.join(self.path, name)
+        target = self.target(name)
+        info = os.lstat(target, dir_fd=self.fd)
+        if not plain(info, stat.S_ISREG):
+            raise ReviewError(f"{path}: expected an ordinary file")
+        if info.st_nlink != 1:
+            hint = ""
+            if name == "plan.json":
+                hint = (f"; if {self.path}{os.sep}plan.json.tmp is its leftover alias, "
+                        "verify that no run is active before removing that alias")
+            raise ReviewError(f"{path}: has multiple hard links{hint}")
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_BINARY", 0)
+        with open(os.open(target, flags, dir_fd=self.fd), "rb") as fh:
+            opened = os.fstat(fh.fileno())
+            if not plain(opened, stat.S_ISREG) or not os.path.samestat(info, opened):
+                raise ReviewError(f"{path}: file changed while opening it")
+            if opened.st_nlink != 1:
+                raise ReviewError(f"{path}: acquired a hard link while opening it")
+            return fh.read(limit), opened
+
+    def write(self, name, data, mode=None):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(self.target(name), flags, 0o666 if mode is None else mode, dir_fd=self.fd)
+        with open(fd, "wb") as fh:
+            if mode is not None:
+                os.fchmod(fd, mode)
+            fh.write(data)
+
+    def write_tree(self, outputs):
+        # Sort once per level and open each fresh parent once.
+        def first(item):
+            return item[0].partition("/")[0]
+
+        for name, group in itertools.groupby(sorted(outputs.items()), first):
+            nodes = dict(group)
+            if name in nodes:
+                self.write(name, nodes[name])
+            else:
+                self.mkdir(name)
+                with self.child(name) as child:
+                    child.write_tree({path[len(name) + 1:]: data for path, data in nodes.items()})
+
+
+def plain(info, file_type):
+    return file_type(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400
+
+
+def unique_json(data):
+    def unique(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return values
+
+    def bad_constant(value):
+        raise ValueError(f"invalid JSON constant {value}")
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=bad_constant)
+
+
+def shared_ref(repo, head):
+    # A symbolic revision such as HEAD or @{upstream} can expand to a shared
+    # branch while still using this worktree's state to pick the branch.
+    if head in ("HEAD", "@") or "@{" in head or head.startswith(("main-worktree/", "worktrees/")):
+        return False
+    ref = git(repo, "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", head, quiet=True)
+    return ref.startswith("refs/") and not ref.startswith(("refs/bisect/", "refs/worktree/", "refs/rewritten/"))
+
+
+def load_review(data, plan_id, repo, top, common, head, from_repo):
+    plan = unique_json(data)
+    if (not isinstance(plan, dict) or plan.get("id") != plan_id or plan.get("kind") != "review"
+            or not isinstance(plan.get("docs"), list) or not isinstance(plan.get("review"), dict)):
+        raise ReviewError("plan.json must describe a review with the matching id, docs list and review object")
+    old = plan["review"]
+    if any(not isinstance(old.get(k), str) or not old[k] for k in ("repo", "head", "base")):
+        raise ReviewError("plan.json is missing its repository, base or head")
+    if any(not isinstance(old.get(k), str) or not _OBJECT_ID.fullmatch(old[k])
+           for k in ("baseSha", "headSha", "mergeBase")):
+        raise ReviewError("plan.json has an invalid review commit id")
+    if (old.get("pr") is not None and not isinstance(old["pr"], str)
+            or "commonDir" in old and (not isinstance(old["commonDir"], str) or not old["commonDir"])):
+        raise ReviewError("plan.json has invalid review metadata")
+    if "written" in old or "snapshot" in old:
+        raise ReviewError("plan.json uses an earlier draft review layout; use a new --id")
+    if old["head"] != head:
+        raise ReviewError("head differs from the original review; use the original head or a new --id")
+    if from_repo is not None and from_repo != old["repo"]:
+        raise ReviewError("--from-repo must exactly match the stored review.repo")
+    if old["repo"] != top:
+        pinned = from_repo is not None and head == old["headSha"]
+        if not pinned and not shared_ref(repo, head):
+            raise ReviewError("this head requires the original checkout; use a new --id for a different one")
+        if old.get("commonDir") != common and from_repo is None:
+            raise ReviewError("repository differs; use the original checkout, --from-repo with the exact stored "
+                              "path to adopt this plan, or a new --id")
+    return plan
+
+
+def generated_row(doc, root):
+    """The precise row shape emitted for the legacy layout (or None)."""
+    if not isinstance(doc, dict) or doc.get("generated") is not True or not isinstance(doc.get("path"), str):
+        return None
+    status = doc.get("status")
+    binary = status == "binary"
+    change = doc.get("change") if binary else status
+    if change not in ("A", "D", "M", "R"):
+        return None
+    path, old = doc["path"], doc.get("old") if change == "R" else doc["path"]
+    if not isinstance(old, str):
+        return None
+    expected = {"path", "status", "before", "after", "newMode", "oldMode", "generated"}
+    expected.update(("change",) if binary else ("added", "removed"))
+    if change == "R":
+        expected.add("old")
+    if doc.keys() != expected:
+        return None
+    before, after = "before/" + old, "after/" + path
+    try:
+        safe_target(root, before)
+        safe_target(root, after)
+    except ReviewError:
+        return None
+    if doc["before"] != (None if binary or change == "A" else before):
+        return None
+    if doc["after"] != (None if binary or change == "D" else after):
+        return None
+    if any(mode is not None and (not isinstance(mode, str) or not re.fullmatch(r"[0-7]{6}", mode))
+           for mode in (doc["oldMode"], doc["newMode"])):
+        return None
+    if not binary and any(type(doc[k]) is not int or doc[k] < 0 for k in ("added", "removed")):
+        return None
+    return {"status": change, "path": path, "old": old, "binary": binary,
+            "added": doc.get("added"), "removed": doc.get("removed")}
+
+
+def entry_key(entry):
+    return json.dumps(entry, sort_keys=True, ensure_ascii=True)
+
+
+def published_entries(folder, plan_id, review):
+    record = review["generation"]
+    if not isinstance(record, dict):
+        raise ReviewError("invalid review.generation")
+    gid, previous, digest = record.get("id"), record.get("previous"), record.get("manifestSha256")
+    if (not isinstance(gid, str) or not _GENERATION_ID.fullmatch(gid)
+            or "previous" not in record
+            or previous is not None and (not isinstance(previous, str) or not _GENERATION_ID.fullmatch(previous))
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ReviewError("invalid review.generation")
+    directory = "snapshots-" + gid
+    prefix = directory + "/"
+    summary = prefix + "summary.md"
+    if record.get("summary") != summary:
+        raise ReviewError("invalid review.generation summary")
+    with folder.child(directory) as active:
+        contents, _ = active.read("manifest.json")
+    if hashlib.sha256(contents).hexdigest() != digest:
+        raise ReviewError("the published manifest does not match plan.json")
+    manifest = unique_json(contents)
+    if (not isinstance(manifest, dict) or manifest.get("schema") != 1
+            or manifest.get("plan") != plan_id or manifest.get("id") != gid
+            or manifest.get("repo") != review["repo"] or manifest.get("head") != review["head"]):
+        raise ReviewError("invalid published manifest identity")
+    docs, files = manifest.get("docs"), manifest.get("files")
+    if not isinstance(docs, list) or not docs or docs[0] != summary or not isinstance(files, dict):
+        raise ReviewError("invalid published manifest inventory")
+    paths = {"summary.md"}
+    for doc in docs[1:]:
+        if not isinstance(doc, dict):
+            raise ReviewError("invalid generated row in published manifest")
+        local = dict(doc)
+        for side in ("before", "after"):
+            name = local.get(side)
+            if name is not None:
+                if not isinstance(name, str) or not name.startswith(prefix) or name[len(prefix):] in paths:
+                    raise ReviewError("invalid snapshot name in published manifest")
+                local[side] = name[len(prefix):]
+                paths.add(local[side])
+        if generated_row(local, folder.path) is None:
+            raise ReviewError("invalid generated row in published manifest")
+    if files.keys() != paths or any(type(size) is not int or size < 0 for size in files.values()):
+        raise ReviewError("invalid published manifest inventory")
+    if len({alias_key(path) for path in paths}) != len(paths):
+        raise ReviewError("aliased paths in published manifest")
+    return docs
+
+
+def author_docs(folder, repo, old, new, summary_bytes):
+    docs, review = old["docs"], old["review"]
+    messages = []
+    if "generation" in review:
+        emitted = published_entries(folder, old["id"], review)
+    else:
+        legacy = [(doc, generated_row(doc, folder.path)) for doc in docs]
+        emitted = [doc for doc, row in legacy if row is not None]
+        messages.append(f"replaced {len(emitted)} legacy generated file entries")
+        if docs.count("summary.md") == 1 and docs[0] == "summary.md":
+            try:
+                same_review = all(review.get(key) == value for key, value in new["review"].items()
+                                  if key != "commonDir")
+                if same_review:
+                    expected = summary_bytes
+                else:
+                    commits = review_commits(repo, review["mergeBase"], review["headSha"])
+                    expected = summary_md(dict(review, pr=review.get("pr")),
+                                          [row for _, row in legacy if row is not None], commits).encode("utf-8")
+                actual, _ = folder.read("summary.md", limit=len(expected) + 1)
+                if actual == expected:
+                    emitted.append("summary.md")
+            except (OSError, ReviewError):
+                pass  # unusual or unavailable legacy summary remains an authored doc
+        if "summary.md" in docs and "summary.md" not in emitted:
+            messages.append("kept the legacy summary.md as an authored document")
+    owned = {entry_key(doc) for doc in emitted}
+    seen, hand = set(), []
+    generated_paths = {doc["path"] for doc in new["docs"][1:]}
+    for doc in docs:
+        key = entry_key(doc)
+        if key in owned:
+            if key in seen:
+                raise ReviewError("ambiguous duplicate generated element in plan.json docs")
+            seen.add(key)
+        else:
+            if isinstance(doc, dict) and isinstance(doc.get("path"), str):
+                path = doc["path"]
+                if path in generated_paths:
+                    raise ReviewError(f"authored and generated docs share path {path!r}; give the authored doc "
+                                      "its own path key")
+                if doc.get("generated") is True:
+                    messages.append(f"kept author-modified doc {label(path)}")
+            hand.append(doc)
+    return hand, messages
+
+
+def refresh_review(root, plan_id, repo, base, head, pr, top, common, from_repo):
+    with ReviewDirectory.opened(root) as listing, listing.child(plan_id) as folder:
+        try:
+            folder.mkdir(_LOCK)
+        except FileExistsError:
+            raise ReviewError("refresh lock is occupied; confirm the writer has stopped before clearing "
+                              "an empty, ordinary lock directory") from None
+        lock = os.lstat(folder.target(_LOCK), dir_fd=folder.fd)
+        published = False
+        try:
+            try:
+                original, info = folder.read("plan.json")
+            except FileNotFoundError:
+                raise ReviewError("existing folder has no plan.json; use a new --id or move it aside") from None
+            old = load_review(original, plan_id, repo, top, common, head, from_repo)
+            pr = old["review"].get("pr") if pr is None else pr
+            fresh, outputs = review_output(repo, base, head, pr, folder.path, plan_id, top, common)
+            hand, messages = author_docs(folder, repo, old, fresh, outputs["summary.md"])
+
+            gid = uuid.uuid4().hex
+            name = "snapshots-" + gid
+            summary = name + "/summary.md"
+            generated = [summary]
+            for doc in fresh["docs"][1:]:
+                generated.append({key: name + "/" + value
+                                  if key in ("before", "after") and value is not None else value
+                                  for key, value in doc.items()})
+            manifest = plan_bytes({"schema": 1, "id": gid, "plan": plan_id, "repo": top, "head": head,
+                                   "files": {path: len(data) for path, data in outputs.items()}, "docs": generated})
+            previous = old["review"].get("generation", {}).get("id")
+            old["review"].update(fresh["review"], generation={"id": gid, "previous": previous, "summary": summary,
+                                 "manifestSha256": hashlib.sha256(manifest).hexdigest()})
+            old.update(generatedAt=fresh["generatedAt"], docs=[summary, *hand, *generated[1:]])
+
+            folder.mkdir(name)
+            with folder.child(name) as stage:
+                stage.write_tree(outputs)
+                stage.write("manifest.json", manifest)
+                stage.write("plan.json.tmp", plan_bytes(old), stat.S_IMODE(info.st_mode) if os.name != "nt" else None)
+                stage.recheck()
+                check_lock(folder, lock)
+                try:
+                    current, current_info = folder.read("plan.json")
+                except (OSError, ReviewError):
+                    raise ReviewError("plan.json changed during refresh; finish the edit and retry") from None
+                if current != original or not os.path.samestat(info, current_info):
+                    raise ReviewError("plan.json changed during refresh; finish the edit and retry")
+                os.replace(stage.target("plan.json.tmp"), folder.target("plan.json"),
+                           src_dir_fd=stage.fd, dst_dir_fd=folder.fd)
+                published = True
+            for message in messages:
+                print(f"review_branch: {folder.path}: {message}", file=sys.stderr)
+        finally:
+            try:
+                check_lock(folder, lock)
+                os.rmdir(folder.target(_LOCK), dir_fd=folder.fd)
+            except (OSError, ReviewError) as exc:
+                state = "refresh published" if published else "refresh stopped before publishing"
+                raise ReviewError(f"{state}; lock could not be released: {exc}") from exc
+
+
+def check_lock(folder, lock):
+    folder.recheck()
+    current = os.lstat(folder.target(_LOCK), dir_fd=folder.fd)
+    if not plain(current, stat.S_ISDIR) or not os.path.samestat(lock, current):
+        raise ReviewError("refresh lock changed during the run")
+
+
+def build_review(repo, base, head, pr, plans, plan_id=None, from_repo=None, *, report=False):
+    """Create or refresh one review and return its folder."""
+    repo = os.path.abspath(repo)
+    plan_id = plan_id or slug(head)
+    plans = os.path.realpath(plans)
+    plan_dir = safe_target(plans, plan_id)
+    if not _ID.fullmatch(plan_id):
+        raise ReviewError("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % plan_id)
+    try:
+        storage = git_storage(repo)
+        check_destination(plans, storage)
+        top, common = repo_top(repo), storage[1]
+        common.encode("utf-8")
+        if os.path.lexists(plan_dir):
+            refresh_review(plans, plan_id, repo, base, head, pr, top, common, from_repo)
+            verb = "refreshed"
+        else:
+            plan, outputs = review_output(repo, base, head, pr, plan_dir, plan_id, top, common)
+            create_review(plans, plan_dir, plan, outputs)
+            verb = "created"
+    except (OSError, ReviewError, ValueError) as exc:
+        raise ReviewError(f"{plan_dir}: {exc}") from exc
+    if report:
+        print(verb, plan_dir)
     return plan_dir
 
 
@@ -499,6 +884,7 @@ def main(argv=None):
                    help="file with one head per line: 'ref', 'ref=PR_URL' or 'ref PR_URL'; # starts a comment")
     p.add_argument("--plans", required=True, help="plans directory; each head gets <plans>/<id>/")
     p.add_argument("--id", help="plan id (only with a single head); default: the head ref, slugged")
+    p.add_argument("--from-repo", metavar="PATH", help="adopt a shared-ref or pinned-commit review by its exact stored repository path")
     args = p.parse_args(argv)
 
     heads = [parse_head(h) for h in args.head]
@@ -518,11 +904,14 @@ def main(argv=None):
                 p.error("--pr must be an http(s) link")
             heads = [(heads[0][0], args.pr)]
         ids = [args.id or slug(h) for h, _ in heads]
+        for pid in ids:
+            if not _ID.fullmatch(pid):
+                p.error("bad id %r: use lowercase letters, digits, '.', '_' and '-'" % pid)
+            safe_target(args.plans, pid)
         if len(set(ids)) != len(ids):
             raise ReviewError("two heads map to the same id: %s" % ", ".join(sorted(ids)))
         for (head, pr), pid in zip(heads, ids):
-            out = build_review(args.repo, args.base, head, pr, args.plans, pid)
-            print(out)
+            build_review(args.repo, args.base, head, pr, args.plans, pid, args.from_repo, report=True)
     except (ReviewError, OSError, ValueError) as exc:
         print("review_branch: %s" % exc, file=sys.stderr)
         return 1

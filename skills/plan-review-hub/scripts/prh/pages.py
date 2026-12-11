@@ -14,7 +14,8 @@ from .loader import (audit_counts, hub_plans_dir, hub_title, hub_url, load_audit
 from .markdown import (CACHE_MAX, _allowed_link, heading_ids, inline_md, md_file_to_html,
                        sanitise_html, slugify)
 from .mockups import render_mock_frame, render_mockups_card
-from .review import file_entries, section as review_section, tick as review_tick
+from .review import (file_entries, generation as review_generation, revision as review_revision,
+                     section as review_section, tick as review_tick, valid_revision)
 from .shell import (PROGRESS_STATE_CHIP, VERDICT_CHIP, chip, crumbs, hub_crumbs, icon, page_shell,
                     render_progress_card)
 from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_annotations,
@@ -348,6 +349,16 @@ def render_plan(plan, plans, theme_css, segments=()):
         ("reject",               "Reject", "do not build"),
     ]
     saved_v = fb.get("verdict")
+    revision = review_revision(plan)
+    given = fb.get("reviewGeneration")
+    generation_notice = ""
+    if revision:
+        stale = bool(saved_v and valid_revision(given) and revision != given)
+        generation_notice = (
+            f"<input type='hidden' name='reviewGeneration' value='{revision}'>"
+            f"<p class='xs muted' id='review-generation-notice'{'' if stale else ' hidden'}>"
+            + (f"Given on {given}; the head is now {revision}" if stale else "") + "</p>"
+        )
     verdict_html = "".join(
         "<label class='opt'>"
         f"<input type='radio' name='verdict' value='{v}' {'checked' if saved_v==v else ''}>"
@@ -359,13 +370,15 @@ def render_plan(plan, plans, theme_css, segments=()):
     doc_sections = []
     doc_links = []
     prefixes = _doc_prefixes(plan.get("docs", []))
+    summary_path = review_generation(plan).get("summary")
     for doc_file in plan.get("docs", []):
         rendered = plan_doc_html(plan, doc_file)
         if rendered is None:
             continue
         n = len(doc_sections)
         rendered, heads = _outline(rendered, prefixes[doc_file])
-        section_name = html.escape(doc_file.replace(".md", "").replace("-", " ").title())
+        section_name = ("Branch summary" if doc_file == summary_path
+                        else html.escape(doc_file.replace(".md", "").replace("-", " ").title()))
         # first doc open by default; rest collapsed
         open_attr = " open" if not doc_sections else ""
         doc_sections.append(
@@ -473,7 +486,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         <input type='hidden' name='rev' value='{rev}'>
         <input type='hidden' name='title' value='{html.escape(plan['title'])}'>
         <fieldset class='fs'><legend class='q'>Verdict</legend>
-          <div class='verdict-grid'>{verdict_html}</div></fieldset>
+          <div class='verdict-grid'>{verdict_html}</div>{generation_notice}</fieldset>
         {''.join(dec_blocks)}
         <label class='q' for='notes'>Notes</label>
         <textarea id='notes' name='notes' placeholder='Guidance, caveats, decision rationale…'>{saved_notes}</textarea>
