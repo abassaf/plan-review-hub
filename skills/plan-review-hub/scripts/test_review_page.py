@@ -137,6 +137,25 @@ class ReviewPageCase(unittest.TestCase):
 
 
 class ViewsTests(ReviewPageCase):
+    def test_branch_summary_label_comes_only_from_plan_json(self):
+        name = "snapshots-" + "a" * 32
+        original = self.write(name + "/summary.md", "From the look-alike path\n")
+        self.write(name + "/manifest.json", '{"docs": ["' + name + '/summary.md"]}')
+        self.write("chosen.md", "Chosen in the plan\n")
+        plan = {"id": "rev", "kind": "review", "title": "Review", "docs": [name + "/summary.md", "chosen.md"],
+                "review": {"generation": {"id": "a" * 32, "summary": "chosen.md"}}}
+        self.write("plan.json", json.dumps(plan))
+        plans = loader._load_generic(self.plans)
+        page = pages.render_plan(plans[0], plans, "")
+        sections = re.findall(r"<details class='spec-section card' id='doc-\d+'[^>]*>(.*?)</details>", page, re.S)
+        self.assertEqual(len(sections), 2)
+        self.assertIn("From the look-alike path", sections[0])
+        self.assertNotIn("<summary>Branch summary</summary>", sections[0])
+        self.assertIn("<summary>Branch summary</summary>", sections[1])
+        self.assertIn("Chosen in the plan", sections[1])
+        self.assertEqual(page.count("<summary>Branch summary</summary>"), 1)
+        self.assertTrue(os.path.isfile(original))
+
     def test_new_markdown_frontmatter_is_a_card_with_the_same_note_text(self):
         fields = 'title: "A new article"\ntags: [shell, git]\n'
         page = self.page([self.entry("article.md", None, "---\n" + fields + "---\n\n# Body\n", status="A")])
@@ -415,6 +434,43 @@ def _text(out):
 
 
 class FileListTests(ReviewPageCase):
+    def test_deleted_text_page_budget_caps_snapshots_in_doc_order(self):
+        from prh import review
+
+        text = "One å.\n"
+        docs = [self.entry(path, text, None, status="D") for path in ("one.md", "two.md", "three.md")]
+        docs.append(self.entry("new.md", None, "Added text.\n", status="A"))
+        with mock.patch.object(review, "DELETED_PAGE_BYTES", 2 * len(text.encode("utf-8")), create=True):
+            for _ in range(2):  # each request earns its own allowance
+                page = self.page(docs)
+                self.assertIn("#b:one.md", self.section(page, 1))
+                self.assertIn("#b:two.md", self.section(page, 2))
+                limited = self.section(page, 3)
+                self.assertIn("Deleted</span>", limited)
+                self.assertIn("Deleted text is hidden because the page limit was reached.", limited)
+                self.assertNotIn("data-srckey", limited)
+                self.assertIn("Added text.", self.section(page, 4))
+
+    def test_deleted_text_has_one_before_root_and_is_versioned(self):
+        deleted = [self.entry("gone.md", "# Gone\n\nAn **old** word.\n", None, status="D"),
+                   self.entry("gone.py", "old = '<text>'\r\nreturn\x07\r", None, status="D"),
+                   self.entry("long.txt", "x\n" * 20001, None, status="D")]
+        page = self.page(deleted)
+        markdown = self.section(page, 1)
+        code = self.section(page, 2)
+        self.assertIn("This file was deleted.", markdown)
+        self.assertIn("<strong>old</strong>", markdown)
+        self.assertIn("data-srckey='rev#b:gone.md'", markdown)
+        self.assertIn("data-srckey='rev#b:gone.py'", code)
+        self.assertIn("&lt;text&gt;'\nreturn␇␍", code)
+        self.assertNotIn("class='rv'", markdown)
+        self.assertNotIn("#a:gone", markdown + code)
+        self.assertIn("20,001 lines before", self.section(page, 3))
+        plan = loader.plan_for_version("rev")
+        before = loader.plan_version(plan)
+        self.write("before/gone.py", "different old code\n")
+        self.assertNotEqual(loader.plan_version(plan), before)
+
     def test_new_deleted_binary_renamed_and_mode_badges(self):
         self.write("after/new.md", "# Fresh\n\nNew text.\n")
         self.write("after/new.sh", "echo <hi>\n")
@@ -596,8 +652,10 @@ class CostTests(ReviewPageCase):
                     notice = PLAIN_NEW if path.endswith(".md") else ""
                     self.assertEqual(new, notice + "<pre class='code-block' data-srckey='rev#a:%s' data-srclabel='%s'>"
                                      "<code>%s</code></pre>" % (path, path, html.escape(after, False)), path)
-                    self.assertEqual(self.body(dict(self.entry(path, before, None), status="D")),
-                                     "<p class='muted'>This file was deleted.</p>")
+                    deleted = self.body(dict(self.entry(path, before, None), status="D"))
+                    self.assertEqual(deleted, "<p class='muted'>This file was deleted.</p>" + notice
+                                     + "<pre class='code-block' data-srckey='rev#b:%s' data-srclabel='%s (before)'>"
+                                     "<code>%s</code></pre>" % (path, path, html.escape(before, False)), path)
                 self.assertIn("A binary file", self.body({"path": "logo.png", "status": "binary", "before": None, "after": None}))
                 self.assertIn("is not valid", self.body({"path": "x.md", "status": "M", "invalid": ["after"]}))
                 self.assertIn("Too large to review here: 0 lines before, 20,001 after.",
@@ -605,8 +663,8 @@ class CostTests(ReviewPageCase):
             finally:
                 for p in reversed(patches):
                     p.stop()
-        # 5 modified, 5 renamed and 2 new Markdown files drew on a budget, and none spent a unit
-        self.assertEqual([(b.left, b.spent) for b in spy.budgets], [(0, 0)] * 12)
+        # 5 modified, 5 renamed and 4 one-sided Markdown files drew on a budget, and none spent a unit
+        self.assertEqual([(b.left, b.spent) for b in spy.budgets], [(0, 0)] * 14)
 
     def test_nested_lists_starts_and_frontmatter_never_reach_the_plan_renderer(self):
         # a changed file's views draw each item and the frontmatter as blocks of their own (#47):
@@ -922,15 +980,19 @@ class GeneratedFileTests(ReviewPageCase):
         self.assertLessEqual(len(spy.budgets), 1)
         return out, spy.budgets
 
-    def plain(self, entry, after, out):
+    def plain(self, entry, text, out):
         """The diff text that out, a modified file's plain fallback, shows (True for a
         new file's plain text), or None when out is anything else."""
         from prh import review
         path = entry["path"]
-        if entry["status"] == "A":
-            notice = PLAIN_NEW if path.endswith(".md") else ""
-            return out == notice + ("<pre class='code-block' data-srckey='rev#a:%s' data-srclabel='%s'><code>%s</code></pre>"
-                                    % (path, path, html.escape(review._shown(after), False))) or None
+        if entry["status"] in ("A", "D"):
+            deleted = entry["status"] == "D"
+            notice = "<p class='muted'>This file was deleted.</p>" if deleted else ""
+            notice += PLAIN_NEW if path.endswith(".md") else ""
+            side, suffix = ("b", " (before)") if deleted else ("a", "")
+            return out == notice + (f"<pre class='code-block' data-srckey='rev#{side}:{path}' "
+                                    f"data-srclabel='{path}{suffix}'><code>"
+                                    f"{html.escape(review._shown(text), False)}</code></pre>") or None
         m = re.fullmatch(re.escape(PLAIN).replace(r"\{path\}", re.escape(path)).replace(r"\{text\}", "([^<]*)"), out, re.S)
         return m and html.unescape(m.group(1))
 
@@ -941,24 +1003,26 @@ class GeneratedFileTests(ReviewPageCase):
                        dict(self.entry(path, None, after), status="A"), dict(self.entry(path, before, None), status="D")]
             for entry in entries:
                 full, budgets = self.draw(entry, float("inf"))
-                if entry["status"] == "D" or (entry["status"] == "A" and not path.endswith(".md")):
+                status = entry["status"]
+                if status in ("A", "D") and not path.endswith(".md"):
                     self.assertEqual(budgets, [], path)  # nothing to pay for: a line, or plain text
                     continue
                 total = budgets[0].spent
                 self.assertEqual(self.draw(entry, float("inf"))[1][0].spent, total)  # the same count each time
-                if entry["status"] != "A":  # the diff a fallback may show: of the lines as matched, or coarse
+                if status in ("M", "R"):  # the diff fallback may show matched or coarse lines
                     fn = diff.diff_markdown if path.endswith(".md") else diff.code_diff
                     with mock.patch.object(diff, "MAX_WORK", float("inf")):
                         plains = [review._shown(u) for u in (diff.unified(before, after, fn(before, after)["line_ops"]),
                                                              fn(before, after, max_changed=0)["unified"])]
-                self.assertTrue("class='rs ra'" in full and total > 0, path)
+                side = "b" if status == "D" else "a"
+                self.assertTrue(f"class='rs r{side}'" in full and total > 0, path)
                 for units in (0, 1, total // 9, total // 2, total - 1, total, 2 * total):
                     out, budgets = self.draw(entry, units)
                     self.assertLessEqual(budgets[0].spent, units, (path, entry["status"], units))
                     if units >= total:
                         self.assertEqual((out, budgets[0].spent), (full, total), (path, entry["status"], units))
                     else:
-                        shown = self.plain(entry, after, out)
+                        shown = self.plain(entry, before if status == "D" else after, out)
                         self.assertTrue(shown, (path, entry["status"], units, out[:300]))
                         self.assertTrue(shown is True or shown in plains, (path, entry["status"], units))
 

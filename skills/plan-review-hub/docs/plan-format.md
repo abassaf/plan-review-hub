@@ -259,6 +259,7 @@ what it refuses and how it writes the folder. This section is what the hub reads
   "generatedAt": "2026-12-06T09:30:00Z",
   "review": {
     "repo": "/Users/me/code/site",      // the repository's top level, symlinks resolved
+    "commonDir": "/Users/me/code/site/.git", // shared across linked worktrees
     "base": "origin/main",              // the refs as given
     "baseSha": "…40 hex…",
     "head": "t3/refresh-site",
@@ -314,11 +315,11 @@ what it refuses and how it writes the folder. This section is what the hub reads
   executable, `120000` a symbolic link, `160000` a submodule. A side the file
   does not exist on is `null`. When only the mode changed, the entry is `M`
   and the two snapshots are the same.
-- `generated: true` marks an entry the generator wrote. A future refresh (see
-  [Known limits](../references/review-mode.md#known-limits)) will use it to tell
-  generated entries from yours.
-- `review` records where the review came from. Nothing reads it back yet; a
-  future refresh will need it.
+- `generated: true` marks an entry the generator wrote. Omit it on hand-written
+  entries.
+- `review` records the source and, after refresh, the generation in use. Its
+  `generation.summary` names the ordinary Markdown document shown as Branch summary.
+  Existing paths stay readable when a refresh publishes new ones.
 - A hand-written entry needs only `path`, `before` and `after`:
   `{"path": "content/about.md", "before": "before/content/about.md", "after": "after/content/about.md"}`.
   A missing `status` is read as `M`, or as `A` or `D` when one side is `null`.
@@ -361,12 +362,14 @@ The page reads only the plan folder: it never runs git.
 - **A new file** shows as a document (Markdown) or a code block, under a New badge. A new
   Markdown file is drawn by the review renderer, on the same budget as a changed file (see
   below), not by the renderer of plan pages.
-- **A deleted file shows only its badge.** Its section has the Deleted badge and the line
-  "This file was deleted."; its old text is not shown, for Markdown or any other file. A
-  binary file is listed without text too, and a mode-only change says there is no change
-  to the text.
+- **A deleted file** starts collapsed with a Deleted badge. Opening it shows the
+  before text in one column with the same Markdown and code limits as a new file.
+  Each page has a 2,250,000-byte allowance for deleted snapshots in document order.
+  A deleted snapshot that does not fit keeps its badge and shows the page-limit notice.
+  Binary files are listed without text, and a mode-only change says there is no
+  change to the text.
 - **A file too large to review is not diffed.** A file over 20,000 lines or 2,000,000 bytes
-  on either side (a new file's one side included) shows only "Too large to review here: N
+  on either side (including a new or deleted file's one side) shows "Too large to review here: N
   lines before, M after. Review it with git." Its size is checked before anything is
   diffed; a side over the byte limit is only counted, a chunk at a time. A count reads up
   to 64 MiB: a file that ends by then gets its exact count (a last line with no newline
@@ -492,23 +495,15 @@ path URL-encoded (`/` kept). So:
     spent) has only its `#u:` root, the unified diff, so a note made before on `#a:` or
     `#b:` has no root;
   - a file too large to review has no root at all;
-  - a file that is now deleted, binary or invalid has none either.
+  - a binary or invalid file has no root. A deleted text file has only its `#b:` root.
 
   A new Markdown file that is shown plain keeps its `#a:` root, so its notes show wherever
   their quoted words are found.
-- **Regenerating a review.** `review_branch.py` refuses a plan folder that already exists,
-  so it can't be run again over one. To regenerate, move the old folder out of the plans
-  folder (not to another name inside it: its `plan.json` still holds the same `id`), or
-  delete it. Then run `review_branch.py` again with the same `--id`. Notes are kept in the
-  hub's state folder under the plan id, not in the plan folder, and a root's key is the
-  plan id, the side and the path, so the notes attach again. A note on a file whose text
-  is unchanged shows where it was. A note on a file whose text changed shows wherever its
-  quoted words are found, as on other documents. Either way only while its root still
-  renders (see above).
-- **What doesn't work yet:** refreshing a plan in place, and keeping hand edits made to the
-  old `plan.json` or its snapshots. A regenerated plan is written fresh from git. Nothing
-  tells you that a file's text changed under a note. See Known limits in
-  [review-mode.md](../references/review-mode.md#known-limits).
+- **Refreshing a review.** Re-run `review_branch.py` with the same head and id.
+  The hub keeps feedback and notes attached to the scoped plan key. Reload
+  shows the new generation and highlights notes whose quotes still match in
+  the same roots. The panel names any head or base commit changed since the
+  saved verdict. [Refresh and recovery](../references/review-mode.md#creating-and-refreshing)
 - The page owns the keys that start with its plan id, then `#a:`, `#b:` or `#u:`, then a
   path. In a log shared with other pages (a top-level plan whose id is a plain name keeps
   its notes in one shared file), another plan's page doesn't show these notes and can't
@@ -517,8 +512,8 @@ path URL-encoded (`/` kept). So:
   characters) accepts any source key into that log, as it did before review pages; only
   that page reads it.
 
-`assets/review.css` and `assets/review.js` load only on review pages. The script only keeps
-the two copies of a fold of hidden lines open or closed together.
+`assets/review.css` and `assets/review.js` load only on review pages. The script sends
+review provenance with feedback and keeps the two copies of a fold in sync.
 
 **Minimal plan.json** (only `id`, `title`, and one markdown file required):
 
@@ -559,6 +554,20 @@ Location: `<stateDir>/feedback/<id>.json`
   "ua":          "Mozilla/5.0 …"   // user-agent string (diagnostic only)
 }
 ```
+
+### Review feedback
+
+For a review plan, `/submit` stores the `reviewGeneration`, `reviewHeadSha` and
+`reviewBaseSha` from the page the reviewer saw. The first run uses its head
+commit as the generation. An open tab keeps the commits it originally loaded.
+
+`/feedback` returns the saved fields and adds `currentReviewGeneration`,
+`currentReviewHeadSha` and `currentReviewBaseSha` from the current plan. The
+export's `reviewMatchesCurrent` is true only when both saved commit IDs match
+the current ones. `reviewRevisionNotice` names any known commit differences and
+is empty where there are none to show. A review with older feedback that lacks
+commit IDs needs re-review before dispatch. A plan with no feedback still returns
+`null`.
 
 ---
 

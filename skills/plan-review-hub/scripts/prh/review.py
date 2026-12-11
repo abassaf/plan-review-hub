@@ -30,6 +30,63 @@ _STATUS = {"A": ("badge-success", "New"), "D": ("badge-destructive", "Deleted"),
 _CHANGE = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed"}
 MISSING = ("<p class='muted'>This file's snapshot is missing, is not UTF-8 text, or is "
            "outside the plan folder or reached through a link, so it can't be shown.</p>")
+_REVIEW_REVISION = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def valid_revision(value):
+    return isinstance(value, str) and _REVIEW_REVISION.fullmatch(value) is not None
+
+
+def valid_commit(value):
+    return valid_revision(value) and len(value) in (40, 64)
+
+
+def generation(plan):
+    review = plan.get("review") if plan.get("kind") == "review" else None
+    record = review.get("generation") if isinstance(review, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def revision(plan):
+    """The generation shown by a review page, or the first run's commit id."""
+    review = plan.get("review") if plan.get("kind") == "review" else None
+    if isinstance(review, dict):
+        value = generation(plan).get("id") or review.get("headSha")
+        if valid_revision(value):
+            return value
+    return None
+
+
+def revision_fields(plan):
+    """Provenance of the document this request loaded, for the review form."""
+    fields = {"reviewGeneration": revision(plan)}
+    review = plan.get("review")
+    if plan.get("kind") == "review" and isinstance(review, dict):
+        for field, name in (("headSha", "reviewHeadSha"), ("baseSha", "reviewBaseSha")):
+            if valid_commit(review.get(field)):
+                fields[name] = review[field]
+    return fields
+
+
+def review_status(plan, saved):
+    """Compare the reviewed commits once for the panel, submit reply and dispatch export."""
+    if plan.get("kind") != "review":
+        return {}
+    current = revision_fields(plan)
+    matches, notices = True, []
+    for name, prefix in (("Head", "Given on head"), ("Base", "Given against base")):
+        field = "review" + name + "Sha"
+        old, new = saved.get(field), current.get(field)
+        if not new or old != new:
+            matches = False
+            if saved.get("verdict") and new and valid_commit(old):
+                # Keep the two revisions distinct even if their short forms match.
+                shown = (old, new) if old[:7] == new[:7] else (old[:7], new[:7])
+                notices.append(f"{prefix} {shown[0]}; the {name.lower()} is now {shown[1]}.")
+    return {"currentReviewGeneration": current["reviewGeneration"],
+            "currentReviewHeadSha": current.get("reviewHeadSha"),
+            "currentReviewBaseSha": current.get("reviewBaseSha"),
+            "reviewMatchesCurrent": matches, "reviewRevisionNotice": " ".join(notices)}
 
 
 def esc(text, quote=True):
@@ -134,6 +191,8 @@ def _read_checked(listing, parts, take, pdir):
 MAX_LINES = 20000
 MAX_BYTES = 2000000
 _COUNT_MAX = 64 << 20  # a count reads this and one byte more; a longer file has "more than"
+DELETED_PAGE_BYTES = 2_250_000
+_DELETION_LIMIT = object()
 
 
 def _take(fh):
@@ -152,6 +211,24 @@ def _take(fh):
         if read >= _COUNT_MAX:
             return count, True
         count, read, last = count + chunk.count(b"\n"), read + len(chunk), chunk[-1:]
+
+
+class DeletedTextBudget:
+    """Bound the original bytes read and rendered for deleted files on one page."""
+
+    def __init__(self):
+        self.remaining = DELETED_PAGE_BYTES
+
+    def take(self, fh):
+        size = os.fstat(fh.fileno()).st_size
+        if size > self.remaining:
+            return _DELETION_LIMIT
+        data = _take(fh)
+        used = len(data) if isinstance(data, bytes) else size
+        if used > self.remaining:
+            return _DELETION_LIMIT
+        self.remaining -= used
+        return data
 
 
 def _load(pdir, rel, take=None):
@@ -181,10 +258,11 @@ def _load(pdir, rel, take=None):
 
 def snapshot_versions(pdir, entry):
     """Stats for the snapshots the review section reads."""
-    if entry.get("invalid") or entry["status"] in ("binary", "D"):
+    if entry.get("invalid") or entry["status"] == "binary":
         return ()
     versions = []
-    for side in ("after",) if entry["status"] == "A" else ("after", "before"):
+    sides = {"A": ("after",), "D": ("before",)}.get(entry["status"], ("after", "before"))
+    for side in sides:
         st = _load(pdir, entry.get(side), lambda fh: os.fstat(fh.fileno()))
         if st is None:
             return ()
@@ -257,7 +335,7 @@ def badges(entry):
     return " ".join(out)
 
 
-def body(pdir, entry, key, n):
+def body(pdir, entry, key, n, deleted_budget=None):
     """What a file's section shows: the diff views, a new file's text, or a line."""
     s, path = entry["status"], entry["path"]
     if entry.get("invalid"):
@@ -265,15 +343,22 @@ def body(pdir, entry, key, n):
                 "has the wrong type or value), so its file can't be shown.</p>")
     if s == "binary":
         return "<p class='muted'>A binary file or a submodule: it has no text to show.</p>"
-    if s == "D":
-        return "<p class='muted'>This file was deleted.</p>"
+    if s in ("A", "D"):
+        deleted = s == "D"
+        notice = "<p class='muted'>This file was deleted.</p>" if deleted else ""
+        take = deleted_budget.take if deleted and deleted_budget is not None else None
+        text = _load(pdir, entry.get("before" if deleted else "after"), take)
+        if text is _DELETION_LIMIT:
+            return "<p class='muted'>Deleted text is hidden because the page limit was reached.</p>"
+        if text is None:
+            return notice + MISSING
+        if isinstance(text, tuple):
+            return notice + (_too_large(text, None) if deleted else _too_large(None, text))
+        draw = _new if len(text) <= 1 << 20 else _new.__wrapped__
+        return notice + draw(path, text, key, "b" if deleted else "a")
     after = _load(pdir, entry.get("after"))
     if after is None:
         return MISSING
-    if s == "A":
-        if isinstance(after, tuple):
-            return _too_large(None, after)
-        return (_new if len(after) <= 1 << 20 else _new.__wrapped__)(path, after, key)
     before = _load(pdir, entry.get("before"))
     if before is None:
         return MISSING
@@ -374,24 +459,25 @@ def _views(path, before, after, key, n):
 
 
 @functools.lru_cache(maxsize=32)
-def _new(path, after, key):
-    """A new file's text in one root: a Markdown file drawn block by block, as the
-    After view of a changed one is, on a budget of its own; any other file, or a
-    Markdown file the budget can't pay for, as plain text."""
+def _new(path, text, key, side="a"):
+    """One side of an added or deleted file. Draw Markdown block by block, as the
+    After view of a changed file, on a budget of its own. Draw other files and
+    Markdown that exhausts its budget as plain text."""
     notice = ""
+    attrs = root(key, side, path)
     if path.lower().endswith(_MARKDOWN):
-        budget, rows = _budget(after), []
+        budget, rows = _budget(text), []
         try:
-            blocks = diff.parse_blocks(after, budget)
+            blocks = diff.parse_blocks(text, budget)
             budget.charge(_ROW * len(blocks))
             heads = _headers(blocks)
             for i, b in enumerate(blocks):
                 _keep(rows, budget, "", _wrap(b, _inner(b, budget), "", i in heads))
-            return f"<div class='rd'><div class='rs ra'{root(key, 'a', path)}>{''.join(r[1] for r in rows)}</div></div>"
+            return f"<div class='rd'><div class='rs r{side}'{attrs}>{''.join(r[1] for r in rows)}</div></div>"
         except diff.Spent:
             notice = ("<p class='alert alert-warning'>This file is shown as plain text: its Markdown would "
                       "take too long to draw.</p>")
-    return f"{notice}<pre class='code-block'{root(key, 'a', path)}><code>{esc(_shown(after), False)}</code></pre>"
+    return f"{notice}<pre class='code-block'{attrs}><code>{esc(_shown(text), False)}</code></pre>"
 
 
 # ─── inline word diffs ─────────────────────────────────────────────────────────
@@ -770,10 +856,10 @@ def _code_rows(res, before, after, budget):
     return rows
 
 
-def section(plan, entry, n, key):
+def section(plan, entry, n, key, deleted_budget=None):
     """A changed file's section on the review page, as (label, HTML)."""
     name = esc(label(entry["path"]))
     has_text = entry["status"] in ("A", "M", "R")
     return name, (f"<details class='spec-section card rf' id='doc-{n}'{' open' if has_text else ''}>"
                    f"<summary>{name} {badges(entry)}</summary>"
-                   f"<div>{body(plan.get('_dir', ''), entry, key, n)}</div></details>")
+                   f"<div>{body(plan.get('_dir', ''), entry, key, n, deleted_budget)}</div></details>")

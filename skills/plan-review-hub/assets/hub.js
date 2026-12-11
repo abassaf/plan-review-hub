@@ -168,12 +168,12 @@ if (form) {
     const v = values();
     freeze(true); say('', 'Saving…');
     return send('/submit', 'application/json', JSON.stringify({planId: form.planId.value, title: form.title.value,
-      rev: form.rev.value, hub: HUB, ...v, submittedAt: new Date().toISOString(), ua: navigator.userAgent})
+      ...form.reviewRevision?.(), rev: form.rev.value, hub: HUB, ...v, submittedAt: new Date().toISOString(), ua: navigator.userAgent})
     ).then(([status, reply]) => {
       freeze(false);
       const why = problem(status, reply);
       if (!why) {
-        form.rev.value = reply.rev;  // what a resubmit replaces
+        form.rev.value = reply.rev; form.reviewSaved?.(reply);
         saved = JSON.stringify(v); button.textContent = label;
         say(' ok', '✓ Saved — verdict: ' + (v.verdict || 'none') + '. You can revise and resubmit anytime.');
         const next = byId('next-plan');

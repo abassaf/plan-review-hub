@@ -23,6 +23,7 @@ from .hub_assets import HUB_ASSET_TYPES, read_hub_asset
 from .markdown import UnreadableDocument
 from .mockups import MOCK_TYPES, file_security_headers, resolve_mock_path
 from .pages import render_audit, render_doc, render_index, render_plan
+from .review import review_status, valid_commit, valid_revision
 from .shell import crumbs, load_theme_css, page_shell
 from .state import (UnreadableReview, _append_removed_event, _shallow, append_annotation,
                     edit_annotation, get_feedback, hub_id, load_annotations, load_removed,
@@ -99,7 +100,7 @@ def nested_feedback(plans, segments=(), seen=()):
         if not p.get("_is_hub"):
             if segments:
                 key = scoped_key(segments, p["id"])
-                data[key] = get_feedback(key)
+                data[key] = plan_feedback(p, key)
             continue
         segs = resolve_hub(scoped_key(segments, p["id"]))
         if segs is None:
@@ -108,6 +109,11 @@ def nested_feedback(plans, segments=(), seen=()):
         if real not in seen:  # a symlink back to an ancestor would never end
             data.update(nested_feedback(load_plans(segs), segs, seen + (real,)))
     return data
+
+
+def plan_feedback(plan, key):
+    saved = get_feedback(key)
+    return dict(saved, **review_status(plan, saved)) if saved is not None else None
 
 
 def _json_text(data, **kw):
@@ -344,7 +350,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             # sub-hubs are not reviewable: a verdict left from before a plan became
             # a sub-hub must not be dispatched
             plans = load_plans()
-            data = {p["id"]: get_feedback(p["id"]) for p in plans if not p.get("_is_hub")}
+            data = {p["id"]: plan_feedback(p, p["id"]) for p in plans if not p.get("_is_hub")}
             data.update(nested_feedback(plans))
             return self._send(200, _json_text(data, indent=2), "application/json")
 
@@ -596,8 +602,15 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             if segs is None:
                 status = 404
                 raise ValueError(f"unknown hub for planId '{pid}'")
-            if leaf not in leaf_plans(load_plans(segs)):
+            plan = leaf_plans(load_plans(segs)).get(leaf)
+            if plan is None:
                 raise ValueError(f"unknown planId '{pid}'")
+            shown = data.get("reviewGeneration")
+            if "reviewGeneration" in data and not valid_revision(shown):
+                raise ValueError("reviewGeneration must be a review generation or commit id")
+            for field in ("reviewHeadSha", "reviewBaseSha"):
+                if field in data and not valid_commit(data[field]):
+                    raise ValueError(f"{field} must be a full commit id")
             notes = data.get("decisionNotes")
             if notes is not None and not (isinstance(notes, dict)
                                           and all(isinstance(v, str) for v in notes.values())):
@@ -628,7 +641,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return self._json(409, {"ok": False, "rev": rev, "error": "a newer review of this "
                                     "plan has been saved since this page loaded"})
         print("  [feedback] saved")  # no planId: the log keeps no submitted field
-        return self._json(200, {"ok": True, "planId": pid, "rev": rev})
+        return self._json(200, {"ok": True, "planId": pid, "rev": rev, **review_status(plan, data)})
 
     def send_error(self, code, message=None, explain=None):
         # The stdlib's parser errors quote the request line, ?token= and all, in the

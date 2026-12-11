@@ -4056,6 +4056,64 @@ class HttpSmoke(unittest.TestCase):
     def get_json(self, path):
         return json.loads(self.page(path))
 
+    def test_review_verdict_keeps_the_generation_that_the_form_showed(self):
+        import review_branch
+        from test_review import GeneratorTests, run_git
+
+        repo = os.path.join(self.root, "repo")
+        plans = os.path.join(self.root, "plans")
+        os.mkdir(repo)
+        GeneratorTests.build_repo(repo)
+        review_branch.build_review(repo, "main", "t3/feature", None, plans)
+        path, key = "/plan/t3-feature", "t3-feature"
+        head = run_git(repo, "rev-parse", "t3/feature").strip()
+        base = run_git(repo, "rev-parse", "main").strip()
+        shown = {"reviewGeneration": head, "reviewHeadSha": head, "reviewBaseSha": base}
+        old_tab = self.page(path)
+        for name, value in shown.items():
+            self.assertIn(f"name='{name}' value='{value}'", old_tab)
+
+        # Legacy submissions lack provenance and cannot count for dispatch.
+        self.assertEqual(self.submit({"planId": key, "verdict": "approve"})[0], 200)
+        self.assertFalse(self.get_json("/feedback")[key]["reviewMatchesCurrent"])
+        status, body = self.submit({"planId": key, "verdict": "approve", **shown})
+        self.assertEqual(status, 200)
+        rev = json.loads(body)["rev"]
+        old_version = self.get_json(f"/version?plan={key}")
+
+        review_branch.build_review(repo, "main", "t3/feature", None, plans)
+        identical = self.get_json("/feedback")[key]
+        self.assertNotEqual(identical["currentReviewGeneration"], head)
+        self.assertTrue(identical["reviewMatchesCurrent"])
+        self.assertNotIn("Given on", self.page(path))
+        self.assertNotEqual(old_version, self.get_json(f"/version?plan={key}"))
+
+        run_git(repo, "update-ref", "refs/heads/main", "main^")
+        new_base = run_git(repo, "rev-parse", "main").strip()
+        review_branch.build_review(repo, "main", "t3/feature", None, plans)
+        base_notice = f"Given against base {base[:7]}; the base is now {new_base[:7]}."
+        moved_base = self.get_json("/feedback")[key]
+        self.assertFalse(moved_base["reviewMatchesCurrent"])
+        self.assertEqual(moved_base["reviewRevisionNotice"], base_notice)
+        self.assertIn(base_notice, self.page(path))
+        self.assertNotIn("Given on head", self.page(path))
+
+        run_git(repo, "update-ref", "refs/heads/t3/feature", new_base)
+        review_branch.build_review(repo, "main", "t3/feature", None, plans)
+        head_notice = f"Given on head {head[:7]}; the head is now {new_base[:7]}."
+        notice = head_notice + " " + base_notice
+        status, body = self.submit({"planId": key, "verdict": "hold", "rev": rev, **shown})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["reviewRevisionNotice"], notice)
+        saved = self.get_json("/feedback")[key]
+        self.assertEqual(saved["verdict"], "hold")
+        self.assertEqual({name: saved[name] for name in shown}, shown)
+        self.assertEqual((saved["currentReviewHeadSha"], saved["currentReviewBaseSha"]), (new_base, new_base))
+        self.assertFalse(saved["reviewMatchesCurrent"])
+        self.assertIn(notice, self.page(path))
+        self.assertEqual(self.submit({"planId": key, "reviewGeneration": []})[0], 400)
+        self.assertEqual(self.submit({"planId": key, "reviewHeadSha": "a" * 32})[0], 400)
+
     def submit(self, data, **kw):
         status, _, body = self.request("POST", "/submit", json.dumps(data),
                                        {"Content-Type": "application/json"}, **kw)
