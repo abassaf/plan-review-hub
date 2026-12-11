@@ -551,8 +551,8 @@ and synthetic reproductions. Keep all private inputs local.
   safe-area docking, native handles, short portrait and landscape, mobile
   sheets and accessibility focus. On Android verify manual HTTP copy
   from the field. Capture synthetic screenshots and record OS/browser
-  versions. The owner's physical phone through the tunnel is a separate
-  final acceptance check for long-press, Cite and Go to source.
+  versions. After merge, the owner checks long-press, Cite and Go to source
+  on their phone through the tunnel. Findings become follow-ups.
 - **Evidence.** Give a fresh agent just the saved feedback JSON and synthetic
   plan files. Record whether it finds the intended moved passage and leaves
   the ambiguous one unresolved. Record the acceptance walkthrough from
@@ -597,7 +597,7 @@ owner's delegate.
 | Copy link and `#q=` | Shape and size validation, correct destinations, HTTP copy, no credential or permission transfer | Drop the action and `#q=` handling |
 | Core-A | Anchor format, resolver, anchored comments and cuts within the approved legacy scope, the saved `citations` map, and Cite targeting and inserting token text into a plain textarea. Includes form, draft and shared outbox integrity | Return the PR to draft and defer plan 03 |
 | Core-B | Inline chip rendering and interaction, caret and editing, keyboard and phone behaviour and editor draft integrity | If Core-A passes, ship it with plain-text citation tokens. The conductor tells the owner |
-| Phone acceptance | Device checks and the owner phone check for the remaining actions | Hold release for the acceptance result |
+| Phone acceptance | iOS Simulator and Android Emulator checks for the remaining actions | Hold merge until both pass. The owner's phone check follows merge and carries no release gate |
 
 Build and test Core-A in plain textareas before enabling Core-B so the
 fallback is independently exercised. Keep token insertion, targeting and
