@@ -344,7 +344,9 @@ const CitePage = typeof document !== 'undefined' && (() => {
   on('focusout', e => {
     if (POP.contains(e.target) && e.relatedTarget && !POP.contains(e.relatedTarget) && !COMMENT.value) hidePop();
   });
-  addEventListener('scroll', () => { if (!POP.hidden && !COMMENT.value && scrollY !== openedY) hidePop(); }, {passive: true});
+  addEventListener('scroll', () => {
+    if (!POP.hidden && !POP.matches('.cite-commenting,:focus-within') && scrollY !== openedY) hidePop();
+  }, {passive: true});
   on('wheel', clearPulse, {passive: true});
   on('touchmove', clearPulse, {passive: true});
   return {capture, locate, invalidate, wrap, unwrap, native, jump, reveal, message, openComment,

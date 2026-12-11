@@ -64,6 +64,26 @@ def submit(page):
     page.locator("#receipt.ok").wait_for()
 
 
+def comment_scroll(browser, name, hub, plans):
+    write_doc(plans)
+    context = browser.new_context(viewport={"width": 360, "height": 740})
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    navigate(page, hub)
+    select(page, QUOTED)
+    page.get_by_role("toolbar").get_by_text("Comment", exact=True).click()
+    field = page.locator(".kp-comment")
+    assert field.input_value() == "", name
+    assert field.evaluate("f => f === document.activeElement"), name
+    page.evaluate("""async () => {
+      const scrolled = new Promise(resolve => addEventListener('scroll', resolve, {once: true}));
+      scrollBy(0, 100);
+      await scrolled;
+    }""")
+    assert field.is_visible(), (name, "scroll dismissed an expanded empty comment")
+    context.close()
+
+
 def core(browser, name, hub, plans):
     path = Path(plans) / "alpha" / "plan.json"
     plan = json.loads(path.read_text())
@@ -290,6 +310,7 @@ def main():
                 hub = Hub(plans, os.path.join(scratch, "state"))
                 browser = getattr(pw, name).launch()
                 try:
+                    comment_scroll(browser, name, hub, plans)
                     core(browser, name, hub, plans)
                     for width in (360, 1280):
                         legacy(browser, name, hub, plans, False, width)
