@@ -292,6 +292,7 @@ Update `progress.json` manually or have the implementing agent update it as plan
 | `/feedback` | JSON dump of all collected feedback |
 | `/audits` | JSON dump of all findings audits |
 | `/assets/...` | The hub's stylesheet and script |
+| `/hub-assets/...` | Shared assets in the `assets/` folder beside the plans folder. The hub skips folders it cannot open or list. |
 | `/_styleguide` | Every component, in the light and the dark palette |
 | `/healthz` | Health check — `{"status":"ok"}`; with the token, also version, uptime and plan count |
 | `/version?plan=<id>` | A value that changes when plan metadata or files the page can show change |

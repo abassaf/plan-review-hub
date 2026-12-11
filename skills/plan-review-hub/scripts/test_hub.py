@@ -3835,6 +3835,52 @@ with mock.patch("prh.hub_assets.monotonic", return_value=monotonic() + 2):
             now.return_value = 102
             self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
 
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                     "needs Unix directory permissions")
+    def test_unlistable_asset_folders_warn_at_most_once_a_minute(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/sub/i.png", "image")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        warning = "asset folder could not be opened or listed"
+        with mock.patch.object(assets, "monotonic", return_value=time.monotonic()) as now, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            for index, folder in enumerate(("assets/sub", "assets"), 1):
+                with self.subTest(folder=folder):
+                    path = os.path.join(self.root, folder)
+                    os.chmod(path, 0o311)
+                    self.addCleanup(os.chmod, path, 0o755)
+                    self.assertEqual(fetch(port, "/version?plan=a")[0], 200)
+                    self.assertEqual(fetch(port, "/hub-assets/sub/i.png")[0], 404)
+                    now.return_value += 3  # the next scan also finds the denied folder
+                    self.assertEqual(fetch(port, "/version?plan=a")[0], 200)
+                    self.assertEqual(out.getvalue().count(warning), index)
+                    os.chmod(path, 0o755)
+                    now.return_value += 60
+
+    def test_slow_asset_scan_gets_two_seconds_of_cache_after_finishing(self):
+        write(self.plans, "a/plan.json", {})
+        write(self.root, "assets/i.png", "original")
+        _, port = self.quiet_server()
+        assets = sys.modules["prh.hub_assets"]
+        scan = assets._asset_versions
+        clock = [100]
+
+        def slow_scan(*args):
+            yield from scan(*args)
+            clock[0] += 3
+
+        with mock.patch.object(assets, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(assets, "_asset_versions", side_effect=slow_scan) as scanned:
+            before = fetch(port, "/version?plan=a")[2]
+            write(self.root, "assets/i.png", "edited image")
+            clock[0] = 104.999
+            self.assertEqual(fetch(port, "/version?plan=a")[2], before)
+            scanned.assert_called_once()
+            clock[0] = 105
+            self.assertNotEqual(fetch(port, "/version?plan=a")[2], before)
+            self.assertEqual(scanned.call_count, 2)
+
     def test_asset_cache_is_scoped_to_the_hub_and_directory_identity(self):
         path = write(self.plans, "a/plan.json", {})
         plan = {"_dir": os.path.dirname(path)}
