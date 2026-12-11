@@ -34,7 +34,7 @@ def select(page, quote):
       const w = document.createTreeWalker(document.querySelector('main'), NodeFilter.SHOW_TEXT);
       for (let n; n = w.nextNode();) {
         const i = n.data.indexOf(q);
-        if (i < 0 || !n.parentElement.closest('[data-cite]')) continue;
+        if (i < 0 || !n.parentElement.closest('[data-cite]') || !n.parentElement.getClientRects().length) continue;
         n.parentElement.scrollIntoView({block: 'center'});
         const r = new Range();
         r.setStart(n, i);
@@ -96,8 +96,12 @@ def core(browser, name, hub, plans):
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("dialog", lambda d: d.accept())
+    assert hub.post("/submit", {"planId": "alpha", "notes": "\nOriginal notes",
+                                "decisionNotes": {"d1": "\nOriginal decision note"}}, as_json=True)[0] == 200
     page.goto(hub.base + "/plan/alpha?token=" + hub.token)
     navigate(page, hub)
+    assert page.locator("#notes").input_value() == "\nOriginal notes", name
+    assert page.locator("textarea[name=decnote__d1]").input_value() == "\nOriginal decision note", name
 
     add_cite(page, "rollback plan")
     assert "(#cite=c1)" in page.locator("#notes").input_value(), name
@@ -410,6 +414,7 @@ def main():
                     rich(browser, name, hub, plans)
                     links(browser, name, hub, plans)
                     keyboard_and_selection(browser, name, hub, plans)
+                    review_sources(browser, name, hub, plans)
                     if EVIDENCE:
                         typing(browser, name, hub)
                 finally:
@@ -472,6 +477,61 @@ def keyboard_and_selection(browser, name, hub, plans):
     page.mouse.move(body["x"] + 70, body["y"] + 15, steps=12)
     page.mouse.up()
     assert page.evaluate("POP.hidden || !CitePage.selectedAnchor()"), (name, "title drag")
+    context.close()
+
+
+def review_sources(browser, name, hub, plans):
+    folder = Path(plans) / "review"
+    folder.mkdir()
+    docs = ["summary.md"]
+    (folder / "summary.md").write_text("# Review summary\n")
+    lines = [f"line {i}\n" for i in range(40)]
+    lines[4] = "hiddencontextmarker\n"
+    for file, before, after in (
+        ("small.txt", "".join(lines[:20]) + "beforemarker\n" + "".join(lines[21:]),
+         "".join(lines[:20]) + "aftermarker\n" + "".join(lines[21:])),
+        ("large.txt", "".join(f"old {i}\n" for i in range(2600)), "".join(f"new {i}\n" for i in range(2600))),
+    ):
+        (folder / ("before-" + file)).write_text(before)
+        (folder / ("after-" + file)).write_text(after)
+        docs.append({"path": file, "before": "before-" + file, "after": "after-" + file})
+    (folder / "plan.json").write_text(json.dumps({"kind": "review", "title": "Review fixtures", "docs": docs}))
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    url = hub.base + "/plan/review"
+    page.goto(url)
+    small, large = page.locator(".rf").nth(0), page.locator(".rf").nth(1)
+    if small.locator(":scope:not([open])").count():
+        small.locator(":scope > summary").click()
+    small.get_by_text("Before", exact=True).click()
+    add_cite(page, "beforemarker")
+    small.get_by_text("After", exact=True).click()
+    add_cite(page, "aftermarker")
+    small.locator(".ra details.hid").filter(has_text="hiddencontextmarker").locator("summary").click()
+    add_cite(page, "hiddencontextmarker")
+    if large.locator(":scope:not([open])").count():
+        large.locator(":scope > summary").click()
+    large.get_by_text("Show the unified diff", exact=True).click()
+    add_cite(page, "new 0")
+    submit(page)
+
+    saved = context.request.get(hub.base + "/feedback").json()["review"]["citations"]
+    assert [(c["anchor"]["doc"], c["anchor"]["exact"]) for c in saved.values()] == [
+        ("diff:review#b:small.txt", "beforemarker"), ("diff:review#a:small.txt", "aftermarker"),
+        ("diff:review#a:small.txt", "hiddencontextmarker"), ("diff:review#u:large.txt", "new 0"),
+    ], (name, "review roots")
+    for cid, view, opened in (
+        ("c1", ".vb", ".rf[open] .rb"), ("c2", ".va", ".rf[open] .ra"),
+        ("c3", ".va", ".rf[open] .ra details.hid[open]"), ("c4", None, ".rf[open] details.fb[open] pre"),
+    ):
+        page.goto(url + "?citation=" + cid + "#cite=" + cid)
+        page.wait_for_function("""() => CSS.highlights.has('prh-cite')""")
+        assert page.locator(opened).filter(has_text=saved[cid]["anchor"]["exact"]).first.is_visible(), (name, cid)
+        if view:
+            assert small.locator(view).is_checked(), (name, cid, "review view")
+        assert page.evaluate("""() => [...CSS.highlights.get('prh-cite')][0].toString()""") == saved[cid]["anchor"]["exact"], (
+            name, cid, "review pulse")
     context.close()
 
 
