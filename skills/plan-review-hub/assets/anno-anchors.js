@@ -55,6 +55,7 @@
     if (anchored(item) && !locate(anchorOf(item))) row.append(el('div', 'anno-why', 'Text changed'));
     return row;
   };
+  if (notes.some(anchored)) { rebuild(); render(); }
   CitePage.afterSpanPulse(rebuild);
   tip = e => {
     const root = e.target.closest?.('[data-cite]');

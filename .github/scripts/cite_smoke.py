@@ -135,6 +135,42 @@ def core(browser, name, hub, plans):
 
 
 
+def late_annotations(browser, name, hub, plans):
+    write_doc(plans)
+    context = browser.new_context()
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    navigate(page, hub)
+    for quote, label in (("rollback plan", "deleted twin"), (QUOTED, "stable source")):
+        select(page, quote)
+        page.get_by_role("toolbar").get_by_text("Comment", exact=True).click()
+        page.locator(".kp-comment").fill(label)
+        with page.expect_response(lambda r: r.url.endswith("/anno-feedback-add") and r.ok):
+            page.locator(".kp-feedback").click()
+    saved = {x["text"]: x for x in context.request.get(hub.base + "/anno-feedback?page=alpha").json()["items"]}
+    twin, stable = saved["deleted twin"], saved["stable source"]
+    assert not twin["anchor"]["apart"] and stable["anchor"]["apart"], name
+    write_doc(plans, copies=2)
+
+    gate = Gate()
+    gate.plan = ["hold"]
+    page.route("**/assets/anno-anchors.js?*", gate.handle)
+    page.goto(hub.base + "/plan/alpha", wait_until="commit")
+    page.wait_for_function("typeof loaded !== 'undefined'")
+    page.evaluate("() => loaded")
+    span = page.locator(f'span.anno[data-anno-id="{twin["id"]}"]')
+    painted_early = span.count()
+    gate.release()
+    page.evaluate("() => sheet('cut-tray')")
+    page.get_by_text("deleted twin", exact=True).wait_for()
+    row = page.locator(".fb-item").filter(has_text="deleted twin")
+    assert painted_early == 0 and span.count() == 0, (name, "legacy paint landed on the surviving twin")
+    assert row.get_by_text("Text changed", exact=True).is_visible(), (name, "late script did not mark the twin unresolved")
+    assert page.evaluate("""() => [...(CSS.highlights.get('prh-comment') || [])].map(r => r.toString())""") == [QUOTED], (
+        name, "late script did not paint the stable source")
+    context.close()
+
+
 def legacy(browser, name, hub, plans, fallback, width=1280):
     write_doc(plans)
     path = Path(plans) / "alpha" / "a.md"
@@ -339,6 +375,7 @@ def main():
                 try:
                     comment_scroll(browser, name, hub, plans)
                     core(browser, name, hub, plans)
+                    late_annotations(browser, name, hub, plans)
                     for width in (360, 1280):
                         legacy(browser, name, hub, plans, False, width)
                         legacy(browser, name, hub, plans, True, width)

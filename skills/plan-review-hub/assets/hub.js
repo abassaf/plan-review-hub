@@ -278,6 +278,7 @@ function offsetOf(c, node, off) {
 const spans = id => all('span.anno[data-anno-id="' + CSS.escape(id) + '"]');
 // saved offsets are used while they match the quoted text
 function highlight(item) {
+  if (Object.hasOwn(item, 'anchor')) return;
   const c = item.srckey && one('[data-srckey="' + CSS.escape(item.srckey) + '"]'), cut = item._cut;
   if (!c || spans(item.id).length) return;
   const txt = textOf(c), sel = (cut ? item.text : item.selection) || '';
