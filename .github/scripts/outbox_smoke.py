@@ -279,6 +279,8 @@ class Tab:
         """Types into a field. Playwright focuses it, then inserts the text as a second step, and an
         editor drawn just before takes focus on a timer of its own: the timers that are due fire first."""
         self.run.context.clock.run_for(1)
+        if selector == ".kp-comment" and not self.page.locator(selector).is_visible():
+            self.page.locator(".cite-toolbar").get_by_text("Comment", exact=True).click()
         self.page.fill(selector, text)
 
     def select(self, passage, nth=0):
@@ -294,7 +296,7 @@ class Tab:
     def cut(self, passage, reason="A reason."):
         self.select(passage)
         self.fill(".kp-comment", reason)
-        self.page.click(".kp-remove")
+        self.page.click(".cite-cut")
 
     def edit(self, text, new):
         """Opens the note's editor and types; nothing is saved."""
@@ -513,6 +515,8 @@ def lost_reply(run):
     run.skip(1)
     run.must("replayed", lambda: len(run.gate.seen) == 2)
     run.must("same-request", run.gate.seen[0] == run.gate.seen[1])
+    sent = run.gate.seen[0].get("anchor")
+    run.must("full-anchor-replayed", bool(sent) and json.loads(sent)["exact"] == PASSAGES[1])
     run.must("saved", lambda: tab.saved("Reply lost."))
     run.must("one-record", sorted(run.hub.added("alpha").values()) == [1, 1])
     run.must("no-script-error", not tab.errors)

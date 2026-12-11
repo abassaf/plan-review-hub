@@ -1,0 +1,35 @@
+/* Selection actions, citation chips and jump feedback. */
+.keep-pop:has(.cite-toolbar){width:max-content;max-width:calc(100vw - 16px)}
+.cite-toolbar{display:flex;gap:4px;align-items:center}
+.cite-toolbar .btn{white-space:nowrap}
+.cite-toolbar .cite-cut{color:var(--destructive)}
+.keep-pop:has(.cite-toolbar) .kp-comment,
+.keep-pop:has(.cite-toolbar) .kp-row{display:none}
+.keep-pop.cite-commenting .kp-comment{display:block;margin-top:8px}
+.keep-pop.cite-commenting .kp-row{display:flex}
+.keep-pop:has(.cite-toolbar) .kp-remove{display:none}
+.cite-notice small{white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
+::highlight(prh-cite){background:var(--warning-soft);color:var(--foreground)}
+.cite-pulse{background:var(--warning-soft);color:var(--foreground)}
+::highlight(prh-cite-fade){background:color-mix(in srgb,var(--warning-soft) 45%,transparent)}
+.cite-pulse-fade{background:transparent;transition:background-color .6s}
+::highlight(prh-comment){background:var(--info-soft)}
+::highlight(prh-cut){background:var(--destructive-soft);text-decoration:line-through}
+::highlight(prh-pending){text-decoration:underline dotted}
+@media(max-width:640px),(max-width:1000px) and (orientation:landscape) and (pointer:coarse){
+  .keep-pop:has(.cite-toolbar){position:fixed;inset:auto max(8px,env(safe-area-inset-right)) calc(var(--bar) + 8px) max(8px,env(safe-area-inset-left))!important;width:auto}
+  .cite-toolbar .btn{flex:1;min-height:44px;padding:0 4px}
+  .kp-comment{font-size:16px}
+}
+.cite-composer{min-height:5em;padding:8px 10px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card);border:1px solid var(--input);border-radius:var(--radius-sm)}
+.cite-composer[contenteditable="false"]{opacity:.7}
+.cite-chip{display:inline-flex;vertical-align:middle;max-width:100%;border:1px solid var(--border);border-radius:999px;background:var(--secondary)}
+.cite-chip-changed{border-color:var(--warning)}
+.cite-chip-button{background:transparent;border:0;padding:2px 9px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.cite-dialog{width:min(32rem,calc(100% - 24px));max-height:85dvh}
+.cite-dialog blockquote{margin:8px 0 16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40dvh;overflow:auto}
+.cite-dialog-actions{display:flex;gap:8px;flex-wrap:wrap}
+.cite-changed{color:var(--warning)}
+.cite-move{max-width:100%}
+.cite-copy{flex-basis:100%;display:flex;gap:8px;align-items:center;min-width:0}
+.cite-copy-field{min-width:0;width:min(34rem,72vw);font-size:16px}

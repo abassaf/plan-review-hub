@@ -139,7 +139,8 @@ if (ticks.length) {
 }
 
 const form = byId('fbform');
-if (form && HUB) {
+let citeValues, citeSaved, citeLock;
+if (form && !form.notes.matches(':disabled')) {
   const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
   var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
   var values = () => {
@@ -147,7 +148,7 @@ if (form && HUB) {
                decisionNotes: {}, notes: form.notes.value, priority: form.priority.value, assignee: form.assignee.value};
     form.querySelectorAll('input[name^="dec__"]:checked').forEach(r => { v.decisions[r.name.slice(5)] = r.value; });
     form.querySelectorAll('textarea[name^="decnote__"]').forEach(t => { if (t.value.trim()) v.decisionNotes[t.name.slice(9)] = t.value; });
-    return v;
+    return citeValues?.(v) || v;
   };
   const decs = form.querySelectorAll('.dec'), warn = byId('dec-warn');
   const tally = () => {
@@ -161,7 +162,7 @@ if (form && HUB) {
   if (decs.length) form.onchange = tally, tally();
   var saved = JSON.stringify(values()), busy = false;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
-  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; };
+  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; citeLock?.(on); };
   form.onsubmit = e => {
     e.preventDefault();
     if (busy) return;
@@ -173,17 +174,22 @@ if (form && HUB) {
       freeze(false);
       const why = problem(status, reply);
       if (!why) {
-        form.rev.value = reply.rev; form.reviewSaved?.(reply);
+        form.rev.value = reply.rev;  // what a resubmit replaces
+        form.reviewSaved?.(reply);
+        citeSaved?.(v);
         saved = JSON.stringify(v); button.textContent = label;
         say(' ok', '✓ Saved — verdict: ' + (v.verdict || 'none') + '. You can revise and resubmit anytime.');
         const next = byId('next-plan');
         if (v.verdict && next.dataset.done) next.textContent = next.dataset.done;
         next.hidden = false; next.focus();
       } else if (status === 409 && reply.rev) {
-        form.rev.value = reply.rev; button.textContent = 'Replace the saved review';
+        if (!v.citationSeq) {
+          form.rev.value = reply.rev; button.textContent = 'Replace the saved review';
+        }
         say(' err', 'Not saved: a newer review of this plan was saved since this page loaded. ',
             Object.assign(el('a', '', 'Open it in a new tab'), {href: location.pathname, target: '_blank', rel: 'noopener'}),
-            ' to compare. Your text is still here; submit again to replace the saved review with it.');
+            v.citationSeq ? ' to compare. Reload this tab to reconcile your citation draft.' :
+              ' to compare. Your text is still here; submit again to replace the saved review with it.');
       } else {
         say(' err', 'Not saved: ' + (status === 409
           ? 'this page came from a different hub (perhaps it was restarted with a new state folder). '
@@ -258,6 +264,7 @@ if (version) {
 const POP = byId('keep-pop'), TIP = byId('anno-tip');
 const pop = q => POP?.querySelector(q), FB = pop('.kp-feedback'), RM = pop('.kp-remove'), COMMENT = pop('.kp-comment');
 let notes = [], snap, tipFor, selTimer;  // a cut is a note with _cut
+let annoWire, annoSettled, restorePopup;
 
 // highlights never change text, so it is read once per container
 const texts = new Map();
@@ -272,6 +279,7 @@ function offsetOf(c, node, off) {
 const spans = id => all('span.anno[data-anno-id="' + CSS.escape(id) + '"]');
 // saved offsets are used while they match the quoted text
 function highlight(item) {
+  if (Object.hasOwn(item, 'anchor')) return;
   const c = item.srckey && one('[data-srckey="' + CSS.escape(item.srckey) + '"]'), cut = item._cut;
   if (!c || spans(item.id).length) return;
   const txt = textOf(c), sel = (cut ? item.text : item.selection) || '';
@@ -304,12 +312,12 @@ function under(node, rect, gap) {
   node.style.top = rect.bottom + scrollY + gap + 'px';
 }
 const hidePop = () => { POP.hidden = true; snap = null; };
-function evaluateSelection(target) {
+function evaluateSelection(target, clipped) {
   if (target && (POP.contains(target) || target.closest?.('.toasts'))) return;
   if (doc.activeElement?.closest?.('#keep-pop, #cut-tray')) return;
   const sel = getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) return hidePop();
-  const range = sel.getRangeAt(0), c = container(range.commonAncestorContainer);
+  const range = clipped || sel.getRangeAt(0), c = container(range.commonAncestorContainer);
   if (!c) return hidePop();
   let a = offsetOf(c, range.startContainer, range.startOffset), b = offsetOf(c, range.endContainer, range.endOffset);
   if (b < a) [a, b] = [b, a];
@@ -339,13 +347,14 @@ function sendAdd(item) {
   const {_cut: cut, id, srckey, srclabel, gstart, gend, text} = item;
   item._sync = 'saving'; delete item._why; render();
   post(cut ? '/anno-removed-add' : '/anno-feedback-add', {cid: id.slice(cut ? 2 : 3), srckey, srclabel, gstart, gend,
+    ...annoWire?.(item),
     ...cut ? {id, text, reason: item.reason} : {text: item.selection, comment: text}}
   ).then(([status, reply]) => {
     const why = problem(status, reply);
     // saved by an earlier try, then deleted in another tab
     if (!why && reply.deleted) return forget(id);
     if (why) item._sync = 'failed', item._why = 'Not saved: ' + why;
-    else delete item._sync;
+    else { delete item._sync; annoSettled?.(item, reply); }
     render();
   });
 }
@@ -458,7 +467,7 @@ if (POP) {
     clearTimeout(selTimer);
     selTimer = setTimeout(() => {
       const sel = getSelection();
-      if (sel && !sel.isCollapsed && sel.rangeCount && container(sel.getRangeAt(0).commonAncestorContainer)) evaluateSelection(null);
+      if (sel && !sel.isCollapsed && sel.rangeCount) evaluateSelection(null);
     }, 350);
   });
   on('keydown', e => {

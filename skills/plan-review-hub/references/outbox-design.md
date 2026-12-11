@@ -20,9 +20,10 @@ On a page whose hub id is not 16 hex digits, `sync.js` does nothing: nothing is 
 nothing is kept, and each add is sent once, as on main. A hub never serves such a page
 (see the server contract); the guard is for one that somehow did.
 
-1. **Only adds are queued:** a comment or a cut (and a citation once #35 lands). Edits,
-   removals, undo and the review are sent once and show only when the hub has them, as on
-   main. No queued add depends on another.
+1. **Only comment and cut adds are queued.** Edits, removals, undo and the review are
+   sent once and show only when the hub has them, as on main. Plan 03 citations belong
+   to the review draft and are published on review submit. No queued add depends on
+   another.
 2. **A tab queues, sends and settles only its own adds.** There is no lease, no `storage`
    event and no shared record. Another tab sees a note once the hub has it, at its next load.
 3. **A queued add is written once.** Every retry sends the stored endpoint, page, body and

@@ -16,6 +16,7 @@ import time
 import urllib.parse
 
 from . import VERSION, cookie_value
+from .cite import annotation_anchor, validate_review
 from .config import CFG, REPO
 from .loader import (find_plan, hub_plans_dir, hub_url, leaf_plans, load_audits, load_plans,
                      load_research_docs, plan_for_version, plan_version, resolve_hub, scoped_key)
@@ -366,6 +367,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "gstart": n.get("gstart"), "gend": n.get("gend"),
                 "selection": n.get("selection", ""), "text": n.get("text", ""),
                 "ts": n.get("ts", ""),
+                **({"anchor": n["anchor"]} if "anchor" in n else {}),
             } for n in load_annotations(key)]
             return self._json(200, {"items": anns})
 
@@ -536,13 +538,19 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "text": comment,
                     "gstart": _to_int(f("gstart")),
                     "gend": _to_int(f("gend")),
+                    **annotation_anchor(f("anchor")),
                 }
                 saved = _stored(append_annotation, page, rec, cid)
                 if saved is None:  # its page would not show it: nothing was written
                     raise _NotSaved()
                 print(f"  [annotation] {len(comment)} chars")  # never log submitted fields: they can hold a pasted ?token= link
                 # a retried add whose note was deleted since: settled, but not saved
-                return self._json(200, dict({"ok": True, "id": saved["id"]}, **(GONE_ADD if saved.get("deleted") else {})))
+                result = {"ok": True, "id": saved["id"]}
+                if saved.get("deleted"):
+                    result.update(GONE_ADD)
+                elif "anchor" in saved:
+                    result["anchor"] = saved["anchor"]
+                return self._json(200, result)
 
             if path == "/anno-feedback-remove":
                 removed = _stored(remove_annotation, page, rid)  # None: another page's note
@@ -565,12 +573,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "gend": _to_int(f("gend")),
                     "reason": f("reason"),
                 }
-                ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid})
+                ev = _stored(_append_removed_event, page, {"op": "add", **item, "cid": cid, **annotation_anchor(f("anchor"))})
                 if ev is None:  # its page would not show it: nothing was written
                     raise _NotSaved()
-                live = any(c["id"] == rid for c in _stored(load_removed, page))  # not when undone since
+                live = any(c["id"] == ev["id"] for c in _stored(load_removed, page))  # not when undone since
                 print(f"  [removed] {len(text)} chars")
-                return self._json(200, dict(item, ts=ev.get("ts", ""), **({} if live else GONE_ADD)))
+                result = {k: ev.get(k, v) for k, v in item.items()}
+                result["ts"] = ev.get("ts", "")
+                if not live:
+                    result.update(GONE_ADD)
+                elif "anchor" in ev:
+                    result["anchor"] = ev["anchor"]
+                return self._json(200, result)
 
             if path == "/anno-removed-undo":
                 ev = _stored(_append_removed_event, page, {"op": "remove", "id": rid, "cid": cid})
@@ -617,6 +631,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("decisionNotes must map strings to strings")
             if not _shallow(data):  # get_feedback could not read it back
                 raise ValueError("the review is nested too deep")
+            validate_review(data, {d["id"] for d in plan.get("decisions", ())})
             # sent by the plan page, and not part of the saved review
             hub, rev = data.pop("hub", ""), data.pop("rev", None)
         except Exception as e:
@@ -630,6 +645,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 saved, rev = save_feedback(pid, data, rev)
         except UnreadableReview:  # replacing it would lose a review nobody has seen
             failed = "could not read the saved review"
+        except ValueError as e:
+            return self._json(400, {"ok": False, "error": str(e)})
         except OSError:  # the default traceback would print a path named after the plan
             failed = "could not save"
         if failed:
