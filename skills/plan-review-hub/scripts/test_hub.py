@@ -847,7 +847,12 @@ class MarkdownGoldens(ProjectCase):
                        f"<figure><p>first</p>{svg}</figure>",
                        f"<figure>{svg} <script>alert(1)</script></figure>",
                        f"<figure>{svg}</figcaption></figure>",
+                       f"<figure>{svg}<figcaption>A</figcaption>extra</figcaption></figure>",
+                       f"<figure>{svg}<figcaption>A</figure>B</figcaption></figure>",
+                       f"<figure>{svg}<figcaption><figcaption>A</figcaption></figure>",
+                       f'<figure title="unclosed>{svg}</figure>',
                        f"<figure{svg}</figure>",
+                       f"<svg class=\"c\">![x](https://example.invalid/i)</svg>",
                        f"{svg} trailing text",
                        f"Text then {svg}",
                        f"<figcaption>a</figcaption>{svg}",
@@ -860,10 +865,18 @@ class MarkdownGoldens(ProjectCase):
                        svg.replace("><rect", ">\n<rect"),
                        f"Intro line\n{svg}"):  # a paragraph's continuation, as an image line is
             with self.subTest(source=source):
-                out = serve.md_to_html(source)
-                self.assertNotIn("<svg", out)
-                self.assertNotIn("<figure", out)
-                self.assertNotIn("<rect", out)
+                # the paragraph main renders, Markdown and all: escaped HTML, never a figure
+                para = "<p>" + serve.inline_md(" ".join(row.strip() for row in source.splitlines())) + "</p>"
+                self.check(source, para)
+                self.assertNotIn("<svg", para)
+
+    def test_a_figure_s_quoted_attributes_are_read_as_a_browser_reads_them(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>'
+        drawn = serve.md_to_html(f"<figure>{svg}</figure>")
+        self.assertTrue(drawn.startswith("<figure class='md-svg'><svg"), drawn)
+        for start in ('<figure title="A > B">', "<figure title='a\"b' data-x=1 hidden>", "<figure\tclass=x >"):
+            with self.subTest(start=start):
+                self.check(start + svg + "</figure>", drawn)
 
     def test_a_figure_in_a_fence_or_a_diff_stays_code(self):
         escaped = html.escape(self.FIGURE)
@@ -1995,6 +2008,35 @@ class SvgSanitiser(unittest.TestCase):
                       '<h:style xmlns:h="http://www.w3.org/1999/xhtml">rect{}</h:style>'):
             with self.subTest(inner=inner):
                 self.assertEqual(serve.sanitise_svg(self.wrap(inner)), "")
+
+    def test_dropped_elements_text_takes_linear_work(self):
+        markdown = sys.modules["prh.markdown"]
+
+        def copied(n):
+            count = 0
+
+            class Tail(str):  # counts the characters each concatenation with it copies
+                def __add__(self, other):
+                    nonlocal count
+                    count += len(self) + len(other)
+                    return str(self) + str(other)
+
+                def __radd__(self, other):
+                    nonlocal count
+                    count += len(other) + len(self)
+                    return str(other) + str(self)
+
+            root = markdown.ET.Element("svg")
+            root.text = Tail("t")
+            for k in range(n):
+                markdown.ET.SubElement(root, "rect" if k == n // 2 else "style").tail = Tail("x")
+            out = markdown._clean_svg_element(root, "svg", set(), "p-")
+            self.assertEqual(len(out.text) + len(out[0].tail), n + 1)
+            return count
+
+        # four times the input copies about 4 times the text when linear, 16 when quadratic
+        small = copied(200)
+        self.assertLess(copied(800), 8 * max(small, 200))
 
     def test_drop_style_drops_style_elements_and_their_css_only(self):
         for inner in ("<style>rect{fill:red}</style><rect/>",

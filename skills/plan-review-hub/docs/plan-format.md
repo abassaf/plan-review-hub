@@ -168,10 +168,13 @@ A `<style>` element never reaches the page, because its CSS could restyle the hu
 it. A file from `assets/` that has one is shown as an image instead, which keeps its look
 but not the theme's colour. A raw HTML diagram has no file to show that way, so its
 `<style>` is dropped and the rest drawn: write its colours as attributes, such as
-`fill="currentColor"` or `fill="var(--accent, #7c3aed)"`. An SVG with a `class` attribute,
-inline CSS beyond presentation properties, a DTD, or anything that is not well-formed XML is
-not drawn, and a raw HTML line that is not one clean figure, or spans several lines, shows
-as escaped text. In a code fence, a diff, or a reviewed file's views it is always text.
+`fill="currentColor"` or `fill="var(--accent, #7c3aed)"`. An attribute whose value would
+load something, such as `url()` to outside the SVG, is dropped and the rest drawn. An SVG
+with a `class` attribute, a `style` attribute that sets more than presentation properties, a
+DTD, or anything that is not well-formed XML is not drawn. A raw HTML line that is not one
+clean figure, or spans several lines, renders as it always has: an ordinary paragraph, its
+HTML escaped and any Markdown in it, such as an image, rendered. In a code fence, a diff, or
+a reviewed file's views it is always text.
 
 #### Diffs
 

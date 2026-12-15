@@ -359,20 +359,27 @@ def _clean_svg_element(el, name, ids, prefix):
             value = _CSS_LOCAL_URL.sub(lambda m: "url(#" + prefix + m.group(2) + ")", value)
         if value:
             out.set(key, value)
-    out.text = el.text
-    last = None
+    # texts: the text after the last element kept (or at the start), which a dropped
+    # element's tail joins. Joined once, so many dropped elements cost linear work
+    last, texts = None, [el.text or ""]
+
+    def place():
+        if last is None:
+            out.text = "".join(texts) or None
+        else:
+            last.tail = "".join(texts) or None
+
     for child in el:
         child_name = _svg_name(child.tag)
         # <title>/<desc> are HTML integration points once inlined: text only
         if child_name and name not in ("title", "desc"):
+            place()
             last = _clean_svg_element(child, child_name, ids, prefix)
-            last.tail = child.tail
             out.append(last)
+            texts = [child.tail or ""]
         elif child.tail:  # drop the element and its subtree, keep the text after it
-            if last is None:
-                out.text = (out.text or "") + child.tail
-            else:
-                last.tail = (last.tail or "") + child.tail
+            texts.append(child.tail)
+    place()
     return out
 
 
@@ -418,6 +425,10 @@ def inline_svg_asset(name):
         return ""
 
 
+# a <figure> start tag, its attribute values quoted or not, as a browser reads one
+_FIGURE_OPEN = re.compile(r"""<figure(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>=`]+))?)*\s*>""")
+
+
 def svg_figure(line):
     """<figure class='md-svg'> for a line that is an <svg>…</svg>, or a <figure> holding one
     and then an optional <figcaption>, written as raw HTML in a document. The SVG is rebuilt
@@ -425,15 +436,16 @@ def svg_figure(line):
     own attributes go. Returns '' for anything else, or an SVG sanitise_svg refuses."""
     caption = ""
     if line.startswith("<figure") and line.endswith("</figure>"):
-        start = line.find(">")
-        if not re.fullmatch(r"<figure(?:\s[^<>]*)?", line[:start]):
+        start = _FIGURE_OPEN.match(line)
+        if not start:
             return ""
-        line = line[start + 1:-len("</figure>")].strip()
+        line = line[start.end():-len("</figure>")].strip()
         if line.endswith("</figcaption>"):
             start = line.rfind("<figcaption>")
-            if start < 0:
+            caption = line[start + len("<figcaption>"):-len("</figcaption>")]
+            if start < 0 or re.search(r"</?fig(?:ure|caption)\b", caption, re.I):
                 return ""
-            caption = sanitise_html(line[start + len("<figcaption>"):-len("</figcaption>")]).strip()
+            caption = sanitise_html(caption).strip()
             line = line[:start].rstrip()
     svg = sanitise_svg(line, drop_style=True) if line.startswith("<svg") and line.endswith("</svg>") else ""
     if not svg:
