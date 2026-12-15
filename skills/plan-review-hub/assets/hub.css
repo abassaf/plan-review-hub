@@ -235,6 +235,7 @@ pre.lines{padding:8px 0}
 .md-img{display:block;height:auto}
 .md-svg{max-width:min(560px,100%);contain:paint}
 .md-svg svg{display:block;width:100%;height:auto}
+.md-svg figcaption{margin-top:8px;font-size:var(--text-sm);color:var(--muted-foreground)}
 .audit-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-3);margin:var(--space-4) 0}
 .stat{padding:12px;text-align:center}
 .stat b{display:block;font-size:var(--text-2xl);line-height:1.1}

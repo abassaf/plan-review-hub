@@ -149,6 +149,33 @@ older hubs read on Windows, still loads.) Links may be `http:`, `https:`, `mailt
 relative or `#fragment`; a link to any other scheme, such as `javascript:` or `file:`,
 shows as plain text.
 
+#### Diagrams
+
+An SVG drawn inline takes the page's text colour through `currentColor`, so it reads in light
+and dark themes. Two kinds of line draw one, each on a line of its own:
+
+- `![alt](/hub-assets/name.svg?inline)`, a file in the shared `assets/` folder.
+- Raw HTML: `<svg …>…</svg>`, or `<figure>` holding one and, after it, an optional
+  `<figcaption>`, all on one line. The figure's own attributes are dropped and the caption
+  keeps only the tags allowed in inline HTML (above).
+
+The SVG is rebuilt from an allowlist of shape, text and presentation elements and
+attributes. Scripts, event handlers, `<foreignObject>`, links and images go, ids are
+prefixed so they cannot clash with the page's, and `url()` may point only inside the SVG.
+`var(--name, fallback)` in a presentation attribute is kept.
+
+A `<style>` element never reaches the page, because its CSS could restyle the hub around
+it. A file from `assets/` that has one is shown as an image instead, which keeps its look
+but not the theme's colour. A raw HTML diagram has no file to show that way, so its
+`<style>` is dropped and the rest drawn: write its colours as attributes, such as
+`fill="currentColor"` or `fill="var(--accent, #7c3aed)"`. An attribute whose value would
+load something, such as `url()` to outside the SVG, is dropped and the rest drawn. An SVG
+with a `class` attribute, a `style` attribute that sets more than presentation properties, a
+DTD, or anything that is not well-formed XML is not drawn. A raw HTML line that is not one
+clean figure, or spans several lines, renders as it always has: an ordinary paragraph, its
+HTML escaped and any Markdown in it, such as an image, rendered. In a code fence, a diff, or
+a reviewed file's views it is always text.
+
 #### Diffs
 
 A fence that opens with ` ```diff ` shows `+`, `-` and `@@` lines in colour, with the signs

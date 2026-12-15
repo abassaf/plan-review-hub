@@ -1307,6 +1307,19 @@ class EscapingTests(ReviewPageCase):
         # a count that is not a number makes the entry invalid; its path is still text
         self.assertIn("<summary>b%s.md <span class='badge badge-destructive'>Invalid</span>" % shown, page)
 
+    def test_a_raw_svg_figure_in_a_changed_file_stays_text(self):
+        # the plan pages draw a raw <figure><svg> line as a diagram; a reviewed file's views never do
+        figure = ('<figure><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>'
+                  "<figcaption>cap</figcaption></figure>")
+        page = self.page([self.entry("fig.md", "# T\n\nOld.\n", "# T\n\n%s\n\nNew.\n" % figure),
+                          dict(self.entry("new.md", None, "%s\n\n```diff\n+%s\n```\n" % (figure, figure)), status="A"),
+                          self.entry("fig.html", "<p>x</p>\n", figure + "\n")])
+        for n in (1, 2, 3):  # each file's section; the page's own icons are SVG
+            section = self.section(page, n)
+            for tag in ("<svg", "<figure", "<rect", "<figcaption"):
+                self.assertNotIn(tag, section, n)
+            self.assertIn("&lt;figure&gt;&lt;svg", section, n)
+
 
 class LabelTests(ReviewPageCase):
     def labels(self, page):

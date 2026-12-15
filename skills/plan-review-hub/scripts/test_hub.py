@@ -790,6 +790,103 @@ class MarkdownGoldens(ProjectCase):
                 self.check(f"![d]({src})",
                            f'<p><img class="md-img" src="{src}" alt="d" loading="lazy"></p>')
 
+    # a diagram written as raw HTML on one line, as the site's field notes write them
+    FIGURE = ('<figure class="fn-diagram"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 420" fill="none" '
+              "font-family=\"-apple-system,'Helvetica Neue',Arial,sans-serif\"><style>svg{color-scheme:light dark}"
+              "@media(prefers-color-scheme:dark){svg{--acc:#a78bfa}}@media(prefers-color-scheme:light){svg{--acc:#7c3aed}}"
+              '</style><text x="44" y="52" font-size="20" fill="var(--accent, var(--acc, #7c3aed))">THE PROMPT</text>'
+              '<g stroke="currentColor" stroke-opacity="0.35"><path d="M224 196 v34"/></g><rect x="132" y="138" '
+              'width="184" height="58" rx="14" fill="currentColor" fill-opacity="0.04"/></svg>'
+              "<figcaption>The prompt defined an org chart, &amp; <em>93.6%</em> sat in the parent.</figcaption></figure>")
+
+    def test_a_raw_html_figure_line_renders_its_svg_inline_with_its_caption(self):
+        svg = ("<svg viewBox=\"0 0 880 420\" fill=\"none\" font-family=\"-apple-system,'Helvetica Neue',Arial,sans-serif\" "
+               "xmlns=\"http://www.w3.org/2000/svg\"><text x=\"44\" y=\"52\" font-size=\"20\" "
+               "fill=\"var(--accent, var(--acc, #7c3aed))\">THE PROMPT</text><g stroke=\"currentColor\" "
+               "stroke-opacity=\"0.35\"><path d=\"M224 196 v34\" /></g><rect x=\"132\" y=\"138\" width=\"184\" "
+               "height=\"58\" rx=\"14\" fill=\"currentColor\" fill-opacity=\"0.04\" /></svg>")
+        figure = ("<figure class='md-svg'>" + svg + "<figcaption>The prompt defined an org chart, &amp; "
+                  "<em>93.6%</em> sat in the parent.</figcaption></figure>")
+        self.check("Before.\n\n" + self.FIGURE + "\n\nAfter.", "<p>Before.</p>\n" + figure + "\n<p>After.</p>")
+        self.check("  " + self.FIGURE + "  ", figure)
+        self.check("> " + self.FIGURE, "<blockquote class='md-quote'>" + figure + "</blockquote>")
+        # a bare <svg> line, and a figure with no caption or an empty one
+        bare = self.FIGURE[len('<figure class="fn-diagram">'):self.FIGURE.index("<figcaption>")]
+        for source in (bare, "<figure>" + bare + "</figure>", "<figure>" + bare + " <figcaption> </figcaption></figure>"):
+            with self.subTest(source=source[:40]):
+                self.check(source, "<figure class='md-svg'>" + svg + "</figure>")
+
+    def test_a_raw_html_figure_keeps_nothing_active(self):
+        ns = 'xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+        hostile = (f'<figure onclick="x()" id="f"><svg {ns} onload="x()"><script>alert(1)</script>'
+                   '<rect width="1" height="1" onclick="x()" fill="url(http://evil.example/#a)"/>'
+                   '<a href="https://evil.example"><circle r="1" style="fill:url(https://evil.example/x)"/></a>'
+                   '<use href="https://evil.example/x.svg#a"/><use xlink:href="javascript:alert(1)"/>'
+                   '<image href="https://evil.example/x.png"/><foreignObject><iframe src="https://evil.example">'
+                   '</iframe><p>no</p></foreignObject><svg:style xmlns:svg="http://www.w3.org/2000/svg">'
+                   '*{background:url(https://evil.example/y)}</svg:style><title>T<script>bad()</script></title></svg>'
+                   '<figcaption><script>alert(2)</script><img src=x onerror="alert(3)">'
+                   '<a href="javascript:alert(4)">cap</a></figcaption></figure>')
+        out = serve.md_to_html(hostile)
+        self.assertTrue(out.startswith("<figure class='md-svg'><svg xmlns="), out)
+        self.assertTrue(out.endswith("<figcaption><a>cap</a></figcaption></figure>"), out)
+        self.assertIsNone(re.search(r"\son\w*=", out), out)
+        for word in ("script", "alert", "evil", "javascript", "foreignObject", "iframe", "image", "<img", "<p>",
+                     "style", "background", "id="):
+            with self.subTest(word=word):
+                self.assertNotIn(word, out)
+
+    def test_raw_html_that_is_not_one_clean_figure_stays_escaped_text(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>'
+        for source in (f"<figure><figure>{svg}</figure></figure>",  # nested
+                       f"<figure>{svg}",  # unclosed
+                       f"{svg}</figure>",
+                       f"<figure>{svg}</figure></figure>",
+                       '<svg xmlns="http://www.w3.org/2000/svg"><g></svg>',  # not well-formed
+                       f"<figure>{svg}<figcaption>a</figcaption>{svg}</figure>",  # a second SVG
+                       f"<figure><p>first</p>{svg}</figure>",
+                       f"<figure>{svg} <script>alert(1)</script></figure>",
+                       f"<figure>{svg}</figcaption></figure>",
+                       f"<figure>{svg}<figcaption>A</figcaption>extra</figcaption></figure>",
+                       f"<figure>{svg}<figcaption>A</figure>B</figcaption></figure>",
+                       f"<figure>{svg}<figcaption><figcaption>A</figcaption></figure>",
+                       f'<figure title="unclosed>{svg}</figure>',
+                       f"<figure\u00a0hidden>{svg}</figure>",  # no tag a browser reads as <figure>
+                       f"<figure{svg}</figure>",
+                       f"<svg class=\"c\">![x](https://example.invalid/i)</svg>",
+                       f"{svg} trailing text",
+                       f"Text then {svg}",
+                       f"<figcaption>a</figcaption>{svg}",
+                       '<svg xmlns="http://www.w3.org/2000/svg"><rect class="a"/></svg>',  # styling it would lose
+                       '<svg xmlns="http://www.w3.org/2000/svg"><rect style="position:fixed"/></svg>',
+                       '<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>',
+                       '<svg xmlns="http://www.w3.org/2000/svg">&nbsp;</svg>',
+                       "<html><svg/></html>",
+                       "<figure>\n" + svg + "\n</figure>",  # multi-line
+                       svg.replace("><rect", ">\n<rect"),
+                       f"Intro line\n{svg}"):  # a paragraph's continuation, as an image line is
+            with self.subTest(source=source):
+                # the paragraph main renders, Markdown and all: escaped HTML, never a figure
+                para = "<p>" + serve.inline_md(" ".join(row.strip() for row in source.splitlines())) + "</p>"
+                self.check(source, para)
+                self.assertNotIn("<svg", para)
+
+    def test_a_figure_s_quoted_attributes_are_read_as_a_browser_reads_them(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>'
+        drawn = serve.md_to_html(f"<figure>{svg}</figure>")
+        self.assertTrue(drawn.startswith("<figure class='md-svg'><svg"), drawn)
+        for start in ('<figure title="A > B">', "<figure title='a\"b' data-x=1 hidden>", "<figure\tclass=x >"):
+            with self.subTest(start=start):
+                self.check(start + svg + "</figure>", drawn)
+
+    def test_a_figure_in_a_fence_or_a_diff_stays_code(self):
+        escaped = html.escape(self.FIGURE)
+        self.check(f"```\n{self.FIGURE}\n```", f"<pre class='code-block'><code>{escaped}</code></pre>")
+        self.check(f"```html\n{self.FIGURE}\n```", f"<pre class='code-block'><code>{escaped}</code></pre>")
+        self.check(f"```diff\n+{self.FIGURE}\n-{self.FIGURE}\n```",
+                   f"<pre class='code-block diff'><code>+{escaped}\n-{escaped}</code></pre>")
+        self.check(f"    {self.FIGURE}", serve.md_to_html(self.FIGURE))  # no indented code: a figure as before
+
 
 class FrontmatterCard(ProjectCase):
     """A document's leading frontmatter shows as a card (#47): main's rule, paragraph and rule
@@ -1912,6 +2009,51 @@ class SvgSanitiser(unittest.TestCase):
                       '<h:style xmlns:h="http://www.w3.org/1999/xhtml">rect{}</h:style>'):
             with self.subTest(inner=inner):
                 self.assertEqual(serve.sanitise_svg(self.wrap(inner)), "")
+
+    def test_dropped_elements_text_takes_linear_work(self):
+        markdown = sys.modules["prh.markdown"]
+
+        def copied(n):
+            count = 0
+
+            class Tail(str):  # counts the characters each concatenation with it copies
+                def __add__(self, other):
+                    nonlocal count
+                    count += len(self) + len(other)
+                    return str(self) + str(other)
+
+                def __radd__(self, other):
+                    nonlocal count
+                    count += len(other) + len(self)
+                    return str(other) + str(self)
+
+            root = markdown.ET.Element("svg")
+            root.text = Tail("t")
+            for k in range(n):
+                markdown.ET.SubElement(root, "rect" if k == n // 2 else "style").tail = Tail("x")
+            out = markdown._clean_svg_element(root, "svg", set(), "p-")
+            self.assertEqual(len(out.text) + len(out[0].tail), n + 1)
+            return count
+
+        # four times the input copies about 4 times the text when linear, 16 when quadratic
+        small = copied(200)
+        self.assertLess(copied(800), 8 * max(small, 200))
+
+    def test_drop_style_drops_style_elements_and_their_css_only(self):
+        for inner in ("<style>rect{fill:red}</style><rect/>",
+                      '<svg:style xmlns:svg="http://www.w3.org/2000/svg">rect{}</svg:style><rect/>',
+                      '<h:style xmlns:h="http://www.w3.org/1999/xhtml">rect{}</h:style><rect/>',
+                      "<g><style>@import url(https://evil.example/x.css);</style></g><rect/>"):
+            with self.subTest(inner=inner):
+                out = serve.sanitise_svg(self.wrap(inner), drop_style=True)
+                self.assertTrue(out.startswith('<svg xmlns="http://www.w3.org/2000/svg">'), out)
+                self.assertTrue(out.endswith("<rect /></svg>"), out)
+                self.assertNotIn("style", out)
+                self.assertNotIn("{", out)
+        # the rest of the allowlist holds: class and other inline CSS are still refused
+        for inner in ('<style>.a{}</style><rect class="a"/>', '<rect style="position:fixed"/>'):
+            with self.subTest(inner=inner):
+                self.assertEqual(serve.sanitise_svg(self.wrap(inner), drop_style=True), "")
 
     def test_namespaced_prefix_root_is_rebuilt_without_prefix(self):
         out = serve.sanitise_svg('<s:svg xmlns:s="http://www.w3.org/2000/svg">'
