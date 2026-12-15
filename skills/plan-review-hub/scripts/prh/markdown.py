@@ -376,19 +376,21 @@ def _clean_svg_element(el, name, ids, prefix):
     return out
 
 
-def sanitise_svg(source):
+def sanitise_svg(source, drop_style=False):
     """Rebuild SVG markup from an allowlist. Returns '' if it cannot be trusted:
     declares a DTD or entities, does not parse, or its root is not <svg>. Also
     returns '' for SVG styled with <style>, class or non-presentation inline CSS,
     which the allowlist would strip; the caller then shows it as an <img>, which
-    keeps its look."""
+    keeps its look. With drop_style, for SVG that has no <img> to fall back to,
+    a <style> element is dropped with its CSS instead, like any element not
+    allowed."""
     if re.search(r"<!(DOCTYPE|ENTITY)", source, re.I):
         return ""
     try:
         root = ET.fromstring(source)
         if _svg_name(root.tag) != "svg":
             return ""
-        if any(el.tag.rsplit("}", 1)[-1] == "style" or "class" in el.attrib
+        if any((not drop_style and el.tag.rsplit("}", 1)[-1] == "style") or "class" in el.attrib
                for el in root.iter()):
             return ""
         ids = {el.get("id") for el in root.iter() if el.get("id")}
@@ -414,6 +416,29 @@ def inline_svg_asset(name):
         return sanitise_svg(source)
     except UnicodeError:
         return ""
+
+
+def svg_figure(line):
+    """<figure class='md-svg'> for a line that is an <svg>…</svg>, or a <figure> holding one
+    and then an optional <figcaption>, written as raw HTML in a document. The SVG is rebuilt
+    by sanitise_svg with its <style> dropped, the caption by sanitise_html, and the figure's
+    own attributes go. Returns '' for anything else, or an SVG sanitise_svg refuses."""
+    caption = ""
+    if line.startswith("<figure") and line.endswith("</figure>"):
+        start = line.find(">")
+        if not re.fullmatch(r"<figure(?:\s[^<>]*)?", line[:start]):
+            return ""
+        line = line[start + 1:-len("</figure>")].strip()
+        if line.endswith("</figcaption>"):
+            start = line.rfind("<figcaption>")
+            if start < 0:
+                return ""
+            caption = sanitise_html(line[start + len("<figcaption>"):-len("</figcaption>")]).strip()
+            line = line[:start].rstrip()
+    svg = sanitise_svg(line, drop_style=True) if line.startswith("<svg") and line.endswith("</svg>") else ""
+    if not svg:
+        return ""
+    return f"<figure class='md-svg'>{svg}" + (f"<figcaption>{caption}</figcaption>" if caption else "") + "</figure>"
 
 
 # ─── diff fences ───────────────────────────────────────────────────────────────
@@ -683,6 +708,15 @@ def md_to_html(text, quotes=0):
                 i += 1
                 continue
             # fall through to normal handling if the asset is missing/invalid
+
+        # raw HTML diagram: a standalone line holding an <svg>, or a <figure> of one and a
+        # caption. One that does not sanitise stays escaped text in the paragraph below.
+        if stripped.startswith(("<figure", "<svg")):
+            figure = svg_figure(stripped)
+            if figure:
+                out.append(figure)
+                i += 1
+                continue
 
         # paragraph: reflow wrapped lines until a blank line or a new block. Its
         # first line is always taken, so one that only looks like the start of a
