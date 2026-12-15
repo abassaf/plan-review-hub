@@ -851,6 +851,7 @@ class MarkdownGoldens(ProjectCase):
                        f"<figure>{svg}<figcaption>A</figure>B</figcaption></figure>",
                        f"<figure>{svg}<figcaption><figcaption>A</figcaption></figure>",
                        f'<figure title="unclosed>{svg}</figure>',
+                       f"<figure\u00a0hidden>{svg}</figure>",  # no tag a browser reads as <figure>
                        f"<figure{svg}</figure>",
                        f"<svg class=\"c\">![x](https://example.invalid/i)</svg>",
                        f"{svg} trailing text",

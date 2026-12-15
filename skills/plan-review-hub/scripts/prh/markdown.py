@@ -425,8 +425,9 @@ def inline_svg_asset(name):
         return ""
 
 
-# a <figure> start tag, its attribute values quoted or not, as a browser reads one
-_FIGURE_OPEN = re.compile(r"""<figure(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>=`]+))?)*\s*>""")
+# a <figure> start tag, its attribute values quoted or not, as a browser reads one: only
+# ASCII whitespace parts its attributes
+_FIGURE_OPEN = re.compile(r"""<figure(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>=`]+))?)*\s*>""", re.ASCII)
 
 
 def svg_figure(line):
