@@ -4458,12 +4458,18 @@ class HttpSmoke(unittest.TestCase):
         self.assertEqual(self.request("POST", "/healthz", "", auth=False)[0], 401)
         status, headers, _ = self.get(f"/?token={TOKEN}", auth=False)
         self.assertEqual((status, headers["Location"]), (302, "/"))
-        self.assertEqual(headers["Set-Cookie"], f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict")
+        self.assertEqual(headers["Set-Cookie"],
+                         f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000")
         cookie = headers["Set-Cookie"].split(";")[0]
         self.assertEqual(self.get("/plan/alpha", auth=False, headers={"Cookie": cookie})[0], 200)
         # a POST with the token is served as before, not redirected
         self.assertEqual(self.request("POST", f"/submit?token={TOKEN}", '{"planId": "alpha"}',
                                       auth=False)[0], 200)
+
+    def test_a_new_token_signs_a_kept_cookie_out(self):
+        cookie = self.get(f"/?token={TOKEN}", auth=False)[1]["Set-Cookie"].split(";")[0]
+        _, port, _ = launch(self, self.root, "--host", "127.0.0.1", "--token", "new-" + TOKEN)
+        self.assertEqual(fetch(port, "/", headers={"Cookie": cookie})[0], 401)
 
     def test_token_redirect_keeps_the_rest_of_the_url(self):
         for path, clean in (
@@ -4562,7 +4568,7 @@ class HttpSmoke(unittest.TestCase):
                 self.assertIn(expected, reply)
 
     def test_cookie_is_secure_behind_https(self):
-        base = f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict"
+        base = f"prh_token={TOKEN}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000"
         for proto, expected in (("https", base + "; Secure"), ("HTTPS, http", base + "; Secure"),
                                 ("http", base), ("http, https", base)):
             with self.subTest(proto=proto):
