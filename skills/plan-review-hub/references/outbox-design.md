@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,000 B and measures 15,981 B: the first cap of 8,000 B
+research pages. It is asserted at 16,000 B and measures 15,366 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -63,7 +63,8 @@ Everything is in **sessionStorage**, under `prh:<hub>:2:`, where `<hub>` is the 
   written, goes to one `lost:` record, updated as the reviewer types, which the fallback
   card shows; a removal it was asked for is reported as not done. If the slot cannot be
   read, nothing is written or removed: the text stays in memory, with the banner's
-  warning.
+  warning, and what the page last saw stays as it was, even if a later read works: the
+  next write compares again.
 - **Storage's answers are checked by their type.** A read that is neither a string nor
   `null` counts as unreadable, and so does a listing of keys that are not all strings:
   the stored adds then wait, as below, and nothing is written or removed on the strength
@@ -164,16 +165,28 @@ On `pageshow`, before any wake-up, the tab rereads its stored entries:
 the browser's memory with the form, popup and editors as they were when it was left. If a
 later page of the tab has since changed the draft, the popup slot or the editor slot, the
 restored page never writes its older text over theirs: that is the compare of Storage,
-which holds for every write and removal, whatever starts it. On `pageshow` the page
-compares its three slots first, before it rereads the queue or redraws anything, so the
-text it shows for a changed slot is in a `lost:` record at once. Then:
+which holds for every write and removal, whatever starts it, and is what keeps their text
+safe whichever event comes first. On `pageshow` the page compares its three slots before
+it wakes the sender, so the text it shows for a changed slot is in a `lost:` record by
+then. That is not always the first thing to run: in Chromium `visibilitychange` fires
+before `pageshow` on Back, so the queue may already have been reread and the tray redrawn.
+A redraw that writes the editor slot compares it first, like any other write. Then:
 
 - if nothing is held in memory only, the page loads again, and shows what is stored;
 - if something is (an add or a text the browser could not store), a reload would lose it,
   so the page stays as it is. It still shows its older text, and cannot write it: what is
   typed there goes to the `lost:` record, and the later page's slot stays as it is.
 
-WebKit loads the page again by itself on Back; the rule is the same there.
+**A page that Back loads again.** Playwright's WebKit does this every time, and Chromium
+whenever the page is no longer in its history cache (after about nine other pages, say).
+The scripts run afresh and fill in the stored draft. Chromium then restores the form by
+itself, after the scripts and as late as after `load`, with the fields as they were when
+that page was left: the older text would replace the newer draft on screen, and the next
+key or Submit would store it, with nothing for the compare to notice, as this page did
+read the newer draft. So the review form is sent with `autocomplete='off'`, which keeps
+the browser from restoring any of its fields, the radios and the hidden `rev` included,
+and `sync.js` alone restores them. The popup's box and the editors are outside the form;
+measured the same way, a slow load included, they show the stored text without it.
 
 **Pages.** Any page in the tab sends the whole queue, each add with its stored `page`. The
 tray shows only this page's notes. The banner counts every page's and links to the page of
@@ -313,8 +326,8 @@ behaves as on main, but for the editor fix.
 `sync.js` also replaces `sendAdd` and wraps `forget`, `render` and `evaluateSelection`,
 which are function declarations, so `hub.js` needs no code for those. `hidePop` is a
 `const`; no hook is needed there, as every close comes through `evaluateSelection`, Escape
-or an add. The hooks add 181 B to `hub.js`, which leaves the shared budget at 50,390 B of
-50,400 B; `hub.css` does not change.
+or an add. The hooks added 181 B to `hub.js`. The shared budget now stands at 50,745 B of
+51,642 B.
 
 ## The server contract
 
@@ -417,6 +430,8 @@ check moves it past a wait instead of sleeping.
 | `back-memory-draft` | As `back-draft`, but the older draft's write failed, so the first page holds it in memory when it comes back: the newer draft is not written over, and the older text is in the card |
 | `back-memory-add` | The first page holds an unrelated add in memory, so it cannot load again. Back in Chromium, it shows its older draft and its add. Typing there, twice, leaves the newer draft as stored; the card shows the older text as typed; the page asks before leaving; and the add in memory is sent |
 | `back-editor` | Storage healthy. The first page has an older editor draft and a queued add. The next page sends the add; the plan page, opened again, stores newer editor text. Back twice, with no typing: the redraw that drops the settled add does not store the older editor text, which is in the card |
+| `back-load` | As `back-draft`, but no page can enter the history cache, so Back loads the plan again: every field of the form shows the newer draft, an edit builds on it, and Submit saves it |
+| `one-read-fails` | A later page wrote the draft slot, and the read that compares it throws once: typing on does not write over it, and what was typed is in the card |
 | `slot-cas` | The same rule in both engines, by the `pagehide` and `pageshow` events: a later page's text is written into the draft, popup and editor slots of a page that holds an add in memory. At once, after typing in each field, and after Escape, Cancel and setting the form back, the three slots are byte for byte the later page's; the card shows what this page typed, in one record per slot; the page asks before leaving; and a reload shows the later page's text |
 | `editor-cancel` | Two editors hold text and removals fail. Escape in the first rewrites the slot with the one that is left. Cancel in the second: the editor closes, its text shows in a fallback card, the page asks before leaving, Dismiss says why it cannot, and removes it once it can; a reload then reopens no editor |
 | `draft-revert` | An older draft is shown beside a newer saved review, then every field is set back by hand to the saved values: the slot is removed. A draft typed after that carries the saved review's `rev`, and a reload restores it instead of offering it as older |
@@ -446,11 +461,12 @@ action. Whether the browser then shows its dialog is its own choice; it is recor
 asserted.
 
 **History cache.** `history` and `slot-cas` drive the rules with `pagehide` and `pageshow`
-events in both engines. `history` and the four `back-` checks then go through a real Back.
+events in both engines. `history` and the five `back-` checks then go through a real Back.
 Playwright starts Chromium with its back-forward cache off, and its headless shell has
 none, so the checks run the full Chromium in the new headless mode with that flag left
 out. There the restore is required: a check fails if `pageshow.persisted` was not true for
-the page it went back to. Playwright's WebKit build loads the page again instead, so there
+the page it went back to. `back-load` is the opposite: it fails if the page did come from
+the cache. Playwright's WebKit build loads the page again instead, so there
 the real run is not counted, and the check prints which it saw.
 
 **The control.** `--stub` serves an empty `sync.js`. In both runs each check first adds a
@@ -486,6 +502,7 @@ redraw without that helper.
 | A pause that cannot be read ignored | `pause-faults` |
 | A pause held in memory dropped when storage is reread | `pause-faults` |
 | A draft slot written without comparing it | `slot-cas` |
+| A slot taken as seen though its compare could not read it | `one-read-fails` |
 | A redrawn editor not given its caret back | `retry-caret` |
 | A settled add's redraw moves the caret | `redraw-caret` |
 | A deleted add's redraw moves the caret | `redraw-caret` |
