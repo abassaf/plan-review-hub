@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,000 B and measures 15,996 B: the first cap of 8,000 B
+research pages. It is asserted at 16,000 B and measures 15,986 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -180,29 +180,41 @@ A redraw that writes the editor slot compares it first, like any other write. Th
 
 **A page that Back loads again.** Playwright's WebKit does this every time, and Chromium
 whenever the page is no longer in its history cache (after about nine other pages, say).
-The scripts run afresh and fill in the stored draft, but the browser also puts the form
-back by itself, as it was when that page was left. That must not replace a newer draft,
-and it is the only copy of a text that storage never took. The engines differ:
+The scripts run afresh and fill in the stored draft, and the browser puts the form back
+by itself, as it was when that page was left:
 
-| | Reads the form's `autocomplete` | Puts the fields back |
-|---|---|---|
-| Chromium | On leaving, and again when it restores | Just before `pageshow`, after every script |
-| WebKit | On leaving | While it parses the form, before any script |
+- **WebKit** does so while it parses the page, before any script. `sync.js` then fills the
+  stored draft in over it.
+- **Chromium** does so in a task of its own after `DOMContentLoaded`: just before `pageshow`
+  on a quick load, well before `load` on a slow one. No event tells of it. The older text
+  would then replace the newer draft on screen, and the next key would store it, with
+  nothing for the compare to notice, as this page did read the newer draft.
 
-- **Storage holds the text:** `sync.js` sets the form's `autocomplete` to `off`, so the
-  browser keeps nothing and the stored draft alone comes back. It is first set at the
-  page's first `pageshow`: any sooner would stop Chromium's own restore on that page.
-- **Storage does not** (a write failed, or it cannot be read): it is `on`, and the browser
-  keeps the fields. At the next load `hub.js` takes what WebKit put back out of the form,
-  so that it is not mistaken for the saved review, and `sync.js` sees what Chromium put
-  back at `pageshow`. That text and a stored draft are both kept: **the later one is the
-  draft**, and the other goes to a `lost:` record. The text's time is in `#typedAt`, a
-  hidden box outside the form, which the browser restores too.
+The browser's copy may also be the only one, so the page never clears the form and never
+sets its `autocomplete`. It corrects one case: a form that is no longer as `sync.js` left
+it. It looks for that at the first `pageshow` and, until the page has loaded, before each
+key and press. `#draftStored`, a hidden box outside the form, comes back with it and says
+which text counts:
 
-If the choice between a draft and a newer review is on offer, the form is locked before
-Chromium restores it, and Chromium leaves locked fields alone: a last edit that storage
-did not take is then lost, as on main. The popup's box and the editors are outside the
-form; measured the same way, a slow load included, they show the stored text.
+- **1**, storage or the hub had everything typed on that page: what `sync.js` filled in is
+  as new or newer. It is filled in again, with the `rev` of the review shown.
+- **0 or empty**, a write failed, the text was typed before the scripts ran, or `sync.js`
+  never ran there: the browser's text may be the only copy. It stays in the form and is
+  the draft now; a draft that storage held is set aside in a `lost:` record.
+- **The slot cannot be read, or changed since the page read it:** nothing is done, as on
+  main.
+
+What main loses here is still lost:
+
+- In WebKit, a last edit that storage did not take, if storage holds an older draft: that
+  draft is filled in over it. WebKit also puts back a text that a later page has since
+  submitted.
+- In Chromium, the same edit if a newer review was saved since: the form is locked while
+  the choice is on offer, and Chromium leaves locked fields alone.
+- The record of a citation that was never stored: its link text stays, without its anchor.
+
+The popup's box and the editors are outside the form; measured the same way, a slow load
+included, they show the stored text.
 
 **Pages.** Any page in the tab sends the whole queue, each add with its stored `page`. The
 tray shows only this page's notes. The banner counts every page's and links to the page of
@@ -328,21 +340,23 @@ starts is main's: an editor they open takes focus as on main.
 `sync.js` runs after `hub.js` and uses its top-level names: `newId`, `timed`, `send`, `post`,
 `el`, `btn`, `notes`, `highlight`, `forget`, `render`, `sheet` and `reload`. A waiting add
 uses main's `failed` look, so the tray needs no change. With `sync.js` empty, `hub.js`
-behaves as on main, but for the editor fix.
+queues and keeps nothing, as on main. Its own fixes stay: the editor's, the read ticks after
+Back, and a Reload that stops putting the page back once the reviewer moves.
 
 | Hook in `hub.js` | For |
 |---|---|
 | `skip`, called on each listed note before it is merged, highlighted or drawn | Settlement from replies only |
 | `stay`, called by `reload()` after the scroll slot is written | The checked Reload |
 | The submit handler returns its promise, resolved with why it failed | Clearing the draft only on a saved submit |
-| `say`, `values` and `saved` are `var` | The form's snapshot and receipt, reused |
+| `say`, `values`, `saved`, `receipt`, `button` and `lock` are `var` | The form's snapshot, receipt and controls, reused |
+| `typed()`, whether the form differs from the page as sent | Text typed before the scripts ran |
 | `loaded`, the promise of the first lists, is `var` | Restoring the popup and editors once the notes are in |
 | The editor's save closes it only if the text is still what was sent | The editor fix |
 
 `sync.js` also replaces `sendAdd` and wraps `forget`, `render` and `evaluateSelection`,
 which are function declarations, so `hub.js` needs no code for those. `hidePop` is a
 `const`; no hook is needed there, as every close comes through `evaluateSelection`, Escape
-or an add. The hooks added 181 B to `hub.js` at first. The shared budget now stands at 51,158 B
+or an add. The hooks added 181 B to `hub.js` at first. The shared budget now stands at 51,269 B
 of 51,642 B.
 
 ## The server contract
@@ -444,9 +458,11 @@ check moves it past a wait instead of sleeping.
 | `submit-409` | A real 409 keeps the draft. Reload shows the saved review and the choice, and the page asks before leaving while the choice shows. Show my draft, then another reviewer's save: 409 again, nothing overwritten. Discard removes that draft. A draft begun after that carries the `rev` shown, and a reload restores it instead of offering it as older |
 | `back-draft` | A draft on the plan page, another page, the plan page again with a newer draft, then Back twice: the page shows the newer draft, an edit builds on it, and where the page came back from the history cache its older text is in a fallback card. In Chromium it must come back from the cache; Playwright's WebKit loads it again, and the check prints which it saw. The same holds for the next three |
 | `back-memory-draft` | As `back-draft`, but the older draft's write failed, so the first page holds it in memory when it comes back: the newer draft is not written over, and the older text is in the card |
-| `back-memory-add` | The first page holds an unrelated add in memory, so it cannot load again. Back in Chromium, it shows its older draft and its add. Typing there, twice, leaves the newer draft as stored; the card shows the older text as typed; the page asks before leaving; and the add in memory is sent |
+| `back-memory-add` | The first page holds an unrelated add in memory, so it cannot load again. Back in Chromium, it shows its older draft and its add, and a read tick made on the later page. Typing there, twice, leaves the newer draft as stored; the card shows the older text as typed; the page asks before leaving; and the add in memory is sent |
 | `back-editor` | Storage healthy. The first page has an older editor draft and a queued add. The next page sends the add; the plan page, opened again, stores newer editor text. Back twice, with no typing: the redraw that drops the settled add does not store the older editor text, which is in the card |
-| `back-load` | As `back-draft`, but nine later pages push the first out of the history cache, so going back loads the plan again: every field of the form shows the newer draft, an edit builds on it, and Submit saves it. A read tick made on the later page shows too. Then the same Back after writes failed: every field shows the last edit, which storage never took, and it is the draft now; the older draft that storage still held is in a card |
+| `back-load` | As `back-draft`, but nine later pages push the first out of the history cache, so going back loads the plan again: every field of the form shows the newer draft, an edit builds on it, and Submit saves it. A read tick made on the later page shows too. |
+| `back-unstored` | The same Back when storage lacks the text. A last edit whose write failed, over an older stored draft with a citation: in Chromium it is the draft, with the older one in a card; in WebKit the older one shows, as on main; Submit saves the citation in both. With no older draft, every field shows the last edit. With a stored draft and storage unreadable on return, every field shows it |
+| `slow-load` | `hub.js` and `sync.js` come late: text typed before each stays, with the caret, and is there after Back. Then a Back that has not finished loading: a click and typing build on the newer draft |
 | `one-read-fails` | A later page wrote the draft slot, and the read that compares it throws once: typing on does not write over it, and what was typed is in the card. The popup's slot likewise, with another passage selected next: its text is set aside once, not twice |
 | `slot-cas` | The same rule in both engines, by the `pagehide` and `pageshow` events: a later page's text is written into the draft, popup and editor slots of a page that holds an add in memory. At once, after typing in each field, and after Escape, Cancel and setting the form back, the three slots are byte for byte the later page's; the card shows what this page typed, in one record per slot; the page asks before leaving; and a reload shows the later page's text |
 | `editor-cancel` | Two editors hold text and removals fail. Escape in the first rewrites the slot with the one that is left. Cancel in the second: the editor closes, its text shows in a fallback card, the page asks before leaving, Dismiss says why it cannot, and removes it once it can; a reload then reopens no editor |
@@ -477,13 +493,13 @@ action. Whether the browser then shows its dialog is its own choice; it is recor
 asserted.
 
 **History cache.** `history` and `slot-cas` drive the rules with `pagehide` and `pageshow`
-events in both engines. `history` and the five `back-` checks then go through a real Back.
+events in both engines. `history` and the six `back-` checks then go through a real Back.
 Playwright starts Chromium with its back-forward cache off, and its headless shell has
 none, so the checks run the full Chromium in the new headless mode with that flag left
 out. There the restore is required: a check fails if `pageshow.persisted` was not true for
-the page it went back to. `back-load` is the opposite: it fails if the page did come
-from the cache. Playwright's WebKit build loads the page again instead, so there
-the real run is not counted, and the check prints which it saw.
+the page it went back to. `back-load` and `back-unstored` are the opposite: they fail
+if the page did come from the cache. Playwright's WebKit build loads the page again
+instead, so there the real run is not counted, and the check prints which it saw.
 
 **The control.** `--stub` serves an empty `sync.js`. In both runs each check first adds a
 comment online and asserts that it is saved with no script error. Each check then names the
