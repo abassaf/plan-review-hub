@@ -116,7 +116,7 @@ const ticks = all('.tick input');
 if (ticks.length) {
   const KEY = 'prh-read-' + PAGE;
   let read = [];
-  const load = () => { try { read = [].concat(JSON.parse(localStorage.getItem(KEY)) || read); } catch {} };
+  try { read = [].concat(JSON.parse(localStorage.getItem(KEY)) || []); } catch {}
   const paint = () => {
     let n = 0;
     ticks.forEach(t => { n += t.checked = read.includes(t.value); });
@@ -135,9 +135,7 @@ if (ticks.length) {
     });
     if (seen.length) read.push(...seen.map(t => t.value)), paint();
   }, {passive: true});
-  load(); paint();
-  // back from the history cache
-  addEventListener('pageshow', e => { if (e.persisted) load(), paint(); });
+  paint();
 }
 
 const form = byId('fbform');
@@ -226,9 +224,6 @@ function reload() {
   } catch {}
   if (!stay?.()) location.reload();
 }
-// a link followed since Reload wins over the saved place
-let moved;
-on('click', e => { moved ||= e.target.closest('a[href^="#"]'); });
 addEventListener('load', () => {
   let saved;
   try { saved = JSON.parse(sessionStorage.getItem(RELOAD)); sessionStorage.removeItem(RELOAD); } catch {}
@@ -236,8 +231,6 @@ addEventListener('load', () => {
   saved.open.forEach(([title, open]) => sections().forEach(d => { if (d.firstElementChild.textContent === title) d.open = open; }));
   // by the block at the top, as text may be added above it
   const place = () => {
-    // WebKit goes to the top by itself after load
-    if (moved) return byId(moved.getAttribute('href').slice(1))?.scrollIntoView();
     const a = saved.anchor, blocks = all(BLOCKS);
     let best = -1;
     for (let i = 0; a && i < blocks.length; i++) {

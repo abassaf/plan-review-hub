@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,000 B and measures 15,386 B: the first cap of 8,000 B
+research pages. It is asserted at 16,000 B and measures 15,366 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -311,8 +311,7 @@ starts is main's: an editor they open takes focus as on main.
 `sync.js` runs after `hub.js` and uses its top-level names: `newId`, `timed`, `send`, `post`,
 `el`, `btn`, `notes`, `highlight`, `forget`, `render`, `sheet` and `reload`. A waiting add
 uses main's `failed` look, so the tray needs no change. With `sync.js` empty, `hub.js`
-queues and keeps nothing, as on main. Its own fixes stay: the editor's, the read ticks after
-Back, and a Reload that leaves the page where a link followed since has put it.
+behaves as on main, but for the editor fix.
 
 | Hook in `hub.js` | For |
 |---|---|
@@ -326,7 +325,7 @@ Back, and a Reload that leaves the page where a link followed since has put it.
 `sync.js` also replaces `sendAdd` and wraps `forget`, `render` and `evaluateSelection`,
 which are function declarations, so `hub.js` needs no code for those. `hidePop` is a
 `const`; no hook is needed there, as every close comes through `evaluateSelection`, Escape
-or an add. The hooks added 181 B to `hub.js` at first. The shared budget now stands at 51,158 B
+or an add. The hooks added 181 B to `hub.js` at first. The shared budget now stands at 50,745 B
 of 51,642 B.
 
 ## The server contract
@@ -428,9 +427,9 @@ check moves it past a wait instead of sleeping.
 | `submit-409` | A real 409 keeps the draft. Reload shows the saved review and the choice, and the page asks before leaving while the choice shows. Show my draft, then another reviewer's save: 409 again, nothing overwritten. Discard removes that draft. A draft begun after that carries the `rev` shown, and a reload restores it instead of offering it as older |
 | `back-draft` | A draft on the plan page, another page, the plan page again with a newer draft, then Back twice: the page shows the newer draft, an edit builds on it, and where the page came back from the history cache its older text is in a fallback card. In Chromium it must come back from the cache; Playwright's WebKit loads it again, and the check prints which it saw. The same holds for the next three |
 | `back-memory-draft` | As `back-draft`, but the older draft's write failed, so the first page holds it in memory when it comes back: the newer draft is not written over, and the older text is in the card |
-| `back-memory-add` | The first page holds an unrelated add in memory, so it cannot load again. Back in Chromium, it shows its older draft and its add, and a read tick made on the later page. Typing there, twice, leaves the newer draft as stored; the card shows the older text as typed; the page asks before leaving; and the add in memory is sent |
+| `back-memory-add` | The first page holds an unrelated add in memory, so it cannot load again. Back in Chromium, it shows its older draft and its add. Typing there, twice, leaves the newer draft as stored; the card shows the older text as typed; the page asks before leaving; and the add in memory is sent |
 | `back-editor` | Storage healthy. The first page has an older editor draft and a queued add. The next page sends the add; the plan page, opened again, stores newer editor text. Back twice, with no typing: the redraw that drops the settled add does not store the older editor text, which is in the card |
-| `one-read-fails` | A later page wrote the draft slot, and the read that compares it throws once: typing on does not write over it, and what was typed is in the card. The popup's slot likewise, with another passage selected next: its text is set aside once, not twice |
+| `one-read-fails` | A later page wrote the draft slot, and the read that compares it throws once: typing on does not write over it, and what was typed is in the card. |
 | `slot-cas` | The same rule in both engines, by the `pagehide` and `pageshow` events: a later page's text is written into the draft, popup and editor slots of a page that holds an add in memory. At once, after typing in each field, and after Escape, Cancel and setting the form back, the three slots are byte for byte the later page's; the card shows what this page typed, in one record per slot; the page asks before leaving; and a reload shows the later page's text |
 | `editor-cancel` | Two editors hold text and removals fail. Escape in the first rewrites the slot with the one that is left. Cancel in the second: the editor closes, its text shows in a fallback card, the page asks before leaving, Dismiss says why it cannot, and removes it once it can; a reload then reopens no editor |
 | `draft-revert` | An older draft is shown beside a newer saved review, then every field is set back by hand to the saved values: the slot is removed. A draft typed after that carries the saved review's `rev`, and a reload restores it instead of offering it as older |

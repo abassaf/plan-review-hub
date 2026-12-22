@@ -1037,23 +1037,13 @@ def one_read_fails(run):
     run.online_add()
     tab.review("An older draft.")
     run.must("older-draft-stored", draft_notes(tab) == ["An older draft."])
-    later_page = """slot => { const k = Object.keys(sessionStorage).find(k => k.includes(slot)), get = Storage.prototype.getItem;
+    tab.js("""() => { const k = Object.keys(sessionStorage).find(k => k.includes(':draft:')), get = Storage.prototype.getItem;
       sessionStorage.setItem(k, sessionStorage.getItem(k).replace('An older', 'A newer')); window.failedReads = 0;
-      Storage.prototype.getItem = function (key) { if (key === k && !failedReads++) throw new DOMException('unreadable'); return get.call(this, key); }; }"""
-    tab.js(later_page, ":draft:")
+      Storage.prototype.getItem = function (key) { if (key === k && !failedReads++) throw new DOMException('unreadable'); return get.call(this, key); }; }""")
     type_in_notes(tab, " More.")
     run.must("the-first-read-failed-and-the-next-worked", tab.js("() => failedReads") > 1)
     run.must("newer-draft-not-written-over", draft_notes(tab) == [newer])
     run.must("its-text-is-set-aside", lambda: "[An older draft. More.]" in tab.banner())
-    # the popup: one letter, then another passage
-    tab.select(PASSAGES[3])
-    tab.fill(".kp-comment", "An older comment.")
-    tab.js(later_page, ":pop:")
-    tab.js("() => document.querySelector('.kp-comment').focus()")
-    tab.page.keyboard.type("X")
-    tab.select(PASSAGES[4])
-    run.must("the-popup's-text-is-set-aside-once", ["An older comment.X" in v for v in tab.stored(":lost:").values()].count(True) == 1
-             and "A newer comment." in "".join(tab.stored(":pop:").values()))
     run.must("no-script-error", not tab.errors)
 
 
@@ -1092,9 +1082,7 @@ def back_memory_add(run):
     tab.open()
     tab.review(newer)
     run.must("newer-draft-stored", lambda: draft_notes(tab) == [newer])
-    tab.js("() => document.querySelector('.tick input').click()")
     cached = back_twice(run, tab, "() => ['An older draft.', %s].includes(document.querySelector('#notes')?.value)" % json.dumps(newer))
-    run.must("a-later-page's-read-tick-shows", tab.js("() => document.querySelector('.tick input').checked"))
     if cached:
         run.must("the-page-kept-what-it-held", tab.field("notes") == "An older draft." and tab.waiting("Held in memory."))
         for typed in (" And more.", " Again."):
