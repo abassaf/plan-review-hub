@@ -1327,7 +1327,7 @@ class LabelTests(ReviewPageCase):
         sums = re.findall(r"<details class='spec-section card rf' id='doc-(\d+)'[^>]*><summary>(.*?) <span", page)
         out = []
         for n, summary in sums:
-            m = re.search(r"<input type='checkbox' value='([^']*)' data-doc='doc-%s' aria-label='(.*?) read'>"
+            m = re.search(r"<input type='checkbox' value='([^']*)' data-doc='doc-%s' aria-label='(.*?) read' autocomplete='off'>"
                           r"</label><a href='#doc-%s'>(.*?)</a>" % (n, n), page)
             out.append((html.unescape(summary), html.unescape(m.group(3)), html.unescape(m.group(2)), html.unescape(m.group(1))))
         return out

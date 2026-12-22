@@ -4882,7 +4882,7 @@ class HttpSmoke(unittest.TestCase):
             self.assertRegex(page, r"<button[^>]* data-sheet=['\"]%s['\"]" % sheet)
             self.assertRegex(page, r"<(nav|aside) [^>]*\bid=['\"]%s['\"]" % sheet)
         # the outline: a document with its read tick, and a link to each heading
-        self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read'>", page)
+        self.assertIn("<input type='checkbox' value='proposal.md' data-doc='doc-0' aria-label='Proposal read' autocomplete='off'>", page)
         self.assertIn("<details class='spec-section card' id='doc-0' open>", page)
         self.assertIn("<li><a href='#proposal--proposal'>Proposal</a></li>", page)
         self.assertIn("<h3 class='md-h' id='proposal--proposal' tabindex='-1'>Proposal</h3>", page)

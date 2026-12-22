@@ -390,7 +390,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         )
         doc_links.append(
             f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(doc_file)}' "
-            f"data-doc='doc-{n}' aria-label='{section_name} read'></label>"
+            f"data-doc='doc-{n}' aria-label='{section_name} read' autocomplete='off'></label>"
             f"<a href='#doc-{n}'>{section_name}</a></div>{heads}</li>")
     # a review's changed files, after its documents, each with two text roots of its own
     files = []
@@ -401,7 +401,7 @@ def render_plan(plan, plans, theme_css, segments=()):
         files.append(section_html)
         doc_links.append(
             f"<li><div class='doc'><label class='tick'><input type='checkbox' value='{html.escape(review_tick(entry))}' "
-            f"data-doc='doc-{n}' aria-label='{label} read'></label><a href='#doc-{n}'>{label}</a></div></li>")
+            f"data-doc='doc-{n}' aria-label='{label} read' autocomplete='off'></label><a href='#doc-{n}'>{label}</a></div></li>")
     files_html = f"<div class='rfs'>{''.join(files)}</div>" if files else ""
     ndocs = len(doc_sections) + len(files)
     read_count = f"0 of {ndocs} docs read"

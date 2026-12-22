@@ -1046,6 +1046,8 @@ def back_load(run):
     tab.open()
     newer = tab.js(fill, ["Newer", 1])
     run.must("newer-draft-stored", lambda: draft() == [same(newer)] != [same(older)])
+    # a tick made on the later page: Chromium also puts back a checkbox outside the form
+    tab.js("() => document.querySelector('.tick input').click()")
     for n in range(9):
         tab.page.goto(run.hub.base + "/healthz?%d" % n)
     with tab.page.expect_navigation(url="**/plan/alpha"):
@@ -1053,6 +1055,7 @@ def back_load(run):
     tab.js("() => loaded")
     run.settle(150)
     run.must("loaded-again", tab.js("() => location.pathname === '/plan/alpha' && !window.shows.at(-1)"))
+    run.must("the-read-tick-is-kept", tab.js("() => document.querySelector('.tick input').checked"))
     run.must("every-field-shows-the-newer-draft", tab.js("() => JSON.stringify(values())") == newer)
     type_in_notes(tab, " And more.")
     run.must("an-edit-builds-on-the-newer-draft", lambda: draft_notes(tab) == ["Newer notes And more."])
