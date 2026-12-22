@@ -143,7 +143,7 @@ if (ticks.length) {
 const form = byId('fbform');
 let citeValues, citeSaved, citeLock;
 if (form && !form.notes.matches(':disabled')) {
-  var receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
+  const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
   var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
   var values = () => {
     const v = {verdict: form.verdict.value || null, decisions: {},
@@ -162,12 +162,9 @@ if (form && !form.notes.matches(':disabled')) {
     warn.textContent = n + ' decision' + (n > 1 ? 's' : '') + ' unanswered. You can still submit.';
   };
   if (decs.length) form.onchange = tally, tally();
-  // differs from the page as sent
-  var typed = () => [...form.elements].some(f => f.value !== (f.defaultValue ?? f.value) || f.checked !== f.defaultChecked);
   var saved = JSON.stringify(values()), busy = false;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
-  var lock = on => { for (const f of form.elements) f.disabled = on; citeLock?.(on); };
-  const freeze = on => { busy = on; lock(on); };
+  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; citeLock?.(on); };
   form.onsubmit = e => {
     e.preventDefault();
     if (busy) return;
@@ -229,9 +226,9 @@ function reload() {
   } catch {}
   if (!stay?.()) location.reload();
 }
-// until the reviewer goes somewhere
+// a link followed since Reload wins over the saved place
 let moved;
-for (const t of ['click', 'keydown', 'wheel', 'touchmove']) on(t, () => { moved = 1; }, {once: true, passive: true});
+on('click', e => { moved ||= e.target.closest('a[href^="#"]'); });
 addEventListener('load', () => {
   let saved;
   try { saved = JSON.parse(sessionStorage.getItem(RELOAD)); sessionStorage.removeItem(RELOAD); } catch {}
@@ -239,7 +236,8 @@ addEventListener('load', () => {
   saved.open.forEach(([title, open]) => sections().forEach(d => { if (d.firstElementChild.textContent === title) d.open = open; }));
   // by the block at the top, as text may be added above it
   const place = () => {
-    if (moved) return;
+    // WebKit goes to the top by itself after load
+    if (moved) return byId(moved.getAttribute('href').slice(1))?.scrollIntoView();
     const a = saved.anchor, blocks = all(BLOCKS);
     let best = -1;
     for (let i = 0; a && i < blocks.length; i++) {

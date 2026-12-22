@@ -1030,143 +1030,6 @@ def back_draft(run):
     run.must("no-script-error", not tab.errors)
 
 
-FILL_FORM = """([word, n]) => { const f = document.querySelector('#fbform');
-  for (const e of [f.notes, f.priority, f.assignee, f.elements.decnote__d1]) e.value = word + ' ' + e.name, e.dispatchEvent(new Event('input', {bubbles: true}));
-  f.verdict[n].click(); f.elements.dec__d1[n].click(); return JSON.stringify(values()); }"""
-
-
-def back_past_the_cache(run, tab, steps, plan="alpha", wait="load"):
-    """Nine more pages, then back to a plan's page, which has left the history cache by then and is loaded again."""
-    for n in range(9):
-        tab.page.goto(run.hub.base + "/healthz?%d" % n)
-    with tab.page.expect_navigation(url="**/plan/" + plan, wait_until=wait):
-        tab.js("n => { setTimeout(() => history.go(-n)); }", steps)
-    if wait != "load":
-        return
-    tab.js("() => loaded")
-    run.settle(150)
-    run.must("loaded-again", tab.js("() => !window.shows.at(-1)"))
-
-
-def back_load(run):
-    """Back loads the plan's first page again, as enough later pages have pushed it out of the history cache. Chromium then
-    puts back a form's older text by itself, after sync.js has filled in the newer draft."""
-    tab = run.tab
-    run.online_add()
-    older = tab.js(FILL_FORM, ["Older", 0])
-    draft = lambda: [json.dumps(json.loads(v)["v"], sort_keys=True) for v in tab.stored(":draft:").values()]
-    same = lambda text: json.dumps(json.loads(text), sort_keys=True)
-    run.must("older-draft-stored", draft() == [same(older)])
-    tab.open("/plan/beta")
-    tab.open()
-    newer = tab.js(FILL_FORM, ["Newer", 1])
-    run.must("newer-draft-stored", lambda: draft() == [same(newer)] != [same(older)])
-    # a tick made on the later page: Chromium also puts back a checkbox outside the form
-    tab.js("() => document.querySelector('.tick input').click()")
-    back_past_the_cache(run, tab, 11)
-    run.must("the-read-tick-is-kept", tab.js("() => document.querySelector('.tick input').checked"))
-    run.must("every-field-shows-the-newer-draft", tab.js("() => JSON.stringify(values())") == newer)
-    type_in_notes(tab, " And more.")
-    run.must("an-edit-builds-on-the-newer-draft", lambda: draft_notes(tab) == ["Newer notes And more."])
-    tab.page.click("#fbform button[type=submit]")
-    run.must("submit-saves-the-newer-draft", lambda: "Saved" in tab.receipt() and not tab.stored(":draft:"))
-    with open(os.path.join(run.hub.state, "feedback", "alpha.json")) as f:
-        saved = json.load(f)
-    run.must("submit-saves-the-newer-draft", {k: saved[k] for k in ("verdict", "decisions", "decisionNotes", "priority", "assignee")}
-             == {k: v for k, v in json.loads(newer).items() if k != "notes"} and saved["notes"] == "Newer notes And more.")
-    run.must("no-script-error", not tab.errors)
-
-
-def back_unstored(run):
-    """Back loads the page again, and storage does not have the text: writes failed, or it cannot be read by then.
-    What the browser put back stays, with its citations."""
-    tab = run.tab
-    run.context.add_init_script("if (localStorage.blocked) " + NO_STORAGE)
-    run.online_add()
-    tab.review("See ")
-    tab.select(PASSAGES[2])
-    tab.page.click(".cite-toolbar button:has-text('Cite')")
-    run.must("older-draft-stored", ["#cite=c1" in n for n in draft_notes(tab)] == [True])
-    older = tab.field("notes")
-    tab.js(BREAK_WRITES)
-    type_in_notes(tab, " The last edit.")
-    run.must("last-edit-in-memory-only", draft_notes(tab) == [older] and "Not saved on this device" in tab.banner())
-    last = tab.field("notes")
-    back_past_the_cache(run, tab, 9)
-    if run.browser == "chromium":
-        run.must("the-last-edit-is-the-draft", tab.field("notes") == last and draft_notes(tab) == [last])
-        run.must("the-older-draft-is-set-aside", "Unsent text, 1 of 1" in tab.banner())
-    else:  # as on main: sync.js fills in the stored draft over what WebKit put back
-        run.must("the-stored-draft-shows", tab.field("notes") == older)
-    tab.js("() => document.querySelector('#fbform button[type=submit]').click()")
-    run.must("saved", lambda: "Saved" in tab.receipt())
-    with open(os.path.join(run.hub.state, "feedback", "alpha.json")) as f:
-        run.must("saved-with-its-citation", list(json.load(f).get("citations", {})) == ["c1"])
-    tab.js(BREAK_WRITES)
-    last = tab.js(FILL_FORM, ["Last", 1])
-    run.must("nothing-stored", not tab.stored(":draft:"))
-    back_past_the_cache(run, tab, 9)
-    run.must("every-field-shows-the-last-edit", json.loads(tab.js("() => JSON.stringify(values())")) == {**json.loads(last), "citations": {}})
-    stored = tab.js(FILL_FORM, ["Stored", 0])
-    run.must("draft-stored", draft_notes(tab) == ["Stored notes"])
-    tab.js("() => { localStorage.blocked = 1; }")
-    back_past_the_cache(run, tab, 9)
-    run.must("the-text-shows-with-storage-unreadable", tab.js("() => JSON.stringify(values())") == stored)
-    run.must("no-script-error", not tab.errors)
-
-
-def slow_load(run):
-    """Typing before the scripts have run, and again before `load`: the text and the caret stay. Then a Back that is
-    still loading: Chromium has put the older text back by then, and what is typed builds on the newer draft."""
-    tab, image = run.tab, run.gate_for(r"/slow\.png")
-    run.context.add_init_script("if (localStorage.slow && location.pathname === '/plan/alpha') new Image().src = '/slow.png?' + Math.random()")
-    notes = "() => { const t = document.querySelector('#notes'); return [t.value, t.selectionStart]; }"
-    run.online_add()
-    tab.review("An older draft.")
-    run.must("older-draft-stored", draft_notes(tab) == ["An older draft."])
-    # hub.js, then sync.js, is late; at 360 px the form opens only once hub.js has run
-    hub, sync = run.gate_for(r"/assets/hub\.js"), run.gate_for(r"/assets/sync\.js")
-    hub.plan, sync.plan = ["hold"], ["hold"]
-    tab.page.goto(run.hub.base + "/plan/beta", wait_until="commit")
-    run.must("hub-js-held", lambda: hub.held)
-    text = "Typed early."
-    if run.width > 900:
-        run.must("form-there", lambda: tab.js("() => !!document.querySelector('#notes')"))
-        tab.js("() => document.querySelector('#notes').focus()")
-        tab.page.keyboard.type(text)
-        text += " More."
-    hub.release()
-    run.must("sync-js-held", lambda: sync.held)
-    run.must("hub-js-ran", lambda: tab.js("() => typeof sheet === 'function' && typeof CiteEditor === 'object'"))
-    type_in_notes(tab, " More." if run.width > 900 else text)
-    tab.page.keyboard.press("ArrowLeft")
-    sync.release()
-    tab.js("() => loaded")
-    run.must("text-and-caret-stay", tab.js(notes) == [text, len(text) - 1])
-    back_past_the_cache(run, tab, 9, "beta")
-    run.must("still-there-after-back", tab.js(notes)[0] == text)
-    tab.open()
-    tab.review("A newer draft.")
-    run.must("newer-draft-stored", "A newer draft." in draft_notes(tab))
-    tab.js("() => { localStorage.slow = 1; }")
-    image.rest = "hold"
-    back_past_the_cache(run, tab, 11, wait="commit")
-    run.must("still-loading", lambda: image.held and tab.js("() => document.readyState") == "interactive")
-    # Chromium's restore has come, after the scripts; WebKit's came before them
-    run.must("scripts-ran", lambda: tab.js("() => !!window.loaded")
-             and tab.field("notes") == ("An older draft." if run.browser == "chromium" else "A newer draft."))
-    tab.review()
-    tab.page.click("#notes")
-    tab.page.keyboard.press("End")
-    tab.page.keyboard.type(" More.")
-    run.must("builds-on-the-newer-draft", "A newer draft. More." in draft_notes(tab))
-    image.release()
-    run.must("loaded", lambda: tab.js("() => document.readyState") == "complete")
-    run.settle(100)
-    run.must("and-stays", tab.field("notes") == "A newer draft. More.")
-    run.must("no-script-error", not tab.errors)
-
-
 def one_read_fails(run):
     """A later page wrote the draft slot, and the read that compares it fails once: the page has compared nothing,
     so the read after it is no leave to write over the later page's text."""
@@ -2002,7 +1865,7 @@ CHECKS = [
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
     ("refusal", refusal), ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
-    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-load", back_load), ("back-unstored", back_unstored), ("slow-load", slow_load), ("one-read-fails", one_read_fails), ("back-memory-draft", back_memory_draft),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("one-read-fails", one_read_fails), ("back-memory-draft", back_memory_draft),
     ("back-memory-add", back_memory_add), ("back-editor", back_editor), ("slot-cas", slot_cas), ("editor-cancel", editor_cancel),
     ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
@@ -2022,7 +1885,7 @@ STUB = {
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
-    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-load": "older-draft-stored", "back-unstored": "older-draft-stored", "slow-load": "older-draft-stored", "one-read-fails": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
+    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "one-read-fails": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
     "back-memory-add": "add-in-memory-only", "back-editor": "queued-and-stored", "slot-cas": "add-in-memory-only",
     "editor-cancel": "both-editors-stored", "draft-revert": "draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
