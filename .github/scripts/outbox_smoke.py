@@ -1072,13 +1072,23 @@ def one_read_fails(run):
     run.online_add()
     tab.review("An older draft.")
     run.must("older-draft-stored", draft_notes(tab) == ["An older draft."])
-    tab.js("""() => { const k = Object.keys(sessionStorage).find(k => k.includes(':draft:')), get = Storage.prototype.getItem;
+    later_page = """slot => { const k = Object.keys(sessionStorage).find(k => k.includes(slot)), get = Storage.prototype.getItem;
       sessionStorage.setItem(k, sessionStorage.getItem(k).replace('An older', 'A newer')); window.failedReads = 0;
-      Storage.prototype.getItem = function (key) { if (key === k && !failedReads++) throw new DOMException('unreadable'); return get.call(this, key); }; }""")
+      Storage.prototype.getItem = function (key) { if (key === k && !failedReads++) throw new DOMException('unreadable'); return get.call(this, key); }; }"""
+    tab.js(later_page, ":draft:")
     type_in_notes(tab, " More.")
     run.must("the-first-read-failed-and-the-next-worked", tab.js("() => failedReads") > 1)
     run.must("newer-draft-not-written-over", draft_notes(tab) == [newer])
     run.must("its-text-is-set-aside", lambda: "[An older draft. More.]" in tab.banner())
+    # the popup: one letter, then another passage
+    tab.select(PASSAGES[3])
+    tab.fill(".kp-comment", "An older comment.")
+    tab.js(later_page, ":pop:")
+    tab.js("() => document.querySelector('.kp-comment').focus()")
+    tab.page.keyboard.type("X")
+    tab.select(PASSAGES[4])
+    run.must("the-popup's-text-is-set-aside-once", ["An older comment.X" in v for v in tab.stored(":lost:").values()].count(True) == 1
+             and "A newer comment." in "".join(tab.stored(":pop:").values()))
     run.must("no-script-error", not tab.errors)
 
 

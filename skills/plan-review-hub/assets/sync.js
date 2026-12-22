@@ -217,7 +217,7 @@ evaluateSelection = t => {
     COMMENT.value ||= d.t; CitePage.openComment(false);
   }
   // set aside; a slot that cannot be removed is its own card
-  else if (del(P) || !POP.hidden) lose(d.s.text, d.t);
+  else if (del(P) || !POP.hidden && !(at.get(P) > 0)) lose(d.s.text, d.t);
 };
 on('keydown', e => { if (e.key === 'Escape' && !POP.hidden) del(P); }, true);
 const stash = () => {
