@@ -1030,6 +1030,40 @@ def back_draft(run):
     run.must("no-script-error", not tab.errors)
 
 
+def back_load(run):
+    """Back loads the plan's first page again: no page with an unload handler enters the history cache. Chromium then
+    puts back a form's older text by itself, after sync.js has filled in the newer draft."""
+    tab = run.tab
+    run.context.add_init_script("addEventListener('unload', () => {})")
+    run.online_add()
+    fill = """([word, n]) => { const f = document.querySelector('#fbform');
+      for (const e of [f.notes, f.priority, f.assignee, f.elements.decnote__d1]) e.value = word + ' ' + e.name, e.dispatchEvent(new Event('input', {bubbles: true}));
+      f.verdict[n].click(); f.elements.dec__d1[n].click(); return JSON.stringify(values()); }"""
+    older = tab.js(fill, ["Older", 0])
+    draft = lambda: [json.dumps(json.loads(v)["v"], sort_keys=True) for v in tab.stored(":draft:").values()]
+    same = lambda text: json.dumps(json.loads(text), sort_keys=True)
+    run.must("older-draft-stored", lambda: draft() == [same(older)])
+    tab.open("/plan/beta")
+    tab.open()
+    newer = tab.js(fill, ["Newer", 1])
+    run.must("newer-draft-stored", lambda: draft() == [same(newer)] != [same(older)])
+    for _ in range(2):
+        tab.page.go_back(wait_until="load")
+    tab.js("() => loaded")
+    run.settle(150)
+    run.must("loaded-again", tab.js("() => location.pathname === '/plan/alpha' && !window.shows.at(-1)"))
+    run.must("every-field-shows-the-newer-draft", tab.js("() => JSON.stringify(values())") == newer)
+    type_in_notes(tab, " And more.")
+    run.must("an-edit-builds-on-the-newer-draft", lambda: draft_notes(tab) == ["Newer notes And more."])
+    tab.page.click("#fbform button[type=submit]")
+    run.must("submit-saves-the-newer-draft", lambda: "Saved" in tab.receipt() and not tab.stored(":draft:"))
+    with open(os.path.join(run.hub.state, "feedback", "alpha.json")) as f:
+        saved = json.load(f)
+    run.must("submit-saves-the-newer-draft", {k: saved[k] for k in ("verdict", "decisions", "decisionNotes", "priority", "assignee")}
+             == {k: v for k, v in json.loads(newer).items() if k != "notes"} and saved["notes"] == "Newer notes And more.")
+    run.must("no-script-error", not tab.errors)
+
+
 def back_memory_draft(run):
     """The older draft was never stored, so the page holds it in memory when it comes back."""
     tab, newer = run.tab, "The newer draft, typed on the later page."
@@ -1836,7 +1870,7 @@ CHECKS = [
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
     ("refusal", refusal), ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
-    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-memory-draft", back_memory_draft),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-load", back_load), ("back-memory-draft", back_memory_draft),
     ("back-memory-add", back_memory_add), ("back-editor", back_editor), ("slot-cas", slot_cas), ("editor-cancel", editor_cancel),
     ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
@@ -1856,7 +1890,7 @@ STUB = {
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
-    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
+    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-load": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
     "back-memory-add": "add-in-memory-only", "back-editor": "queued-and-stored", "slot-cas": "add-in-memory-only",
     "editor-cancel": "both-editors-stored", "draft-revert": "draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
