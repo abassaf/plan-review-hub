@@ -60,7 +60,7 @@ class CitationContract(unittest.TestCase):
         texts = [case["text"] for case in FIXTURE["tokens"]]
         for _ in range(200):
             a = dict(FIXTURE["base"])
-            a[rng.choice(list(a))] = rng.choice(mixed)
+            a[rng.choice([*a, "sole"])] = rng.choice(mixed)
             anchors.append(a)
             texts.append("[%s](#cite=%s)" % (rng.choice(mixed), rng.choice(mixed)))
         job = """

@@ -100,6 +100,32 @@
       }
     },
     {
+      "name": "sole flag",
+      "valid": true,
+      "set": {"sole": true}
+    },
+    {
+      "name": "sole flag that is false",
+      "valid": false,
+      "set": {"sole": false}
+    },
+    {
+      "name": "sole flag type",
+      "valid": false,
+      "set": {"sole": 1}
+    },
+    {
+      "name": "null sole flag",
+      "valid": false,
+      "set": {"sole": null}
+    },
+    {
+      "name": "sole flag in place of a field",
+      "valid": false,
+      "set": {"sole": true},
+      "drop": ["apart"]
+    },
+    {
       "name": "unknown key",
       "valid": false,
       "set": {

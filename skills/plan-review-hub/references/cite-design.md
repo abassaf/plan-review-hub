@@ -81,7 +81,8 @@ can collide. The resolver also checks the saved range's text and clips.
   "exact": "the quoted text",
   "prefix": "words before ",
   "suffix": " words after",
-  "apart": true
+  "apart": true,
+  "sole": true
 }
 ```
 
@@ -94,6 +95,12 @@ overlaps. `apart` is true exactly when every other occurrence differs from
 the selected one in **both** clips. A sole occurrence is apart. Selections
 over 8,000 units have no anchor.
 
+`sole` is optional and only ever `true`. Capture adds it when the quote occurs
+once in the root and each clip can name the place alone: a full clip (31 or 32
+units) occurs once in the root too, and a shorter one, which can match only at
+the same distance from the root's edge, makes at least 32 units with the quote.
+An anchor without it resolves as it did before the flag existed.
+
 **Resolve against exactly one root with the matching key.**
 
 1. Validate the anchor. With the same `rev`, use the saved half-open range if
@@ -105,7 +112,10 @@ over 8,000 units have no anchor.
    sides. Compare the full clips, including empty ones at the root's ends.
    A second match or another occurrence that shares either clip rules out
    the jump. Heading names play no part.
-3. Otherwise show the saved quote and **Text changed**, with an empty
+3. With `sole: true`, also accept the only current full-quote occurrence when
+   one of its clips equals the saved one. A second occurrence anywhere rules
+   this out.
+4. Otherwise show the saved quote and **Text changed**, with an empty
    highlight and no scroll to a substitute. A missing root is unresolved.
 
 | Capture and current document | Result | Evidence |
@@ -119,6 +129,8 @@ over 8,000 units have no anchor.
 | The other twin is deleted | Selected occurrence if it was apart and still matches both clips | Capture gate and exactly one current match |
 | A twin is added and differs on both sides | Selected occurrence if its clips survive | Only the selected occurrence matches, with both differences at the other |
 | A twin is added and shares one or both clips | Unresolved | At least one other occurrence fails the two-sided test |
+| Text beside a `sole` quote is edited, deleted or inserted on one side | Its only occurrence | Capture saw one copy, there is one now and the other clip is intact |
+| A `sole` quote is deleted and its words turn up in another passage, or both its neighbours change | Unresolved | Neither clip matches |
 | Another document is inserted or reordered, or markup changes without changing indexed text | Saved range in the original root | Stable key and unchanged normalised text |
 
 For any other capture-time occurrence that survives a single contiguous edit
@@ -129,6 +141,20 @@ shared a clip at capture, `apart` already blocks the jump. This argument
 applies to a single contiguous edit in the normalised text. Separate edits
 on both sides or a replacement that recreates all the evidence can be
 indistinguishable from a move. Identical index text has no edit history.
+
+**Deleted, then written again elsewhere.** A quote that occurs once then and
+once now is usually the same passage, but a short one such as `prints` can be
+deleted and turn up in another sentence. The quote alone therefore never
+relocates an anchor. One intact clip is required, and capture withholds `sole`
+where that clip would prove little: beside text another row repeats (`… sign-off
+by the lead engineer goes to` Ana), or a short value at the root's edge
+(`Contact: Ana` on the last line). There is no separate minimum quote length.
+An edit that leaves the quote alone cannot misdirect it, since any other copy
+is a second occurrence. What stays indistinguishable from a move is new text
+that repeats both the quote and its neighbouring clip after the original goes.
+Replaying this repository's Markdown history, false **Text changed** labels on
+text that was still there fell from 28% of labels to 8%. Accepting the quote
+alone would have recovered more, and landed on reused words in other sentences.
 
 For example, cite `rollback plan` in the first item below. Its prefix
 reaches the intro and its suffix is shared by the other items. Deleting
@@ -164,7 +190,7 @@ Define two named sets in both languages:
 
 | Field | Rule in both languages |
 |---|---|
-| Object | Exactly the fields above. No unknown keys, arrays or null. `v` is numeric 1 and `apart` is a JSON boolean |
+| Object | Exactly the fields above, `sole` being optional. No unknown keys, arrays or null. `v` is numeric 1, `apart` is a JSON boolean and `sole` is `true`. The hub checks the flag's type and takes its claim from the browser |
 | `doc` | Recognised key prefix and a non-empty suffix, at most 4,096 units in all. Match literally in the rendered root map |
 | `rev` | Canonical positive decimal UTF-16 length up to 100,000,000, a colon and exactly 16 ASCII lowercase hex digits. The length is at least `end` |
 | `section` | Normalised string without outer whitespace, possibly empty, at most 256 units. Collapse and clip with a scalar-safe ellipsis inside the limit. The root and section display label follows the same rule at 320 units |
@@ -194,7 +220,7 @@ descriptors and use JSON escapes for lone surrogates.
 |---|---|
 | Basic full quote, empty or missing section and clips | Empty allowed, missing invalid |
 | `1.0`, exponent-form integers, booleans as numbers, fractions, non-finite or huge offsets | Accept only integral numbers within bounds |
-| Wrong kind, unexpected key, invalid revision or revision length, `apart: null`, empty/unknown/oversize root key | Invalid |
+| Wrong kind, unexpected key, invalid revision or revision length, `apart: null`, `sole` other than `true`, empty/unknown/oversize root key | Invalid |
 | Heading of 2,001 `字`, label of 400 characters, heading with a pair at a clip boundary | Captured metadata clips safely. Over-limit fields are invalid |
 | Exact lengths 7,999, 8,000, 8,001 and 8,500 | Accept through 8,000 and reject larger anchors |
 | `"字😀"`, a 32-unit clip with a pair at its edge, and an overlong clip | 3-unit quote and scalar-safe clip valid. 2-unit interval and 33-unit clip invalid |
@@ -412,7 +438,7 @@ The owner-approved cap is 51,642 B, a 1,000 B margin within the 60,000 B ceiling
 | `review.css` | 5,107 | Review pair at most 10,000 B |
 | `review.js` | 347 | Review pair at most 10,000 B |
 | `card.css` | 487 | 600 B |
-| `anchors.js`, new | 16,427 | 16,500 B. DOM index, resolver, selection toolbar and jump |
+| `anchors.js`, new | 16,896 | 17,000 B. DOM index, resolver, selection toolbar and jump |
 | `anno-anchors.js`, new | 5,486 | 6,500 B. Annotation painting, replay and popup restoration |
 | `cite-editor.js`, new | 8,055 | 9,000 B. Form targeting, plain-token insertion, draft reconciliation and saved links |
 | `cite-chips.js`, new | 6,875 | 8,000 B. The inline editor and chip dialogue |
@@ -421,6 +447,7 @@ The owner-approved cap is 51,642 B, a 1,000 B margin within the 60,000 B ceiling
 
 The shared cap replaces the former 50,400 B. The Phase A allowances for
 `anchors.js` and `cite-editor.js` rose from 13,000 and 7,500 B respectively.
+`anchors.js` rose again from 16,500 B for `sole`.
 The annotation, chip and Copy link modules get their own caps so their
 integration stays local to the pages that use them.
 

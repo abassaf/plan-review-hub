@@ -613,11 +613,14 @@ text, `exact` is the selected text, `start` and `end` are its UTF-16 offsets
 and `prefix` and `suffix` are the adjacent clips of up to 32 units each.
 `exact` comes from rendered text, and `rev`, `start` and `end` refer to the browser's normalised text index, independent of Markdown source offsets.
 `rev` combines normalised length and a fingerprint. `apart` records whether
-every other occurrence differed on both sides at capture.
+every other occurrence differed on both sides at capture. The optional
+`sole: true` records that the quote occurred once, beside clips distinctive
+enough to find it again.
 
 Use offsets only on the matching snapshot, after checking the quote and
 clips. On a changed snapshot, require `apart: true`, one occurrence matching
-both clips and every other occurrence differing on both sides. When
+both clips and every other occurrence differing on both sides. With
+`sole: true`, the quote's only occurrence also counts if either clip matches. When
 the evidence cannot establish a passage, keep the saved quote as context
 and leave the location unresolved. See [the v1 index and resolver](../references/cite-design.md#anchor-v1-and-resolution).
 

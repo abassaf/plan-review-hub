@@ -472,6 +472,7 @@ def main():
                     links(browser, name, hub, plans)
                     keyboard_and_selection(browser, name, hub, plans)
                     review_sources(browser, name, hub, plans)
+                    beside(browser, name, hub, plans)
                     if EVIDENCE:
                         typing(browser, name, hub)
                 finally:
@@ -589,6 +590,49 @@ def review_sources(browser, name, hub, plans):
             assert small.locator(view).is_checked(), (name, cid, "review view")
         assert page.evaluate("""() => [...CSS.highlights.get('prh-cite')][0].toString()""") == saved[cid]["anchor"]["exact"], (
             name, cid, "review pulse")
+    context.close()
+
+
+def beside(browser, name, hub, plans):
+    """A lone quote outlives an edit to its neighbour (#79)."""
+    lone, before = "The queue drains before each deploy.", "Freeze the main branch on Monday."
+    folder = Path(plans) / "beside"
+    folder.mkdir()
+    (folder / "plan.json").write_text(json.dumps({"title": "Beside", "docs": ["a.md"]}))
+    source = folder / "a.md"
+    source.write_text(f"# Plan\n\n{before}\n\n{lone}\n\nThen tell the on-call engineer.\n")
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
+    page = context.new_page()
+    page.goto(hub.base + "/plan/beside")
+    page.evaluate("() => loaded")
+    for kind, button in (("feedback", ".kp-feedback"), ("removed", ".cite-cut")):
+        select(page, lone)
+        with page.expect_response(lambda r: r.url.endswith(f"/anno-{kind}-add") and r.ok) as saved:
+            page.locator(button).evaluate("b => b.click()")
+        assert saved.value.json()["anchor"]["sole"] is True, (name, kind)
+    add_cite(page, lone)
+    submit(page)
+    select(page, lone)
+    page.get_by_role("toolbar").get_by_text("Comment", exact=True).click()
+    page.locator(".kp-comment").fill("half typed")
+
+    source.write_text(source.read_text().replace(before, "This paragraph was rewritten."))
+    page.reload()
+    page.evaluate("() => loaded")
+    page.wait_for_function("() => !POP.hidden && COMMENT.value === 'half typed'")
+    assert page.get_by_text("Unsent text", exact=False).count() == 0, (name, "the open comment was set aside")
+    assert page.get_by_text("Text changed", exact=True).count() == 0, name
+    assert page.locator(".cite-chip").count() == 1 and page.locator(".cite-chip-changed").count() == 0, name
+    painted = page.evaluate("""() => ['prh-comment', 'prh-cut'].map(k => [...(CSS.highlights.get(k) || [])].join())""")
+    assert painted == [lone, lone], (name, "highlights", painted)
+    # a draft from before the flag cannot reuse the published id, which the hub would refuse
+    ids = page.evaluate("""() => {
+      const v = values(), {sole, ...anchor} = v.citations.c1.anchor;
+      CiteEditor.fill({...v, citations: {c1: {...v.citations.c1, anchor}}}, true);
+      return Object.keys(values().citations);
+    }""")
+    assert ids == ["c2"], (name, "renumbered draft", ids)
     context.close()
 
 

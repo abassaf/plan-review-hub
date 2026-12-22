@@ -19,8 +19,9 @@ const Anchors = (() => {
     for (let i = 0; i < s.length; i++) h = BigInt.asUintN(64, (h ^ BigInt(s.charCodeAt(i))) * 0x100000001b3n);
     return s.length + ':' + h.toString(16).padStart(16, '0');
   };
-  const valid = a => {
-    if (!fields(a, ['v', 'doc', 'rev', 'section', 'start', 'end', 'exact', 'prefix', 'suffix', 'apart'])) return false;
+  const valid = o => {
+    const {sole = true, ...a} = o ?? {};
+    if (sole !== true || !fields(a, ['v', 'doc', 'rev', 'section', 'start', 'end', 'exact', 'prefix', 'suffix', 'apart'])) return false;
     const n = typeof a.rev === 'string' && Number(a.rev.split(':', 1)[0]);
     return a.v === 1 && typeof a.apart === 'boolean' && string(a.doc, 4096) &&
       /^(md|diff|audit|research):/.test(a.doc) && a.doc.indexOf(':') < a.doc.length - 1 &&
@@ -41,15 +42,21 @@ const Anchors = (() => {
     return [s.slice(a + !boundary(s, a), start), s.slice(end, b - !boundary(s, b))];
   }
   function capture(doc, s, start, end, section, revision = rev(s)) {
-    if (end - start > MAX || !boundary(s, start) || !boundary(s, end)) return null;
+    if (end - start > MAX) return null;
     const exact = s.slice(start, end), [prefix, suffix] = clips(s, start, end);
     const a = {v: 1, doc, rev: revision, section: short(normalise(section), 256), start, end, exact, prefix, suffix, apart: true};
     if (!valid(a)) return null;
+    // One clip relocates a sole quote, so each must name one place: a full clip
+    // occurs once, a shorter one reaches the root's edge.
+    const names = c => c.length + exact.length >= CLIP && (c.length < CLIP - 1 || s.indexOf(c) === s.lastIndexOf(c));
+    let sole = names(prefix) && names(suffix);
     for (const i of matches(s, exact)) {
       if (i === start) continue;
+      sole = false;
       const [p, t] = clips(s, i, i + exact.length);
       if (p === prefix || t === suffix) { a.apart = false; break; }
     }
+    if (sole) a.sole = true;
     return a;
   }
   function resolve(s, a, revision = rev(s)) {
@@ -57,14 +64,16 @@ const Anchors = (() => {
     const {start, end, exact, prefix, suffix} = a;
     if (revision === a.rev) {
       const [p, t] = clips(s, start, end);
-      return s.slice(start, end) === exact && boundary(s, start) && boundary(s, end) && p === prefix && t === suffix ? [start, end] : null;
+      return s.slice(start, end) === exact && p === prefix && t === suffix ? [start, end] : null;
     }
     if (!a.apart) return null;
-    let found = -1;
+    let found = -1, part, count = 0;
     for (const i of matches(s, exact)) {
       const [p, t] = clips(s, i, i + exact.length), left = p === prefix, right = t === suffix;
-      if (left !== right || left && found >= 0) return null;
-      if (left) found = i;
+      count++;
+      part ||= left !== right;
+      if (part && (!a.sole || count > 1) || left && found >= 0) return null;
+      if (left || right) found = i;
     }
     return found < 0 ? null : [found, found + exact.length];
   }

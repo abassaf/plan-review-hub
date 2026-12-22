@@ -192,7 +192,7 @@ Interpret each file:
 
 For a `#cite=cN` token in Notes or a decision note, read the corresponding
 `citations.cN` entry and resolve its anchor in the named document. Apply feedback
-to a passage only when the saved snapshot or both clips identify it under the
+to a passage only when the saved snapshot or its clips identify it under the
 [citation rules](docs/plan-format.md#citations). For an unresolved citation, use
 the saved quote as context and ask the reviewer if the exact location matters.
 

@@ -439,7 +439,7 @@ class DesignSystem(unittest.TestCase):
         self.assertLessEqual(sum(review.values()), 10000, review)
         # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
-        for asset, cap in (("anchors.js", 16500), ("anno-anchors.js", 6500), ("cite-chips.js", 8000), ("cite-editor.js", 9000), ("cite-link.js", 3500), ("cite.css", 3000)):
+        for asset, cap in (("anchors.js", 17000), ("anno-anchors.js", 6500), ("cite-chips.js", 8000), ("cite-editor.js", 9000), ("cite-link.js", 3500), ("cite.css", 3000)):
             self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, asset)), cap, asset)
         self.assertEqual(sorted(os.listdir(ASSETS)),
                          ["anchors.js", "anno-anchors.js", "card.css", "cite-chips.js", "cite-editor.js", "cite-link.js", "cite.css", "hub.css", "hub.js",
@@ -4608,7 +4608,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_citations_save_with_token_offsets_and_retired_ids(self):
         anchor = {"v": 1, "doc": "md:proposal.md", "rev": "20:0011223344556677", "section": "",
-                  "start": 0, "end": 5, "exact": "quote", "prefix": "", "suffix": "", "apart": True}
+                  "start": 0, "end": 5, "exact": "quote", "prefix": "", "suffix": "", "apart": True, "sole": True}
         cite = {"anchor": anchor, "target": "notes", "label": "Scope", "at": 3}
         review = {"planId": "alpha", "notes": "😀\ud800[Scope](#cite=c1)",
                   "citations": {"c1": cite}, "citationSeq": 1}
@@ -4654,7 +4654,7 @@ class HttpSmoke(unittest.TestCase):
 
     def test_add_replays_the_anchor_it_saved_and_accepts_invalid_anchors_as_legacy(self):
         anchor = {"v": 1, "doc": "md:proposal.md", "rev": "20:0011223344556677", "section": "",
-                  "start": 0, "end": 5, "exact": "quote", "prefix": "", "suffix": "", "apart": True}
+                  "start": 0, "end": 5, "exact": "quote", "prefix": "", "suffix": "", "apart": True, "sole": True}
         for kind in ("feedback", "removed"):
             route = "/anno-" + kind
             for n, supplied in enumerate((anchor, {**anchor, "exact": "\ud800uote"}, "", "{")):

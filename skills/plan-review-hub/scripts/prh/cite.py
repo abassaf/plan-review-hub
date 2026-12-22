@@ -11,7 +11,8 @@ CITATION_RULES = (
     "Resolve each anchor in its named document. Use start/end only after verifying an identical "
     "normalised rendered-text rev and matching the quote and both clips. For a changed or unverified rev, "
     "require apart=true, one full exact match with both saved clips, and every other occurrence to differ "
-    "on both sides. Otherwise mark the location unresolved and keep the saved quote as context."
+    "on both sides. With sole=true, the quote's only occurrence also counts if either saved clip matches in "
+    "full. Otherwise mark the location unresolved and keep the saved quote as context."
 )
 
 
@@ -36,7 +37,7 @@ def integer(n, low, high):
 
 
 def valid_anchor(a):
-    if not isinstance(a, dict) or a.keys() != ANCHOR or not integer(a["v"], 1, 1):
+    if not isinstance(a, dict) or a.keys() - {"sole"} != ANCHOR or not integer(a["v"], 1, 1):
         return False
     rev = a["rev"]
     if not isinstance(rev, str) or not re.fullmatch(r"[1-9][0-9]{0,8}:[0-9a-f]{16}", rev):
@@ -44,7 +45,7 @@ def valid_anchor(a):
     n = int(rev.partition(":")[0])
     start, end, doc = a["start"], a["end"], a["doc"]
     return (
-        isinstance(a["apart"], bool) and scalar(doc, 4096) and
+        isinstance(a["apart"], bool) and a.get("sole", True) is True and scalar(doc, 4096) and
         doc.partition(":")[0] in ("md", "diff", "audit", "research") and bool(doc.partition(":")[2]) and
         n <= 100_000_000 and integer(start, 0, n - 1) and integer(end, start + 1, n) and
         text(a["exact"], 8000) and units(a["exact"]) == end - start and

@@ -111,6 +111,43 @@ test('single splices cannot transfer a clipped anchor onto a surviving twin', ()
   }
 });
 
+test('a sole quote survives any one edit beside it and never moves onto another passage', () => {
+  const before = 'Alpha runs first and hands its output to the queue. ', q = 'Drain the queue';
+  const after = ' Omega runs last and reports back to the engineer.', s = before + q + after;
+  const a = take(s, q), {sole, ...plain} = a;
+  assert.equal(sole, true);
+  assert.equal(A.resolve(after.slice(1) + ' ' + q, a), null);
+  assert.equal(A.resolve(before + 'Edited. ' + q + after, plain), null);
+  for (let lo = 0; lo <= s.length; lo++) for (let hi = lo; hi <= s.length; hi++) {
+    if (lo < a.end && hi > a.start || lo === hi && lo > a.start && lo < a.end) continue;
+    for (const put of ['', 'x', 'An inserted paragraph. ', q]) {
+      const edited = s.slice(0, lo) + put + s.slice(hi), at = a.start + (hi <= a.start ? put.length - hi + lo : 0);
+      const hit = A.resolve(edited, a);
+      if (put !== q) assert.deepEqual(hit, [at, at + q.length]);
+      else if (hit) assert.equal(hit[0], at);
+    }
+  }
+});
+
+test('a sole quote stays unresolved once its own passage may be gone', () => {
+  const s = 'The hub keeps each note until it is sent, then prints a receipt for the reviewer to keep.';
+  const a = take(s, 'prints');
+  assert.equal(a.sole, true);
+  // deleted, with the same word written into another sentence
+  assert.equal(A.resolve('Starting the server prints the address and one link for each plan in the folder.', a), null);
+  // a second copy beside the first
+  assert.equal(A.resolve(s.replace('for the', 'and prints for the'), a), null);
+  assert.equal(A.resolve(s + ' It then prints a receipt for the reviewer to keep.', a), null);
+  // no flag: a twin at capture, a clip another row repeats, a short value on the last line
+  assert.equal('sole' in take(s + ' It prints.', 'prints'), false);
+  const row = (n, who) => n + ' sign-off by the lead engineer goes to ' + who + '. ';
+  assert.equal('sole' in take(row('First', 'Ana') + row('Second', 'Ben'), 'Ana'), false);
+  assert.equal('sole' in take('The rollout needs one more owner. Contact: Ana', 'Ana'), false);
+  // near an edge the quote itself has to carry the evidence
+  const first = 'Freeze every deploy until the audit is done.', next = ' Then tell the on-call engineer about it.';
+  assert.deepEqual(A.resolve(first + ' Rewritten.', take(first + next, first)), [0, first.length]);
+});
+
 test('quote links are bounded UTF-8 hints scoped to the page and hub', () => {
   const L = require('../assets/cite-link.js'), hub = '0123456789abcdef', page = 'sub/leaf';
   const anchor = take('open 字😀 here', '字😀'), hash = L.encode(hub, page, anchor);

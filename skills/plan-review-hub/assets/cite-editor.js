@@ -5,7 +5,7 @@ const CiteEditor = (() => {
   const byTarget = new Map(fields.map(t => [target(t), t]));
   const prior = new Map();
   let citations = {}, published = {}, seq = 0, publishedSeq = 0, focused, rich;
-  const sameAnchor = (a, b) => b && Object.keys(a).every(k => a[k] === b[k]);
+  const sameAnchor = (a, b) => b && Object.keys({...a, ...b}).every(k => a[k] === b[k]);
   const validCite = (id, c) => Anchors.id(id) && Anchors.fields(c, ['anchor', 'label', 'target', 'at']) &&
     Anchors.valid(c.anchor) && Anchors.text(c.label, 320) && Anchors.normalise(c.label) === c.label &&
     typeof c.target === 'string' && Number.isSafeInteger(c.at) && c.at >= 0;
