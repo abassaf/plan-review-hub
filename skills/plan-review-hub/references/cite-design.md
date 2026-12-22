@@ -35,7 +35,7 @@ review radio state.
 - Insert whitespace at block entry and exit for headings, paragraphs, list
   items, blockquotes, code blocks, table cells and rows, and at `br` and rules.
   Treat the existing review row, list, cell and code-line wrappers as the same
-  boundaries, and so an SVG figure's `text`, `tspan` with its own `x`, and `figcaption`. Inline formatting, word-diff markup and annotation spans are
+  boundaries. Inline formatting, word-diff markup and annotation spans are
   transparent. Generated list markers, line numbers, CSS stand-ins such as
   `data-t`, and UI outside the root contribute no text.
 - Collapse runs of the fixed whitespace set and structural breaks to one
@@ -64,10 +64,7 @@ length, a colon and 16 lowercase hex digits of FNV-1a-64. Start at offset basis
 HTTP as well as HTTPS. Equivalent index text keeps the revision through
 renderer changes, doc reordering and annotation wrappers. A change to the
 index algorithm bumps `v`. Resolve an older anchor only with its original
-algorithm, or show its saved quote unresolved. The figure boundaries came later and kept
-`v` at 1: they only add spaces, so an anchor saved before them has a different
-`rev` wherever they matter and takes the changed-`rev` path below. It resolves
-to its own passage or shows **Text changed**. The fingerprint is for
+algorithm, or show its saved quote unresolved. The fingerprint is for
 same-index detection. It holds no authority and, like any fixed-size hash,
 can collide. The resolver also checks the saved range's text and clips.
 
@@ -441,7 +438,7 @@ The owner-approved cap is 51,642 B, a 1,000 B margin within the 60,000 B ceiling
 | `review.css` | 5,107 | Review pair at most 10,000 B |
 | `review.js` | 347 | Review pair at most 10,000 B |
 | `card.css` | 487 | 600 B |
-| `anchors.js`, new | 16,921 | 17,000 B. DOM index, resolver, selection toolbar and jump |
+| `anchors.js`, new | 16,896 | 17,000 B. DOM index, resolver, selection toolbar and jump |
 | `anno-anchors.js`, new | 5,486 | 6,500 B. Annotation painting, replay and popup restoration |
 | `cite-editor.js`, new | 8,055 | 9,000 B. Form targeting, plain-token insertion, draft reconciliation and saved links |
 | `cite-chips.js`, new | 6,875 | 8,000 B. The inline editor and chip dialogue |
@@ -450,7 +447,7 @@ The owner-approved cap is 51,642 B, a 1,000 B margin within the 60,000 B ceiling
 
 The shared cap replaces the former 50,400 B. The Phase A allowances for
 `anchors.js` and `cite-editor.js` rose from 13,000 and 7,500 B respectively.
-`anchors.js` rose again from 16,500 B for `sole` and the figure boundaries.
+`anchors.js` rose again from 16,500 B for `sole`.
 The annotation, chip and Copy link modules get their own caps so their
 integration stays local to the pages that use them.
 

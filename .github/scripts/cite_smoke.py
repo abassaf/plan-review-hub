@@ -594,28 +594,18 @@ def review_sources(browser, name, hub, plans):
 
 
 def beside(browser, name, hub, plans):
-    """A lone quote outlives an edit to its neighbour (#79), and SVG labels stay apart."""
+    """A lone quote outlives an edit to its neighbour (#79)."""
     lone, before = "The queue drains before each deploy.", "Freeze the main branch on Monday."
-    figure = ("<figure><svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 40'><text x='4' y='12'>Planner</text>"
-              "<text x='90' y='12'><tspan x='90'>Code</tspan><tspan x='90' dy='14'>Reviewer</tspan></text></svg>"
-              "<figcaption>Who signs off</figcaption></figure>")
     folder = Path(plans) / "beside"
     folder.mkdir()
     (folder / "plan.json").write_text(json.dumps({"title": "Beside", "docs": ["a.md"]}))
     source = folder / "a.md"
-    source.write_text(f"# Plan\n\n{before}\n\n{lone}\n\nThen tell the on-call engineer.\n\n{figure}\n")
+    source.write_text(f"# Plan\n\n{before}\n\n{lone}\n\nThen tell the on-call engineer.\n")
     context = browser.new_context(viewport={"width": 1280, "height": 900})
     context.add_cookies([{"name": "prh_token", "value": hub.token, "url": hub.base}])
     page = context.new_page()
     page.goto(hub.base + "/plan/beside")
     page.evaluate("() => loaded")
-    exact = page.evaluate("""() => {
-      const r = new Range(), root = document.querySelector('.md-svg');
-      r.setStart(root.querySelector('text').firstChild, 0);
-      r.setEnd(root.querySelector('figcaption').firstChild, 3);
-      return CitePage.capture(r).anchor.exact;
-    }""")
-    assert exact == "Planner Code Reviewer Who", (name, "figure labels", exact)
     for kind, button in (("feedback", ".kp-feedback"), ("removed", ".cite-cut")):
         select(page, lone)
         with page.expect_response(lambda r: r.url.endswith(f"/anno-{kind}-add") and r.ok) as saved:
