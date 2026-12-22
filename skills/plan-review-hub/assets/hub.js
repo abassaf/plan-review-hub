@@ -116,7 +116,7 @@ const ticks = all('.tick input');
 if (ticks.length) {
   const KEY = 'prh-read-' + PAGE;
   let read = [];
-  try { read = [].concat(JSON.parse(localStorage.getItem(KEY)) || []); } catch {}
+  const load = () => { try { read = [].concat(JSON.parse(localStorage.getItem(KEY)) || read); } catch {} };
   const paint = () => {
     let n = 0;
     ticks.forEach(t => { n += t.checked = read.includes(t.value); });
@@ -135,7 +135,9 @@ if (ticks.length) {
     });
     if (seen.length) read.push(...seen.map(t => t.value)), paint();
   }, {passive: true});
-  paint();
+  load(); paint();
+  // back from the history cache
+  addEventListener('pageshow', e => { if (e.persisted) load(), paint(); });
 }
 
 const form = byId('fbform');

@@ -1147,7 +1147,9 @@ def back_memory_add(run):
     tab.open()
     tab.review(newer)
     run.must("newer-draft-stored", lambda: draft_notes(tab) == [newer])
+    tab.js("() => document.querySelector('.tick input').click()")
     cached = back_twice(run, tab, "() => ['An older draft.', %s].includes(document.querySelector('#notes')?.value)" % json.dumps(newer))
+    run.must("a-later-page's-read-tick-shows", tab.js("() => document.querySelector('.tick input').checked"))
     if cached:
         run.must("the-page-kept-what-it-held", tab.field("notes") == "An older draft." and tab.waiting("Held in memory."))
         for typed in (" And more.", " Again."):
