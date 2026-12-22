@@ -4836,7 +4836,7 @@ class HttpSmoke(unittest.TestCase):
         linked = re.findall(r'(?:href|src)="(/assets/hub\.[a-z]+\?v=[0-9a-f]{8})"', plan)
         self.assertEqual(len(linked), 2)
         # until hub.js attaches its handler, a native submit must not put feedback in a URL
-        self.assertIn("<form id='fbform' method='post' autocomplete='off'>", plan)
+        self.assertIn("<form id='fbform' method='post'>", plan)
         self.assertIn("<button class='btn' type='submit' disabled>", plan)
         self.assert_404("/assets/....//SKILL.md", "/assets/themes/....//....//SKILL.md",
                         "/assets/..././scripts/serve.py", "/assets/themes\\default.css",

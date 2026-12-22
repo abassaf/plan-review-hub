@@ -485,7 +485,8 @@ def render_plan(plan, plans, theme_css, segments=()):
     <footer class='footer'>plan-review-hub · <a href='/'>hub</a> · <a href='/feedback'>feedback JSON</a></footer>
   </main>
   <aside class='panel sheet' id='review' aria-label='Review' tabindex='-1'>
-    <form id='fbform' method='post' autocomplete='off'>
+    <input id='typedAt' name='typedAt' hidden>
+    <form id='fbform' method='post'>
       <script type="application/json" id="cite-state">{cite_state}</script>
       <div class='ph'><h2>Review</h2>{dec_count}</div>
       <div class='pb'>

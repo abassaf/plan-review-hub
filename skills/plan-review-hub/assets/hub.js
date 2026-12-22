@@ -141,7 +141,7 @@ if (ticks.length) {
 const form = byId('fbform');
 let citeValues, citeSaved, citeLock;
 if (form && !form.notes.matches(':disabled')) {
-  const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
+  var receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
   var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
   var values = () => {
     const v = {verdict: form.verdict.value || null, decisions: {},
@@ -150,6 +150,9 @@ if (form && !form.notes.matches(':disabled')) {
     form.querySelectorAll('textarea[name^="decnote__"]').forEach(t => { if (t.value.trim()) v.decisionNotes[t.name.slice(9)] = t.value; });
     return citeValues?.(v) || v;
   };
+  // WebKit has by now put back what was typed here: sync.js weighs it against the stored draft
+  var typed = values();
+  form.reset();
   const decs = form.querySelectorAll('.dec'), warn = byId('dec-warn');
   const tally = () => {
     let n = 0;
@@ -161,8 +164,10 @@ if (form && !form.notes.matches(':disabled')) {
   };
   if (decs.length) form.onchange = tally, tally();
   var saved = JSON.stringify(values()), busy = false;
+  if (JSON.stringify(typed) === saved) typed = 0;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
-  const freeze = on => { busy = on; for (const f of form.elements) f.disabled = on; citeLock?.(on); };
+  var lock = on => { for (const f of form.elements) f.disabled = on; citeLock?.(on); };
+  const freeze = on => { busy = on; lock(on); };
   form.onsubmit = e => {
     e.preventDefault();
     if (busy) return;

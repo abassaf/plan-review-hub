@@ -1030,31 +1030,38 @@ def back_draft(run):
     run.must("no-script-error", not tab.errors)
 
 
+FILL_FORM = """([word, n]) => { const f = document.querySelector('#fbform');
+  for (const e of [f.notes, f.priority, f.assignee, f.elements.decnote__d1]) e.value = word + ' ' + e.name, e.dispatchEvent(new Event('input', {bubbles: true}));
+  f.verdict[n].click(); f.elements.dec__d1[n].click(); return JSON.stringify(values()); }"""
+
+
+def back_past_the_cache(run, tab, steps):
+    """Nine more pages, then back to the plan's first, which has left the history cache by then and is loaded again."""
+    for n in range(9):
+        tab.page.goto(run.hub.base + "/healthz?%d" % n)
+    with tab.page.expect_navigation(url="**/plan/alpha"):
+        tab.js("n => { setTimeout(() => history.go(-n)); }", steps)
+    tab.js("() => loaded")
+    run.settle(150)
+    run.must("loaded-again", tab.js("() => location.pathname === '/plan/alpha' && !window.shows.at(-1)"))
+
+
 def back_load(run):
     """Back loads the plan's first page again, as enough later pages have pushed it out of the history cache. Chromium then
     puts back a form's older text by itself, after sync.js has filled in the newer draft."""
     tab = run.tab
     run.online_add()
-    fill = """([word, n]) => { const f = document.querySelector('#fbform');
-      for (const e of [f.notes, f.priority, f.assignee, f.elements.decnote__d1]) e.value = word + ' ' + e.name, e.dispatchEvent(new Event('input', {bubbles: true}));
-      f.verdict[n].click(); f.elements.dec__d1[n].click(); return JSON.stringify(values()); }"""
-    older = tab.js(fill, ["Older", 0])
+    older = tab.js(FILL_FORM, ["Older", 0])
     draft = lambda: [json.dumps(json.loads(v)["v"], sort_keys=True) for v in tab.stored(":draft:").values()]
     same = lambda text: json.dumps(json.loads(text), sort_keys=True)
     run.must("older-draft-stored", draft() == [same(older)])
     tab.open("/plan/beta")
     tab.open()
-    newer = tab.js(fill, ["Newer", 1])
+    newer = tab.js(FILL_FORM, ["Newer", 1])
     run.must("newer-draft-stored", lambda: draft() == [same(newer)] != [same(older)])
     # a tick made on the later page: Chromium also puts back a checkbox outside the form
     tab.js("() => document.querySelector('.tick input').click()")
-    for n in range(9):
-        tab.page.goto(run.hub.base + "/healthz?%d" % n)
-    with tab.page.expect_navigation(url="**/plan/alpha"):
-        tab.js("() => { setTimeout(() => history.go(-11)); }")
-    tab.js("() => loaded")
-    run.settle(150)
-    run.must("loaded-again", tab.js("() => location.pathname === '/plan/alpha' && !window.shows.at(-1)"))
+    back_past_the_cache(run, tab, 11)
     run.must("the-read-tick-is-kept", tab.js("() => document.querySelector('.tick input').checked"))
     run.must("every-field-shows-the-newer-draft", tab.js("() => JSON.stringify(values())") == newer)
     type_in_notes(tab, " And more.")
@@ -1065,6 +1072,16 @@ def back_load(run):
         saved = json.load(f)
     run.must("submit-saves-the-newer-draft", {k: saved[k] for k in ("verdict", "decisions", "decisionNotes", "priority", "assignee")}
              == {k: v for k, v in json.loads(newer).items() if k != "notes"} and saved["notes"] == "Newer notes And more.")
+    # then a last edit that storage never took, over an older draft that it holds: the browser alone kept the edit
+    tab.review("An older draft.")
+    run.must("one-older-draft-stored", draft_notes(tab) == ["An older draft."])
+    tab.js(BREAK_WRITES)
+    last = tab.js(FILL_FORM, ["Last", 0])
+    run.must("last-edit-in-memory-only", draft_notes(tab) == ["An older draft."] and "Not saved on this device" in tab.banner())
+    back_past_the_cache(run, tab, 9)
+    run.must("every-field-shows-the-last-edit", tab.js("() => JSON.stringify(values())") == last)
+    run.must("it-is-the-draft-and-the-older-one-is-set-aside", draft_notes(tab) == ["Last notes"] and "restored" in tab.receipt()
+             and "[An older draft." in tab.banner() and tab.js("() => T.leaves()"))
     run.must("no-script-error", not tab.errors)
 
 
