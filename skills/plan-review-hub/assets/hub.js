@@ -229,8 +229,12 @@ addEventListener('load', () => {
   try { saved = JSON.parse(sessionStorage.getItem(RELOAD)); sessionStorage.removeItem(RELOAD); } catch {}
   if (!saved || saved.path !== location.pathname) return;
   saved.open.forEach(([title, open]) => sections().forEach(d => { if (d.firstElementChild.textContent === title) d.open = open; }));
+  // until the reviewer goes somewhere
+  let moved;
+  for (const t of ['click', 'keydown', 'wheel', 'touchmove']) on(t, () => { moved = 1; }, {once: true, passive: true});
   // by the block at the top, as text may be added above it
   const place = () => {
+    if (moved) return;
     const a = saved.anchor, blocks = all(BLOCKS);
     let best = -1;
     for (let i = 0; a && i < blocks.length; i++) {

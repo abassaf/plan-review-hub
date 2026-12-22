@@ -471,7 +471,8 @@ def compare(browser, name, main_base, head_base, say):
 
 def outline_click(browser, name, url, say):
     """With every document open, read from the top after the hub's own Reload, so that most have not been
-    on screen yet: the first click on the outline's last document stops at that document."""
+    on screen yet: the first click on the outline's last document stops at that document, even while Reload
+    is still putting the page back in its place."""
     page = browser.new_page(viewport=PHONE)
     page.goto(url)
     for link in page.query_selector_all(".outline a[href^='#doc-']"):
@@ -481,10 +482,9 @@ def outline_click(browser, name, url, say):
     page.wait_for_timeout(120)
     with page.expect_navigation():
         page.evaluate("() => { setTimeout(reload); }")
-    page.wait_for_timeout(500)  # Reload puts the page back in its place, for the last time after 300 ms
     off = page.evaluate("""async () => {
       [...document.querySelectorAll('.outline a[href^="#doc-"]')].at(-1).click();
-      await new Promise(done => setTimeout(done, 300));
+      await new Promise(done => setTimeout(done, 500));
       const docs = [...document.querySelectorAll('.spec-section')], to = docs.at(-1);
       return docs.every(d => d.open) ? to.getBoundingClientRect().top - parseFloat(getComputedStyle(to).scrollMarginTop) : 'a document is closed';
     }""")
