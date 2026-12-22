@@ -239,7 +239,7 @@ addEventListener('load', () => {
     if (best < 0) scrollTo(0, saved.y);
     else scrollBy(0, blocks[best].getBoundingClientRect().top - a.top);
   };
-  // again once content-visibility sizes the sections
+  // again once images and frames have their sizes
   place(); requestAnimationFrame(() => requestAnimationFrame(place));
   setTimeout(() => { place(); history.scrollRestoration = 'auto'; }, 300);
 });
