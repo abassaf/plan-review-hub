@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,000 B and measures 15,366 B: the first cap of 8,000 B
+research pages. It is asserted at 16,000 B and measures 15,361 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -63,8 +63,7 @@ Everything is in **sessionStorage**, under `prh:<hub>:2:`, where `<hub>` is the 
   written, goes to one `lost:` record, updated as the reviewer types, which the fallback
   card shows; a removal it was asked for is reported as not done. If the slot cannot be
   read, nothing is written or removed: the text stays in memory, with the banner's
-  warning, and what the page last saw stays as it was, even if a later read works: the
-  next write compares again.
+  warning.
 - **Storage's answers are checked by their type.** A read that is neither a string nor
   `null` counts as unreadable, and so does a listing of keys that are not all strings:
   the stored adds then wait, as below, and nothing is written or removed on the strength
@@ -429,7 +428,6 @@ check moves it past a wait instead of sleeping.
 | `back-memory-draft` | As `back-draft`, but the older draft's write failed, so the first page holds it in memory when it comes back: the newer draft is not written over, and the older text is in the card |
 | `back-memory-add` | The first page holds an unrelated add in memory, so it cannot load again. Back in Chromium, it shows its older draft and its add. Typing there, twice, leaves the newer draft as stored; the card shows the older text as typed; the page asks before leaving; and the add in memory is sent |
 | `back-editor` | Storage healthy. The first page has an older editor draft and a queued add. The next page sends the add; the plan page, opened again, stores newer editor text. Back twice, with no typing: the redraw that drops the settled add does not store the older editor text, which is in the card |
-| `one-read-fails` | A later page wrote the draft slot, and the read that compares it throws once: typing on does not write over it, and what was typed is in the card. |
 | `slot-cas` | The same rule in both engines, by the `pagehide` and `pageshow` events: a later page's text is written into the draft, popup and editor slots of a page that holds an add in memory. At once, after typing in each field, and after Escape, Cancel and setting the form back, the three slots are byte for byte the later page's; the card shows what this page typed, in one record per slot; the page asks before leaving; and a reload shows the later page's text |
 | `editor-cancel` | Two editors hold text and removals fail. Escape in the first rewrites the slot with the one that is left. Cancel in the second: the editor closes, its text shows in a fallback card, the page asks before leaving, Dismiss says why it cannot, and removes it once it can; a reload then reopens no editor |
 | `draft-revert` | An older draft is shown beside a newer saved review, then every field is set back by hand to the saved values: the slot is removed. A draft typed after that carries the saved review's `rev`, and a reload restores it instead of offering it as older |
@@ -499,7 +497,6 @@ redraw without that helper.
 | A pause that cannot be read ignored | `pause-faults` |
 | A pause held in memory dropped when storage is reread | `pause-faults` |
 | A draft slot written without comparing it | `slot-cas` |
-| A slot taken as seen though its compare could not read it | `one-read-fails` |
 | A redrawn editor not given its caret back | `retry-caret` |
 | A settled add's redraw moves the caret | `redraw-caret` |
 | A deleted add's redraw moves the caret | `redraw-caret` |

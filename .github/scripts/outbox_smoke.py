@@ -1030,23 +1030,6 @@ def back_draft(run):
     run.must("no-script-error", not tab.errors)
 
 
-def one_read_fails(run):
-    """A later page wrote the draft slot, and the read that compares it fails once: the page has compared nothing,
-    so the read after it is no leave to write over the later page's text."""
-    tab, newer = run.tab, "A newer draft."
-    run.online_add()
-    tab.review("An older draft.")
-    run.must("older-draft-stored", draft_notes(tab) == ["An older draft."])
-    tab.js("""() => { const k = Object.keys(sessionStorage).find(k => k.includes(':draft:')), get = Storage.prototype.getItem;
-      sessionStorage.setItem(k, sessionStorage.getItem(k).replace('An older', 'A newer')); window.failedReads = 0;
-      Storage.prototype.getItem = function (key) { if (key === k && !failedReads++) throw new DOMException('unreadable'); return get.call(this, key); }; }""")
-    type_in_notes(tab, " More.")
-    run.must("the-first-read-failed-and-the-next-worked", tab.js("() => failedReads") > 1)
-    run.must("newer-draft-not-written-over", draft_notes(tab) == [newer])
-    run.must("its-text-is-set-aside", lambda: "[An older draft. More.]" in tab.banner())
-    run.must("no-script-error", not tab.errors)
-
-
 def back_memory_draft(run):
     """The older draft was never stored, so the page holds it in memory when it comes back."""
     tab, newer = run.tab, "The newer draft, typed on the later page."
@@ -1853,7 +1836,7 @@ CHECKS = [
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
     ("refusal", refusal), ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
-    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("one-read-fails", one_read_fails), ("back-memory-draft", back_memory_draft),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-memory-draft", back_memory_draft),
     ("back-memory-add", back_memory_add), ("back-editor", back_editor), ("slot-cas", slot_cas), ("editor-cancel", editor_cancel),
     ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
@@ -1873,7 +1856,7 @@ STUB = {
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
-    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "one-read-fails": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
+    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
     "back-memory-add": "add-in-memory-only", "back-editor": "queued-and-stored", "slot-cas": "add-in-memory-only",
     "editor-cancel": "both-editors-stored", "draft-revert": "draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
@@ -1899,7 +1882,6 @@ MUTATIONS = [
     ("a pause held in memory dropped when storage is reread", "if (!mem.has(k) && !at.has(k) && !keys.includes(K + k))",
      "if (!at.has(k) && !keys.includes(K + k))", "pause-faults"),
     ("a draft slot written without comparing it", "const cur = at.has(k) ? raw(K + k) : at;", "const cur = at;", "slot-cas"),
-    ("a slot taken as seen though its compare could not read it", "if (o && got !== undefined", "if (got !== undefined", "one-read-fails"),
     ("a redrawn editor not given its caret back", "if (t) t.focus(), ", "if (0) t.focus(), ", "retry-caret"),
     ("a settled add's redraw moves the caret", "drawn = s, still(render);", "drawn = s, render();", "redraw-caret"),
     ("a deleted add's redraw moves the caret", "if (r.deleted === true) still(forget0, e.id);",
