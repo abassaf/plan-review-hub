@@ -96,7 +96,7 @@ const CitePage = typeof document !== 'undefined' && (() => {
     const key = root.dataset.cite;
     roots.set(key, roots.has(key) ? null : root);
   }
-  const block = 'h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,td,th,tr,br,hr,.cl,.li,.tr,.tr>span,.rs>div';
+  const block = 'h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,td,th,tr,br,hr,text,tspan[x],figcaption,.cl,.li,.tr,.tr>span,.rs>div';
   function index(root) {
     if (indexes.has(root)) return indexes.get(root);
     const runs = [], chunks = [];
