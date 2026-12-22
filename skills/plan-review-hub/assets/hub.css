@@ -204,8 +204,6 @@ textarea.dec-note{min-height:0;border-style:dashed}
 .spec-section,.prose{font-size:15.5px;line-height:1.7}
 details.spec-section>summary{font-size:var(--text-base);font-weight:600;cursor:pointer;user-select:none}
 details.spec-section[open]>summary{margin-bottom:12px}
-/* off screen, an open section is not laid out */
-details.spec-section[open]{content-visibility:auto;contain-intrinsic-size:auto 600px}
 .md-h,.card{scroll-margin-top:calc(var(--top) + 12px)}
 .md-h{margin:24px 0 8px;font-size:var(--text-base);line-height:1.3}
 h3.md-h{font-size:19px;letter-spacing:-.01em}

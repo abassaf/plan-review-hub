@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,000 B and measures 15,981 B: the first cap of 8,000 B
+research pages. It is asserted at 16,000 B and measures 15,361 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -152,7 +152,8 @@ first; every wake-up below then asks the one drain loop, which has one timer.
   page settled them, or they were discarded), it is dropped, and a new add is sent at once.
 
 **History.** On `pagehide` the sender stops and every outstanding attempt loses its entry.
-On `pageshow`, before any wake-up, the tab rereads its stored entries:
+The restored page rereads its stored entries at its first wake-up, whichever that is
+(`visibilitychange` or `pageshow`), before it sends anything:
 
 - one that is no longer stored was settled or discarded by a later page in this tab: it is
   dropped and never sent, and its note leaves this page until the next load;
@@ -164,16 +165,27 @@ On `pageshow`, before any wake-up, the tab rereads its stored entries:
 the browser's memory with the form, popup and editors as they were when it was left. If a
 later page of the tab has since changed the draft, the popup slot or the editor slot, the
 restored page never writes its older text over theirs: that is the compare of Storage,
-which holds for every write and removal, whatever starts it. On `pageshow` the page
-compares its three slots first, before it rereads the queue or redraws anything, so the
-text it shows for a changed slot is in a `lost:` record at once. Then:
+which holds for every write and removal, whatever starts it, and is what keeps their text
+safe whichever event comes first. The exception is a storage read that fails and then works:
+the older text can then replace theirs (#67, item 1). On `pageshow` the page compares its three slots before
+it wakes the sender, so the text it shows for a changed slot is in a `lost:` record by
+then. That is not always the first thing to run: in Chromium `visibilitychange` fires
+before `pageshow` on Back, so the queue may already have been reread and the tray redrawn.
+A redraw that writes the editor slot compares it first, like any other write. Then:
 
 - if nothing is held in memory only, the page loads again, and shows what is stored;
 - if something is (an add or a text the browser could not store), a reload would lose it,
   so the page stays as it is. It still shows its older text, and cannot write it: what is
   typed there goes to the `lost:` record, and the later page's slot stays as it is.
 
-WebKit loads the page again by itself on Back; the rule is the same there.
+**A page that Back loads again.** Playwright's WebKit does this every time, and Chromium
+whenever the page is no longer in its history cache (after about nine other pages, say).
+The scripts run afresh and fill in the stored draft, and the browser also puts the form
+back by itself, as it was when that page was left. WebKit does so before any script, so the
+stored draft wins. **Chromium does so after the scripts, and its older text replaces a newer
+draft on screen; the next key stores it.** This is a known fault (#85). The browser's copy
+can also be the only one, so the page neither clears the form nor sets its `autocomplete`:
+both lost text that is kept now.
 
 **Pages.** Any page in the tab sends the whole queue, each add with its stored `page`. The
 tray shows only this page's notes. The banner counts every page's and links to the page of
@@ -313,8 +325,8 @@ behaves as on main, but for the editor fix.
 `sync.js` also replaces `sendAdd` and wraps `forget`, `render` and `evaluateSelection`,
 which are function declarations, so `hub.js` needs no code for those. `hidePop` is a
 `const`; no hook is needed there, as every close comes through `evaluateSelection`, Escape
-or an add. The hooks add 181 B to `hub.js`, which leaves the shared budget at 50,390 B of
-50,400 B; `hub.css` does not change.
+or an add. The hooks added 181 B to `hub.js` at first. The shared budget now stands at 50,745 B
+of 51,642 B.
 
 ## The server contract
 
