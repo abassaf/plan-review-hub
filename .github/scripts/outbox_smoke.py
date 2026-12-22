@@ -1031,10 +1031,9 @@ def back_draft(run):
 
 
 def back_load(run):
-    """Back loads the plan's first page again: no page with an unload handler enters the history cache. Chromium then
+    """Back loads the plan's first page again, as enough later pages have pushed it out of the history cache. Chromium then
     puts back a form's older text by itself, after sync.js has filled in the newer draft."""
     tab = run.tab
-    run.context.add_init_script("addEventListener('unload', () => {})")
     run.online_add()
     fill = """([word, n]) => { const f = document.querySelector('#fbform');
       for (const e of [f.notes, f.priority, f.assignee, f.elements.decnote__d1]) e.value = word + ' ' + e.name, e.dispatchEvent(new Event('input', {bubbles: true}));
@@ -1047,8 +1046,10 @@ def back_load(run):
     tab.open()
     newer = tab.js(fill, ["Newer", 1])
     run.must("newer-draft-stored", lambda: draft() == [same(newer)] != [same(older)])
-    for _ in range(2):
-        tab.page.go_back(wait_until="load")
+    for n in range(9):
+        tab.page.goto(run.hub.base + "/healthz?%d" % n)
+    with tab.page.expect_navigation(url="**/plan/alpha"):
+        tab.js("() => { setTimeout(() => history.go(-11)); }")
     tab.js("() => loaded")
     run.settle(150)
     run.must("loaded-again", tab.js("() => location.pathname === '/plan/alpha' && !window.shows.at(-1)"))
