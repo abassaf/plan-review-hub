@@ -633,14 +633,16 @@ Location: `<stateDir>/progress.json`
 
 On `POST /submit`, the server mirrors the reviewer's verdict into this file so the hub
 index badge updates immediately (`state` / `label` become `approve`, `approve_with_changes`,
-`hold`, or `reject`). If the plan is already `in_progress` / `done` / `done_merged`, that
-implementation state is preserved and only a `verdict` field is recorded.
+`hold`, or `reject`). If the plan is already `in_progress` / `ready_to_ship` / `blocked` /
+`done` / `done_merged`, that implementation state is preserved and only a `verdict` field is
+recorded.
 
 ```jsonc
 {
   "api-versioning": {
     // State — review: "approve" | "approve_with_changes" | "hold" | "reject"
-    //         implement: "not_started" | "in_progress" | "done" | "done_merged"
+    //         implement: "not_started" | "in_progress" | "ready_to_ship" | "blocked"
+    //                    | "done" | "done_merged"
     "state":  "in_progress",
     "label":  "In progress",            // display label shown on the hub
     "branch": "feat/api-versioning",    // the worktree branch

@@ -2105,7 +2105,7 @@ class StateRoundTrips(ProjectCase):
         self.assertIn("chip chip-approve", self.index())
 
     def test_implementation_states_win_over_a_verdict(self):
-        for state in ("in_progress", "done", "done_merged"):
+        for state in ("in_progress", "ready_to_ship", "blocked", "done", "done_merged"):
             with self.subTest(state=state):
                 self.state_file("progress.json", {"x": {"state": state, "done": ["one"]}})
                 write(serve.feedback_dir(), "x.json", {"planId": "x", "verdict": "reject"})
@@ -2113,6 +2113,23 @@ class StateRoundTrips(ProjectCase):
                 self.assertEqual(serve.get_progress()["x"],
                                  {"state": state, "done": ["one"], "verdict": "reject"})
                 self.assertNotIn("chip chip-reject", self.index())
+
+    def test_ready_to_ship_and_blocked_keep_their_badge_and_label(self):
+        write(serve.feedback_dir(), "x.json", {"planId": "x", "verdict": "approve"})
+        # "Approve" is what the review mirror leaves behind when only the state is changed
+        for state, label, shown in (("ready_to_ship", "PR #7 green", "PR #7 green"), ("blocked", None, "blocked"),
+                                    ("blocked", "Approve", "blocked"), ("blocked", 7, "7")):
+            with self.subTest(state=state, label=label):
+                self.state_file("progress.json", {"x": {"state": state, **({"label": label} if label else {})}})
+                badge = f"<span class='chip chip-none'>{shown}</span>"
+                page = self.index()
+                self.assertIn(badge, page)
+                self.assertIn("data-s='progress'>", page)
+                plans = serve.load_plans()
+                self.assertIn(f"Implementation progress {badge}", serve.render_plan(plans[0], plans, ""))
+        # planned is not implementation: the verdict stays in front of it
+        self.state_file("progress.json", {"x": {"state": "planned"}})
+        self.assertIn("chip chip-approve", self.index())
 
     def test_annotations_edit_and_remove(self):
         path = serve.annotation_path("x")

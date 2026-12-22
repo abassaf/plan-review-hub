@@ -267,6 +267,8 @@ As each implementation agent completes phases, update `.planning-hub/progress.js
 
 States: `not_started` | `in_progress` | `done` (extend with project-specific states as
 needed, e.g. `planned`, `ready_to_ship`, `blocked` — each mapped to a status badge).
+`ready_to_ship` and `blocked` count as in progress and show their `label`, so set it when
+you change `state`.
 
 The hub reflects this live — the hub index shows a progress chip per plan, and each plan
 page shows a "Completed / Remaining" card. The reviewer can watch progress through the
