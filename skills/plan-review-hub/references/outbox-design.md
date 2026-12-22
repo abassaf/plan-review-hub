@@ -166,7 +166,8 @@ the browser's memory with the form, popup and editors as they were when it was l
 later page of the tab has since changed the draft, the popup slot or the editor slot, the
 restored page never writes its older text over theirs: that is the compare of Storage,
 which holds for every write and removal, whatever starts it, and is what keeps their text
-safe whichever event comes first. On `pageshow` the page compares its three slots before
+safe whichever event comes first. The exception is a storage read that fails and then works:
+the older text can then replace theirs (#67, item 1). On `pageshow` the page compares its three slots before
 it wakes the sender, so the text it shows for a changed slot is in a `lost:` record by
 then. That is not always the first thing to run: in Chromium `visibilitychange` fires
 before `pageshow` on Back, so the queue may already have been reread and the tray redrawn.
