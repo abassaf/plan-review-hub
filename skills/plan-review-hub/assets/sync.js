@@ -32,7 +32,7 @@ const put = (k, v) => {
   kept.set(k, v);
   const got = raw(K + k);
   got === v ? mem.delete(k) : mem.set(k, got === null ? 0 : +(may || got != null));
-  if (got !== undefined && at.has(k)) at.set(k, got);
+  if (o && got !== undefined && at.has(k)) at.set(k, got);
   banner();
 };
 const out = k => { try { sessionStorage.removeItem(K + k); } catch {} return raw(K + k); };
