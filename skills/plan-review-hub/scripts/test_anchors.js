@@ -149,14 +149,31 @@ test('a sole quote stays unresolved once its own passage may be gone', () => {
   const ana = take(said('Ana'), 'Ana');
   assert.equal(ana.sole, true);
   assert.equal(A.resolve(said('Ben') + ' Production' + lead + 'Ana. Tell the release team on Friday.', ana), null);
-  // no flag: a twin at capture, a clip another row repeats, a short value on the last line
+  // the same at each edge of the root, where the clip is short
+  const asks = (env, who) => 'For the ' + env + ' environment please contact ' + who + ' to approve the release today.';
+  const end = take(asks('staging', 'Ana'), 'Ana');
+  assert.equal(end.sole, true);
+  assert.equal(A.resolve(asks('staging', 'Ben') + ' ' + asks('production', 'Ana'), end), null);
+  const leads = (who, env) => 'Ask our current release lead, ' + who + ' to approve the ' + env + ' environment before Friday.';
+  const start = take(leads('Ana', 'staging'), 'Ana');
+  assert.equal(start.sole, true);
+  assert.equal(A.resolve(leads('Ana', 'production') + ' ' + leads('Ben', 'staging'), start), null);
+  assert.equal('sole' in take(leads('Ana', 'staging') + ' ' + leads('Ben', 'production'), 'Ana'), false);
+  assert.equal('sole' in take(asks('production', 'Ben') + ' ' + asks('staging', 'Ana'), 'Ana'), false);
+  // no flag: a twin at capture, a clip another row repeats, a short value beside a short clip
   assert.equal('sole' in take(s + ' It prints.', 'prints'), false);
   const row = (n, who) => n + ' sign-off by the lead engineer goes to ' + who + '. ';
   assert.equal('sole' in take(row('First', 'Ana') + row('Second', 'Ben'), 'Ana'), false);
-  assert.equal('sole' in take('The rollout needs one more owner. Contact: Ana', 'Ana'), false);
-  // near an edge the quote itself has to carry the evidence
-  const first = 'Freeze every deploy until the audit is done.', next = ' Then tell the on-call engineer about it.';
-  assert.deepEqual(A.resolve(first + ' Rewritten.', take(first + next, first)), [0, first.length]);
+  assert.equal('sole' in take('The rollout needs one more owner. Contact: Ana.', 'Ana'), false);
+  // an empty clip is no evidence: only the other side can find a quote at the root's edge
+  const rota = 'Staging has its own weekly rota. ', q = 'Tell the on-call engineer before the noon cut-off.';
+  const last = take(rota + q, q);
+  assert.equal(last.sole, true);
+  assert.deepEqual(A.resolve(rota + q + ' A new last paragraph.', last), [rota.length, rota.length + q.length]);
+  assert.equal(A.resolve(rota + 'Nobody needs telling. Production shares a rota. ' + q, last), null);
+  const first = take(q + ' ' + rota, q);
+  assert.deepEqual(A.resolve('A new title. ' + q + ' ' + rota, first), [13, 13 + q.length]);
+  assert.equal(A.resolve(q + ' Production shares a rota. Nobody needs telling. ' + rota, first), null);
 });
 
 test('quote links are bounded UTF-8 hints scoped to the page and hub', () => {

@@ -96,9 +96,9 @@ the selected one in **both** clips. A sole occurrence is apart. Selections
 over 8,000 units have no anchor.
 
 `sole` is optional and only ever `true`. Capture adds it when the quote occurs
-once in the root and each clip can name the place alone: a full clip (31 or 32
-units) occurs once in the root too, and a shorter one, which can match only at
-the same distance from the root's edge, makes at least 32 units with the quote.
+once in the root and each clip can name the place alone: it occurs once in the
+root too and makes at least 32 units with the quote. A clip that is empty at the
+root's edge is allowed, but never finds the quote again.
 An anchor without it resolves as it did before the flag existed.
 
 **Resolve against exactly one root with the matching key.**
@@ -113,7 +113,7 @@ An anchor without it resolves as it did before the flag existed.
    A second match or another occurrence that shares either clip rules out
    the jump. Heading names play no part.
 3. With `sole: true`, also accept the only current full-quote occurrence when
-   one of its clips equals the saved one and, if full, still occurs once in
+   one of its clips is not empty, equals the saved one and still occurs once in
    the root. A second occurrence of the quote anywhere rules this out.
 4. Otherwise show the saved quote and **Text changed**, with an empty
    highlight and no scroll to a substitute. A missing root is unresolved.
@@ -129,9 +129,9 @@ An anchor without it resolves as it did before the flag existed.
 | The other twin is deleted | Selected occurrence if it was apart and still matches both clips | Capture gate and exactly one current match |
 | A twin is added and differs on both sides | Selected occurrence if its clips survive | Only the selected occurrence matches, with both differences at the other |
 | A twin is added and shares one or both clips | Unresolved | At least one other occurrence fails the two-sided test |
-| Text beside a `sole` quote is edited, deleted or inserted on one side | Its only occurrence | Capture saw one copy, there is one now and the other clip is intact |
+| Text beside a `sole` quote is edited, deleted or inserted on one side | Its only occurrence | Capture saw one copy, there is one now, and the other clip is intact and still occurs once |
 | A `sole` quote is deleted and its words turn up in another passage, or both its neighbours change | Unresolved | Neither clip matches |
-| A `sole` quote is rewritten in place, and new text repeats the quote and one full clip | Unresolved | That clip now occurs twice |
+| A `sole` quote is rewritten in place, and new text repeats the quote and one clip | Unresolved | That clip now occurs twice |
 | Another document is inserted or reordered, or markup changes without changing indexed text | Saved range in the original root | Stable key and unchanged normalised text |
 
 For any other capture-time occurrence that survives a single contiguous edit
@@ -148,8 +148,8 @@ once now is usually the same passage, but a short one such as `prints` can be
 deleted and turn up in another sentence. The quote alone therefore never
 relocates an anchor. One intact clip is required, and capture withholds `sole`
 where that clip would prove little: beside text another row repeats (`… sign-off
-by the lead engineer goes to` Ana), or a short value at the root's edge
-(`Contact: Ana` on the last line). There is no separate minimum quote length.
+by the lead engineer goes to` Ana), or a short value beside the root's edge
+(`Contact: Ana.` on the last line). There is no separate minimum quote length.
 An edit that leaves the quote alone cannot misdirect it, since any other copy
 is a second occurrence. The clip has to be the only copy at resolve time too, or
 new text repeating it would take the place of a passage rewritten where it stood.
@@ -441,7 +441,7 @@ The owner-approved cap is 51,642 B, a 1,000 B margin within the 60,000 B ceiling
 | `review.css` | 5,107 | Review pair at most 10,000 B |
 | `review.js` | 347 | Review pair at most 10,000 B |
 | `card.css` | 487 | 600 B |
-| `anchors.js`, new | 16,960 | 17,000 B. DOM index, resolver, selection toolbar and jump |
+| `anchors.js`, new | 16,978 | 17,000 B. DOM index, resolver, selection toolbar and jump |
 | `anno-anchors.js`, new | 5,486 | 6,500 B. Annotation painting, replay and popup restoration |
 | `cite-editor.js`, new | 8,055 | 9,000 B. Form targeting, plain-token insertion, draft reconciliation and saved links |
 | `cite-chips.js`, new | 6,875 | 8,000 B. The inline editor and chip dialogue |

@@ -41,15 +41,15 @@ const Anchors = (() => {
     const a = Math.max(0, start - CLIP), b = Math.min(s.length, end + CLIP);
     return [s.slice(a + !boundary(s, a), start), s.slice(end, b - !boundary(s, b))];
   }
-  // One clip relocates a sole quote, so it must name one place, then and now: a
-  // full clip occurs once, a shorter one reaches the root's edge.
-  const names = (s, c, q) => c.length + q.length >= CLIP && (c.length < CLIP - 1 || s.indexOf(c) === s.lastIndexOf(c));
+  // One clip relocates a sole quote, so it must occur once, then and now. An empty
+  // one is no evidence, and a short one needs the quote to make up a full clip.
+  const names = (s, c, q) => c.length + q.length >= CLIP && s.indexOf(c) === s.lastIndexOf(c);
   function capture(doc, s, start, end, section, revision = rev(s)) {
     if (end - start > MAX) return null;
     const exact = s.slice(start, end), [prefix, suffix] = clips(s, start, end);
     const a = {v: 1, doc, rev: revision, section: short(normalise(section), 256), start, end, exact, prefix, suffix, apart: true};
     if (!valid(a)) return null;
-    let sole = names(s, prefix, exact) && names(s, suffix, exact);
+    let sole = (!prefix || names(s, prefix, exact)) && (!suffix || names(s, suffix, exact));
     for (const i of matches(s, exact)) {
       if (i === start) continue;
       sole = false;

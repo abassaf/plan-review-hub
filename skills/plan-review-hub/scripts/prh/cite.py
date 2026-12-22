@@ -11,8 +11,8 @@ CITATION_RULES = (
     "Resolve each anchor in its named document. Use start/end only after verifying an identical "
     "normalised rendered-text rev and matching the quote and both clips. For a changed or unverified rev, "
     "require apart=true, one full exact match with both saved clips, and every other occurrence to differ "
-    "on both sides. With sole=true, the quote's only occurrence also counts if either saved clip matches in "
-    "full, unless that clip has 31 or more UTF-16 units and occurs again. Otherwise mark the location unresolved and keep the saved quote as context."
+    "on both sides. With sole=true, the quote's only occurrence also counts if either saved clip is not empty, "
+    "matches in full and occurs once. Otherwise mark the location unresolved and keep the saved quote as context."
 )
 
 

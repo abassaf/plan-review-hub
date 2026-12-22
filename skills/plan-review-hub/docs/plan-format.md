@@ -620,8 +620,8 @@ enough to find it again.
 Use offsets only on the matching snapshot, after checking the quote and
 clips. On a changed snapshot, require `apart: true`, one occurrence matching
 both clips and every other occurrence differing on both sides. With
-`sole: true`, the quote's only occurrence also counts if either clip matches,
-unless that clip has 31 or more units and occurs again in the document. When
+`sole: true`, the quote's only occurrence also counts if either clip is not
+empty, matches and occurs once in the document. When
 the evidence cannot establish a passage, keep the saved quote as context
 and leave the location unresolved. See [the v1 index and resolver](../references/cite-design.md#anchor-v1-and-resolution).
 
