@@ -144,6 +144,11 @@ test('a sole quote stays unresolved once its own passage may be gone', () => {
   // a second copy beside the first
   assert.equal(A.resolve(s.replace('for the', 'and prints for the'), a), null);
   assert.equal(A.resolve(s + ' It then prints a receipt for the reviewer to keep.', a), null);
+  // rewritten in place, with the words before it repeated around the same value elsewhere
+  const lead = ' sign-off by the lead engineer goes to ', said = who => 'Staging' + lead + who + '. Tell the staging team when it is done.';
+  const ana = take(said('Ana'), 'Ana');
+  assert.equal(ana.sole, true);
+  assert.equal(A.resolve(said('Ben') + ' Production' + lead + 'Ana. Tell the release team on Friday.', ana), null);
   // no flag: a twin at capture, a clip another row repeats, a short value on the last line
   assert.equal('sole' in take(s + ' It prints.', 'prints'), false);
   const row = (n, who) => n + ' sign-off by the lead engineer goes to ' + who + '. ';
