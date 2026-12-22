@@ -177,6 +177,14 @@ class ViewsTests(ReviewPageCase):
         ra = re.findall(r"<div class='rs ra'([^>]*)>", page)[1]
         self.assertIn(CODE_GOLDEN.format(rb=rb, ra=ra), page)
 
+    def test_an_escaped_pipe_shows_as_a_pipe_in_a_table_cell(self):
+        table = "| A | B |\n|---|---|\n| `a\\|b` | %s \\| done |\n"
+        for before, after, status in ((table % "open", table % "shut", "M"), (None, table % "shut", "A")):
+            with self.subTest(status=status):
+                section = self.section(self.page([self.entry("t.md", before, after, status=status)]), 1)
+                self.assertEqual(Roots(section).texts["ra"], ["ABa|bshut | done"])
+                self.assertNotIn("\\|", section)
+
     def test_words_come_from_the_engine_and_its_budget(self):
         # the renderer never word-diffs on its own: it draws diff_markdown's words,
         # compared as the reader sees them (here, without the ** markers)

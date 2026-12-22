@@ -617,6 +617,13 @@ class MarkdownGoldens(ProjectCase):
                    "<tr><td>1</td><td><strong>2</strong></td></tr>"
                    "<tr><td>&lt;x&gt;</td><td></td></tr></tbody></table>")
 
+    def test_table_escaped_pipe(self):
+        # GFM: \| is a pipe in the cell, in code spans too; a pipe with no backslash splits
+        self.check("| A\\|B | C |\n|---|---|\n| \"open\" \\| \"done\" | `a\\|b` |\n| x | y \\||\n| z \\|",
+                   "<table class='md-table'><thead><tr><th>A|B</th><th>C</th></tr></thead><tbody>"
+                   "<tr><td>&quot;open&quot; | &quot;done&quot;</td><td><code>a|b</code></td></tr>"
+                   "<tr><td>x</td><td>y |</td></tr><tr><td>z |</td></tr></tbody></table>")
+
     def test_blockquote_nests_blocks(self):
         self.check("> quoted\n> prose\n>\n> - item",
                    "<blockquote class='md-quote'><p>quoted prose</p>\n"

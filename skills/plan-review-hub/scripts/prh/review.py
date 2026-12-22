@@ -567,7 +567,8 @@ def _html(b, budget):
     if "_html" not in b:
         row = b["type"] == "table_row"
         budget.charge(_BLOCK + _TEXT * len(b["content"]) + (_CELL * len(b["cells"]) if row else 0))
-        b["_html"] = [_md(c, budget) for c in b["cells"]] if row else [_inline(b, budget)]
+        # "\|" in a cell is a pipe, as the plan page shows it
+        b["_html"] = [_md(c.replace("\\|", "|"), budget) for c in b["cells"]] if row else [_inline(b, budget)]
     return b["_html"]
 
 
