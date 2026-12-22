@@ -152,9 +152,6 @@ if (form && !form.notes.matches(':disabled')) {
     form.querySelectorAll('textarea[name^="decnote__"]').forEach(t => { if (t.value.trim()) v.decisionNotes[t.name.slice(9)] = t.value; });
     return citeValues?.(v) || v;
   };
-  // WebKit has by now put back what was typed here: sync.js weighs it against the stored draft
-  var typed = values();
-  form.reset();
   const decs = form.querySelectorAll('.dec'), warn = byId('dec-warn');
   const tally = () => {
     let n = 0;
@@ -165,8 +162,9 @@ if (form && !form.notes.matches(':disabled')) {
     warn.textContent = n + ' decision' + (n > 1 ? 's' : '') + ' unanswered. You can still submit.';
   };
   if (decs.length) form.onchange = tally, tally();
+  // differs from the page as sent
+  var typed = () => [...form.elements].some(f => f.value !== (f.defaultValue ?? f.value) || f.checked !== f.defaultChecked);
   var saved = JSON.stringify(values()), busy = false;
-  if (JSON.stringify(typed) === saved) typed = 0;
   unsent.push(() => busy || JSON.stringify(values()) !== saved);
   var lock = on => { for (const f of form.elements) f.disabled = on; citeLock?.(on); };
   const freeze = on => { busy = on; lock(on); };

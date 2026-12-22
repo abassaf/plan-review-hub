@@ -8,7 +8,7 @@ const OTHER = 'this page is from a different hub', CANT = 'this browser could no
 const kept = new Map(), mem = new Map(), at = new Map(), q = new Map(), done = new Set(), es = () => [...q.values()];
 const tiny = one('.toast small'), stack = one('.toasts') || BODY.appendChild(el('div', 'toasts'));
 const forget0 = forget, draw = render, evaluate = evaluateSelection;
-let hold, going, ready, settled, stale, fall, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
+let hold, going, ready, stale, fall, sig, drawn, timer, keep, epoch = 0, pass = 0, next = 0, wait = 0, lostN = 0, state = '';
 
 const J = JSON.stringify;
 const raw = k => { try { const v = sessionStorage.getItem(k); if (v === null || v.trim) return v; } catch {} };
@@ -175,8 +175,6 @@ const paint = () => {
 const card = (...parts) => { const c = el('div', 'popover toast'); c.role = 'status'; c.append(...parts); return c; };
 const says = el('span'), live = card(says);
 const banner = () => {
-  // the browser keeps the form only while storage does not
-  if (settled) form.autocomplete = mem.has(D) || mem.has('lost:' + at.get(D)) ? 'on' : 'off';
   const n = q.size, bad = es().filter(e => kept.has('e:' + e.cid)).length, far = es().find(e => e.b.page !== PAGE);
   const stop = kept.has('pause'), gone = lost(), ch = x => x + ' change' + (x > 1 ? 's' : '');
   let text = !n ? '' : stop ? ch(n) + ' not sent: ' + OTHER + '. Kept in this tab'
@@ -254,56 +252,52 @@ for (const k of [D, P, E]) { const v = raw(K + k); at.set(k, v ?? null); if (v) 
 drain();
 
 if (form) {
-  const submit = form.onsubmit;
+  const submit = form.onsubmit, rec = kept.get(D), d = parse(D);
   // shown: the saved review's rev; main moves the form's own on a conflict
-  let shown = form.rev.value, base, text;
-  const {fill} = CiteEditor;
+  let shown = form.rev.value, base = d ? d.base : shown;
+  // text: the form as filled or typed in here; early: as typed before that
+  const now = () => J(values()), fill = (...a) => { CiteEditor.fill(...a); text = now(); };
+  let text, early = !d && typed() && now();
+  // put back with the form
+  const mark = () => { text = now(); draftStored.value = +!(mem.has(D) || mem.has('lost:' + at.get(D)) || text === early); };
   // base: the saved review the text was written against
   keep = () => {
     if (form.notes.disabled) return;
     if (!receipt.matches('.err')) say('');
-    const v = values();
-    text = J(v);
-    text === saved ? del(D) && (base = shown) : put(D, J({v, base, t: typedAt.value = Date.now()}));
+    now() === saved ? del(D) && (base = shown) : put(D, J({v: values(), base, t: Date.now()}));
+    mark();
   };
   form.addEventListener('input', keep);
   form.onsubmit = e => {
     keep();
-    submit(e)?.then(why => { if (!why) base = shown = form.rev.value, del(D); });
+    submit(e)?.then(why => { if (!why) base = shown = form.rev.value, early = 0, del(D), mark(); });
   };
-  // v: text only the browser kept. The later of it and a stored draft is the draft; the other is set aside
-  const open = v => {
-    let rec = kept.get(D), d = parse(D);
-    base = d ? d.base : shown;
-    text = J(v);
-    if (v && text !== saved && text !== J(d?.v)) {
-      const r = {v, base, t: +typedAt.value}, old = d?.t > r.t ? r : d;
-      if (old) put('lost:' + old.t, J(old));
-      if (old !== r) put(D, rec = J(d = r));
+  try {
+    const at = new Date(d.t).toTimeString().slice(0, 5);
+    // only the record the button was drawn for
+    const drop = () => kept.get(D) === rec && del(D) ? (base = shown, lock(false), fill(JSON.parse(saved)), say('')) : receipt.append(' Not discarded: ' + CANT);
+    if (J(d.v) === saved) del(D);
+    else if (base === shown) fill(d.v), say('', 'Unsent draft from ' + at + ' restored. ', btn('Discard draft', MINOR, drop));
+    else {
+      lock(true);
+      say(' err', 'You have an unsent draft from ' + at + ', written before the review shown here was saved. ',
+        btn('Show my draft', 'btn btn-sm', () => {
+          lock(false); fill(d.v, true); say('');
+          button.textContent = 'Replace the saved review';
+        }), ' ', btn('Discard the draft from ' + at, MINOR, drop));
     }
-    try {
-      const at = new Date(d.t).toTimeString().slice(0, 5);
-      // only the record the button was drawn for
-      const drop = () => kept.get(D) === rec && del(D) ? (base = shown, lock(false), fill(JSON.parse(saved)), say('')) : receipt.append(' Not discarded: ' + CANT);
-      if (J(d.v) === saved) del(D);
-      else if (base === shown) fill(d.v), say('', 'Unsent draft from ' + at + ' restored. ', btn('Discard draft', MINOR, drop));
-      else {
-        fill(JSON.parse(saved)); lock(true);
-        say(' err', 'You have an unsent draft from ' + at + ', written before the review shown here was saved. ',
-          btn('Show my draft', 'btn btn-sm', () => {
-            lock(false); fill(d.v, true); say('');
-            button.textContent = 'Replace the saved review';
-          }), ' ', btn('Discard the draft from ' + at, MINOR, drop));
-      }
-    } catch {}
-    text = J(values());
+  } catch {}
+  text = now();
+  // Chromium puts the form back as it was left, before pageshow
+  const check = e => {
+    const end = e.type === 'pageshow';
+    if (!end && doc.readyState === 'complete' || !own(D)) return;
+    if (now() === text) end && mark();
+    else if (draftStored.value > 0) fill(JSON.parse(text)), form.rev.value = shown;
+    else kept.has(D) && put('lost:' + stamp(), kept.get(D)), keep();
   };
-  open(typed && {...JSON.parse(saved), ...typed});
-  // when Chromium has put it back
-  addEventListener('pageshow', () => {
-    J(values()) === text || open(values());
-    settled = 1; banner();
-  }, {once: true});
+  on('keydown', check, true); on('pointerdown', check, true);
+  addEventListener('pageshow', check, {once: true});
 }
 
 // once the notes are in: the popup and the editors, as stored
