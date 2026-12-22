@@ -694,11 +694,10 @@ def md_to_html(text, quotes=0):
         # GFM table: header row | separator row | data rows
         if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
             def split_row(r):  # as GFM: "\|" is a pipe in the cell, in code too
-                row = r.strip().lstrip("|")
-                cells = row.rstrip("|")
-                if cells.endswith("\\") and cells != row:
-                    cells += "|"  # that pipe is escaped, so it does not close the row
-                return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", cells)]
+                cells = re.split(r"(?<!\\)\|", r.strip()[1:])
+                if len(cells) > 1 and not cells[-1]:
+                    cells.pop()  # after the closing pipe
+                return [c.strip().replace("\\|", "|") for c in cells]
             headers = split_row(lines[i])
             i += 2  # skip header + separator
             cells = []
