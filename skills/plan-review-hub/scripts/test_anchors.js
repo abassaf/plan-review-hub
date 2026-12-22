@@ -42,6 +42,12 @@ test('anchor contract enforces UTF-16, clipped headings and the full limit', () 
   assert.equal(A.normalise('\u0085a\u001c\ufeff\u200b\u0085'), 'a\u001c\ufeff\u200b');
 });
 
+test('clips and a clipped heading never split a surrogate pair', () => {
+  const a = A.capture(key, '😀'.repeat(20) + 'aquoteb' + '😀'.repeat(20), 41, 46, '😀'.repeat(200));
+  assert.deepEqual([a.prefix, a.suffix], ['😀'.repeat(15) + 'a', 'b' + '😀'.repeat(15)]);
+  assert.equal(a.section, '😀'.repeat(127) + '…');
+});
+
 test('a token offset counts astral characters and lone surrogates in plain notes', () => {
   const text = '😀\ud800[label\\[a\\]](#cite=c1)';
   assert.deepEqual([...A.tokens(text)].map(x => [x.id, x.at]), [['c1', 3]]);
