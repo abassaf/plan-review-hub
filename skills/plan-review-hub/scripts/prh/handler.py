@@ -80,7 +80,8 @@ def _check_auth(handler):
 
 def _token_cookie(handler, tok):
     """Return a Set-Cookie header value for the token."""
-    cookie = f"{COOKIE_NAME}={cookie_value(tok)}; Path=/; HttpOnly; SameSite=Strict"
+    cookie = (f"{COOKIE_NAME}={cookie_value(tok)}; Path=/; HttpOnly; SameSite=Strict; "
+              "Max-Age=7776000")  # 90 days: it outlasts the browser, not a new token
     proto = handler.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
     return cookie + "; Secure" if proto == "https" else cookie
 

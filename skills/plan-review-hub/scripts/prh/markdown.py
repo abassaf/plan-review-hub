@@ -591,7 +591,6 @@ def md_to_html(text, quotes=0):
     is_table_row = lambda s: s.strip().startswith("|") and s.strip().endswith("|")
     is_table_sep = lambda s: bool(_TABLE_SEP.match(s))
     is_hr = lambda s: bool(_HR.match(s))
-    # GFM table support — see references/provider-notes.md (GitHub Copilot CLI section)
 
     def block_starts(raw_line):
         cs = raw_line.strip()

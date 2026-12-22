@@ -133,7 +133,9 @@ run `cloudflared tunnel delete <tunnel>`, then delete the Access application.
 
 ## Phone checklist
 
-1. Open the token link once. A cookie keeps that browser signed in.
+1. Open the token link once. A cookie keeps that browser signed in for 90 days, or until
+   the token changes. The token stays on that device for that long, so don't open the link
+   on a shared one.
 2. Check that the token has gone from the address bar. If you tapped the link
    inside a web page (webmail, a web chat) and see "401", tap **Continue to the
    hub** on that page.

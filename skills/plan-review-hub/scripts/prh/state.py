@@ -200,7 +200,7 @@ _progress_lock = threading.Lock()
 
 
 # Implementation has begun — do not overwrite these with a pure review verdict.
-_IMPLEMENTATION_STATES = frozenset({"in_progress", "done", "done_merged"})
+_IMPLEMENTATION_STATES = frozenset({"in_progress", "ready_to_ship", "blocked", "done", "done_merged"})
 _VERDICT_LABELS = {
     "approve":              "Approve",
     "approve_with_changes": "Approve with changes",
@@ -223,7 +223,7 @@ def write_progress(progress):
 def apply_verdict_to_progress(plan_id, verdict):
     """Mirror a submitted verdict into progress.json so the hub badge updates.
 
-    If implementation has already started (in_progress / done / done_merged), keep
+    If implementation has already started (_IMPLEMENTATION_STATES), keep
     that state and only record the last verdict. Otherwise set state/label to the
     verdict (including when a prior not_started entry would have hidden the chip).
     """

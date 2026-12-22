@@ -156,8 +156,10 @@ and dark themes. Two kinds of line draw one, each on a line of its own:
 
 - `![alt](/hub-assets/name.svg?inline)`, a file in the shared `assets/` folder.
 - Raw HTML: `<svg …>…</svg>`, or `<figure>` holding one and, after it, an optional
-  `<figcaption>`, all on one line. The figure's own attributes are dropped and the caption
-  keeps only the tags allowed in inline HTML (above).
+  `<figcaption>`. The figure's own attributes are dropped and the caption keeps only the
+  tags allowed in inline HTML (above).
+
+An inline SVG figure must be on a single line, a bare `<svg>` or a `<figure>` alike.
 
 The SVG is rebuilt from an allowlist of shape, text and presentation elements and
 attributes. Scripts, event handlers, `<foreignObject>`, links and images go, ids are
@@ -633,14 +635,16 @@ Location: `<stateDir>/progress.json`
 
 On `POST /submit`, the server mirrors the reviewer's verdict into this file so the hub
 index badge updates immediately (`state` / `label` become `approve`, `approve_with_changes`,
-`hold`, or `reject`). If the plan is already `in_progress` / `done` / `done_merged`, that
-implementation state is preserved and only a `verdict` field is recorded.
+`hold`, or `reject`). If the plan is already `in_progress` / `ready_to_ship` / `blocked` /
+`done` / `done_merged`, that implementation state is preserved and only a `verdict` field is
+recorded.
 
 ```jsonc
 {
   "api-versioning": {
     // State — review: "approve" | "approve_with_changes" | "hold" | "reject"
-    //         implement: "not_started" | "in_progress" | "done" | "done_merged"
+    //         implement: "not_started" | "in_progress" | "ready_to_ship" | "blocked"
+    //                    | "done" | "done_merged"
     "state":  "in_progress",
     "label":  "In progress",            // display label shown on the hub
     "branch": "feat/api-versioning",    // the worktree branch

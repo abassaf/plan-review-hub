@@ -120,12 +120,24 @@ def chip(cls, label):
     return f"<span class='chip {html.escape(cls)}'>{html.escape(label)}</span>"
 
 
+def progress_chip(pr):
+    """(class, text) of a progress entry's badge. A state with no badge of its own
+    (ready_to_ship, blocked, planned ...) shows the entry's label, or else its name.
+    A verdict's name as the label is the review mirror's leftover, not the state's."""
+    state = pr.get("state") or "not_started"
+    if state in PROGRESS_STATE_CHIP:
+        return PROGRESS_STATE_CHIP[state]
+    label = pr.get("label")
+    if not label or label in [text for _, text in VERDICT_CHIP.values()]:
+        label = state
+    return "chip-none", str(label)
+
+
 def render_progress_card(plan_id, progress):
     pr = progress.get(plan_id)
     if not pr:
         return ""
-    state = pr.get("state", "not_started")
-    chip_cls, chip_label = PROGRESS_STATE_CHIP.get(state, ("chip-none", state))
+    chip_cls, chip_label = progress_chip(pr)
     done_items = pr.get("done", [])
     rem_items = pr.get("remaining", [])
     branch = html.escape(pr.get("branch", ""))

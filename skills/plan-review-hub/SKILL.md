@@ -33,6 +33,7 @@ existing set of changes):
 5. Populate `decisions` in `plan.json` for any fork-in-the-road choices the reviewer must make.
 6. If a decision is about **what the UI looks like**, attach a mockup to each option so the
    reviewer compares designs instead of descriptions — see §8.
+7. An inline SVG figure in a plan document (`<svg>` or `<figure>`) must be on a single line.
 
 **From OpenSpec changes (auto-detected):**
 If `openspec/changes/` exists and no `plans/` directory is present, the hub auto-detects
@@ -267,6 +268,8 @@ As each implementation agent completes phases, update `.planning-hub/progress.js
 
 States: `not_started` | `in_progress` | `done` (extend with project-specific states as
 needed, e.g. `planned`, `ready_to_ship`, `blocked` — each mapped to a status badge).
+`ready_to_ship` and `blocked` count as in progress and show their `label`, so set it when
+you change `state`.
 
 The hub reflects this live — the hub index shows a progress chip per plan, and each plan
 page shows a "Completed / Remaining" card. The reviewer can watch progress through the
@@ -275,9 +278,9 @@ link from `hubctl url`.
 ### Keep the hub current — update it after EVERY status change (not just at the end)
 
 The hub is the reviewer's single source of truth, so it must never drift from reality.
-**Whenever a plan's real state changes, immediately update its entry on the hub and
-restart the server** — treat this as part of the action, not an afterthought. Update on
-each of these transitions:
+**Whenever a plan's real state changes, immediately update its entry on the hub** — treat
+this as part of the action, not an afterthought. The hub reads plan and progress files on
+every request, so no restart is needed. Update on each of these transitions:
 
 - **approved** → reflect the verdict/decisions the reviewer submitted
 - **work started** → flip the plan from its `backlogged`/`planned`/`not_started` state to
@@ -294,8 +297,9 @@ each of these transitions:
 - **plan fully fleshed out** (design + spec written) → e.g. a `planned` state
 
 Also surface each plan's **open decisions** on its page (don't leave the decisions block
-empty) so the reviewer always has something actionable. After any edit: re-run the
-server's syntax check, `hubctl restart`, and verify the index + the affected plan page render.
+empty) so the reviewer always has something actionable. After any edit, verify that the index
+and the affected plan page render. After a change to the hub's code, also re-run the server's
+syntax check and `hubctl restart`.
 
 If you find yourself reporting progress to the user without having updated the hub, that's
 the signal you've drifted — update the hub first, then report.

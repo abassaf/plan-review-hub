@@ -19,7 +19,8 @@ from .mockups import render_mock_frame, render_mockups_card
 from .review import (file_entries, generation as review_generation, review_status, revision_fields,
                      section as review_section, tick as review_tick)
 from .shell import (PROGRESS_STATE_CHIP, STATE_UNAVAILABLE, VERDICT_CHIP, chip, crumbs, hub_crumbs,
-                    icon, page_hub_id, page_shell, render_progress_card)
+                    icon, page_hub_id, page_shell, progress_chip,
+                    render_progress_card)
 from .state import (_IMPLEMENTATION_STATES, get_feedback, get_progress, load_annotations,
                     load_removed, review_rev)
 
@@ -38,7 +39,7 @@ def _filter_of(pr, verdict):
     state = (pr or {}).get("state")
     if state in ("done", "done_merged"):
         return "done"
-    return "progress" if state == "in_progress" else _VERDICT_FILTER.get(verdict, "needs")
+    return "progress" if state in _IMPLEMENTATION_STATES else _VERDICT_FILTER.get(verdict, "needs")
 
 
 def _count(n, word):
@@ -110,9 +111,7 @@ def render_index(plans, theme_css, segments=()):
         pr = progress.get(key)
         state = (pr or {}).get("state") or "not_started"
         if pr and state in _IMPLEMENTATION_STATES:
-            pcls, plabel = PROGRESS_STATE_CHIP.get(state, ("chip-none", state))
-            if pr.get("label") and state not in PROGRESS_STATE_CHIP:
-                plabel = pr["label"]
+            pcls, plabel = progress_chip(pr)
             ndone = len(pr.get("done", []))
             nrem = len(pr.get("remaining", []))
             sub = f"{ndone} done · {nrem} remaining" if pr.get("done") else (f"{nrem} steps" if nrem else "")
