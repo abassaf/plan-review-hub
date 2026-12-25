@@ -59,7 +59,7 @@
     const c = item.srckey && one('[data-srckey="' + CSS.escape(item.srckey) + '"]'), q = (item._cut ? item.text : item.selection) || '';
     const rows = c ? [...c.querySelectorAll('tr > template[data-v1]')] : [], txt = c && textOf(c);
     let old = '', last = 0, gs = item.gstart, ge = item.gend, shift = 0;
-    if (!rows.length || gs != null && txt.substring(gs, ge) === q) return item;
+    if (!rows.length) return item;
     const parts = rows.map(t => {
       const tr = t.parentElement, ns = offsetOf(c, tr, 0), ne = ns + tr.textContent.length;
       old += txt.slice(last, ns);
@@ -67,7 +67,11 @@
       return [old.length, (old += t.content.textContent).length, ns, ne, tr.textContent];
     });
     old += txt.slice(last);
-    if (gs == null || old.substring(gs, ge) !== q) ge = (gs = q ? old.indexOf(q) : -1) + q.length;
+    if (gs == null || old.substring(gs, ge) !== q) {
+      // saved as shown now, or edited since
+      if (gs != null && txt.substring(gs, ge) === q) return item;
+      ge = (gs = q ? old.indexOf(q) : -1) + q.length;
+    }
     if (gs < 0) return item;
     for (const [os, oe, ns, ne, now] of parts) {
       const i = now.indexOf(q);

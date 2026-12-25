@@ -29,6 +29,10 @@ from outbox_smoke import Gate, Hub
 FIXTURE = Path(__file__).resolve().parents[2] / "skills/plan-review-hub/scripts/testdata/table_pipes_8b6ca16.json"
 DOC = (
     "# Plan\n\nIntro paragraph.\n\n"
+    # at the offsets main saved for the second ok, head's text has the first (review of #88)
+    "|Env|Action|State|\n|---|---|---|\n"
+    "|Ship| wait \\| stay \\| go | ok |\n"
+    "|ok| ship it | no |\n\n"
     "|Env|Action|\n|---|---|\n"
     "|Prod| Before making any further changes \\| hold \\| until the last check has finished |\n"
     "|Test| Before making any further changes \\ [hold](a\\|b) \\ until the last check has finished |\n"
@@ -54,6 +58,7 @@ NOTES = (
     ("test hold, no anchor", ["Test", "hold", 0], False),
     ("dup last z, no anchor", ["Dup", "z", 1], False),
     ("lock into the next row, no anchor", [["Lock", "shut", 0], ["shutshut", "shut", 0]], False),
+    ("ok row, no anchor", ["ok", "ok", 0], False),
 )
 # Where head paints each, saved and after the edit: [row, text, the words after it in its
 # row]. None is Text changed: main painted these, but their words are not shown now, or
@@ -70,6 +75,7 @@ HEAD = {
     "test hold, no anchor": [["Test", "hold", REST], ["Prod", "hold", REST]],
     "dup last z, no anchor": [None] * 2,
     "lock into the next row, no anchor": [None] * 2,
+    "ok row, no anchor": [["ok", "ok", "shipitno"], ["Ship", "ok", ""]],
 }
 
 

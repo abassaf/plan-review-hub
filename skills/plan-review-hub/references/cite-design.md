@@ -159,7 +159,9 @@ changes the index text of a row with `\|`, so it is a new index algorithm:
   each of these rows from its template. A match outside them is shown where it is.
   A match inside one row is shown only if its quote occurs exactly once in
   that row's text now; otherwise, or when the match crosses a row's edge, it is
-  **Text changed**.
+  **Text changed**. One case is not caught: a quote on text that main showed in a
+  link it could not render (its URL held `\|`) is shown on the one copy of that
+  text in the row now, which may be the link's label.
 - A note with no anchor keeps its offsets in main's flat text. On such a page
   they are checked against that text first and moved the same way; after an
   edit, main's first-copy rule runs on main's text.

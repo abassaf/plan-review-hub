@@ -1,25 +1,25 @@
 {
   "main": "8b6ca16",
-  "doc": "# Plan\n\nIntro paragraph.\n\n|Env|Action|\n|---|---|\n|Prod| Before making any further changes \\| hold \\| until the last check has finished |\n|Test| Before making any further changes \\ [hold](a\\|b) \\ until the last check has finished |\n|Dup| q \\| z | z |\n|Gate| open |\n|open open| x \\| y |\n|Lock| shut |\n|shutshut| m \\| n |\n\nAfter the table.\n",
+  "doc": "# Plan\n\nIntro paragraph.\n\n|Env|Action|State|\n|---|---|---|\n|Ship| wait \\| stay \\| go | ok |\n|ok| ship it | no |\n\n|Env|Action|\n|---|---|\n|Prod| Before making any further changes \\| hold \\| until the last check has finished |\n|Test| Before making any further changes \\ [hold](a\\|b) \\ until the last check has finished |\n|Dup| q \\| z | z |\n|Gate| open |\n|open open| x \\| y |\n|Lock| shut |\n|shutshut| m \\| n |\n\nAfter the table.\n",
   "edit": "A paragraph added above the plan after the notes were saved.\n\n",
   "items": [
     {
-      "id": "fb_566b355a9fdf96c0353cce68",
+      "id": "fb_b897e2f2cf4961a91f10bcef",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "Alpha plan",
-      "gstart": 71,
-      "gend": 75,
+      "gstart": 117,
+      "gend": 121,
       "selection": "hold",
       "text": "prod hold",
-      "ts": "2026-12-25 16:47:14",
+      "ts": "2026-12-25 17:41:12",
       "anchor": {
         "v": 1,
         "doc": "md:a.md",
-        "rev": "284:ae27a177931279b5",
+        "rev": "340:dc83af59ae0065f3",
         "section": "Plan",
-        "start": 74,
-        "end": 78,
+        "start": 130,
+        "end": 134,
         "exact": "hold",
         "prefix": "re making any further changes \\ ",
         "suffix": " \\ until the last check has fini",
@@ -27,22 +27,22 @@
       }
     },
     {
-      "id": "fb_65e59c41a71175bef655e48a",
+      "id": "fb_2a40242f96cc6a3da17f4bc2",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "Alpha plan",
-      "gstart": 164,
-      "gend": 184,
+      "gstart": 210,
+      "gend": 230,
       "selection": "until the last check",
       "text": "test until",
-      "ts": "2026-12-25 16:47:14",
+      "ts": "2026-12-25 17:41:12",
       "anchor": {
         "v": 1,
         "doc": "md:a.md",
-        "rev": "284:ae27a177931279b5",
+        "rev": "340:dc83af59ae0065f3",
         "section": "Plan",
-        "start": 171,
-        "end": 191,
+        "start": 227,
+        "end": 247,
         "exact": "until the last check",
         "prefix": "urther changes \\ [hold](a\\ b) \\ ",
         "suffix": " has finished Dup q \\ z z Gate o",
@@ -50,22 +50,22 @@
       }
     },
     {
-      "id": "fb_9bb2c71324303049890b8fdf",
+      "id": "fb_de1062757976b918679a0107",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "Alpha plan",
-      "gstart": 247,
-      "gend": 263,
+      "gstart": 293,
+      "gend": 309,
       "selection": "After the table.",
       "text": "after",
-      "ts": "2026-12-25 16:47:14",
+      "ts": "2026-12-25 17:41:12",
       "anchor": {
         "v": 1,
         "doc": "md:a.md",
-        "rev": "284:ae27a177931279b5",
+        "rev": "340:dc83af59ae0065f3",
         "section": "Plan",
-        "start": 268,
-        "end": 284,
+        "start": 324,
+        "end": 340,
         "exact": "After the table.",
         "prefix": " x \\ y Lock shut shutshut m \\ n ",
         "suffix": "",
@@ -73,22 +73,22 @@
       }
     },
     {
-      "id": "fb_cd82e1774d230f6a5ae25f5b",
+      "id": "fb_81181ac51dc2bfb9518b0503",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "Alpha plan",
-      "gstart": 62,
-      "gend": 75,
+      "gstart": 108,
+      "gend": 121,
       "selection": "changes \\hold",
       "text": "prod across",
-      "ts": "2026-12-25 16:47:14",
+      "ts": "2026-12-25 17:41:12",
       "anchor": {
         "v": 1,
         "doc": "md:a.md",
-        "rev": "284:ae27a177931279b5",
+        "rev": "340:dc83af59ae0065f3",
         "section": "Plan",
-        "start": 64,
-        "end": 78,
+        "start": 120,
+        "end": 134,
         "exact": "changes \\ hold",
         "prefix": " Prod Before making any further ",
         "suffix": " \\ until the last check has fini",
@@ -96,22 +96,22 @@
       }
     },
     {
-      "id": "fb_89d18bc2e36e49b2ccb56790",
+      "id": "fb_b376b20473ddc5f3fa1ebdfd",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "Alpha plan",
-      "gstart": 204,
-      "gend": 205,
+      "gstart": 250,
+      "gend": 251,
       "selection": "z",
       "text": "dup last z",
-      "ts": "2026-12-25 16:47:14",
+      "ts": "2026-12-25 17:41:12",
       "anchor": {
         "v": 1,
         "doc": "md:a.md",
-        "rev": "284:ae27a177931279b5",
+        "rev": "340:dc83af59ae0065f3",
         "section": "Plan",
-        "start": 215,
-        "end": 216,
+        "start": 271,
+        "end": 272,
         "exact": "z",
         "prefix": "st check has finished Dup q \\ z ",
         "suffix": " Gate open open open x \\ y Lock ",
@@ -119,22 +119,22 @@
       }
     },
     {
-      "id": "fb_2e767a1633e6809ca3dec94e",
+      "id": "fb_3e9ff147e89bac923002a101",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "Alpha plan",
-      "gstart": 209,
-      "gend": 217,
+      "gstart": 255,
+      "gend": 263,
       "selection": "openopen",
       "text": "gate into the next row",
-      "ts": "2026-12-25 16:47:15",
+      "ts": "2026-12-25 17:41:13",
       "anchor": {
         "v": 1,
         "doc": "md:a.md",
-        "rev": "284:ae27a177931279b5",
+        "rev": "340:dc83af59ae0065f3",
         "section": "Plan",
-        "start": 222,
-        "end": 231,
+        "start": 278,
+        "end": 287,
         "exact": "open open",
         "prefix": "k has finished Dup q \\ z z Gate ",
         "suffix": " open x \\ y Lock shut shutshut m",
@@ -142,48 +142,59 @@
       }
     },
     {
-      "id": "fb_0d12a0b232c0",
+      "id": "fb_692940549b2a",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "",
-      "gstart": 71,
-      "gend": 75,
+      "gstart": 117,
+      "gend": 121,
       "selection": "hold",
       "text": "prod hold, no anchor",
-      "ts": "2026-12-25 16:47:15"
+      "ts": "2026-12-25 17:41:13"
     },
     {
-      "id": "fb_d00fed3ac792",
+      "id": "fb_687f4c1aa610",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "",
-      "gstart": 151,
-      "gend": 155,
+      "gstart": 197,
+      "gend": 201,
       "selection": "hold",
       "text": "test hold, no anchor",
-      "ts": "2026-12-25 16:47:15"
+      "ts": "2026-12-25 17:41:13"
     },
     {
-      "id": "fb_3e8c1de5faac",
+      "id": "fb_3da6f74f0b1c",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "",
-      "gstart": 204,
-      "gend": 205,
+      "gstart": 250,
+      "gend": 251,
       "selection": "z",
       "text": "dup last z, no anchor",
-      "ts": "2026-12-25 16:47:15"
+      "ts": "2026-12-25 17:41:13"
     },
     {
-      "id": "fb_dbc8d8bbc8c7",
+      "id": "fb_d91a7e20cfc4",
       "kind": "selection",
       "srckey": "alpha",
       "srclabel": "",
-      "gstart": 230,
-      "gend": 238,
+      "gstart": 276,
+      "gend": 284,
       "selection": "shutshut",
       "text": "lock into the next row, no anchor",
-      "ts": "2026-12-25 16:47:15"
+      "ts": "2026-12-25 17:41:13"
+    },
+    {
+      "id": "fb_0ccc83eb8b60",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "",
+      "gstart": 57,
+      "gend": 59,
+      "selection": "ok",
+      "text": "ok row, no anchor",
+      "ts": "2026-12-25 17:41:13"
     }
   ],
   "main_paints": {
@@ -237,6 +248,11 @@
         "several",
         "shutshut",
         "shutmn"
+      ],
+      "ok row, no anchor": [
+        "ok",
+        "ok",
+        "shipitno"
       ]
     },
     "edited": {
@@ -289,6 +305,11 @@
         "several",
         "shutshut",
         "shutmn"
+      ],
+      "ok row, no anchor": [
+        "Ship",
+        "ok",
+        ""
       ]
     }
   }
