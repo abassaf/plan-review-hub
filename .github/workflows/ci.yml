@@ -91,6 +91,8 @@ jobs:
           done
       - name: Cite and annotation ranges in both browsers
         run: python .github/scripts/cite_smoke.py
+      - name: Notes saved on main keep their table row (#86)
+        run: python .github/scripts/table_pipes_smoke.py
       - name: Read deleted review files on a phone
         run: python .github/scripts/review_deleted_smoke.py
 

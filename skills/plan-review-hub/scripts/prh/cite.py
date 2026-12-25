@@ -1,4 +1,4 @@
-"""Version 1 text-quote anchors and citation tokens."""
+"""Text-quote anchors (versions 1 and 2) and citation tokens."""
 import json
 import re
 
@@ -11,7 +11,9 @@ CITATION_RULES = (
     "Resolve each anchor in its named document. Use start/end only after verifying an identical "
     "normalised rendered-text rev and matching the quote and both clips. For a changed or unverified rev, "
     "require apart=true, one full exact match with both saved clips, and every other occurrence to differ "
-    "on both sides. Otherwise mark the location unresolved and keep the saved quote as context."
+    "on both sides. Otherwise mark the location unresolved and keep the saved quote as context. A v1 "
+    "anchor's text split table cells at every pipe: where its quote or clips meet a table row with an "
+    "escaped pipe (\\|), resolve it only within that row, or leave it unresolved."
 )
 
 
@@ -36,7 +38,7 @@ def integer(n, low, high):
 
 
 def valid_anchor(a):
-    if not isinstance(a, dict) or a.keys() != ANCHOR or not integer(a["v"], 1, 1):
+    if not isinstance(a, dict) or a.keys() != ANCHOR or not integer(a["v"], 1, 2):
         return False
     rev = a["rev"]
     if not isinstance(rev, str) or not re.fullmatch(r"[1-9][0-9]{0,8}:[0-9a-f]{16}", rev):

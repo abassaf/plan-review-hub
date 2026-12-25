@@ -53,8 +53,36 @@
     invalidate();
     if (!queued) { queued = true; queueMicrotask(repaint); }
   }
+  // A note with no anchor saved before #86 holds offsets in main's text, whose rows had
+  // main's cells: read it there first, then move it to the row's text now (null: not shown)
+  const flat = item => {
+    const c = item.srckey && one('[data-srckey="' + CSS.escape(item.srckey) + '"]'), q = (item._cut ? item.text : item.selection) || '';
+    const rows = c ? [...c.querySelectorAll('tr > template[data-v1]')] : [], txt = c && textOf(c);
+    let old = '', last = 0, gs = item.gstart, ge = item.gend, shift = 0;
+    if (!rows.length) return item;
+    const parts = rows.map(t => {
+      const tr = t.parentElement, ns = offsetOf(c, tr, 0), ne = ns + tr.textContent.length;
+      old += txt.slice(last, ns);
+      last = ne;
+      return [old.length, (old += t.content.textContent).length, ns, ne, tr.textContent];
+    });
+    old += txt.slice(last);
+    if (gs == null || old.substring(gs, ge) !== q) {
+      // saved as shown now, or edited since
+      if (gs != null && txt.substring(gs, ge) === q) return item;
+      ge = (gs = q ? old.indexOf(q) : -1) + q.length;
+    }
+    if (gs < 0) return item;
+    for (const [os, oe, ns, ne, now] of parts) {
+      const i = now.indexOf(q);
+      if (gs < oe && ge > os) return os <= gs && ge <= oe && i >= 0 && now.indexOf(q, i + 1) < 0 ? {...item, gstart: ns + i, gend: ns + i + q.length} : null;
+      if (oe <= gs) shift = ne - oe;
+    }
+    return {...item, gstart: gs + shift, gend: ge + shift};
+  };
   highlight = item => {
-    if (!anchored(item)) legacyHighlight(item);
+    const at = !anchored(item) && flat(item);
+    if (at) legacyHighlight(at);
     rebuild();
   };
   forget = id => { legacyForget(id); rebuild(); };
@@ -64,6 +92,8 @@
     if (anchored(item) && !locate(anchorOf(item))) row.append(el('div', 'anno-why', 'Text changed'));
     return row;
   };
+  // hub.js may have painted them in the text now, if the notes came first
+  if (one('tr > template[data-v1]')) for (const item of notes) if (!anchored(item)) { unwrap([...spans(item.id)]); highlight(item); }
   if (notes.some(anchored)) { rebuild(); render(); }
   CitePage.afterSpanPulse(rebuild);
   tip = e => {

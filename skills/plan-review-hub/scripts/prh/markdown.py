@@ -34,6 +34,8 @@ _MD_ITALIC = re.compile(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
 _MD_ABSOLUTE = re.compile(r"\[([^\]]+)\]\((https?://[^)\0]+)\)")
 _MD_RELATIVE = re.compile(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)")
 _MD_ANY_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+# a table row's cell borders, as GFM: a pipe not escaped by a backslash
+_CELL_PIPE = re.compile(r"(?<!\\)\|")
 _HELD = re.compile(r"\0(\d+)\0")  # a held item's placeholder
 
 
@@ -694,17 +696,31 @@ def md_to_html(text, quotes=0):
         # GFM table: header row | separator row | data rows
         if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
             def split_row(r):
-                return [c.strip() for c in r.strip().strip("|").split("|")]
-            headers = split_row(lines[i])
+                # as GFM: one pipe opens the row and one closes it, and "\|" is a pipe in
+                # its cell, in code too
+                cells = _CELL_PIPE.split(r.strip()[1:])  # compiled: no frame on the stack
+                if len(cells) > 1 and not cells[-1]:
+                    cells.pop()
+                cells = [c.strip().replace("\\|", "|") for c in cells]
+                # Anchors saved before (v 1) are found in the text of main's cells, split at
+                # every pipe. A row whose words that changes keeps main's cells too, in an inert
+                # template that is not shown and adds no text to the row (#86).
+                v1 = [c.strip() for c in r.strip().strip("|").split("|")]
+                return cells, v1 if [c for c in v1 if c] != [c for c in cells if c] else []
+            headers, was = split_row(lines[i])
             i += 2  # skip header + separator
             cells = []
             while i < n and is_table_row(lines[i]):
                 cells.append(split_row(lines[i]))
                 i += 1
+            # inline() as deep on the stack as on main, in every Python (test_nesting)
             thead = "".join(f"<th>{inline(h)}</th>" for h in headers)
+            if was:
+                thead += "<template data-v1>" + "".join(f"<th>{inline(h)}</th>" for h in was) + "</template>"
             tbody = "".join(
-                "<tr>" + "".join(f"<td>{inline(c)}</td>" for c in row) + "</tr>"
-                for row in cells
+                "<tr>" + "".join(f"<td>{inline(c)}</td>" for c in row) + ("<template data-v1>"
+                + "".join(f"<td>{inline(c)}</td>" for c in v1) + "</template>" if v1 else "") + "</tr>"
+                for row, v1 in cells
             )
             out.append(f"<table class='md-table'><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>")
             continue

@@ -142,6 +142,32 @@ Intro line that ends here.
 - Confirm the rollback plan with the on-call engineer
 ```
 
+## Anchor v2: table cells (#86)
+
+Plan Markdown first split a table row at every pipe, so `\|` ended a cell and a
+leading or trailing `||` lost its empty cell. Rows are now split as GFM. That
+changes the index text of a row with `\|`, so it is a new index algorithm:
+
+- The renderer ends each row whose non-empty cells changed with a
+  `<template data-v1>` holding the row's cells as main rendered them. A
+  template is inert: it is not shown and adds no text to the row, so the page
+  parses it and no script parses HTML. A row that only gains an empty edge cell
+  has the same text and no template.
+- A capture in a root with such a row is `"v": 2`, against the text as shown.
+  Every other capture stays `"v": 1`: there the two texts are the same.
+- A v1 anchor in such a root is resolved, as above, in the v1 index, which reads
+  each of these rows from its template. A match outside them is shown where it is.
+  A match inside one row is shown only if its quote occurs exactly once in
+  that row's text now; otherwise, or when the match crosses a row's edge, it is
+  **Text changed**. One case is not caught: a quote on text that main showed in a
+  link it could not render (its URL held `\|`) is shown on the one copy of that
+  text in the row now, which may be the link's label.
+- A note with no anchor keeps its offsets in main's flat text. On such a page
+  they are checked against that text first and moved the same way; after an
+  edit, main's first-copy rule runs on main's text.
+- Review diff views split cells as GFM already and keep `\|` as typed, so
+  their text, and every anchor on them, is unchanged.
+
 ## Capture and validation
 
 Use one v1 contract in JS capture, the JS validator and the Python validator,

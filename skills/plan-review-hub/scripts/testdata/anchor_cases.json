@@ -30,6 +30,20 @@
       "set": {"start": 1, "end": 6, "prefix": "ab"}
     },
     {
+      "name": "version 2: tables read as GFM cells (#86)",
+      "valid": true,
+      "set": {
+        "v": 2
+      }
+    },
+    {
+      "name": "no version 3",
+      "valid": false,
+      "set": {
+        "v": 3
+      }
+    },
+    {
       "name": "boolean version",
       "valid": false,
       "set": {

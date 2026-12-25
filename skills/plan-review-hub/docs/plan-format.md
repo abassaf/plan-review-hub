@@ -623,6 +623,14 @@ both clips and every other occurrence differing on both sides. When
 the evidence cannot establish a passage, keep the saved quote as context
 and leave the location unresolved. See [the v1 index and resolver](../references/cite-design.md#anchor-v1-and-resolution).
 
+A table cell shows `\|` as a pipe, and an empty first or last cell (`||`) keeps
+its place, as in GFM. Notes from before that were saved against the text with
+the cells split at every pipe. So on a page whose table has such a row, a new
+anchor has `"v": 2` (the cells as shown), and a `"v": 1` anchor is resolved in
+the old cells and then shown only where its quote is once in the same row now
+(see [anchor v2](../references/cite-design.md#anchor-v2-table-cells-86)). The
+review diff views keep a cell's `\|` as typed.
+
 `#cite=` names a saved review citation on that plan. A `#q=` link carries
 the quote and context in the fragment and uses the regular hub sign-in.
 Share it with people who may read that passage.
