@@ -1,0 +1,295 @@
+{
+  "main": "8b6ca16",
+  "doc": "# Plan\n\nIntro paragraph.\n\n|Env|Action|\n|---|---|\n|Prod| Before making any further changes \\| hold \\| until the last check has finished |\n|Test| Before making any further changes \\ [hold](a\\|b) \\ until the last check has finished |\n|Dup| q \\| z | z |\n|Gate| open |\n|open open| x \\| y |\n|Lock| shut |\n|shutshut| m \\| n |\n\nAfter the table.\n",
+  "edit": "A paragraph added above the plan after the notes were saved.\n\n",
+  "items": [
+    {
+      "id": "fb_566b355a9fdf96c0353cce68",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "Alpha plan",
+      "gstart": 71,
+      "gend": 75,
+      "selection": "hold",
+      "text": "prod hold",
+      "ts": "2026-12-25 16:47:14",
+      "anchor": {
+        "v": 1,
+        "doc": "md:a.md",
+        "rev": "284:ae27a177931279b5",
+        "section": "Plan",
+        "start": 74,
+        "end": 78,
+        "exact": "hold",
+        "prefix": "re making any further changes \\ ",
+        "suffix": " \\ until the last check has fini",
+        "apart": true
+      }
+    },
+    {
+      "id": "fb_65e59c41a71175bef655e48a",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "Alpha plan",
+      "gstart": 164,
+      "gend": 184,
+      "selection": "until the last check",
+      "text": "test until",
+      "ts": "2026-12-25 16:47:14",
+      "anchor": {
+        "v": 1,
+        "doc": "md:a.md",
+        "rev": "284:ae27a177931279b5",
+        "section": "Plan",
+        "start": 171,
+        "end": 191,
+        "exact": "until the last check",
+        "prefix": "urther changes \\ [hold](a\\ b) \\ ",
+        "suffix": " has finished Dup q \\ z z Gate o",
+        "apart": true
+      }
+    },
+    {
+      "id": "fb_9bb2c71324303049890b8fdf",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "Alpha plan",
+      "gstart": 247,
+      "gend": 263,
+      "selection": "After the table.",
+      "text": "after",
+      "ts": "2026-12-25 16:47:14",
+      "anchor": {
+        "v": 1,
+        "doc": "md:a.md",
+        "rev": "284:ae27a177931279b5",
+        "section": "Plan",
+        "start": 268,
+        "end": 284,
+        "exact": "After the table.",
+        "prefix": " x \\ y Lock shut shutshut m \\ n ",
+        "suffix": "",
+        "apart": true
+      }
+    },
+    {
+      "id": "fb_cd82e1774d230f6a5ae25f5b",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "Alpha plan",
+      "gstart": 62,
+      "gend": 75,
+      "selection": "changes \\hold",
+      "text": "prod across",
+      "ts": "2026-12-25 16:47:14",
+      "anchor": {
+        "v": 1,
+        "doc": "md:a.md",
+        "rev": "284:ae27a177931279b5",
+        "section": "Plan",
+        "start": 64,
+        "end": 78,
+        "exact": "changes \\ hold",
+        "prefix": " Prod Before making any further ",
+        "suffix": " \\ until the last check has fini",
+        "apart": true
+      }
+    },
+    {
+      "id": "fb_89d18bc2e36e49b2ccb56790",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "Alpha plan",
+      "gstart": 204,
+      "gend": 205,
+      "selection": "z",
+      "text": "dup last z",
+      "ts": "2026-12-25 16:47:14",
+      "anchor": {
+        "v": 1,
+        "doc": "md:a.md",
+        "rev": "284:ae27a177931279b5",
+        "section": "Plan",
+        "start": 215,
+        "end": 216,
+        "exact": "z",
+        "prefix": "st check has finished Dup q \\ z ",
+        "suffix": " Gate open open open x \\ y Lock ",
+        "apart": true
+      }
+    },
+    {
+      "id": "fb_2e767a1633e6809ca3dec94e",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "Alpha plan",
+      "gstart": 209,
+      "gend": 217,
+      "selection": "openopen",
+      "text": "gate into the next row",
+      "ts": "2026-12-25 16:47:15",
+      "anchor": {
+        "v": 1,
+        "doc": "md:a.md",
+        "rev": "284:ae27a177931279b5",
+        "section": "Plan",
+        "start": 222,
+        "end": 231,
+        "exact": "open open",
+        "prefix": "k has finished Dup q \\ z z Gate ",
+        "suffix": " open x \\ y Lock shut shutshut m",
+        "apart": true
+      }
+    },
+    {
+      "id": "fb_0d12a0b232c0",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "",
+      "gstart": 71,
+      "gend": 75,
+      "selection": "hold",
+      "text": "prod hold, no anchor",
+      "ts": "2026-12-25 16:47:15"
+    },
+    {
+      "id": "fb_d00fed3ac792",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "",
+      "gstart": 151,
+      "gend": 155,
+      "selection": "hold",
+      "text": "test hold, no anchor",
+      "ts": "2026-12-25 16:47:15"
+    },
+    {
+      "id": "fb_3e8c1de5faac",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "",
+      "gstart": 204,
+      "gend": 205,
+      "selection": "z",
+      "text": "dup last z, no anchor",
+      "ts": "2026-12-25 16:47:15"
+    },
+    {
+      "id": "fb_dbc8d8bbc8c7",
+      "kind": "selection",
+      "srckey": "alpha",
+      "srclabel": "",
+      "gstart": 230,
+      "gend": 238,
+      "selection": "shutshut",
+      "text": "lock into the next row, no anchor",
+      "ts": "2026-12-25 16:47:15"
+    }
+  ],
+  "main_paints": {
+    "saved": {
+      "prod hold": [
+        "Prod",
+        "hold",
+        "untilthelastcheckhasfinished"
+      ],
+      "test until": [
+        "Test",
+        "until the last check",
+        "hasfinished"
+      ],
+      "after": [
+        "",
+        "After the table.",
+        ""
+      ],
+      "prod across": [
+        "Prod",
+        "changes \\hold",
+        "untilthelastcheckhasfinished"
+      ],
+      "dup last z": [
+        "Dup",
+        "z",
+        ""
+      ],
+      "gate into the next row": [
+        "several",
+        "openopen",
+        "openxy"
+      ],
+      "prod hold, no anchor": [
+        "Prod",
+        "hold",
+        "untilthelastcheckhasfinished"
+      ],
+      "test hold, no anchor": [
+        "Test",
+        "hold",
+        "](ab)untilthelastcheckhasfinished"
+      ],
+      "dup last z, no anchor": [
+        "Dup",
+        "z",
+        ""
+      ],
+      "lock into the next row, no anchor": [
+        "several",
+        "shutshut",
+        "shutmn"
+      ]
+    },
+    "edited": {
+      "prod hold": [
+        "Prod",
+        "hold",
+        "untilthelastcheckhasfinished"
+      ],
+      "test until": [
+        "Test",
+        "until the last check",
+        "hasfinished"
+      ],
+      "after": [
+        "",
+        "After the table.",
+        ""
+      ],
+      "prod across": [
+        "Prod",
+        "changes \\hold",
+        "untilthelastcheckhasfinished"
+      ],
+      "dup last z": [
+        "Dup",
+        "z",
+        ""
+      ],
+      "gate into the next row": [
+        "several",
+        "openopen",
+        "openxy"
+      ],
+      "prod hold, no anchor": [
+        "Prod",
+        "hold",
+        "untilthelastcheckhasfinished"
+      ],
+      "test hold, no anchor": [
+        "Prod",
+        "hold",
+        "untilthelastcheckhasfinished"
+      ],
+      "dup last z, no anchor": [
+        "Dup",
+        "z",
+        "z"
+      ],
+      "lock into the next row, no anchor": [
+        "several",
+        "shutshut",
+        "shutmn"
+      ]
+    }
+  }
+}
