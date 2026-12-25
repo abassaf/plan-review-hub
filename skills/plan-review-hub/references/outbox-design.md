@@ -182,10 +182,23 @@ A redraw that writes the editor slot compares it first, like any other write. Th
 whenever the page is no longer in its history cache (after about nine other pages, say).
 The scripts run afresh and fill in the stored draft, and the browser also puts the form
 back by itself, as it was when that page was left. WebKit does so before any script, so the
-stored draft wins. **Chromium does so after the scripts, and its older text replaces a newer
-draft on screen; the next key stores it.** This is a known fault (#85). The browser's copy
-can also be the only one, so the page neither clears the form nor sets its `autocomplete`:
-both lost text that is kept now.
+stored draft wins. **Chromium does so after the scripts**: a few milliseconds after
+`DOMContentLoaded` on a slow page, and between `load` and `pageshow` on a fast one. Its
+text can be older than the stored draft, or newer: the only one, if storage failed, or if
+`sync.js` did not load on that visit. The page cannot tell which, so it never picks one
+and never clears the form or sets its `autocomplete` (#85):
+
+- Until the first `pageshow`, the page keeps the form as it last left it: after it filled
+  in the draft, and after each `input`. At `pageshow`, and before each `keydown`,
+  `pointerdown` and `beforeinput` in the form until then, it compares the form with that.
+- Where they differ, and a draft is held, the form is locked and says so: **Show my draft**
+  fills in the draft, with its citations; **Keep the text shown** stores what is shown as
+  the draft. The copy not chosen goes to a `lost:` record, and shows as "Unsent text". The
+  key that found the difference is not typed.
+- Where every control that differs holds the saved review's value as the page rendered it,
+  the browser put back a visit with no draft there, and the draft is filled in again.
+- With no draft held (none written, or storage cannot be read), the form shows what the
+  browser put back, as before.
 
 **Pages.** Any page in the tab sends the whole queue, each add with its stored `page`. The
 tray shows only this page's notes. The banner counts every page's and links to the page of

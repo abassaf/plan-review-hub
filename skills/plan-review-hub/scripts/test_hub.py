@@ -432,8 +432,9 @@ class DesignSystem(unittest.TestCase):
         sizes = {name: os.path.getsize(os.path.join(ASSETS, name))
                  for name in ("hub.css", "hub.js", "themes/default.css")}
         self.assertLessEqual(sum(sizes.values()), 51642, sizes)
-        # the outbox and drafts: its own file, on the pages that save, with its own cap
-        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 16000)
+        # the outbox and drafts: its own file, on the pages that save, with its own cap. #85 raised it from 16,000:
+        # a form that Chromium puts back over the draft waits for a choice
+        self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "sync.js")), 16900)
         # review pages alone load review.css and review.js (test_review_page checks the links)
         review = {name: os.path.getsize(os.path.join(ASSETS, name)) for name in ("review.css", "review.js")}
         self.assertLessEqual(sum(review.values()), 10000, review)

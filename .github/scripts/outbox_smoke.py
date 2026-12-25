@@ -144,7 +144,8 @@ class Gate:
 
     def act(self, route, action, reply=None):
         if action == "pass":
-            route.fulfill(response=reply) if reply else route.continue_()
+            # on to an earlier route, as a patched sync.js
+            route.fulfill(response=reply) if reply else route.fallback()
         elif action == "down":
             route.abort("connectionrefused")
         elif action == "lost":
@@ -1030,6 +1031,191 @@ def back_draft(run):
     run.must("no-script-error", not tab.errors)
 
 
+FILL_FORM = """([word, n]) => { const f = document.querySelector('#fbform');
+  for (const e of [f.notes, f.priority, f.assignee, f.elements.decnote__d1]) e.value = word + ' ' + e.name, e.dispatchEvent(new Event('input', {bubbles: true}));
+  f.verdict[n].click(); f.elements.dec__d1[n].click(); return JSON.stringify(values()); }"""
+WAITS = "() => /put back/.test(document.querySelector('#receipt').textContent) && document.querySelector('#notes').disabled"
+
+
+def back_past_the_cache(run, tab, steps, plan="alpha", wait="load"):
+    """Nine more pages, then back to a plan's page, which has left the history cache by then and is loaded again."""
+    for n in range(9):
+        tab.page.goto(run.hub.base + "/healthz?%d" % n)
+    with tab.page.expect_navigation(url="**/plan/" + plan, wait_until=wait):
+        tab.js("n => { setTimeout(() => history.go(-n)); }", steps)
+    if wait != "load":
+        return
+    tab.js("() => loaded")
+    run.settle(150)
+    run.must("loaded-again", tab.js("() => !window.shows.at(-1)"))
+
+
+def choose(tab, label):
+    tab.review()
+    tab.page.click("#receipt button:has-text('%s')" % label)
+
+
+def saved_review(run):
+    with open(os.path.join(run.hub.state, "feedback", "alpha.json")) as f:
+        return json.load(f)
+
+
+def back_load(run):
+    """The steps in #85: Back loads the plan's first page again, as later pages have pushed it out of the history cache,
+    and Chromium puts back that page's older form over the newer draft. The form says so and waits; both copies stay."""
+    tab = run.tab
+    run.online_add()
+    older = tab.js(FILL_FORM, ["Older", 0])
+    run.must("older-draft-stored", lambda: draft_notes(tab) == ["Older notes"])
+    tab.open("/plan/beta")
+    tab.open()
+    newer = tab.js(FILL_FORM, ["Newer", 1])
+    run.must("newer-draft-stored", lambda: draft_notes(tab) == ["Newer notes"])
+    back_past_the_cache(run, tab, 11)
+    if run.browser == "chromium":
+        run.must("the-form-shows-what-chromium-put-back", tab.js("() => JSON.stringify(values())") == older)
+        run.must("it-says-so-and-waits", tab.js(WAITS))
+        run.must("the-newer-draft-is-not-written-over", draft_notes(tab) == ["Newer notes"])
+        choose(tab, "Show my draft")
+        run.must("the-older-text-is-set-aside", lambda: "[Older notes\nOlder decnote__d1]" in tab.banner())
+    else:  # WebKit puts it back before the scripts run, and the stored draft is filled in over it, as on main
+        run.must("no-choice-to-make", "restored" in tab.receipt() and "Unsent text" not in tab.banner())
+    run.must("every-field-shows-the-newer-draft", tab.js("() => JSON.stringify(values())") == newer)
+    type_in_notes(tab, " And more.")
+    run.must("an-edit-builds-on-the-newer-draft", lambda: draft_notes(tab) == ["Newer notes And more."])
+    tab.js("() => document.querySelector('#fbform button[type=submit]').click()")
+    run.must("submit-saves-the-newer-draft", lambda: "Saved" in tab.receipt() and not tab.stored(":draft:"))
+    saved = saved_review(run)
+    run.must("submit-saves-the-newer-draft", {k: saved[k] for k in ("verdict", "decisions", "decisionNotes", "priority", "assignee")}
+             == {k: v for k, v in json.loads(newer).items() if k != "notes"} and saved["notes"] == "Newer notes And more.")
+    run.must("no-script-error", not tab.errors)
+
+
+def back_partial(run):
+    """The plan's first page had no draft: Chromium puts back only its choices, as the page had them, which are the
+    saved review's. The newer draft is filled in again, with nothing to choose."""
+    tab = run.tab
+    run.online_add()
+    tab.open("/plan/beta")
+    tab.open()
+    newer = tab.js(FILL_FORM, ["Newer", 1])
+    run.must("newer-draft-stored", lambda: draft_notes(tab) == ["Newer notes"])
+    back_past_the_cache(run, tab, 11)
+    run.must("every-field-shows-the-newer-draft", tab.js("() => JSON.stringify(values())") == newer)
+    run.must("no-choice-to-make", "restored" in tab.receipt() and "Unsent text" not in tab.banner()
+             and not tab.js("() => document.querySelector('#notes').disabled"))
+    run.must("no-script-error", not tab.errors)
+
+
+def back_unstored(run):
+    """Back loads the page again, and storage does not have the text: writes failed, or it cannot be read by then.
+    What the browser put back stays, with its citations."""
+    tab = run.tab
+    run.context.add_init_script("if (localStorage.blocked) " + NO_STORAGE)
+    run.online_add()
+    tab.review("See ")
+    tab.select(PASSAGES[2])
+    tab.page.click(".cite-toolbar button:has-text('Cite')")
+    run.must("older-draft-stored", ["#cite=c1" in n for n in draft_notes(tab)] == [True])
+    older = tab.field("notes")
+    tab.js(BREAK_WRITES)
+    type_in_notes(tab, " The last edit.")
+    run.must("last-edit-in-memory-only", draft_notes(tab) == [older] and "Not saved on this device" in tab.banner())
+    last = tab.field("notes")
+    back_past_the_cache(run, tab, 9)
+    if run.browser == "chromium":
+        run.must("the-last-edit-shows-and-it-waits", tab.field("notes") == last and tab.js(WAITS))
+        choose(tab, "Keep the text shown")
+        run.must("the-last-edit-is-the-draft", lambda: draft_notes(tab) == [last])
+        run.must("the-older-draft-is-set-aside", "Unsent text, 1 of 1" in tab.banner() and "[%s]" % older in tab.banner())
+    else:  # as on main: sync.js fills in the stored draft over what WebKit put back
+        run.must("the-stored-draft-shows", tab.field("notes") == older)
+    tab.js("() => document.querySelector('#fbform button[type=submit]').click()")
+    run.must("saved", lambda: "Saved" in tab.receipt())
+    run.must("saved-with-its-citation", list(saved_review(run).get("citations", {})) == ["c1"])
+    tab.js(BREAK_WRITES)
+    last = tab.js(FILL_FORM, ["Last", 1])
+    run.must("nothing-stored", not tab.stored(":draft:"))
+    back_past_the_cache(run, tab, 9)
+    run.must("every-field-shows-the-last-edit", json.loads(tab.js("() => JSON.stringify(values())")) == {**json.loads(last), "citations": {}})
+    stored = tab.js(FILL_FORM, ["Stored", 0])
+    run.must("draft-stored", draft_notes(tab) == ["Stored notes"])
+    tab.js("() => { localStorage.blocked = 1; }")
+    back_past_the_cache(run, tab, 9)
+    run.must("the-text-shows-with-storage-unreadable", tab.js("() => JSON.stringify(values())") == stored)
+    run.must("no-script-error", not tab.errors)
+
+
+def slow_load(run):
+    """Typing before the scripts have run, and again before `load`: the text and the caret stay. Then a Back that is
+    still loading: Chromium has put the older text back by then, and the first key waits for a choice."""
+    tab, image = run.tab, run.gate_for(r"/slow\.png")
+    # an image in the page, so that `load` and pageshow wait for it
+    run.context.add_init_script("if (localStorage.slow && location.pathname === '/plan/alpha') document.addEventListener('DOMContentLoaded', "
+                                "() => document.body.append(Object.assign(new Image(), {src: '/slow.png?' + Math.random()})))")
+    notes = "() => { const t = document.querySelector('#notes'); return [t.value, t.selectionStart]; }"
+    run.online_add()
+    tab.review("An older draft.")
+    run.must("older-draft-stored", draft_notes(tab) == ["An older draft."])
+    # hub.js, then sync.js, is late; at 360 px the form opens only once hub.js has run
+    hub, sync = run.gate_for(r"/assets/hub\.js"), run.gate_for(r"/assets/sync\.js")
+    hub.plan, sync.plan = ["hold"], ["hold"]
+    tab.page.goto(run.hub.base + "/plan/beta", wait_until="commit")
+    run.must("hub-js-held", lambda: hub.held)
+    text = "Typed early."
+    if run.width > 900:
+        run.must("form-there", lambda: tab.js("() => !!document.querySelector('#notes')"))
+        tab.js("() => document.querySelector('#notes').focus()")
+        tab.page.keyboard.type(text)
+        text += " More."
+    hub.release()
+    run.must("sync-js-held", lambda: sync.held)
+    run.must("hub-js-ran", lambda: tab.js("() => typeof sheet === 'function' && typeof CiteEditor === 'object'"))
+    type_in_notes(tab, " More." if run.width > 900 else text)
+    tab.page.keyboard.press("ArrowLeft")
+    sync.release()
+    tab.js("() => loaded")
+    run.must("text-and-caret-stay", tab.js(notes) == [text, len(text) - 1])
+    back_past_the_cache(run, tab, 9, "beta")
+    run.must("still-there-after-back", lambda: tab.js(notes)[0] == text and not tab.js(WAITS))
+    tab.open()
+    tab.review("A newer draft.")
+    run.must("newer-draft-stored", "A newer draft." in draft_notes(tab))
+    tab.js("() => { localStorage.slow = 1; }")
+    image.rest = "hold"
+    back_past_the_cache(run, tab, 11, wait="commit")
+    run.must("still-loading", lambda: image.held and tab.js("() => document.readyState") == "interactive" and not tab.js("() => window.shows"))
+    # Chromium's restore has come, after the scripts; WebKit's came before them
+    run.must("scripts-ran", lambda: tab.js("() => !!window.loaded")
+             and tab.field("notes") == ("An older draft." if run.browser == "chromium" else "A newer draft."))
+    tab.review()
+    tab.page.click("#notes")
+    tab.page.keyboard.press("End")
+    tab.page.keyboard.type(" X")
+    if run.browser == "chromium":
+        run.must("the-key-waits-for-a-choice", lambda: tab.js(WAITS) and tab.field("notes") == "An older draft."
+                 and draft_notes(tab) == ["A newer draft."])
+        choose(tab, "Show my draft")
+        tab.page.click("#notes")
+        tab.page.keyboard.press("End")
+    tab.page.keyboard.type(" More.")
+    run.must("builds-on-the-newer-draft", lambda: draft_notes(tab) == ["A newer draft. More." if run.browser == "chromium" else "A newer draft. X More."])
+    image.release()
+    run.must("loaded", lambda: tab.js("() => document.readyState") == "complete")
+    run.settle(100)
+    run.must("and-stays", tab.field("notes") == draft_notes(tab)[0] and not tab.js(WAITS))
+    # a load that is slow, not from Back: what is typed before it ends is the draft, with nothing to choose
+    image.rest, draft = "hold", draft_notes(tab)[0]
+    tab.page.goto(run.hub.base + "/plan/alpha", wait_until="commit")
+    run.must("held-again", lambda: image.held and tab.js("() => !!window.loaded && !window.shows"))
+    type_in_notes(tab, " Y")
+    image.release()
+    run.must("loaded-again", lambda: tab.js("() => window.shows?.length === 1"))
+    run.settle(100)
+    run.must("typed-while-loading-is-the-draft", tab.field("notes") == draft + " Y" and draft_notes(tab) == [draft + " Y"] and not tab.js(WAITS))
+    run.must("no-script-error", not tab.errors)
+
+
 def back_memory_draft(run):
     """The older draft was never stored, so the page holds it in memory when it comes back."""
     tab, newer = run.tab, "The newer draft, typed on the later page."
@@ -1836,7 +2022,8 @@ CHECKS = [
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
     ("refusal", refusal), ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
-    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-memory-draft", back_memory_draft),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-load", back_load), ("back-partial", back_partial),
+    ("back-unstored", back_unstored), ("slow-load", slow_load), ("back-memory-draft", back_memory_draft),
     ("back-memory-add", back_memory_add), ("back-editor", back_editor), ("slot-cas", slot_cas), ("editor-cancel", editor_cancel),
     ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
@@ -1856,7 +2043,8 @@ STUB = {
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
-    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
+    "pause-faults": "paused-and-says-memory-only", "tray-reach": "banner-with-the-storage-warning", "back-draft": "older-draft-stored", "back-load": "older-draft-stored", "back-partial": "newer-draft-stored",
+    "back-unstored": "older-draft-stored", "slow-load": "older-draft-stored", "back-memory-draft": "older-draft-in-memory-only",
     "back-memory-add": "add-in-memory-only", "back-editor": "queued-and-stored", "slot-cas": "add-in-memory-only",
     "editor-cancel": "both-editors-stored", "draft-revert": "draft-stored", "old-keys": "valid-add-sent", "bad-entry": "valid-add-sent"}
 # (the rule broken, the text of sync.js it replaces, with what, and the check that must fail)
@@ -1890,7 +2078,17 @@ MUTATIONS = [
     ("a retry with no health probe first", "state && state !== AUTH && !await timed(", "0 && !await timed(", "backoff"),
     ("a retry every second", "wait * 2 || 1", "1", "backoff"),
     ("a page with no hub id queues", "if (/^[0-9a-f]{16}$/.test(HUB)) {", "{", "empty-hub"),
-    ("an add that throws ends the pass", "      e.on = 0; bad = SAVE;", "      throw 0;", "reply-fuzz")]
+    ("an add that throws ends the pass", "      e.on = 0; bad = SAVE;", "      throw 0;", "reply-fuzz"),
+    ("the form a page tracks not moved on by its edits", "    mine = shot();\n    if (form.notes.disabled) return;",
+     "    if (form.notes.disabled) return;", "slow-load"),
+    # Chromium's alone: WebKit puts the form back before the scripts run (a fifth item names the browsers)
+    ("a form put back over the draft not noticed at pageshow", "addEventListener('pageshow', () => { check(); early = 0; });",
+     "addEventListener('pageshow', () => { early = 0; });", "back-load", ["chromium"]),
+    ("a key after the form was put back not checked first", "for (const t of ['keydown', 'pointerdown', 'beforeinput'])",
+     "for (const t of [])", "slow-load", ["chromium"]),
+    ("the saved review's choices put back offered as a choice", "if (now.every((x, i) => x === mine[i] || x === first[i])) return fill(dd.v);",
+     "", "back-partial", ["chromium"]),
+    ("the copy not chosen dropped", "put('lost:' + stamp(), other); ", "", "back-load", ["chromium"])]
 
 
 def fail_line(browser, width, check, assertion):
@@ -1997,8 +2195,8 @@ def main():
             with open(os.path.join(SKILL, "assets", "sync.js"), encoding="utf-8") as f:
                 source = f.read()
             missed = []
-            for rule, old, new, check in MUTATIONS:
-                if only and check not in only.split(","):
+            for rule, old, new, check, *names in MUTATIONS:
+                if only and check not in only.split(",") or names and browsers[0] not in names[0]:
                     continue
                 lines, problems = run_checks(p, "real", work, [c for c in CHECKS if c[0] == check], browsers, widths[-1:],
                                              mutated(source, old, new))

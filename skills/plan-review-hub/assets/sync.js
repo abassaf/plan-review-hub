@@ -255,9 +255,28 @@ if (form) {
   const receipt = byId('receipt'), lock = off => { for (const f of form.elements) f.disabled = off; citeLock?.(off); };
   // shown: the saved review's rev; main moves the form's own on a conflict
   let shown = form.rev.value, base = d ? d.base : shown;
-  const {fill} = CiteEditor;
+  // Back that loads the page again: Chromium puts back the form as it was left, over the draft (#85).
+  // Till pageshow, a form not as this page left it waits for a choice, and neither copy is lost
+  const shot = () => [...form.elements].filter(f => f.name && f.type !== 'hidden').map(f => f.type === 'radio' ? f.checked : f.value);
+  const hm = t => new Date(t).toTimeString().slice(0, 5), first = shot(), J = JSON.stringify;
+  let mine = first, early = 1;
+  const fill = (...a) => { CiteEditor.fill(...a); mine = shot(); };
+  const check = e => {
+    const r = kept.get(D), dd = parse(D), now = shot();
+    if (!early || form.notes.disabled || J(now) === J(mine) || !dd?.v || (early = 0)) return;
+    // what it put back is the saved review's: the draft is newer
+    if (now.every((x, i) => x === mine[i] || x === first[i])) return fill(dd.v);
+    e?.preventDefault(); lock(true);
+    const pick = (other, then) => () => { lock(false); put('lost:' + stamp(), other); then(); say(''); };
+    say(' err', 'Your browser put back the text this page had when you left it, not your unsent draft from ' + hm(dd.t) + '. ',
+      btn('Show my draft', 'btn btn-sm', pick(J({v: values()}), () => fill(dd.v))), ' ',
+      btn('Keep the text shown', 'btn btn-sm btn-outline', pick(r, keep)));
+  };
+  for (const t of ['keydown', 'pointerdown', 'beforeinput']) form.addEventListener(t, check, true);
+  addEventListener('pageshow', () => { check(); early = 0; });
   // base: the saved review the text was written against
   keep = () => {
+    mine = shot();
     if (form.notes.disabled) return;
     if (!receipt.matches('.err')) say('');
     const v = values();
@@ -269,7 +288,7 @@ if (form) {
     submit(e)?.then(why => { if (!why) base = shown = form.rev.value, del(D); });
   };
   try {
-    const at = new Date(d.t).toTimeString().slice(0, 5);
+    const at = hm(d.t);
     // only the record the button was drawn for
     const drop = () => kept.get(D) === rec && del(D) ? (base = shown, lock(false), fill(JSON.parse(saved)), say('')) : receipt.append(' Not discarded: ' + CANT);
     if (JSON.stringify(d.v) === saved) del(D);
