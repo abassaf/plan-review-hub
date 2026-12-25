@@ -439,7 +439,9 @@ class DesignSystem(unittest.TestCase):
         self.assertLessEqual(sum(review.values()), 10000, review)
         # a page with a frontmatter card alone loads card.css (FrontmatterCard checks the link)
         self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, "card.css")), 600)
-        for asset, cap in (("anchors.js", 16500), ("anno-anchors.js", 6500), ("cite-chips.js", 8000), ("cite-editor.js", 9000), ("cite-link.js", 3500), ("cite.css", 3000)):
+        # #86 raised anchors.js from 16,500 and anno-anchors.js from 6,500: notes saved before
+        # GFM table cells are read in main's cells
+        for asset, cap in (("anchors.js", 17500), ("anno-anchors.js", 7600), ("cite-chips.js", 8000), ("cite-editor.js", 9000), ("cite-link.js", 3500), ("cite.css", 3000)):
             self.assertLessEqual(os.path.getsize(os.path.join(ASSETS, asset)), cap, asset)
         self.assertEqual(sorted(os.listdir(ASSETS)),
                          ["anchors.js", "anno-anchors.js", "card.css", "cite-chips.js", "cite-editor.js", "cite-link.js", "cite.css", "hub.css", "hub.js",
@@ -616,6 +618,38 @@ class MarkdownGoldens(ProjectCase):
                    "<table class='md-table'><thead><tr><th>A</th><th>B</th></tr></thead><tbody>"
                    "<tr><td>1</td><td><strong>2</strong></td></tr>"
                    "<tr><td>&lt;x&gt;</td><td></td></tr></tbody></table>")
+
+    def test_table_cells_are_gfm(self):
+        shown = lambda source: re.sub(r"<template data-v1>.*?</template>", "", serve.md_to_html(source))
+        # \| is a pipe in the cell, in code spans too; a pipe with no backslash splits
+        self.assertEqual(shown("| A\\|B | C |\n|---|---|\n| \"open\" \\| \"done\" | `a\\|b` |\n| x | y \\||\n| z \\|"),
+                         "<table class='md-table'><thead><tr><th>A|B</th><th>C</th></tr></thead><tbody>"
+                         "<tr><td>&quot;open&quot; | &quot;done&quot;</td><td><code>a|b</code></td></tr>"
+                         "<tr><td>x</td><td>y |</td></tr><tr><td>z |</td></tr></tbody></table>")
+        # one pipe opens a row and one closes it: the cells between stay under their own headings
+        self.assertEqual(shown("| A | B | C |\n|---|---|---|\n||x\\|y|z|\n| x | y ||"),
+                         "<table class='md-table'><thead><tr><th>A</th><th>B</th><th>C</th></tr></thead><tbody>"
+                         "<tr><td></td><td>x|y</td><td>z</td></tr><tr><td>x</td><td>y</td><td></td></tr></tbody></table>")
+
+    def test_a_row_whose_text_changed_keeps_mains_cells_for_v1_anchors(self):
+        # #86: notes saved before were found in the text of main's cells. A row whose words
+        # differ now carries main's cells in a template; putting them back gives main's page.
+        main = main_markdown().md_to_html
+        restore = lambda page: re.sub(r"<tr>(?:(?!</tr>).)*<template data-v1>(.*?)</template></tr>", r"<tr>\1</tr>", page)
+        for source in (
+            "|Env|Action|\n|---|---|\n|Prod| changes \\| hold \\| until |\n|Test| changes \\ [hold](a\\|b) \\ until |",
+            "| A\\|B | C |\n|---|---|\n| \"open\" \\| \"done\" | `a\\|b` |\n| x | y \\||\n| z \\|",
+            "| A | B |\n|---|---|\n| **a \\| b** | <x> \\| & |\n| plain | row |",
+            "> | A | B |\n> |---|---|\n> | a \\| b | c |",
+        ):
+            with self.subTest(source=source):
+                page = serve.md_to_html(source)
+                self.assertIn("<template data-v1>", page)
+                self.assertEqual(restore(page), main(source))
+        # an empty first or last cell adds no words, so the row keeps no copy
+        for source in ("| A | B | C |\n|---|---|---|\n|| x | y |\n| x | y ||", "| A | B |\n|---|---|\n| 1 | **2** |"):
+            with self.subTest(source=source):
+                self.assertNotIn("data-v1", serve.md_to_html(source))
 
     def test_blockquote_nests_blocks(self):
         self.check("> quoted\n> prose\n>\n> - item",

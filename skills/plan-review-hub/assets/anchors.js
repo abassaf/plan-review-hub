@@ -22,7 +22,7 @@ const Anchors = (() => {
   const valid = a => {
     if (!fields(a, ['v', 'doc', 'rev', 'section', 'start', 'end', 'exact', 'prefix', 'suffix', 'apart'])) return false;
     const n = typeof a.rev === 'string' && Number(a.rev.split(':', 1)[0]);
-    return a.v === 1 && typeof a.apart === 'boolean' && string(a.doc, 4096) &&
+    return (a.v === 1 || a.v === 2) && typeof a.apart === 'boolean' && string(a.doc, 4096) &&
       /^(md|diff|audit|research):/.test(a.doc) && a.doc.indexOf(':') < a.doc.length - 1 &&
       whole(/^[1-9][0-9]{0,8}:[0-9a-f]{16}/, a.rev) && n <= 100000000 &&
       Number.isInteger(a.start) && Number.isInteger(a.end) && 0 <= a.start && a.start < a.end && a.end <= n &&
@@ -40,10 +40,10 @@ const Anchors = (() => {
     const a = Math.max(0, start - CLIP), b = Math.min(s.length, end + CLIP);
     return [s.slice(a + !boundary(s, a), start), s.slice(end, b - !boundary(s, b))];
   }
-  function capture(doc, s, start, end, section, revision = rev(s)) {
+  function capture(doc, s, start, end, section, revision = rev(s), v = 1) {
     if (end - start > MAX || !boundary(s, start) || !boundary(s, end)) return null;
     const exact = s.slice(start, end), [prefix, suffix] = clips(s, start, end);
-    const a = {v: 1, doc, rev: revision, section: short(normalise(section), 256), start, end, exact, prefix, suffix, apart: true};
+    const a = {v, doc, rev: revision, section: short(normalise(section), 256), start, end, exact, prefix, suffix, apart: true};
     if (!valid(a)) return null;
     for (const i of matches(s, exact)) {
       if (i === start) continue;
@@ -81,16 +81,17 @@ const Anchors = (() => {
 if (typeof module !== 'undefined') module.exports = Anchors;
 
 const CitePage = typeof document !== 'undefined' && (() => {
-  const roots = new Map(), indexes = new WeakMap();
+  const roots = new Map(), indexes = [new WeakMap(), new WeakMap()];
   for (const root of all('.rf [data-srckey]')) root.dataset.cite = 'diff:' + root.dataset.srckey;
   for (const root of all('[data-cite]')) {
     const key = root.dataset.cite;
     roots.set(key, roots.has(key) ? null : root);
   }
   const block = 'h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,td,th,tr,br,hr,.cl,.li,.tr,.tr>span,.rs>div';
-  function index(root) {
-    if (indexes.has(root)) return indexes.get(root);
-    const runs = [], chunks = [];
+  // v1: a table row whose words GFM cells changed (#86) is read in main's cells, from its template
+  function index(root, v1 = 0) {
+    if (indexes[v1].has(root)) return indexes[v1].get(root);
+    const runs = [], chunks = [], rows = [];
     let length = 0, gap = false;
     function words(node) {
       const raw = node.data;
@@ -108,14 +109,16 @@ const CitePage = typeof document !== 'undefined' && (() => {
     function visit(node) {
       if (node.nodeType === 3) return words(node);
       if (node.nodeType !== 1) return;
-      const separate = node.matches(block);
+      const separate = node.matches(block), last = node.lastElementChild, s = length;
+      const was = last?.matches('template[data-v1]') && last.content;
       if (separate) gap = true;
-      for (const child of node.childNodes) visit(child);
+      for (const child of (v1 && was || node).childNodes) visit(child);
+      if (was) rows.push({node, s, e: length});
       if (separate) gap = true;
     }
     visit(root);
-    const text = chunks.join(''), idx = {text, rev: Anchors.rev(text), runs};
-    indexes.set(root, idx);
+    const text = chunks.join(''), idx = {text, rev: Anchors.rev(text), runs, rows};
+    indexes[v1].set(root, idx);
     return idx;
   }
   function* slices(range) {
@@ -160,7 +163,7 @@ const CitePage = typeof document !== 'undefined' && (() => {
         if (!r.getClientRects().length) return {};
       }
     }
-    const {runs, text, rev} = index(root);
+    const {runs, text, rev, rows} = index(root);
     let first, last, start, end;
     for (const run of runs) {
       const bounds = selected.get(run.node);
@@ -178,7 +181,7 @@ const CitePage = typeof document !== 'undefined' && (() => {
     clipped.setStart(first, selected.get(first)[0]);
     clipped.setEnd(last, selected.get(last)[1]);
     if (end - start > Anchors.MAX) return {long: true, clipped};
-    const anchor = Anchors.capture(root.dataset.cite, text, start, end, section(root, first), rev);
+    const anchor = Anchors.capture(root.dataset.cite, text, start, end, section(root, first), rev, rows.length ? 2 : 1);
     const rootName = root.dataset.srclabel || root.parentElement.querySelector(':scope > summary')?.textContent || root.dataset.cite;
     return {anchor, clipped, label: Anchors.short(Anchors.normalise([rootName, anchor?.section].filter(Boolean).join(' › ')), 320)};
   }
@@ -186,7 +189,15 @@ const CitePage = typeof document !== 'undefined' && (() => {
     if (!Anchors.valid(anchor)) return null;
     const root = roots.get(anchor.doc);
     if (!root) return null;
-    const {runs, text, rev} = index(root), hit = Anchors.resolve(text, anchor, rev);
+    const now = index(root), was = anchor.v < 2 && now.rows.length ? index(root, 1) : now;
+    let hit = Anchors.resolve(was.text, anchor, was.rev), {runs} = was;
+    const row = hit && was !== now && was.rows.find(r => hit[0] < r.e && hit[1] > r.s);
+    if (row) {
+      // main's cells are not on the page: the quote must be in that row now, once
+      const to = now.rows.find(r => r.node === row.node), at = [...Anchors.matches(now.text.slice(to.s, to.e), anchor.exact)];
+      hit = row.s <= hit[0] && hit[1] <= row.e && at.length === 1 && [to.s + at[0], to.s + at[0] + anchor.exact.length];
+      runs = now.runs;
+    }
     if (!hit) return null;
     const [start, end] = hit;
     const left = runs.find(x => x.end > start), right = runs.find(x => x.end >= end);
@@ -196,7 +207,7 @@ const CitePage = typeof document !== 'undefined' && (() => {
     return {root, range};
   }
   function invalidate() {
-    for (const root of roots.values()) if (root) indexes.delete(root);
+    for (const root of roots.values()) if (root) indexes.forEach(m => m.delete(root));
   }
   new MutationObserver(invalidate).observe(byId('main'), {childList: true, subtree: true, characterData: true});
 

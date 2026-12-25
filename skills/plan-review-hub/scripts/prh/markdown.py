@@ -693,20 +693,28 @@ def md_to_html(text, quotes=0):
 
         # GFM table: header row | separator row | data rows
         if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
-            def split_row(r):
-                return [c.strip() for c in r.strip().strip("|").split("|")]
-            headers = split_row(lines[i])
-            i += 2  # skip header + separator
-            cells = []
+            def row_html(r, tag):
+                # as GFM: one pipe opens the row and one closes it, and "\|" is a pipe in
+                # its cell, in code too
+                cells = re.split(r"(?<!\\)\|", r.strip()[1:])
+                if len(cells) > 1 and not cells[-1]:
+                    cells.pop()
+                cells = [c.strip().replace("\\|", "|") for c in cells]
+                # Anchors saved before (v 1) are found in the text of main's cells, split at
+                # every pipe. A row whose words that changes keeps main's cells too, in an inert
+                # template that is not shown and adds no text to the row (#86).
+                v1 = [c.strip() for c in r.strip().strip("|").split("|")]
+                row = "".join(f"<{tag}>{inline(c)}</{tag}>" for c in cells)
+                if [c for c in v1 if c] != [c for c in cells if c]:
+                    row += "<template data-v1>" + "".join(f"<{tag}>{inline(c)}</{tag}>" for c in v1) + "</template>"
+                return f"<tr>{row}</tr>"
+            head, first = row_html(lines[i], "th"), i + 2  # skip header + separator
+            i = first
             while i < n and is_table_row(lines[i]):
-                cells.append(split_row(lines[i]))
                 i += 1
-            thead = "".join(f"<th>{inline(h)}</th>" for h in headers)
-            tbody = "".join(
-                "<tr>" + "".join(f"<td>{inline(c)}</td>" for c in row) + "</tr>"
-                for row in cells
-            )
-            out.append(f"<table class='md-table'><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>")
+            # a comprehension: as deep on the stack as main's two generators (test_nesting)
+            rows = [row_html(line, "td") for line in lines[first:i]]
+            out.append(f"<table class='md-table'><thead>{head}</thead><tbody>{''.join(rows)}</tbody></table>")
             continue
 
         # contained inline SVG: a standalone image line pointing at a hub-assets .svg

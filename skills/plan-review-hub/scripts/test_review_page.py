@@ -177,6 +177,16 @@ class ViewsTests(ReviewPageCase):
         ra = re.findall(r"<div class='rs ra'([^>]*)>", page)[1]
         self.assertIn(CODE_GOLDEN.format(rb=rb, ra=ra), page)
 
+    def test_a_table_cell_in_a_diff_keeps_its_escaped_pipe_as_typed(self):
+        # #86: plan pages show "\\|" as a pipe, but the diff views keep main's cell text, so
+        # notes saved on them are found in the same words; their cells already split as GFM
+        table = "| A | B |\n|---|---|\n| `a\\|b` | %s \\| done |\n"
+        for before, after, status in ((table % "open", table % "shut", "M"), (None, table % "shut", "A")):
+            with self.subTest(status=status):
+                section = self.section(self.page([self.entry("t.md", before, after, status=status)]), 1)
+                self.assertEqual(Roots(section).texts["ra"], ["ABa\\|bshut \\| done"])
+                self.assertNotIn("data-v1", section)
+
     def test_words_come_from_the_engine_and_its_budget(self):
         # the renderer never word-diffs on its own: it draws diff_markdown's words,
         # compared as the reader sees them (here, without the ** markers)
