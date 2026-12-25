@@ -311,7 +311,8 @@ except RecursionError:
     sys.exit(3)
 """
 BLOCKS = {"fence": "```\ncode\n```", "diff fence": "```diff\n-a\n+b\n```", "paragraph": "some **words**",
-          "heading": "# Heading", "table": "| a | b |\n|---|---|\n| 1 | 2 |", "rule": "---",
+          "heading": "# Heading", "table": "| a | b |\n|---|---|\n| 1 | 2 |", "table with no rows": "| a \\| b | c |\n|---|---|", "table with a pipe": "| a | b |\n|---|---|\n| 1 \\| 2 | 3 |",
+          "rule": "---",
           "item with a link": "- [a](https://example.com)", "item with a checkbox": "- [x] done",
           "numbered item with a start": "3. three\n4. four", "nested list": "- a\n  - b"}
 

@@ -34,6 +34,8 @@ _MD_ITALIC = re.compile(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
 _MD_ABSOLUTE = re.compile(r"\[([^\]]+)\]\((https?://[^)\0]+)\)")
 _MD_RELATIVE = re.compile(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)")
 _MD_ANY_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+# a table row's cell borders, as GFM: a pipe not escaped by a backslash
+_CELL_PIPE = re.compile(r"(?<!\\)\|")
 _HELD = re.compile(r"\0(\d+)\0")  # a held item's placeholder
 
 
@@ -693,10 +695,10 @@ def md_to_html(text, quotes=0):
 
         # GFM table: header row | separator row | data rows
         if is_table_row(line) and i + 1 < n and is_table_sep(lines[i + 1]):
-            def row_html(r, tag):
+            def split_row(r):
                 # as GFM: one pipe opens the row and one closes it, and "\|" is a pipe in
                 # its cell, in code too
-                cells = re.split(r"(?<!\\)\|", r.strip()[1:])
+                cells = _CELL_PIPE.split(r.strip()[1:])  # compiled: no frame on the stack
                 if len(cells) > 1 and not cells[-1]:
                     cells.pop()
                 cells = [c.strip().replace("\\|", "|") for c in cells]
@@ -704,17 +706,23 @@ def md_to_html(text, quotes=0):
                 # every pipe. A row whose words that changes keeps main's cells too, in an inert
                 # template that is not shown and adds no text to the row (#86).
                 v1 = [c.strip() for c in r.strip().strip("|").split("|")]
-                row = "".join(f"<{tag}>{inline(c)}</{tag}>" for c in cells)
-                if [c for c in v1 if c] != [c for c in cells if c]:
-                    row += "<template data-v1>" + "".join(f"<{tag}>{inline(c)}</{tag}>" for c in v1) + "</template>"
-                return f"<tr>{row}</tr>"
-            head, first = row_html(lines[i], "th"), i + 2  # skip header + separator
-            i = first
+                return cells, v1 if [c for c in v1 if c] != [c for c in cells if c] else []
+            headers, was = split_row(lines[i])
+            i += 2  # skip header + separator
+            cells = []
             while i < n and is_table_row(lines[i]):
+                cells.append(split_row(lines[i]))
                 i += 1
-            # a comprehension: as deep on the stack as main's two generators (test_nesting)
-            rows = [row_html(line, "td") for line in lines[first:i]]
-            out.append(f"<table class='md-table'><thead>{head}</thead><tbody>{''.join(rows)}</tbody></table>")
+            # inline() as deep on the stack as on main, in every Python (test_nesting)
+            thead = "".join(f"<th>{inline(h)}</th>" for h in headers)
+            if was:
+                thead += "<template data-v1>" + "".join(f"<th>{inline(h)}</th>" for h in was) + "</template>"
+            tbody = "".join(
+                "<tr>" + "".join(f"<td>{inline(c)}</td>" for c in row) + ("<template data-v1>"
+                + "".join(f"<td>{inline(c)}</td>" for c in v1) + "</template>" if v1 else "") + "</tr>"
+                for row, v1 in cells
+            )
+            out.append(f"<table class='md-table'><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>")
             continue
 
         # contained inline SVG: a standalone image line pointing at a hub-assets .svg
