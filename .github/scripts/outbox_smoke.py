@@ -1096,6 +1096,8 @@ def back_partial(run):
     saved review's. The newer draft is filled in again, with nothing to choose."""
     tab = run.tab
     run.online_add()
+    tab.review()
+    tab.fill('textarea[name="decnote__d1"]', " ")  # whitespace alone is omitted from drafts
     tab.open("/plan/beta")
     tab.open()
     newer = tab.js(FILL_FORM, ["Newer", 1])
@@ -1125,6 +1127,7 @@ def back_unstored(run):
     back_past_the_cache(run, tab, 9)
     if run.browser == "chromium":
         run.must("the-last-edit-shows-and-it-waits", tab.field("notes") == last and tab.js(WAITS))
+        run.must("visible-editor-has-the-last-edit", tab.js("() => document.querySelector('#notes + .cite-composer').textContent.includes('The last edit.')"))
         choose(tab, "Keep the text shown")
         run.must("the-last-edit-is-the-draft", lambda: draft_notes(tab) == [last])
         run.must("the-older-draft-is-set-aside", "Unsent text, 1 of 1" in tab.banner() and "[%s]" % older in tab.banner())
@@ -1132,7 +1135,9 @@ def back_unstored(run):
         run.must("the-stored-draft-shows", tab.field("notes") == older)
     tab.js("() => document.querySelector('#fbform button[type=submit]').click()")
     run.must("saved", lambda: "Saved" in tab.receipt())
-    run.must("saved-with-its-citation", list(saved_review(run).get("citations", {})) == ["c1"])
+    saved = saved_review(run)
+    run.must("saved-with-its-citation", list(saved.get("citations", {})) == ["c1"])
+    run.must("saved-what-was-shown", saved["notes"] == (last if run.browser == "chromium" else older))
     tab.js(BREAK_WRITES)
     last = tab.js(FILL_FORM, ["Last", 1])
     run.must("nothing-stored", not tab.stored(":draft:"))
@@ -1175,6 +1180,7 @@ def slow_load(run):
     tab.page.keyboard.press("ArrowLeft")
     sync.release()
     tab.js("() => loaded")
+    run.must("beta-loaded", lambda: tab.js("() => window.shows?.length === 1"))
     run.must("text-and-caret-stay", tab.js(notes) == [text, len(text) - 1])
     back_past_the_cache(run, tab, 9, "beta")
     run.must("still-there-after-back", lambda: tab.js(notes)[0] == text and not tab.js(WAITS))
@@ -1188,10 +1194,7 @@ def slow_load(run):
     # Chromium's restore has come, after the scripts; WebKit's came before them
     run.must("scripts-ran", lambda: tab.js("() => !!window.loaded")
              and tab.field("notes") == ("An older draft." if run.browser == "chromium" else "A newer draft."))
-    tab.review()
-    tab.page.click("#notes")
-    tab.page.keyboard.press("End")
-    tab.page.keyboard.type(" X")
+    type_in_notes(tab, " X")
     if run.browser == "chromium":
         run.must("the-key-waits-for-a-choice", lambda: tab.js(WAITS) and tab.field("notes") == "An older draft."
                  and draft_notes(tab) == ["A newer draft."])
@@ -1206,6 +1209,7 @@ def slow_load(run):
     run.must("and-stays", tab.field("notes") == draft_notes(tab)[0] and not tab.js(WAITS))
     # a load that is slow, not from Back: what is typed before it ends is the draft, with nothing to choose
     image.rest, draft = "hold", draft_notes(tab)[0]
+    tab.open("/plan/beta")
     tab.page.goto(run.hub.base + "/plan/alpha", wait_until="commit")
     run.must("held-again", lambda: image.held and tab.js("() => !!window.loaded && !window.shows"))
     type_in_notes(tab, " Y")
@@ -1213,6 +1217,15 @@ def slow_load(run):
     run.must("loaded-again", lambda: tab.js("() => window.shows?.length === 1"))
     run.settle(100)
     run.must("typed-while-loading-is-the-draft", tab.field("notes") == draft + " Y" and draft_notes(tab) == [draft + " Y"] and not tab.js(WAITS))
+    if run.browser == "chromium":
+        # The Cite toolbar can edit the draft without a key or pointer event inside the form.
+        image.rest = "hold"
+        back_past_the_cache(run, tab, 11, wait="commit")
+        run.must("older-form-back", lambda: image.held and tab.field("notes") == draft and not tab.js("() => window.shows"))
+        tab.select(PASSAGES[2])
+        tab.page.click(".cite-toolbar button:has-text('Cite')")
+        run.must("cite-waits-for-a-choice", tab.js(WAITS) and draft_notes(tab) == [draft + " Y"])
+        image.release()
     run.must("no-script-error", not tab.errors)
 
 

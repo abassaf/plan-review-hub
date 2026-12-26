@@ -9,11 +9,11 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,000 B and measures 15,361 B: the first cap of 8,000 B
+research pages. It is asserted at 16,900 B and measures 16,893 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
-only, and to 16,000 B for those of the second, as the last raise. The index, style guide
+only, to 16,000 B for those of the second, and to 16,900 B for Back restores (#85). The index, style guide
 and 404 get no tag and no new markup, so they neither send the queue nor add a leave prompt.
 
 On a page whose hub id is not 16 hex digits, `sync.js` does nothing: nothing is queued and
@@ -190,8 +190,11 @@ and never clears the form or sets its `autocomplete` (#85):
 
 - Until the first `pageshow`, the page keeps the form as it last left it: after it filled
   in the draft, and after each `input`. At `pageshow`, and before each `keydown`,
-  `pointerdown` and `beforeinput` in the form until then, it compares the form with that.
-- Where they differ, and a draft is held, the form is locked and says so: **Show my draft**
+  `pointerdown` and `beforeinput` anywhere on the page until then, it compares the form
+  with that. Cite can edit the draft from outside the form. Blank decision notes count
+  as empty, just as they do when saving a draft.
+- Where they differ, and a draft is held, the page repaints the citation editor from the restored
+  fields before locking the form. **Show my draft**
   fills in the draft, with its citations; **Keep the text shown** stores what is shown as
   the draft. The copy not chosen goes to a `lost:` record, and shows as "Unsent text". The
   key that found the difference is not typed.
@@ -559,7 +562,7 @@ the page until the next load (four cases) or drops the pause from the page's mem
 (one); a slot that reads as empty or as another string when the page loads is then
 written over (four) or removed (two). Limits says why.
 
-Python: `test_css_and_js_stay_within_their_budget` lists `sync.js` at 16,000 B, the page
+Python: `test_css_and_js_stay_within_their_budget` lists `sync.js` at 16,900 B, the page
 script test covers both files, a new test checks that only saving pages carry the tag,
 another that `sync.js` names no storage shared between tabs and no key outside `2:`, and
 the editor fix has a browser check of its own that passes with `sync.js` empty. Three

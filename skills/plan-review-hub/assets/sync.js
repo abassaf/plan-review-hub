@@ -257,22 +257,26 @@ if (form) {
   let shown = form.rev.value, base = d ? d.base : shown;
   // Back that loads the page again: Chromium puts back the form as it was left, over the draft (#85).
   // Till pageshow, a form not as this page left it waits for a choice, and neither copy is lost
-  const shot = () => [...form.elements].filter(f => f.name && f.type !== 'hidden').map(f => f.type === 'radio' ? f.checked : f.value);
+  const shot = () => [...form.elements].filter(f => f.name && f.type !== 'hidden').map(f => f.type === 'radio' ? f.checked :
+    f.name.startsWith('decnote__') && !f.value.trim() ? '' : f.value);
   const hm = t => new Date(t).toTimeString().slice(0, 5), first = shot(), J = JSON.stringify;
   let mine = first, early = 1;
   const fill = (...a) => { CiteEditor.fill(...a); mine = shot(); };
   const check = e => {
+    if (!early || form.notes.disabled) return;
     const r = kept.get(D), dd = parse(D), now = shot();
-    if (!early || form.notes.disabled || J(now) === J(mine) || !dd?.v || (early = 0)) return;
+    if (J(now) === J(mine) || !dd?.v) return;
+    early = 0;
     // what it put back is the saved review's: the draft is newer
     if (now.every((x, i) => x === mine[i] || x === first[i])) return fill(dd.v);
-    e?.preventDefault(); lock(true);
+    if (e && form.contains(e.target)) e.preventDefault();
+    fill(values()); lock(true);
     const pick = (other, then) => () => { lock(false); put('lost:' + stamp(), other); then(); say(''); };
     say(' err', 'Your browser put back the text this page had when you left it, not your unsent draft from ' + hm(dd.t) + '. ',
       btn('Show my draft', 'btn btn-sm', pick(J({v: values()}), () => fill(dd.v))), ' ',
       btn('Keep the text shown', 'btn btn-sm btn-outline', pick(r, keep)));
   };
-  for (const t of ['keydown', 'pointerdown', 'beforeinput']) form.addEventListener(t, check, true);
+  for (const t of ['keydown', 'pointerdown', 'beforeinput']) addEventListener(t, check, true);
   addEventListener('pageshow', () => { check(); early = 0; });
   // base: the saved review the text was written against
   keep = () => {
