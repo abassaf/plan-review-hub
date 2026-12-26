@@ -725,6 +725,38 @@ class MarkdownGoldens(ProjectCase):
                    '<a href="https://example.com/a" target="_blank" rel="noopener">ext</a></p>')
         self.assertEqual(serve.inline_md("[text](https://example.com)", links=False), "text")
 
+    def test_inline_links_with_long_open_label_runs(self):
+        label = "[x" * 2000
+        malformed = label + "]! "
+        image = "!" + label + "](/image.png)"
+        img = f'<img class="md-img" src="/image.png" alt="{label[1:]}" loading="lazy">'
+        for source, with_links, without_links in (
+                (label, label, label),
+                ("!" + label, "!" + label, "!" + label),
+                (malformed + "[ok](/next)", malformed + '<a href="/next">ok</a>', malformed + "ok"),
+                (label + "](/next)", f'<a href="/next">{label[1:]}</a>', label[1:]),
+                (image, img, img),
+                (label + "**x**](java\tscript:x)", label + "**x**](java\tscript:x)",
+                 label + "**x**](java\tscript:x)")):
+            with self.subTest(tail=source[-32:]):
+                self.assertEqual(serve.inline_md(source), with_links)
+                self.assertEqual(serve.inline_md(source, links=False), without_links)
+
+    def test_inline_link_matching_against_pinned_renderer(self):
+        baseline = main_markdown().inline_md
+        rng = random.Random(87)
+        fragments = ["[", "![", "]", "[x", "](", ")", "()", "[x](", "[**x**](/ok)",
+                     "[x](https://example.invalid)", "[x](http://)", "[x](javascript:x)",
+                     "![]()", "![](/i.png)", "![x](relative.png)", "[![i](/i.png)](data:x)",
+                     "**", "*", "`", "\0", "\n", "<x>", "é", "'", '"']
+        cases = ["".join(rng.choices(fragments, k=rng.randint(1, 20))) for _ in range(5000)]
+        cases += ["[x]([y](/z))", "[[x]()](#ok)", "[x](http://[y](/ok)",
+                  "[x](prefix![i](/i.png)[y](/ok)", "[x](prefix![i](/i.png))"]
+        for source in cases:
+            for links in (True, False):
+                self.assertEqual(serve.inline_md(source, links=links), baseline(source, links=links),
+                                 (source, links))
+
     def test_allowed_link_schemes(self):
         for source, expected in (
                 ("[**a**](https://x.test/a)", '<a href="https://x.test/a" target="_blank" rel="noopener"><strong>a</strong></a>'),

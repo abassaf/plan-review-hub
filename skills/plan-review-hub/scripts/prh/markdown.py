@@ -25,15 +25,22 @@ def _allowed_link(url):
     return not m or m.group(1).lower() in ("http", "https", "mailto")
 
 
-_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\0]*)\)")
-_MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)\0]+)\)")
+def _md_link_pattern(destination, image=False):
+    opener, label = (r"!\[", r"[^\]]*") if image else (r"\[", r"[^\]]+")
+    # Every opener before the same first ']' has the same destination. If the
+    # earliest opener fails, consume that label run with neither group captured.
+    return re.compile(rf"{opener}({label})\]\(({destination})\)|{opener}[^\]]*")
+
+
+_MD_IMAGE = _md_link_pattern(r"[^)\0]*", image=True)
+_MD_LINK = _md_link_pattern(r"[^)\0]+")
 _MD_CODE = re.compile(r"`([^`]+)`")
 _MD_BOLD = re.compile(r"\*\*([^*]+)\*\*")
 # italics: a single * pair, not part of a ** run, wrapping non-space text
 _MD_ITALIC = re.compile(r"(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
-_MD_ABSOLUTE = re.compile(r"\[([^\]]+)\]\((https?://[^)\0]+)\)")
-_MD_RELATIVE = re.compile(r"\[([^\]]+)\]\(((?!https?://)[^)\0]+)\)")
-_MD_ANY_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_MD_ABSOLUTE = _md_link_pattern(r"https?://[^)\0]+")
+_MD_RELATIVE = _md_link_pattern(r"(?!https?://)[^)\0]+")
+_MD_ANY_LINK = _md_link_pattern(r"[^)]+")
 # a table row's cell borders, as GFM: a pipe not escaped by a backslash
 _CELL_PIPE = re.compile(r"(?<!\\)\|")
 _HELD = re.compile(r"\0(\d+)\0")  # a held item's placeholder
@@ -54,6 +61,8 @@ def inline_md(s, links=True):
     held, raw = [], []  # raw: each held item as written
 
     def hold(m):
+        if not m.lastindex:
+            return m[0]
         alt, src = m.group(1), m.group(2)
         raw.append(m.group(0))
         if re.fullmatch(r"(?:/|https?://|data:image/)[^\s]+", src):
@@ -67,7 +76,7 @@ def inline_md(s, links=True):
     # a link to any other scheme (javascript:, data:, file:...) stays literal text,
     # its label included, held aside before a rule could add markup to the label
     def hold_link(m):
-        if _allowed_link(m.group(2)):
+        if not m.lastindex or _allowed_link(m.group(2)):
             return m.group(0)
         raw.append(_HELD.sub(lambda r: raw[int(r.group(1))], m.group(0)))
         held.append(raw[-1])
@@ -84,7 +93,7 @@ def inline_md(s, links=True):
         # too, the last gate before an href is written.
         def anchor(attrs):
             def emit(m):
-                if not _allowed_link(m.group(2)):
+                if not m.lastindex or not _allowed_link(m.group(2)):
                     return m.group(0)
                 raw.append(m.group(0))
                 held.append(_HELD.sub(lambda r: held[int(r.group(1))],
@@ -98,7 +107,7 @@ def inline_md(s, links=True):
         s = _MD_RELATIVE.sub(anchor(""), s)
     else:
         # collapse any [text](url) — absolute or relative — to just the link text
-        s = _MD_ANY_LINK.sub(r"\1", s)
+        s = _MD_ANY_LINK.sub(lambda m: m[1] if m.lastindex else m[0], s)
     return _HELD.sub(lambda m: held[int(m.group(1))], s)
 
 
