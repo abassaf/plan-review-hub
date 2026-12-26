@@ -537,10 +537,11 @@ def _append_removed_event(key, ev):
         _carry_legacy_log(path, key)
         if ev.get("op") != "add" and _is_foreign_cut(path, key, str(ev.get("id"))):
             return None
-        with _open_jsonl(path, key) as fh:
-            for old in _records(fh) if ev.get("cid") else ():
-                if old.get("cid") == ev["cid"]:
-                    return old
+        if ev.get("cid"):
+            with _open_jsonl(path, key) as fh:
+                for old in _records(fh):
+                    if old.get("cid") == ev["cid"]:
+                        return old
         if ev.get("op") == "add" and not _owns_record(ev, key):  # its page would not show it
             return None
         if ev.get("op") == "edit" and not any(str(c["id"]) == str(ev.get("id")) for c in load_removed(key)):

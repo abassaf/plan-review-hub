@@ -2170,6 +2170,16 @@ class StateRoundTrips(ProjectCase):
         self.assertEqual([n["id"] for n in serve.load_annotations("x")], ["fb_1"])
         self.assertIn("not json\n", read(path))
 
+    def test_cut_add_without_client_id_skips_duplicate_lookup(self):
+        state = sys.modules["prh.state"]
+        cut = {"op": "add", "id": "c1", "srckey": "x", "text": "one", "cid": "first"}
+        state._append_removed_event("x", cut)
+        with mock.patch.object(state, "_open_jsonl", wraps=state._open_jsonl) as open_log:
+            saved = state._append_removed_event("x", dict(cut, id="c2", cid=""))
+            open_log.assert_not_called()
+        self.assertNotIn("cid", saved)
+        self.assertEqual([c["id"] for c in state.load_removed("x")], ["c1", "c2"])
+
     def test_cuts_add_edit_undo_and_replay(self):
         for key in ("x", "team/leaf"):
             with self.subTest(key=key):
