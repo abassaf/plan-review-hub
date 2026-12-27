@@ -119,6 +119,7 @@ jobs:
           - part: comparison mutants
             run: |
               mutants=$(python .github/scripts/browser_smoke.py --list-mutants)
+              test -n "$mutants"
               printf '%s\n' $mutants | xargs -P 2 -I M sh -c 'python .github/scripts/browser_smoke.py --mutant M > M.log || true'
               for m in $mutants; do
                 cat "$m.log"

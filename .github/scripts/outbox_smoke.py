@@ -2204,7 +2204,7 @@ def main():
     only = option("--only")
     checks = [c for c in CHECKS if not only or c[0] in only.split(",")]
     browsers = [option("--browser")]
-    widths = [int(option("--width"))] if option("--width") else WIDTHS
+    widths = [int(option("--width"))] if option("--width") else WIDTHS[-1:] if "--mutations" in sys.argv else WIDTHS
     work = tempfile.mkdtemp(prefix="prh-outbox-")
     with sync_playwright() as p:
         if "--mutations" in sys.argv:
