@@ -56,6 +56,7 @@ function sheet(id) {
   all('.sheet').forEach(s => { if (s.classList.toggle('open', !!id && s.id === id)) open = s; });
   BODY.classList.toggle('sheet-open', !!open);
   all('[data-sheet][aria-pressed]').forEach(b => b.ariaPressed = b.dataset.sheet === (open ? id : ''));
+  open?.querySelector('.receipt.err')?.scrollIntoView({block: 'nearest'});
   return open;
 }
 on('keydown', e => {
@@ -142,7 +143,7 @@ const form = byId('fbform');
 let citeValues, citeSaved, citeLock;
 if (form && !form.notes.matches(':disabled')) {
   const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
-  var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); if (cls == ' err') receipt.scrollIntoView({block: 'nearest'}); };
+  var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
   var values = () => {
     const v = {verdict: form.verdict.value || null, decisions: {},
                decisionNotes: {}, notes: form.notes.value, priority: form.priority.value, assignee: form.assignee.value};
