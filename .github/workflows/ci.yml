@@ -76,8 +76,17 @@ jobs:
         run: python .github/scripts/test_browser_smoke.py
       - name: The outbox control's output check and its mutations' text, without a browser
         run: python .github/scripts/test_outbox_smoke.py
-      - name: Load the hub's pages in both browsers
-        run: python .github/scripts/browser_smoke.py
+      # The two scripts use separate servers and state.
+      - name: Load the hub's pages and check cite and annotation ranges in both browsers
+        run: |
+          python .github/scripts/browser_smoke.py &
+          pages=$!
+          python .github/scripts/cite_smoke.py &
+          cite=$!
+          status=0
+          wait "$pages" || status=1
+          wait "$cite" || status=1
+          exit "$status"
       # The control. A run that cannot start or loses a browser also exits non-zero, so the
       # status is ignored: each page must report that it loaded and failed its check (#38).
       - name: The same check fails every page of a server that answers with an empty 200
@@ -85,8 +94,6 @@ jobs:
           python .github/scripts/browser_smoke.py --stub > stub.log || true
           cat stub.log
           python .github/scripts/browser_smoke.py --check-stub stub.log
-      - name: Cite and annotation ranges in both browsers
-        run: python .github/scripts/cite_smoke.py
       - name: Notes saved on main keep their table row (#86)
         run: python .github/scripts/table_pipes_smoke.py
       - name: Read deleted review files on a phone
@@ -107,13 +114,18 @@ jobs:
             run: python .github/scripts/outbox_smoke.py --width 360
           - part: outbox checks at 1280 px
             run: python .github/scripts/outbox_smoke.py --width 1280
-          # The control, read as above: with an empty sync.js every check must report the one
-          # outbox assertion it names, and hub.js must otherwise behave as it does without it.
-          - part: outbox control
+          # Each half runs in both browsers and widths. With an empty sync.js each check must
+          # report the assertion it names, or pass if it checks behavior outside sync.js.
+          - part: outbox control 1 of 2
             run: |
-              python .github/scripts/outbox_smoke.py --stub > outbox-stub.log || true
+              python .github/scripts/outbox_smoke.py --stub --shard 0/2 > outbox-stub.log || true
               cat outbox-stub.log
-              python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log
+              python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log --shard 0/2
+          - part: outbox control 2 of 2
+            run: |
+              python .github/scripts/outbox_smoke.py --stub --shard 1/2 > outbox-stub.log || true
+              cat outbox-stub.log
+              python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log --shard 1/2
           # Each rule broken in sync.js fails its named check.
           - part: outbox mutations
             run: python .github/scripts/outbox_smoke.py --mutations
