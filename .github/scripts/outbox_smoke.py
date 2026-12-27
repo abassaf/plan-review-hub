@@ -1045,6 +1045,8 @@ def held_touch(run):
                         down(*tab.page.locator("#fbform [type=submit]").evaluate(middle), hand)
                     sync.release()
                     run.must("the-choice", lambda: says in tab.receipt())
+                    if when == "held":
+                        run.context.clock.run_for(700)  # so the click comes late enough and only its press is early
                     if when != "early":
                         up(hand)
                         # a long press sends no click, and would prove nothing
