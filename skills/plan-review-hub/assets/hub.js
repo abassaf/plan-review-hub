@@ -7,11 +7,13 @@ const on = (type, fn, opts) => doc.addEventListener(type, fn, opts);
 const newId = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => (b + 256).toString(16).slice(1)).join('');
 const el = (tag, cls, text) => Object.assign(doc.createElement(tag), {className: cls || ''}, text && {textContent: text});
 const box = e => e.getBoundingClientRect();
-// a click counts only if its press began on the button; a key's has none (detail 0)
-let press;
-on('pointerdown', e => { press = e.target; }, true);
+const near = e => e?.scrollIntoView({block: 'nearest'});
+// a press begun elsewhere is no click, till 500 ms after; assistive tools may send none
+let press, end;
+on('pointerdown', e => { press = e.target; end = 1 / 0; });
+for (const t of ['pointerup', 'pointercancel']) on(t, e => { end = e.timeStamp + 500; });
 const btn = (text, cls, fn) => Object.assign(el('button', cls, text),
-  {type: 'button', onclick(e) { if (!e.detail || this.contains(press)) fn(e); }});
+  {type: 'button', onclick(e) { if (!e.detail || !(e.timeStamp < end) || this.contains(press)) fn(e); }});
 const timed = (url, opts, ms) => fetch(url, {...opts, signal: AbortSignal.timeout(ms)});
 // [status, reply]; status 0 if the hub is unreachable
 const send = (url, type, body) => timed(url, {method: 'POST', headers: {'Content-Type': type}, body}, 20000)
@@ -61,7 +63,7 @@ function sheet(id) {
   all('.sheet').forEach(s => { if (s.classList.toggle('open', !!id && s.id === id)) open = s; });
   BODY.classList.toggle('sheet-open', !!open);
   all('[data-sheet][aria-pressed]').forEach(b => b.ariaPressed = b.dataset.sheet === (open ? id : ''));
-  open?.querySelector('.receipt.err')?.scrollIntoView({block: 'nearest'});
+  near(open?.querySelector('.receipt.err'));
   return open;
 }
 on('keydown', e => {
@@ -203,18 +205,18 @@ if (form && !form.notes.matches(':disabled')) {
           : status === 401 ? 'you are signed out. Sign in again with the hub link, then submit again. Your text is still here.'
           : why + '. Your text is still here; submit again' + (why === 'the hub is unreachable' ? ' when it\'s back.' : '.')));
       }
-      receipt.scrollIntoView({block: 'nearest'});
+      near(receipt);
       return why;
     });
   };
   // shipped disabled, so a native submit cannot run first
   button.disabled = false;
-  // toasts take their room from the form: a field in use that they would cover stays in view
+  // a field in use stays in view above the toasts
   let tall = 0;
   new ResizeObserver(() => {
     const f = doc.activeElement || BODY, r = box(f), h = form.clientHeight,
       low = Math.min(box(form).bottom, box(one('.pb')).bottom);
-    if (form.contains(f) && r.bottom > low && r.top < low + tall - h) f.scrollIntoView({block: 'nearest'});
+    if (form.contains(f) && r.bottom > low && r.top < low + tall - h) near(f);
     tall = h;
   }).observe(form);
 }
@@ -226,10 +228,9 @@ const sections = () => [...all('.spec-section')];
 function reload() {
   // the first block ending below the top bar (no hit test: a sheet may cover it)
   const blocks = [...all(BLOCKS)], y = (one('.topbar') || BODY).offsetHeight + 4;
-  const below = e => box(e).bottom > y;
   const block = blocks.find(b => {
     const d = b.closest('details');
-    return (!d || below(d) && (d.open || b.parentNode === d)) && below(b);
+    return (!d || box(d).bottom > y && (d.open || b.parentNode === d)) && box(b).bottom > y;
   });
   const anchor = block && {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: box(block).top};
   try {
@@ -526,7 +527,6 @@ on('keydown', e => {
   }
   // not in a field; AltGr (Ctrl+Alt) may type "["
   if (e.metaKey || (e.ctrlKey && !e.altKey) || t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
-  const top = h => box(h).top;
   if (k === '?') {
     keys.showModal();
   } else if (k === 'r' && form) {
@@ -539,7 +539,7 @@ on('keydown', e => {
   } else if (k === 'j' || k === 'k') {
     // a heading scrolled to sits under the top bar
     const heads = [...all('main .md-h')].filter(h => h.getClientRects().length);
-    const to = k === 'j' ? heads.find(h => top(h) > 70) : heads.reverse().find(h => top(h) < 60);
+    const to = k === 'j' ? heads.find(h => box(h).top > 70) : heads.reverse().find(h => box(h).top < 60);
     if (to) to.scrollIntoView();
   }
 });

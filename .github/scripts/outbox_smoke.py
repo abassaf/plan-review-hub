@@ -1027,6 +1027,28 @@ def held_touch(run):
             run.must("draft-kept-%s-%d" % (hand, height), len(tab.stored(":draft:")) == 1 and "You have an unsent draft from" in tab.receipt())
         tab.page.locator("#receipt button:has-text('Discard the draft')").press("Enter")
         run.must("enter-discards-%d" % height, lambda: not tab.stored(":draft:") and "unsent draft" not in tab.receipt())
+        # an assistive tool may click with no press: one that ended elsewhere, or was cancelled, is not held against it
+        tab.review("My next draft.")
+        run.must("next-draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+        run.review_by_another(tab.field("rev"), "Their next review, %d." % height)
+        tab.reload()
+        tab.review()
+        run.settle(300)
+        run.must("the-choice-again", "You have an unsent draft from" in tab.receipt())
+        tab.page.mouse.click(x, 60)
+        if run.browser == "chromium":
+            touch.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": 60}]})
+            touch.send("Input.dispatchTouchEvent", {"type": "touchCancel", "touchPoints": []})
+        run.settle(600)
+        run.must("still-the-choice", len(tab.stored(":draft:")) == 1)
+        tab.page.locator("#receipt button:has-text('Discard the draft')").evaluate(
+            "b => b.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1}))")
+        run.must("a-click-with-no-press-discards-%d" % height, lambda: not tab.stored(":draft:") and "unsent draft" not in tab.receipt())
+        # a press on what is inside a button is a press on the button
+        tab.js("""() => { window.hits = 0; const b = btn('', 'btn', () => hits++); b.append(el('b', '', 'Inside'));
+          document.querySelector('#receipt').append(b); }""")
+        tab.page.click("#receipt b", timeout=run.wait)
+        run.must("a-press-inside-the-button-counts", tab.js("() => hits") == 1)
         run.must("no-script-error", not tab.errors)
 
 
