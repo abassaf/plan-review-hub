@@ -16,7 +16,7 @@ html{color-scheme:light;
 --font-mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
 --text-xs:12px;--text-sm:13px;--text-base:15px;--text-lg:17px;--text-xl:21px;--text-2xl:28px;
 --space-1:4px;--space-2:8px;--space-3:12px;--space-4:16px;--space-5:24px;--space-6:32px;
---top:52px;--bar:0px}
+--top:52px;--bar:0px;--cap:100dvh}
 /* ── base ── */
 *,::before,::after{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -100,7 +100,7 @@ progress::-moz-progress-bar{background:var(--primary)}
 kbd{padding:3px 5px;border:1px solid var(--border);border-radius:4px;font:500 11px/1 var(--font-mono)}
 .popover,dialog{background:var(--popover);box-shadow:var(--shadow-lg)}
 .tooltip{max-width:300px;padding:6px 9px;background:var(--foreground);color:var(--background);box-shadow:var(--shadow)}
-.toasts{position:fixed;left:16px;bottom:var(--toast-bottom,calc(var(--bar) + 16px));z-index:40;max-width:calc(100vw - 32px);max-height:min(var(--toast-limit,100dvh),100dvh - var(--toast-bottom) - 16px)}
+.toasts{position:fixed;left:16px;bottom:calc(var(--bar) + 16px);z-index:40;gap:8px;max-width:calc(100vw - 32px)}
 .toast{flex-wrap:wrap;gap:8px 12px;padding:10px 14px}
 .toast small{flex-basis:100%}
 dialog{max-width:min(440px,calc(100vw - 32px));padding:var(--space-5)}
@@ -297,13 +297,12 @@ pre.lines{padding:8px 0}
   .tabbar button{height:58px;margin-top:-1px;border:0;border-top:2px solid transparent;background:0 0;color:var(--muted-foreground);font:500 14px/1 var(--font-sans);cursor:pointer}
   .tabbar [aria-pressed=true]{border-top-color:var(--primary);color:var(--foreground);font-weight:600}
   .has-bar .topbar .notes,.keys-open,.brand span+span,#notes-label{display:none}
-  .sheet-open{overflow:hidden}
+  .sheet-open{--cap:40dvh;overflow:hidden}
   .sheet-open main{visibility:hidden}
   .outline,.panel{border:0}
-  /* Leave room to scroll the form above the cards on short screens. */
-  body:has(.panel.open) .toasts{--toast-limit:calc((100dvh - var(--top) - var(--bar)) / 2)}
-  body:has(.toasts .toast:not([hidden])) .panel{overflow:auto}
-  body:has(.toasts .toast:not([hidden])) .panel form{min-height:min-content}
+  /* where the toasts leave too little room for .pb, the form scrolls as well */
+  .panel form{overflow:auto}
+  .pb{min-height:128px}
   /* 44 px targets; 16 px inputs, so iOS does not zoom */
   .btn,.filter,.search,.seg span{min-height:44px}
   .btn-icon,.seg span,.tick{min-width:44px}
