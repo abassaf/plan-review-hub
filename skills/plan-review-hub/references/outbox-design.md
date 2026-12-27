@@ -9,7 +9,7 @@ so no secure-context API is used.
 ## Shape
 
 `assets/sync.js` loads with `defer` after `hub.js`, only on pages that save: plan, audit and
-research pages. It is asserted at 16,900 B and measures 16,893 B: the first cap of 8,000 B
+research pages. It is asserted at 16,900 B and measures 16,895 B: the first cap of 8,000 B
 was set before the design checks added the checked removals, the stored pause, the choice
 between a draft and a newer review, and the fallback card, and the conductor raised it to
 13,000 B rather than drop those, then to 15,000 B for the fixes of the first code review
@@ -440,7 +440,8 @@ check moves it past a wait instead of sleeping.
 | `duplicate-tab` | A tab opened from the first copies its queue, and the two tabs' POSTs for the same `cid` overlap, for two comments and two cuts: one add of each in the log. With the success delivered before the note is deleted, and with the copy's "deleted" reply delivered before the first tab's held success, the tab that hears "deleted" never shows the note as saved. The tab whose own success was held shows it until its next load, as Limits says |
 | `cross-page` | Page B sends an add queued on page A, with A's page; B's tray does not show it; B's banner counts it and links to A |
 | `history` | A stores X and holds Y in memory. X's entry is removed as a later page would; after `pageshow`, X is not sent and Y is. Then the same through a real Back, after page B sent X: in Chromium the page must come back from the history cache |
-| `submit-409` | A real 409 keeps the draft. Reload shows the saved review and the choice, and the page asks before leaving while the choice shows. Show my draft, then another reviewer's save: 409 again, nothing overwritten. Discard removes that draft. A draft begun after that carries the `rev` shown, and a reload restores it instead of offering it as older |
+| `submit-409` | A real 409 keeps the draft. Reload shows the saved review and the choice, both its buttons in view once the form is opened, and the page asks before leaving while the choice shows. Show my draft, then another reviewer's save: 409 again, nothing overwritten. Discard removes that draft. A draft begun after that carries the `rev` shown, and a reload restores it instead of offering it as older |
+| `held-touch` | The form is open before `sync.js` has run, and a finger is down on Submit as the choice arrives. At 360 × 480, lifting it leaves the draft stored and the choice showing. The touch is Chromium's alone: Playwright's WebKit cannot hold one. On a taller screen the choice takes Submit's place as it is drawn, and a finger held there can press Discard: not covered |
 | `back-draft` | A draft on the plan page, another page, the plan page again with a newer draft, then Back twice: the page shows the newer draft, an edit builds on it, and where the page came back from the history cache its older text is in a fallback card. In Chromium it must come back from the cache; Playwright's WebKit loads it again, and the check prints which it saw. The same holds for the next three |
 | `back-memory-draft` | As `back-draft`, but the older draft's write failed, so the first page holds it in memory when it comes back: the newer draft is not written over, and the older text is in the card |
 | `back-memory-add` | The first page holds an unrelated add in memory, so it cannot load again. Back in Chromium, it shows its older draft and its add. Typing there, twice, leaves the newer draft as stored; the card shows the older text as typed; the page asks before leaving; and the add in memory is sent |
@@ -454,8 +455,8 @@ check moves it past a wait instead of sleeping.
 | `editor-typing` | Text typed after an editor's save has started is still in the open editor after the reply |
 | `missing-target` | Popup text whose passage is gone, and editor text whose note is gone, show in the fallback card, survive a new editor opening, and stay stored until Dismiss |
 | `fallback-stack` | Three fallback records, the banner and the update toast on a screen 260 px high, too short for the cards whatever the fonts: one card, "1 of 3", and a stack that scrolls inside the viewport |
-| `submit-with-unsent-text` | On screens of 360 × 480, 412 × 915 and 1,280 × 800 px, with an "Unsent text" card showing: Notes can be typed in, Submit takes its click, "✓ Saved" is in view after it, and the card stays |
-| `toast-while-typing` | On the same screens, the update toast arrives while Notes is being typed in, and is then dismissed with Later: Notes stays in view, and on the two taller screens it does not move. Under the toast, Tab brings Submit into view (Chromium; WebKit's Tab takes in no buttons) |
+| `submit-with-unsent-text` | On screens of 360 × 480, 412 × 915 and 1,280 × 800 px, with an "Unsent text" card showing, and on the first the banner and the update toast as well: Notes can be typed in, Submit takes its click, "✓ Saved" is in view after it, and the card stays |
+| `toast-while-typing` | On the same screens, with an "Unsent text" card already showing, the update toast arrives while Notes is being typed in, and is then dismissed with Later: Notes stays in view, and on the two taller screens it does not move. Under the toast, Tab brings Submit into view (Chromium; WebKit's Tab takes in no buttons) |
 | `receipt-edit` | "✓ Saved" describes what was sent and goes at the next edit |
 | `stash-fails` | One failed slot write: the banner at once, Reload does not reload, the app cancels the leave |
 | `no-storage` | Every read, write and removal throws: the queue runs from memory, and each add is saved once |

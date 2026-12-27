@@ -56,6 +56,7 @@ function sheet(id) {
   all('.sheet').forEach(s => { if (s.classList.toggle('open', !!id && s.id === id)) open = s; });
   BODY.classList.toggle('sheet-open', !!open);
   all('[data-sheet][aria-pressed]').forEach(b => b.ariaPressed = b.dataset.sheet === (open ? id : ''));
+  open?.querySelector('.receipt.err')?.scrollIntoView({block: 'nearest'});
   return open;
 }
 on('keydown', e => {
@@ -201,6 +202,8 @@ if (form && !form.notes.matches(':disabled')) {
       return why;
     });
   };
+  // shipped disabled, so a native submit cannot run first
+  button.disabled = false;
   // toasts take their room from the form: a field in use that they would cover stays in view
   let tall = 0;
   new ResizeObserver(() => {
@@ -209,8 +212,6 @@ if (form && !form.notes.matches(':disabled')) {
     if (form.contains(f) && r.bottom > low && r.top < low + tall - h) f.scrollIntoView({block: 'nearest'});
     tall = h;
   }).observe(form);
-  // shipped disabled, so a native submit cannot run first
-  button.disabled = false;
 }
 
 // "This plan was updated", and a reload that keeps your place

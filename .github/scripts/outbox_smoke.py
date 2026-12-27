@@ -965,6 +965,8 @@ def submit_409(run):
              and tab.js("() => document.querySelector('#notes').disabled"))
     run.must("the-choice-asks-before-leaving", tab.js("() => T.leaves()"))
     tab.review()
+    run.settle(300)
+    run.must("the-choice-in-view", tab.js("() => [...document.querySelectorAll('#receipt button')].map(b => T.at(b).seen)") == [True, True])
     tab.page.click("#receipt button:has-text('Show my draft')")
     run.must("draft-shown", tab.field("notes") == "My draft notes."
              and tab.js("() => document.querySelector('#fbform [type=submit]').textContent") == "Replace the saved review")
@@ -985,6 +987,39 @@ def submit_409(run):
     tab.reload()
     run.must("fresh-draft-not-offered-as-older", lambda: tab.field("notes") == "A fresh draft." and "restored" in tab.receipt()
              and not tab.js("() => document.querySelector('#notes').disabled"))
+    run.must("no-script-error", not tab.errors)
+
+
+def held_touch(run):
+    """A finger is down on Submit as the choice arrives below it: no scroll may bring Discard under that finger.
+    On the short screen only. On a taller one the form is not scrolled: the choice pushes Submit up as it is
+    drawn, and so takes its place, which this does not cover."""
+    tab = run.tab
+    run.online_add()
+    tab.review("My draft notes.")
+    run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+    run.review_by_another(tab.field("rev"), "Their first review.")
+    sync = run.gate_for(r"/assets/sync\.js")
+    sync.plan = ["hold"]
+    tab.page.reload(wait_until="commit")
+    run.must("sync-js-held", lambda: sync.held)
+    run.must("hub-js-ran", lambda: tab.js("() => typeof sheet === 'function' && !form.querySelector('[type=submit]').disabled"))
+    tab.review()
+    run.settle(300)
+    x, y = tab.js("() => { const r = form.querySelector('[type=submit]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }")
+    touch = None
+    if run.browser == "chromium" and run.width == 360:  # Playwright's WebKit has no way to hold a touch
+        touch = run.context.new_cdp_session(tab.page)
+        touch.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+        touch.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+        run.settle(60)
+    sync.release()
+    run.must("the-choice", lambda: "You have an unsent draft from" in tab.receipt())
+    run.settle(60)
+    if touch:
+        touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        run.settle(300)
+    run.must("draft-kept", len(tab.stored(":draft:")) == 1 and "You have an unsent draft from" in tab.receipt())
     run.must("no-script-error", not tab.errors)
 
 
@@ -1598,6 +1633,14 @@ def screens(run):
         yield height, run.tab
 
 
+def unsent_text(run):
+    """Shows an "Unsent text" card, for a review draft set aside earlier."""
+    run.tab.js("""() => sessionStorage.setItem('prh:' + HUB + ':2:lost:1',
+      JSON.stringify({v: {notes: 'Older notes', decisionNotes: {}}}))""")
+    run.tab.reload()
+    run.must("unsent-text-visible", lambda: "[Older notes]" in run.tab.banner())
+
+
 def write_notes(run, text):
     """Notes typed as by hand: a click, which brings the field into view, then the keys."""
     run.tab.review()
@@ -1608,10 +1651,13 @@ def write_notes(run, text):
 
 def submit_with_unsent_text(run):
     for height, tab in screens(run):
-        tab.js("""() => sessionStorage.setItem('prh:' + HUB + ':2:lost:1',
-          JSON.stringify({v: {notes: 'Older notes', decisionNotes: {}}}))""")
-        tab.reload()
-        run.must("unsent-text-visible", lambda: "[Older notes]" in tab.banner())
+        unsent_text(run)
+        run.gate.rest = "down" if height == 480 else "pass"
+        if height == 480:  # three cards, which would leave the form no room if they took all they ask for
+            tab.comment(PASSAGES[0], "Waiting.")
+            run.must("banner-too", lambda: "Offline · 1 change waiting" in tab.banner())
+            write_doc(run.root, "alpha", PASSAGES + ["A passage the agent added."])
+            tab.toast()
         write_notes(run, "Current notes, %d." % height)
         run.must("notes-in-view-%d" % height, tab.js("() => T.at(form.notes).seen"))
         tab.js("() => document.querySelector('#fbform input[name=verdict]').click()")
@@ -1627,6 +1673,7 @@ def toast_while_typing(run):
     notes = lambda: run.tab.js("() => ({...T.at(form.notes), focused: document.activeElement === form.notes})")
     for height, tab in screens(run):
         short = height == 480  # too short for the field to stay where it was
+        unsent_text(run)
         write_notes(run, "Typing at %d." % height)
         run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
         before = notes()
@@ -2110,7 +2157,7 @@ CHECKS = [
     ("unknown-reply", unknown_reply), ("closed-after-commit", closed_after_commit), ("stale-list", stale_list),
     ("refusal", refusal), ("discard", discard), ("discard-fails", discard_fails), ("discard-unsure", discard_unsure), ("null-reply", null_reply), ("reply-fuzz", reply_fuzz),
     ("tray-reach", tray_reach), ("two-tabs", two_tabs), ("duplicate-tab", duplicate_tab),
-    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("back-draft", back_draft), ("back-load", back_load), ("back-partial", back_partial),
+    ("cross-page", cross_page), ("history", history), ("submit-409", submit_409), ("held-touch", held_touch), ("back-draft", back_draft), ("back-load", back_load), ("back-partial", back_partial),
     ("back-unstored", back_unstored), ("slow-load", slow_load), ("back-memory-draft", back_memory_draft),
     ("back-memory-add", back_memory_add), ("back-editor", back_editor), ("slot-cas", slot_cas), ("editor-cancel", editor_cancel),
     ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
@@ -2126,10 +2173,10 @@ STUB = {
     "unknown-reply": "500-after-write-banner", "closed-after-commit": "replayed-with-the-cid",
     "stale-list": "not-saved-by-the-list", "refusal": "refusal-is-stored", "discard": "waiting-is-stored", "discard-fails": "waiting-is-stored",
     "two-tabs": "first-tab-20-waiting", "duplicate-tab": "queued-in-first", "cross-page": "queued-on-alpha",
-    "history": "memory-only-says-so", "submit-409": "draft-stored", "two-tab-drafts": "first-tab-draft-stored",
+    "history": "memory-only-says-so", "submit-409": "draft-stored", "held-touch": "draft-stored", "two-tab-drafts": "first-tab-draft-stored",
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
-    "submit-with-unsent-text": "unsent-text-visible", "toast-while-typing": "draft-stored",
+    "submit-with-unsent-text": "unsent-text-visible", "toast-while-typing": "unsent-text-visible",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",
