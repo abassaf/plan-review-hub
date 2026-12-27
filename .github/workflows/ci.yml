@@ -53,7 +53,7 @@ jobs:
     # `install --with-deps` step (#45). Its version must match the pip pin below, and its
     # Ubuntu (resolute, 26.04) must match ubuntu-latest's: setup-python installs a Python
     # built for the runner's Ubuntu, which could not load ssl in the 24.04 (noble) image.
-    # The outbox job below uses the same image and pin.
+    # The job below uses the same image and pin.
     container:
       image: mcr.microsoft.com/playwright/python:v1.65.3-resolute@sha256:2c0aa6ef525a62ef700fadf9265f9a38da60306cbfb8c9fe69815ec98f94d3db
       options: --user 1001
@@ -71,6 +71,8 @@ jobs:
         run: python .github/scripts/review_refresh_smoke.py
       - name: The control's output check, without a browser
         run: python .github/scripts/test_browser_smoke.py
+      - name: The outbox control's output check and its mutations' text, without a browser
+        run: python .github/scripts/test_outbox_smoke.py
       - name: Load the hub's pages in both browsers
         run: python .github/scripts/browser_smoke.py
       # The control. A run that cannot start or loses a browser also exits non-zero, so the
@@ -80,16 +82,6 @@ jobs:
           python .github/scripts/browser_smoke.py --stub > stub.log || true
           cat stub.log
           python .github/scripts/browser_smoke.py --check-stub stub.log
-      # The comparison's controls (#47): each mutant of head's renderer or card must fail the
-      # checks it targets, at every width in both browsers; its exit status says nothing.
-      - name: Each mutant fails the comparison checks it targets
-        run: |
-          mutants=$(python .github/scripts/browser_smoke.py --list-mutants)
-          printf '%s\n' $mutants | xargs -P 2 -I M sh -c 'python .github/scripts/browser_smoke.py --mutant M > M.log || true'
-          for m in $mutants; do
-            cat "$m.log"
-            python .github/scripts/browser_smoke.py --check-mutant "$m" "$m.log"
-          done
       - name: Cite and annotation ranges in both browsers
         run: python .github/scripts/cite_smoke.py
       - name: Notes saved on main keep their table row (#86)
@@ -97,15 +89,41 @@ jobs:
       - name: Read deleted review files on a phone
         run: python .github/scripts/review_deleted_smoke.py
 
-  # A runner for each part: side by side on one, the checks run late and fail (outbox_smoke.py).
-  outbox:
-    name: outbox ${{ matrix.part }} (Chromium, WebKit)
+  # A runner for each part: side by side on one, the outbox checks run late and fail
+  # (outbox_smoke.py). Each part names its own command, and one without a command fails.
+  parts:
+    name: ${{ matrix.part }} (Chromium, WebKit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        part: [checks, control, mutations]
+        include:
+          # The outbox and drafts (references/outbox-design.md), against real hubs.
+          - part: outbox checks at 360 px
+            run: python .github/scripts/outbox_smoke.py --width 360
+          - part: outbox checks at 1280 px
+            run: python .github/scripts/outbox_smoke.py --width 1280
+          # The control, read as above: with an empty sync.js every check must report the one
+          # outbox assertion it names, and hub.js must otherwise behave as it does without it.
+          - part: outbox control
+            run: |
+              python .github/scripts/outbox_smoke.py --stub > outbox-stub.log || true
+              cat outbox-stub.log
+              python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log
+          # Each rule broken in sync.js fails its named check.
+          - part: outbox mutations
+            run: python .github/scripts/outbox_smoke.py --mutations
+          # The comparison's controls (#47): each mutant of head's renderer or card must fail the
+          # checks it targets, at every width in both browsers; its exit status says nothing.
+          - part: comparison mutants
+            run: |
+              mutants=$(python .github/scripts/browser_smoke.py --list-mutants)
+              printf '%s\n' $mutants | xargs -P 2 -I M sh -c 'python .github/scripts/browser_smoke.py --mutant M > M.log || true'
+              for m in $mutants; do
+                cat "$m.log"
+                python .github/scripts/browser_smoke.py --check-mutant "$m" "$m.log"
+              done
     container:
       image: mcr.microsoft.com/playwright/python:v1.65.3-resolute@sha256:2c0aa6ef525a62ef700fadf9265f9a38da60306cbfb8c9fe69815ec98f94d3db
       options: --user 1001
@@ -119,21 +137,5 @@ jobs:
       # Test-only: Playwright never ships with the skill, which stays stdlib only.
       - name: Install Playwright
         run: python -m pip install playwright==1.65.3
-      # The outbox and drafts (references/outbox-design.md), against real hubs.
-      - name: The outbox control's output check and its mutations' text, without a browser
-        if: matrix.part == 'checks'
-        run: python .github/scripts/test_outbox_smoke.py
-      - name: The outbox and drafts in both browsers, at 360 and 1,280 px
-        if: matrix.part == 'checks'
-        run: python .github/scripts/outbox_smoke.py
-      # The control, read as above: with an empty sync.js every check must report the one
-      # outbox assertion it names, and hub.js must otherwise behave as it does without it.
-      - name: Each of those checks fails its outbox assertion, and no other, with an empty sync.js
-        if: matrix.part == 'control'
-        run: |
-          python .github/scripts/outbox_smoke.py --stub > outbox-stub.log || true
-          cat outbox-stub.log
-          python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log
-      - name: Each rule broken in sync.js fails its named check
-        if: matrix.part == 'mutations'
-        run: python .github/scripts/outbox_smoke.py --mutations
+      - name: Run this part
+        run: ${{ matrix.run || 'exit 1' }}
