@@ -317,8 +317,9 @@ def discard(c):
     c.add(text)
     run.must("waiting", lambda: tab.waiting(text))
     cid = run.gate.seen[0]["cid"]
+    run.context.clock.run_for(600)  # the page's clock is paused here, and the button must have shown for a while
     c.on()
-    tab.page.click(".fb-item:has-text('%s') button:has-text('Discard')" % text)
+    tab.drop(".fb-item:has-text('%s') button:has-text('Discard')" % text)
     run.settle(200)
     c.off()
     c.gone.add(text)  # the reviewer asked for it to go: it may, but then it is never sent
@@ -377,8 +378,9 @@ def draft_clear(c):
     tab.reload()
     tab.review()
     run.must("draft-restored", "restored" in tab.receipt())
+    run.context.clock.run_for(600)  # the page's clock is paused here, and the button must have shown for a while
     c.on()
-    tab.page.click("#receipt button:has-text('Discard draft')")
+    tab.drop("#receipt button:has-text('Discard draft')")
     run.settle(150)
     c.off()
     if "Not discarded" not in tab.receipt() and tab.field("notes") == "":

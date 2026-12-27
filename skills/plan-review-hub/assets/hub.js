@@ -6,7 +6,16 @@ const on = (type, fn, opts) => doc.addEventListener(type, fn, opts);
 // the hub applies an id once, so a resend is harmless
 const newId = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => (b + 256).toString(16).slice(1)).join('');
 const el = (tag, cls, text) => Object.assign(doc.createElement(tag), {className: cls || ''}, text && {textContent: text});
+const box = e => e.getBoundingClientRect();
+const near = e => e?.scrollIntoView({block: 'nearest'});
 const btn = (text, cls, fn) => Object.assign(el('button', cls, text), {type: 'button', onclick: fn});
+// drops text, so it ignores a press begun before it had shown for 500 ms
+let down, own, shown = 0;
+on('pointerdown', e => { down = e.timeStamp; });
+on('pointerup', e => { own = e.timeStamp + 500; });
+const aim = (text, cls, fn, made = performance.now()) => btn(text, cls, e => {
+  if (!e.detail || (e.timeStamp < own ? down : e.timeStamp) - Math.max(made, shown) > 500) fn(e);
+});
 const timed = (url, opts, ms) => fetch(url, {...opts, signal: AbortSignal.timeout(ms)});
 // [status, reply]; status 0 if the hub is unreachable
 const send = (url, type, body) => timed(url, {method: 'POST', headers: {'Content-Type': type}, body}, 20000)
@@ -56,7 +65,8 @@ function sheet(id) {
   all('.sheet').forEach(s => { if (s.classList.toggle('open', !!id && s.id === id)) open = s; });
   BODY.classList.toggle('sheet-open', !!open);
   all('[data-sheet][aria-pressed]').forEach(b => b.ariaPressed = b.dataset.sheet === (open ? id : ''));
-  open?.querySelector('.receipt.err')?.scrollIntoView({block: 'nearest'});
+  near(open?.querySelector('.receipt.err'));
+  shown = performance.now();
   return open;
 }
 on('keydown', e => {
@@ -131,7 +141,7 @@ if (ticks.length) {
   });
   addEventListener('scroll', () => {
     const seen = [...ticks].filter(t => {
-      const d = byId(t.dataset.doc), end = !t.checked && d.open && d.getBoundingClientRect().bottom;
+      const d = byId(t.dataset.doc), end = !t.checked && d.open && box(d).bottom;
       return end > 0 && end < innerHeight;
     });
     if (seen.length) read.push(...seen.map(t => t.value)), paint();
@@ -198,18 +208,18 @@ if (form && !form.notes.matches(':disabled')) {
           : status === 401 ? 'you are signed out. Sign in again with the hub link, then submit again. Your text is still here.'
           : why + '. Your text is still here; submit again' + (why === 'the hub is unreachable' ? ' when it\'s back.' : '.')));
       }
-      receipt.scrollIntoView({block: 'nearest'});
+      near(receipt);
       return why;
     });
   };
   // shipped disabled, so a native submit cannot run first
   button.disabled = false;
-  // toasts take their room from the form: a field in use that they would cover stays in view
+  // a field in use stays in view above the toasts
   let tall = 0;
   new ResizeObserver(() => {
-    const f = doc.activeElement, r = f?.getBoundingClientRect(), h = form.clientHeight,
-      low = Math.min(form.getBoundingClientRect().bottom, one('.pb').getBoundingClientRect().bottom);
-    if (form.contains(f) && r.bottom > low && r.top < low + tall - h) f.scrollIntoView({block: 'nearest'});
+    const f = doc.activeElement || BODY, r = box(f), h = form.clientHeight,
+      low = Math.min(box(form).bottom, box(one('.pb')).bottom);
+    if (form.contains(f) && r.bottom > low && r.top < low + tall - h) near(f);
     tall = h;
   }).observe(form);
 }
@@ -221,12 +231,11 @@ const sections = () => [...all('.spec-section')];
 function reload() {
   // the first block ending below the top bar (no hit test: a sheet may cover it)
   const blocks = [...all(BLOCKS)], y = (one('.topbar') || BODY).offsetHeight + 4;
-  const below = e => e.getBoundingClientRect().bottom > y;
   const block = blocks.find(b => {
     const d = b.closest('details');
-    return (!d || below(d) && (d.open || b.parentNode === d)) && below(b);
+    return (!d || box(d).bottom > y && (d.open || b.parentNode === d)) && box(b).bottom > y;
   });
-  const anchor = block && {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: block.getBoundingClientRect().top};
+  const anchor = block && {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: box(block).top};
   try {
     sessionStorage.setItem(RELOAD, JSON.stringify({path: location.pathname, y: scrollY, anchor,
       open: sections().map(d => [d.firstElementChild.textContent, d.open])}));
@@ -238,11 +247,8 @@ addEventListener('load', () => {
   let saved;
   try { saved = JSON.parse(sessionStorage.getItem(RELOAD)); sessionStorage.removeItem(RELOAD); } catch {}
   if (!saved || saved.path !== location.pathname) return;
-  const openByTitle = new Map(saved.open);
-  for (const d of sections()) {
-    const title = d.firstElementChild.textContent;
-    if (openByTitle.has(title)) d.open = openByTitle.get(title);
-  }
+  const was = new Map(saved.open);
+  sections().forEach(d => { d.open = was.get(d.firstElementChild.textContent) ?? d.open; });
   // by the block at the top, as text may be added above it
   const place = () => {
     const a = saved.anchor, blocks = all(BLOCKS);
@@ -251,7 +257,7 @@ addEventListener('load', () => {
       if (blocks[i].textContent.slice(0, 200) === a.text && (best < 0 || Math.abs(i - a.n) < Math.abs(best - a.n))) best = i;
     }
     if (best < 0) scrollTo(0, saved.y);
-    else scrollBy(0, blocks[best].getBoundingClientRect().top - a.top);
+    else scrollBy(0, box(blocks[best]).top - a.top);
   };
   // again once images and frames have their sizes
   place(); requestAnimationFrame(() => requestAnimationFrame(place));
@@ -341,7 +347,7 @@ function evaluateSelection(target, clipped) {
   POP.hidden = false; COMMENT.value = ''; COMMENT.placeholder = 'Feedback...';
   // a phone docks it in CSS
   if (matchMedia('(max-width:640px)').matches) POP.style.top = POP.style.left = '';
-  else under(POP, range.getBoundingClientRect(), 8);
+  else under(POP, box(range), 8);
 }
 function add(cut) {
   if (!snap) return;
@@ -407,7 +413,7 @@ function editor(item, current) {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') e.preventDefault(), save();
     else if (e.key === 'Escape') e.preventDefault(), cancel();
   };
-  row.append(btn('Save', 'btn btn-sm anno-edit-save', save), btn('Cancel', 'btn btn-outline btn-sm anno-edit-cancel', cancel));
+  row.append(btn('Save', 'btn btn-sm anno-edit-save', save), aim('Cancel', 'btn btn-outline btn-sm anno-edit-cancel', cancel));
   wrap.append(ta, row);
   setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 0);
   return wrap;
@@ -420,10 +426,10 @@ function buildItem(item) {
   it.dataset.id = item.id;
   if (item._sync === 'failed') {
     acts.append(btn('Retry', 'btn btn-outline btn-sm', () => sendAdd(item)),
-                btn('Discard', 'btn btn-outline btn-sm', () => forget(item.id)));
+                aim('Discard', 'btn btn-outline btn-sm', () => forget(item.id)));
   } else if (!item._sync) {
     acts.append(btn('Edit', 'btn btn-ghost btn-sm ' + p + '-edit', () => { item._editing = true; render(); }),
-                btn(cut ? 'Undo' : 'Remove', 'btn btn-ghost btn-sm ' + (cut ? 'ci-undo' : 'fi-remove'),
+                aim(cut ? 'Undo' : 'Remove', 'btn btn-ghost btn-sm ' + (cut ? 'ci-undo' : 'fi-remove'),
                     () => change(item, cut ? '/anno-removed-undo' : '/anno-feedback-remove', {}, () => forget(item.id))));
   }
   top.append(el('span', p + '-src', item.srclabel || item.srckey || (cut ? 'source' : 'general')), acts);
@@ -467,7 +473,7 @@ function tip(e) {
       row.append(el('span', 'anno-tip-kind', d.annoKind), el('span', 'anno-tip-note', d.annoNote || '(no note)'));
       return row;
     }));
-    TIP.hidden = false; under(TIP, t.getBoundingClientRect(), 6);
+    TIP.hidden = false; under(TIP, box(t), 6);
   }
 }
 const load = (url, cut) => fetch(url + '?page=' + encodeURIComponent(PAGE)).then(r => r.json())
@@ -521,7 +527,6 @@ on('keydown', e => {
   }
   // not in a field; AltGr (Ctrl+Alt) may type "["
   if (e.metaKey || (e.ctrlKey && !e.altKey) || t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
-  const top = h => h.getBoundingClientRect().top;
   if (k === '?') {
     keys.showModal();
   } else if (k === 'r' && form) {
@@ -534,7 +539,7 @@ on('keydown', e => {
   } else if (k === 'j' || k === 'k') {
     // a heading scrolled to sits under the top bar
     const heads = [...all('main .md-h')].filter(h => h.getClientRects().length);
-    const to = k === 'j' ? heads.find(h => top(h) > 70) : heads.reverse().find(h => top(h) < 60);
+    const to = k === 'j' ? heads.find(h => box(h).top > 70) : heads.reverse().find(h => box(h).top < 60);
     if (to) to.scrollIntoView();
   }
 });
