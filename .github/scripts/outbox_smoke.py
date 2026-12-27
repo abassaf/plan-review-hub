@@ -234,6 +234,11 @@ window.T = {
         return inside(r) && b.contains(hit);
       })};
   },
+  // where an element is, and whether it is drawn whole: not scrolled out, nor under the toasts or the tab bar
+  at(e) {
+    const r = e.getBoundingClientRect();
+    return {top: r.top, seen: [r.top + 3, r.top + r.height / 2, r.bottom - 3].every(y => e.contains(document.elementFromPoint(r.left + r.width / 2, y)))};
+  },
 };
 // every note the tray has shown as saved
 new MutationObserver(() => {
@@ -1584,6 +1589,74 @@ def fallback_stack(run):
     run.must("no-script-error", not tab.errors)
 
 
+def screens(run):
+    """A tab with the review form open at each height: at the narrow width a short screen's, then an ordinary phone's."""
+    for height in (480, 915) if run.width == 360 else (800,):
+        run.tab = Tab(run)  # with no draft of the last one's
+        run.tab.page.set_viewport_size({"width": 412 if height == 915 else run.width, "height": height})
+        run.tab.open()
+        yield height, run.tab
+
+
+def write_notes(run, text):
+    """Notes typed as by hand: a click, which brings the field into view, then the keys."""
+    run.tab.review()
+    run.settle(300)
+    run.tab.page.click("#notes", timeout=run.wait)
+    run.tab.page.keyboard.type(text)
+
+
+def submit_with_unsent_text(run):
+    for height, tab in screens(run):
+        tab.js("""() => sessionStorage.setItem('prh:' + HUB + ':2:lost:1',
+          JSON.stringify({v: {notes: 'Older notes', decisionNotes: {}}}))""")
+        tab.reload()
+        run.must("unsent-text-visible", lambda: "[Older notes]" in tab.banner())
+        write_notes(run, "Current notes, %d." % height)
+        run.must("notes-in-view-%d" % height, tab.js("() => T.at(form.notes).seen"))
+        tab.js("() => document.querySelector('#fbform input[name=verdict]').click()")
+        tab.page.locator("#fbform button[type=submit]").click(timeout=run.wait)
+        run.must("review-saved", lambda: "✓ Saved" in tab.receipt())
+        run.settle(300)
+        run.must("receipt-in-view-%d" % height, tab.js("() => T.at(document.querySelector('#receipt')).seen"))
+        run.must("unsent-text-kept", "[Older notes]" in tab.banner() and len(tab.stored(":lost:")) == 1)
+        run.must("no-script-error", not tab.errors)
+
+
+def toast_while_typing(run):
+    notes = lambda: run.tab.js("() => ({...T.at(form.notes), focused: document.activeElement === form.notes})")
+    for height, tab in screens(run):
+        short = height == 480  # too short for the field to stay where it was
+        write_notes(run, "Typing at %d." % height)
+        run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+        before = notes()
+        run.must("in-view-first-%d" % height, before["seen"] and before["focused"])
+        write_doc(run.root, "alpha", PASSAGES + ["Added at %d." % height])
+        tab.toast()
+        run.settle(300)
+        now = notes()
+        run.must("in-view-under-the-toast-%d" % height, now["seen"] and now["focused"])
+        run.must("not-moved-by-the-toast-%d" % height, short or abs(now["top"] - before["top"]) < 1)
+        tab.page.keyboard.type(" More.")
+        run.must("in-view-while-typing-%d" % height, notes()["seen"])
+        before = notes()
+        tab.page.click(".toast button:has-text('Later')", timeout=run.wait)
+        run.settle(300)
+        now = notes()
+        run.must("in-view-once-dismissed-%d" % height, now["seen"])
+        run.must("not-moved-by-the-dismissal-%d" % height, short or abs(now["top"] - before["top"]) < 1)
+        write_doc(run.root, "alpha", PASSAGES + ["Added again at %d." % height])
+        tab.toast()
+        tab.page.click("#notes", timeout=run.wait)
+        # the keyboard reaches Submit (WebKit's Tab, as Safari's, takes in no buttons)
+        for _ in range(3):
+            tab.page.keyboard.press("Tab")
+        if run.browser == "chromium":
+            run.must("tab-shows-submit-%d" % height, tab.js("""() => document.activeElement.type === 'submit'
+              && T.at(document.activeElement).seen"""))
+        run.must("no-script-error", not tab.errors)
+
+
 def receipt_edit(run):
     tab = run.tab
     run.online_add()
@@ -2043,6 +2116,7 @@ CHECKS = [
     ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
+    ("submit-with-unsent-text", submit_with_unsent_text), ("toast-while-typing", toast_while_typing),
     ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
     ("signed-out", signed_out), ("retry-caret", retry_caret), ("redraw-caret", redraw_caret), ("backoff", backoff), ("empty-hub", empty_hub), ("other-hub", other_hub), ("pause-backlog", pause_backlog), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
 # with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none,
@@ -2055,6 +2129,7 @@ STUB = {
     "history": "memory-only-says-so", "submit-409": "draft-stored", "two-tab-drafts": "first-tab-draft-stored",
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
+    "submit-with-unsent-text": "unsent-text-visible", "toast-while-typing": "draft-stored",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",

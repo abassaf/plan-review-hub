@@ -197,9 +197,18 @@ if (form && !form.notes.matches(':disabled')) {
           : status === 401 ? 'you are signed out. Sign in again with the hub link, then submit again. Your text is still here.'
           : why + '. Your text is still here; submit again' + (why === 'the hub is unreachable' ? ' when it\'s back.' : '.')));
       }
+      receipt.scrollIntoView({block: 'nearest'});
       return why;
     });
   };
+  // toasts take their room from the form: a field in use that they would cover stays in view
+  let tall = 0;
+  new ResizeObserver(() => {
+    const f = doc.activeElement, r = f?.getBoundingClientRect(), h = form.clientHeight,
+      low = Math.min(form.getBoundingClientRect().bottom, one('.pb').getBoundingClientRect().bottom);
+    if (form.contains(f) && r.bottom > low && r.top < low + tall - h) f.scrollIntoView({block: 'nearest'});
+    tall = h;
+  }).observe(form);
   // shipped disabled, so a native submit cannot run first
   button.disabled = false;
 }

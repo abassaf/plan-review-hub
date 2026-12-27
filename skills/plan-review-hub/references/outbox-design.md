@@ -454,6 +454,8 @@ check moves it past a wait instead of sleeping.
 | `editor-typing` | Text typed after an editor's save has started is still in the open editor after the reply |
 | `missing-target` | Popup text whose passage is gone, and editor text whose note is gone, show in the fallback card, survive a new editor opening, and stay stored until Dismiss |
 | `fallback-stack` | Three fallback records, the banner and the update toast on a screen 260 px high, too short for the cards whatever the fonts: one card, "1 of 3", and a stack that scrolls inside the viewport |
+| `submit-with-unsent-text` | On screens of 360 × 480, 412 × 915 and 1,280 × 800 px, with an "Unsent text" card showing: Notes can be typed in, Submit takes its click, "✓ Saved" is in view after it, and the card stays |
+| `toast-while-typing` | On the same screens, the update toast arrives while Notes is being typed in, and is then dismissed with Later: Notes stays in view, and on the two taller screens it does not move. Under the toast, Tab brings Submit into view (Chromium; WebKit's Tab takes in no buttons) |
 | `receipt-edit` | "✓ Saved" describes what was sent and goes at the next edit |
 | `stash-fails` | One failed slot write: the banner at once, Reload does not reload, the app cancels the leave |
 | `no-storage` | Every read, write and removal throws: the queue runs from memory, and each add is saved once |
