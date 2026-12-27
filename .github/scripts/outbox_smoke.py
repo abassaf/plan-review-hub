@@ -16,6 +16,8 @@ it must pass, in each browser at each width.
 
 --only a,b  --browser chromium  --width 360 narrow a run. Without --browser, each browser
 runs in a process of its own, at the same time, and in a --stub run each width too.
+Use --shard 0/2 or --shard 1/2 with --stub and --check-stub to split the control's
+checks across two runners, each covering both browsers and widths.
 
 Needs Playwright for Python, which never ships with the skill."""
 import collections
@@ -2108,12 +2110,12 @@ def fail_line(browser, width, check, assertion):
     return "OUTBOX-FAIL %s %s %s %s" % (browser, width, check, assertion)
 
 
-def expected_from_stub():
-    return [fail_line(b, w, check, STUB[check]) for b in BROWSERS for w in WIDTHS for check, _ in CHECKS if check in STUB]
+def expected_from_stub(checks=CHECKS):
+    return [fail_line(b, w, check, STUB[check]) for b in BROWSERS for w in WIDTHS for check, _ in checks if check in STUB]
 
 
-def passes_from_stub():
-    return ["ok %s %s %s" % (b, w, check) for b in BROWSERS for w in WIDTHS for check, _ in CHECKS if check not in STUB]
+def passes_from_stub(checks=CHECKS):
+    return ["ok %s %s %s" % (b, w, check) for b in BROWSERS for w in WIDTHS for check, _ in checks if check not in STUB]
 
 
 def done_line(browser, width):
@@ -2148,31 +2150,29 @@ def launch(kind):
     return kind.launch()
 
 
-def run_checks(p, mode, work, checks, browsers, widths, patch=None):
+def run_checks(browser, mode, work, checks, widths, patch=None):
     """Runs them; (the OUTBOX-FAIL lines, what else went wrong)."""
     from playwright.sync_api import Error
     lines, problems = [], []
-    for kind in (getattr(p, name) for name in browsers):
-        browser = launch(kind)
-        for width in widths:
-            for name, fn in checks:
-                run, began = Run(browser, width, work, mode, patch), time.time()
-                run.name = name
-                try:
-                    fn(run)
-                    print("ok", kind.name, width, name, flush=True)
-                except Failed as failed:
-                    lines.append(fail_line(kind.name, width, name, failed))
-                    print(lines[-1], flush=True)
-                except Error as exc:
-                    problems.append("%s %s %s: %s" % (kind.name, width, name, str(exc).splitlines()[0]))
-                    print("ERROR", problems[-1], flush=True)
-                    if option("--shots"):
-                        run.tab.page.screenshot(path=os.path.join(option("--shots"), "%s-%s-%s.png" % (kind.name, width, name)))
-                finally:
-                    run.close()
-                    TIMES[name] += time.time() - began
-        browser.close()
+    engine = browser.browser_type.name
+    for width in widths:
+        for name, fn in checks:
+            run, began = Run(browser, width, work, mode, patch), time.time()
+            run.name = name
+            try:
+                fn(run)
+                print("ok", engine, width, name, flush=True)
+            except Failed as failed:
+                lines.append(fail_line(engine, width, name, failed))
+                print(lines[-1], flush=True)
+            except Error as exc:
+                problems.append("%s %s %s: %s" % (engine, width, name, str(exc).splitlines()[0]))
+                print("ERROR", problems[-1], flush=True)
+                if option("--shots"):
+                    run.tab.page.screenshot(path=os.path.join(option("--shots"), "%s-%s-%s.png" % (engine, width, name)))
+            finally:
+                run.close()
+                TIMES[name] += time.time() - began
     return lines, problems
 
 
@@ -2185,13 +2185,21 @@ def mutated(source, old, new):
 
 
 def main():
+    checks = CHECKS
+    shard = option("--shard")
+    if shard:
+        if shard not in ("0/2", "1/2") or not {"--stub", "--check-stub"}.intersection(sys.argv):
+            sys.exit("--shard 0/2 or 1/2 requires --stub or --check-stub")
+        checks = CHECKS[int(shard[0])::2]
     if sys.argv[1:2] == ["--check-stub"]:
+        expected, passes = expected_from_stub(checks), passes_from_stub(checks)
         with open(sys.argv[2], encoding="utf-8") as f:
-            wrong = check_output(f.read(), expected_from_stub(), passes_from_stub())
-        print("\n".join(wrong) or "the control holds: with an empty sync.js, each check failed its outbox assertion and no other,"
-              " and hub.js's own editor fix held")
+            wrong = check_output(f.read(), expected, passes)
+        print("\n".join(wrong) or "the control holds with an empty sync.js: %d expected failures and %d passes"
+              % (len(expected), len(passes)))
         return 1 if wrong else 0
-    if not option("--browser"):  # one process for each browser, side by side
+    engine = option("--browser")
+    if not engine:  # one process for each browser, side by side
         # A --stub run mostly waits, so there each width has its own as well. The others work the
         # CPU: four at once on CI's four cores ran late, and failed checks that count seconds.
         apart = [["--width", str(w)] for w in WIDTHS] if "--stub" in sys.argv and not option("--width") else [[]]
@@ -2202,31 +2210,31 @@ def main():
         return 1 if any(run.returncode for run in runs) else 0  # a killed process has a negative one
     from playwright.sync_api import sync_playwright
     only = option("--only")
-    checks = [c for c in CHECKS if not only or c[0] in only.split(",")]
-    browsers = [option("--browser")]
+    if only:
+        checks = [c for c in checks if c[0] in only.split(",")]
     widths = [int(option("--width"))] if option("--width") else WIDTHS[-1:] if "--mutations" in sys.argv else WIDTHS
     work = tempfile.mkdtemp(prefix="prh-outbox-")
-    with sync_playwright() as p:
+    with sync_playwright() as p, launch(getattr(p, engine)) as browser:
         if "--mutations" in sys.argv:
             with open(os.path.join(SKILL, "assets", "sync.js"), encoding="utf-8") as f:
                 source = f.read()
             missed = []
             for rule, old, new, check, *names in MUTATIONS:
-                if only and check not in only.split(",") or names and browsers[0] not in names[0]:
+                if only and check not in only.split(",") or names and engine not in names[0]:
                     continue
-                lines, problems = run_checks(p, "real", work, [c for c in CHECKS if c[0] == check], browsers, widths[-1:],
+                lines, problems = run_checks(browser, "real", work, [c for c in CHECKS if c[0] == check], widths[-1:],
                                              mutated(source, old, new))
-                caught = len(lines) == len(browsers) and not problems
+                caught = len(lines) == 1 and not problems
                 print("%s: %s, by %s" % ("MUTATION-CAUGHT" if caught else "MUTATION-MISSED", rule, check), flush=True)
                 missed += [] if caught else [rule]
             print("every mutation was caught by its check" if not missed else "%d mutations missed" % len(missed))
             lines, problems = missed, []
         else:
-            lines, problems = run_checks(p, "stub" if "--stub" in sys.argv else "real", work, checks, browsers, widths)
+            lines, problems = run_checks(browser, "stub" if "--stub" in sys.argv else "real", work, checks, widths)
             print("slowest: " + ", ".join("%s %.0fs" % t for t in TIMES.most_common(6)))
             print("\n".join(problems) or ("%d assertions failed" % len(lines) if lines else "every outbox check passed"))
     # only here has Playwright shut down: an error in a check, or in the shutdown, never reaches this line
-    print("\n".join(done_line(browsers[0], width) for width in widths), flush=True)
+    print("\n".join(done_line(engine, width) for width in widths), flush=True)
     return 1 if lines or problems else 0
 
 
