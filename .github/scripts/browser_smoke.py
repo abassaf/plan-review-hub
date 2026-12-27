@@ -480,8 +480,19 @@ def outline_click(browser, name, url, say):
         page.wait_for_timeout(120)
     page.evaluate("scrollTo(0, 0)")
     page.wait_for_timeout(120)
+    page.add_init_script("""(() => {
+      const select = document.querySelectorAll;
+      window.reloadSectionScans = 0;
+      document.querySelectorAll = function (selector) {
+        if (selector === '.spec-section') window.reloadSectionScans++;
+        return select.call(this, selector);
+      };
+    })()""")
     with page.expect_navigation():
         page.evaluate("() => { setTimeout(reload); }")
+    scans = page.evaluate("() => window.reloadSectionScans")
+    if scans != 1:
+        say("Reload scanned the document sections %s times; expected once" % scans)
     off = page.evaluate("""async () => {
       const wait = () => new Promise(done => setTimeout(done, 500));
       await wait();  // Reload puts the page back in its place for 300 ms after load
