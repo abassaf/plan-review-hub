@@ -1015,15 +1015,17 @@ def held_touch(run):
             else:
                 tab.page.mouse.move(x, y)
                 tab.page.mouse.down()
-            run.settle(60)
+            # no waits while it is down, or a slow run makes it a long press
+            tab.js("() => { window.clicks = 0; addEventListener('click', e => { clicks += e.isTrusted; }, true); }")
             sync.release()
             run.must("the-choice", lambda: "You have an unsent draft from" in tab.receipt())
-            run.settle(60)
             if hand == "touch":
                 touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
             else:
                 tab.page.mouse.up()
             run.settle(300)
+            # a long press sends no click, and would prove nothing
+            run.must("a-click-came-%s-%d" % (hand, height), tab.js("() => clicks") == 1)
             run.must("draft-kept-%s-%d" % (hand, height), len(tab.stored(":draft:")) == 1 and "You have an unsent draft from" in tab.receipt())
         tab.page.locator("#receipt button:has-text('Discard the draft')").press("Enter")
         run.must("enter-discards-%d" % height, lambda: not tab.stored(":draft:") and "unsent draft" not in tab.receipt())
