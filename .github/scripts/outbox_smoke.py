@@ -991,36 +991,43 @@ def submit_409(run):
 
 
 def held_touch(run):
-    """A finger is down on Submit as the choice arrives below it: no scroll may bring Discard under that finger.
-    On the short screen only. On a taller one the form is not scrolled: the choice pushes Submit up as it is
-    drawn, and so takes its place, which this does not cover."""
-    tab = run.tab
+    """A finger, or the mouse button, is down on Submit as the choice arrives: lifting it must not press what the
+    page put there. The keyboard still can."""
     run.online_add()
-    tab.review("My draft notes.")
-    run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
-    run.review_by_another(tab.field("rev"), "Their first review.")
-    sync = run.gate_for(r"/assets/sync\.js")
-    sync.plan = ["hold"]
-    tab.page.reload(wait_until="commit")
-    run.must("sync-js-held", lambda: sync.held)
-    run.must("hub-js-ran", lambda: tab.js("() => typeof sheet === 'function' && !form.querySelector('[type=submit]').disabled"))
-    tab.review()
-    run.settle(300)
-    x, y = tab.js("() => { const r = form.querySelector('[type=submit]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }")
-    touch = None
-    if run.browser == "chromium" and run.width == 360:  # Playwright's WebKit has no way to hold a touch
-        touch = run.context.new_cdp_session(tab.page)
-        touch.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
-        touch.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
-        run.settle(60)
-    sync.release()
-    run.must("the-choice", lambda: "You have an unsent draft from" in tab.receipt())
-    run.settle(60)
-    if touch:
-        touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
-        run.settle(300)
-    run.must("draft-kept", len(tab.stored(":draft:")) == 1 and "You have an unsent draft from" in tab.receipt())
-    run.must("no-script-error", not tab.errors)
+    for height, tab in screens(run):
+        tab.review("My draft notes.")
+        run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+        run.review_by_another(tab.field("rev"), "Their review, %d." % height)
+        # Playwright's WebKit has no way to hold a touch
+        for hand in ("touch", "mouse") if run.browser == "chromium" else ("mouse",):
+            sync = run.gate_for(r"/assets/sync\.js")
+            sync.plan = ["hold"]
+            tab.page.reload(wait_until="commit")
+            run.must("sync-js-held", lambda: sync.held)
+            run.must("hub-js-ran", lambda: tab.js("() => typeof sheet === 'function' && !form.querySelector('[type=submit]').disabled"))
+            tab.review()
+            run.settle(300)
+            x, y = tab.js("() => { const r = form.querySelector('[type=submit]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }")
+            if hand == "touch":
+                touch = run.context.new_cdp_session(tab.page)
+                touch.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+                touch.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+            else:
+                tab.page.mouse.move(x, y)
+                tab.page.mouse.down()
+            run.settle(60)
+            sync.release()
+            run.must("the-choice", lambda: "You have an unsent draft from" in tab.receipt())
+            run.settle(60)
+            if hand == "touch":
+                touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            else:
+                tab.page.mouse.up()
+            run.settle(300)
+            run.must("draft-kept-%s-%d" % (hand, height), len(tab.stored(":draft:")) == 1 and "You have an unsent draft from" in tab.receipt())
+        tab.page.locator("#receipt button:has-text('Discard the draft')").press("Enter")
+        run.must("enter-discards-%d" % height, lambda: not tab.stored(":draft:") and "unsent draft" not in tab.receipt())
+        run.must("no-script-error", not tab.errors)
 
 
 def back_twice(run, tab, shows):

@@ -6,7 +6,12 @@ const on = (type, fn, opts) => doc.addEventListener(type, fn, opts);
 // the hub applies an id once, so a resend is harmless
 const newId = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => (b + 256).toString(16).slice(1)).join('');
 const el = (tag, cls, text) => Object.assign(doc.createElement(tag), {className: cls || ''}, text && {textContent: text});
-const btn = (text, cls, fn) => Object.assign(el('button', cls, text), {type: 'button', onclick: fn});
+const box = e => e.getBoundingClientRect();
+// a click counts only if its press began on the button; a key's has none (detail 0)
+let press;
+on('pointerdown', e => { press = e.target; }, true);
+const btn = (text, cls, fn) => Object.assign(el('button', cls, text),
+  {type: 'button', onclick(e) { if (!e.detail || this.contains(press)) fn(e); }});
 const timed = (url, opts, ms) => fetch(url, {...opts, signal: AbortSignal.timeout(ms)});
 // [status, reply]; status 0 if the hub is unreachable
 const send = (url, type, body) => timed(url, {method: 'POST', headers: {'Content-Type': type}, body}, 20000)
@@ -131,7 +136,7 @@ if (ticks.length) {
   });
   addEventListener('scroll', () => {
     const seen = [...ticks].filter(t => {
-      const d = byId(t.dataset.doc), end = !t.checked && d.open && d.getBoundingClientRect().bottom;
+      const d = byId(t.dataset.doc), end = !t.checked && d.open && box(d).bottom;
       return end > 0 && end < innerHeight;
     });
     if (seen.length) read.push(...seen.map(t => t.value)), paint();
@@ -207,8 +212,8 @@ if (form && !form.notes.matches(':disabled')) {
   // toasts take their room from the form: a field in use that they would cover stays in view
   let tall = 0;
   new ResizeObserver(() => {
-    const f = doc.activeElement, r = f?.getBoundingClientRect(), h = form.clientHeight,
-      low = Math.min(form.getBoundingClientRect().bottom, one('.pb').getBoundingClientRect().bottom);
+    const f = doc.activeElement || BODY, r = box(f), h = form.clientHeight,
+      low = Math.min(box(form).bottom, box(one('.pb')).bottom);
     if (form.contains(f) && r.bottom > low && r.top < low + tall - h) f.scrollIntoView({block: 'nearest'});
     tall = h;
   }).observe(form);
@@ -221,12 +226,12 @@ const sections = () => [...all('.spec-section')];
 function reload() {
   // the first block ending below the top bar (no hit test: a sheet may cover it)
   const blocks = [...all(BLOCKS)], y = (one('.topbar') || BODY).offsetHeight + 4;
-  const below = e => e.getBoundingClientRect().bottom > y;
+  const below = e => box(e).bottom > y;
   const block = blocks.find(b => {
     const d = b.closest('details');
     return (!d || below(d) && (d.open || b.parentNode === d)) && below(b);
   });
-  const anchor = block && {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: block.getBoundingClientRect().top};
+  const anchor = block && {text: block.textContent.slice(0, 200), n: blocks.indexOf(block), top: box(block).top};
   try {
     sessionStorage.setItem(RELOAD, JSON.stringify({path: location.pathname, y: scrollY, anchor,
       open: sections().map(d => [d.firstElementChild.textContent, d.open])}));
@@ -251,7 +256,7 @@ addEventListener('load', () => {
       if (blocks[i].textContent.slice(0, 200) === a.text && (best < 0 || Math.abs(i - a.n) < Math.abs(best - a.n))) best = i;
     }
     if (best < 0) scrollTo(0, saved.y);
-    else scrollBy(0, blocks[best].getBoundingClientRect().top - a.top);
+    else scrollBy(0, box(blocks[best]).top - a.top);
   };
   // again once images and frames have their sizes
   place(); requestAnimationFrame(() => requestAnimationFrame(place));
@@ -341,7 +346,7 @@ function evaluateSelection(target, clipped) {
   POP.hidden = false; COMMENT.value = ''; COMMENT.placeholder = 'Feedback...';
   // a phone docks it in CSS
   if (matchMedia('(max-width:640px)').matches) POP.style.top = POP.style.left = '';
-  else under(POP, range.getBoundingClientRect(), 8);
+  else under(POP, box(range), 8);
 }
 function add(cut) {
   if (!snap) return;
@@ -467,7 +472,7 @@ function tip(e) {
       row.append(el('span', 'anno-tip-kind', d.annoKind), el('span', 'anno-tip-note', d.annoNote || '(no note)'));
       return row;
     }));
-    TIP.hidden = false; under(TIP, t.getBoundingClientRect(), 6);
+    TIP.hidden = false; under(TIP, box(t), 6);
   }
 }
 const load = (url, cut) => fetch(url + '?page=' + encodeURIComponent(PAGE)).then(r => r.json())
@@ -521,7 +526,7 @@ on('keydown', e => {
   }
   // not in a field; AltGr (Ctrl+Alt) may type "["
   if (e.metaKey || (e.ctrlKey && !e.altKey) || t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
-  const top = h => h.getBoundingClientRect().top;
+  const top = h => box(h).top;
   if (k === '?') {
     keys.showModal();
   } else if (k === 'r' && form) {
