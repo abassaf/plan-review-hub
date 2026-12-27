@@ -10,6 +10,7 @@ says nothing there, as a browser that cannot start or dies on the way fails too.
 
 Then the same plans are read from a hub on main's renderer and one on head's, at three widths
 (#47). --mutant NAME makes one of MUTANTS in head's copy and runs only that comparison;
+it exits 2 when the comparison finishes and reports problems.
 --check-mutant NAME FILE passes only when its output fails each check the mutant targets.
 
 Needs Playwright for Python, which never ships with the skill."""
@@ -479,8 +480,19 @@ def outline_click(browser, name, url, say):
         page.wait_for_timeout(120)
     page.evaluate("scrollTo(0, 0)")
     page.wait_for_timeout(120)
+    page.add_init_script("""(() => {
+      const select = document.querySelectorAll;
+      window.reloadSectionScans = 0;
+      document.querySelectorAll = function (selector) {
+        if (selector === '.spec-section') window.reloadSectionScans++;
+        return select.call(this, selector);
+      };
+    })()""")
     with page.expect_navigation():
         page.evaluate("() => { setTimeout(reload); }")
+    scans = page.evaluate("() => window.reloadSectionScans")
+    if scans != 1:
+        say("Reload scanned the document sections %s times; expected once" % scans)
     off = page.evaluate("""async () => {
       const wait = () => new Promise(done => setTimeout(done, 500));
       await wait();  // Reload puts the page back in its place for 300 ms after load
@@ -585,7 +597,9 @@ def main():
     for proc, _ in hubs:
         proc.kill()
     print("\n".join(problems) or "every page rendered, with no console errors or failed requests")
-    return 1 if problems else 0
+    if problems:
+        return 2 if mutant else 1
+    return 0
 
 
 if __name__ == "__main__":
