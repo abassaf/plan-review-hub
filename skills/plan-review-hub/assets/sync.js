@@ -196,7 +196,7 @@ const banner = () => {
   }
 };
 stack.prepend(live);
-// the stack scrolls in the viewport, above the tab bar and a docked popup
+// the stack scrolls in view, above the tab bar and a docked popup
 const lift = () => {
   const up = POP.hidden || getComputedStyle(POP).position !== 'fixed' ? 'var(--bar) + 16px' : innerHeight - POP.getBoundingClientRect().top + 8 + 'px';
   stack.style.cssText = `display:grid;overflow:auto;bottom:calc(${up});max-height:min(var(--cap),100dvh - (${up}) - 16px)`;
@@ -205,6 +205,7 @@ const lift = () => {
   all('.sheet').forEach(s => s.style.paddingBottom = (h && h + 24) + 'px');
 };
 new MutationObserver(() => { lift(); banner(); }).observe(POP, {attributes: true});
+lift();
 new ResizeObserver(lift).observe(stack);
 
 // the popup's text outlives main's resets of its box

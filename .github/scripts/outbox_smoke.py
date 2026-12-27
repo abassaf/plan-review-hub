@@ -1608,12 +1608,15 @@ def missing_target(run):
     tab.select(PASSAGES[5])
     tab.fill(".kp-comment", "Popup orphan.")
     run.must("slots-written", lambda: len(tab.stored(":pop:")) == 1 and len(tab.stored(":ed:")) == 1)
+    # sized once the scripts have run: a first size set by the stack's own observer can be a page error (WebKit)
+    run.context.add_init_script("document.addEventListener('DOMContentLoaded', () => { window.sized = document.querySelector('.toasts').style.maxHeight; })")
     # the passage and the note go
     write_doc(run.root, "alpha", [p for p in PASSAGES if p != PASSAGES[5]])
     run.must("note-deleted-elsewhere", run.hub.post("/anno-feedback-remove", dict(run.hub_fields(), id=gone))[0] == 200)
     tab.reload()
     run.must("fallback-card", lambda: "Unsent text, 1 of 2" in tab.banner() and "[Popup orphan.]" in tab.banner()
              and PASSAGES[5] in tab.banner())
+    run.must("stack-sized-before-it-is-watched", tab.js("() => !!sized"))
     tab.edit("Online first.", "A new editor.")
     run.must("survives-a-new-editor", "Unsent text, 1 of 2" in tab.banner() and "[Popup orphan.]" in tab.banner())
     run.must("leave-asks", tab.js("() => T.leaves()"))
@@ -2318,6 +2321,7 @@ def run_checks(browser, mode, work, checks, widths, patch=None):
             except Failed as failed:
                 lines.append(fail_line(engine, width, name, failed))
                 print(lines[-1], flush=True)
+                run.tab.errors and run.note("%s script errors: %s" % (name, run.tab.errors))
             except Error as exc:
                 problems.append("%s %s %s: %s" % (engine, width, name, str(exc).splitlines()[0]))
                 print("ERROR", problems[-1], flush=True)
