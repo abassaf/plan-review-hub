@@ -487,9 +487,9 @@ one outbox assertion that must fail in the stub; `--check-stub` requires exactly
 `OUTBOX-FAIL <browser> <width> <check> <assertion>` line for every check, and no other.
 `editor-fix` and `empty-hub` name none: they must pass, and `--check-stub` requires their
 `ok` lines in each browser at each width, takes no other `ok` line, and takes no `ERROR`
-or `Traceback` line. Each browser's run prints `OUTBOX-DONE <browser>` as its last act,
-after Playwright has shut down; `--check-stub` requires one for each browser, so a run
-that stopped part of the way, or after its last check, does not pass.
+or `Traceback` line. Each browser's run prints `OUTBOX-DONE <browser> <width>` as its last
+act, after Playwright has shut down; `--check-stub` requires one for each browser at each
+width, so a run that stopped part of the way, or after its last check, does not pass.
 
 **Typing.** A check fills a field through a helper that first fires the page's due timers,
 because an editor drawn just before takes focus on a timer of its own and Playwright's

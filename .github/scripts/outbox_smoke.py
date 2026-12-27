@@ -8,14 +8,14 @@ error, sync.js or not.
 
 --stub serves an empty sync.js, the control: --check-stub FILE passes only when that run's
 output holds, once each and no other, the line of the one assertion each check names in
-STUB, no browser error or traceback, and each browser's "OUTBOX-DONE <browser>", which is
+STUB, no browser error or traceback, and an "OUTBOX-DONE <browser> <width>" for each, which is
 printed only after Playwright has shut down. The editor fix is in hub.js, so "editor-fix" has no line there:
 it must pass, in each browser at each width.
 
 --mutations serves sync.js with one rule broken at a time; each must fail its named check.
 
 --only a,b  --browser chromium  --width 360 narrow a run. Without --browser, each browser
-runs in a process of its own, at the same time.
+runs in a process of its own, at the same time, and in a --stub run each width too.
 
 Needs Playwright for Python, which never ships with the skill."""
 import collections
@@ -2116,17 +2116,17 @@ def passes_from_stub():
     return ["ok %s %s %s" % (b, w, check) for b in BROWSERS for w in WIDTHS for check, _ in CHECKS if check not in STUB]
 
 
-def done_line(browser):
-    return "OUTBOX-DONE " + browser
+def done_line(browser, width):
+    return "OUTBOX-DONE %s %s" % (browser, width)
 
 
 def check_output(output, expected, passes):
     """What is wrong with a control run's output: each expected OUTBOX-FAIL line and each expected
-    pass once, no other of either, no browser error or traceback, and each browser's record that
-    it ran to the end."""
+    pass once, no other of either, no browser error or traceback, and the record that each browser
+    ran to the end at each width."""
     lines = output.splitlines()
     got = collections.Counter(line for line in lines if line.startswith(("OUTBOX-FAIL ", "ok ", "OUTBOX-DONE ")))
-    want = collections.Counter(expected + passes + [done_line(b) for b in BROWSERS])
+    want = collections.Counter(expected + passes + [done_line(b, w) for b in BROWSERS for w in WIDTHS])
     return (["missing: " + line for line in (want - got).elements()]
             + ["not expected: " + line for line in (got - want).elements()]
             + ["browser error: " + line for line in lines if line.startswith(("ERROR ", "Traceback "))])
@@ -2192,11 +2192,14 @@ def main():
               " and hub.js's own editor fix held")
         return 1 if wrong else 0
     if not option("--browser"):  # one process for each browser, side by side
-        runs = [subprocess.Popen([sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--browser", name],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in BROWSERS]
+        # A --stub run mostly waits, so there each width has its own as well. The others work the
+        # CPU: four at once on CI's four cores ran late, and failed checks that count seconds.
+        apart = [["--width", str(w)] for w in WIDTHS] if "--stub" in sys.argv and not option("--width") else [[]]
+        runs = [subprocess.Popen([sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--browser", name, *width],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in BROWSERS for width in apart]
         for run in runs:
             print(run.communicate()[0], end="", flush=True)
-        return max(run.returncode for run in runs)
+        return 1 if any(run.returncode for run in runs) else 0  # a killed process has a negative one
     from playwright.sync_api import sync_playwright
     only = option("--only")
     checks = [c for c in CHECKS if not only or c[0] in only.split(",")]
@@ -2223,7 +2226,7 @@ def main():
             print("slowest: " + ", ".join("%s %.0fs" % t for t in TIMES.most_common(6)))
             print("\n".join(problems) or ("%d assertions failed" % len(lines) if lines else "every outbox check passed"))
     # only here has Playwright shut down: an error in a check, or in the shutdown, never reaches this line
-    print(done_line(browsers[0]), flush=True)
+    print("\n".join(done_line(browsers[0], width) for width in widths), flush=True)
     return 1 if lines or problems else 0
 
 
