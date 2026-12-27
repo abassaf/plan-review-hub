@@ -11,7 +11,7 @@ sys.path.insert(0, HERE)
 import outbox_smoke  # noqa: E402
 
 LAST = "OUTBOX-FAIL webkit 1280 bad-entry valid-add-sent"
-DONE = ["OUTBOX-DONE chromium", "OUTBOX-DONE webkit"]
+DONE = ["OUTBOX-DONE chromium 360", "OUTBOX-DONE chromium 1280", "OUTBOX-DONE webkit 360", "OUTBOX-DONE webkit 1280"]
 
 
 class StubControl(unittest.TestCase):
@@ -60,14 +60,14 @@ class StubControl(unittest.TestCase):
         self.assertEqual(self.wrong(self.expected + [error]), ["browser error: " + error])
 
     def test_a_browser_that_did_not_run_to_the_end_fails(self):  # the record comes after Playwright's shutdown
-        self.assertEqual(self.wrong(self.expected, done=DONE[:1]), ["missing: OUTBOX-DONE webkit"])
+        self.assertEqual(self.wrong(self.expected, done=DONE[:3]), ["missing: OUTBOX-DONE webkit 1280"])
         self.assertEqual(self.wrong(self.expected, done=[]), ["missing: " + line for line in DONE])
-        self.assertEqual(self.wrong(self.expected, done=DONE + DONE[:1]), ["not expected: OUTBOX-DONE chromium"])
+        self.assertEqual(self.wrong(self.expected, done=DONE + DONE[:1]), ["not expected: OUTBOX-DONE chromium 360"])
 
     def test_a_traceback_after_every_expected_line_fails(self):
         error = "Traceback (most recent call last):"
-        self.assertEqual(self.wrong(self.expected, done=DONE[:1] + [error, "IndexError: pop from empty list"]),
-                         ["missing: OUTBOX-DONE webkit", "browser error: " + error])
+        self.assertEqual(self.wrong(self.expected, done=DONE[:3] + [error, "IndexError: pop from empty list"]),
+                         ["missing: OUTBOX-DONE webkit 1280", "browser error: " + error])
         self.assertEqual(self.wrong(self.expected + [error]), ["browser error: " + error])
 
     def test_another_assertion_of_the_same_check_fails(self):

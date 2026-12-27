@@ -87,8 +87,9 @@ jobs:
       # checks it targets, at every width in both browsers; its exit status says nothing.
       - name: Each mutant fails the comparison checks it targets
         run: |
-          for m in $(python .github/scripts/browser_smoke.py --list-mutants); do
-            python .github/scripts/browser_smoke.py --mutant "$m" > "$m.log" || true
+          mutants=$(python .github/scripts/browser_smoke.py --list-mutants)
+          printf '%s\n' $mutants | xargs -P 2 -I M sh -c 'python .github/scripts/browser_smoke.py --mutant M > M.log || true'
+          for m in $mutants; do
             cat "$m.log"
             python .github/scripts/browser_smoke.py --check-mutant "$m" "$m.log"
           done
@@ -99,11 +100,15 @@ jobs:
       - name: Read deleted review files on a phone
         run: python .github/scripts/review_deleted_smoke.py
 
-  # On its own, as with the job above it came near the 15-minute limit.
+  # A runner for each part: side by side on one, the checks run late and fail (outbox_smoke.py).
   outbox:
-    name: outbox (Chromium, WebKit)
+    name: outbox ${{ matrix.part }} (Chromium, WebKit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [checks, control, mutations]
     container:
       image: mcr.microsoft.com/playwright/python:v1.65.3-resolute@sha256:2c0aa6ef525a62ef700fadf9265f9a38da60306cbfb8c9fe69815ec98f94d3db
       options: --user 1001
@@ -119,15 +124,19 @@ jobs:
         run: python -m pip install playwright==1.65.3
       # The outbox and drafts (references/outbox-design.md), against real hubs.
       - name: The outbox control's output check and its mutations' text, without a browser
+        if: matrix.part == 'checks'
         run: python .github/scripts/test_outbox_smoke.py
       - name: The outbox and drafts in both browsers, at 360 and 1,280 px
+        if: matrix.part == 'checks'
         run: python .github/scripts/outbox_smoke.py
       # The control, read as above: with an empty sync.js every check must report the one
       # outbox assertion it names, and hub.js must otherwise behave as it does without it.
       - name: Each of those checks fails its outbox assertion, and no other, with an empty sync.js
+        if: matrix.part == 'control'
         run: |
           python .github/scripts/outbox_smoke.py --stub > outbox-stub.log || true
           cat outbox-stub.log
           python .github/scripts/outbox_smoke.py --check-stub outbox-stub.log
       - name: Each rule broken in sync.js fails its named check
+        if: matrix.part == 'mutations'
         run: python .github/scripts/outbox_smoke.py --mutations
