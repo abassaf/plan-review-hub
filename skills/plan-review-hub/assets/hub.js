@@ -8,12 +8,14 @@ const newId = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => (b 
 const el = (tag, cls, text) => Object.assign(doc.createElement(tag), {className: cls || ''}, text && {textContent: text});
 const box = e => e.getBoundingClientRect();
 const near = e => e?.scrollIntoView({block: 'nearest'});
-// a press begun elsewhere is no click, till 500 ms after; assistive tools may send none
-let press, end;
-on('pointerdown', e => { press = e.target; end = 1 / 0; });
-for (const t of ['pointerup', 'pointercancel']) on(t, e => { end = e.timeStamp + 500; });
-const btn = (text, cls, fn) => Object.assign(el('button', cls, text),
-  {type: 'button', onclick(e) { if (!e.detail || !(e.timeStamp < end) || this.contains(press)) fn(e); }});
+const btn = (text, cls, fn) => Object.assign(el('button', cls, text), {type: 'button', onclick: fn});
+// drops text, so it ignores a press begun before it had shown for 500 ms
+let down, own, shown = 0;
+on('pointerdown', e => { down = e.timeStamp; });
+on('pointerup', e => { own = e.timeStamp + 500; });
+const aim = (text, cls, fn, made = performance.now()) => btn(text, cls, e => {
+  if (!e.detail || (e.timeStamp < own ? down : e.timeStamp) - Math.max(made, shown) > 500) fn(e);
+});
 const timed = (url, opts, ms) => fetch(url, {...opts, signal: AbortSignal.timeout(ms)});
 // [status, reply]; status 0 if the hub is unreachable
 const send = (url, type, body) => timed(url, {method: 'POST', headers: {'Content-Type': type}, body}, 20000)
@@ -64,6 +66,7 @@ function sheet(id) {
   BODY.classList.toggle('sheet-open', !!open);
   all('[data-sheet][aria-pressed]').forEach(b => b.ariaPressed = b.dataset.sheet === (open ? id : ''));
   near(open?.querySelector('.receipt.err'));
+  shown = performance.now();
   return open;
 }
 on('keydown', e => {
@@ -244,11 +247,8 @@ addEventListener('load', () => {
   let saved;
   try { saved = JSON.parse(sessionStorage.getItem(RELOAD)); sessionStorage.removeItem(RELOAD); } catch {}
   if (!saved || saved.path !== location.pathname) return;
-  const openByTitle = new Map(saved.open);
-  for (const d of sections()) {
-    const title = d.firstElementChild.textContent;
-    if (openByTitle.has(title)) d.open = openByTitle.get(title);
-  }
+  const was = new Map(saved.open);
+  sections().forEach(d => { d.open = was.get(d.firstElementChild.textContent) ?? d.open; });
   // by the block at the top, as text may be added above it
   const place = () => {
     const a = saved.anchor, blocks = all(BLOCKS);
@@ -413,7 +413,7 @@ function editor(item, current) {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') e.preventDefault(), save();
     else if (e.key === 'Escape') e.preventDefault(), cancel();
   };
-  row.append(btn('Save', 'btn btn-sm anno-edit-save', save), btn('Cancel', 'btn btn-outline btn-sm anno-edit-cancel', cancel));
+  row.append(btn('Save', 'btn btn-sm anno-edit-save', save), aim('Cancel', 'btn btn-outline btn-sm anno-edit-cancel', cancel));
   wrap.append(ta, row);
   setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 0);
   return wrap;
@@ -426,10 +426,10 @@ function buildItem(item) {
   it.dataset.id = item.id;
   if (item._sync === 'failed') {
     acts.append(btn('Retry', 'btn btn-outline btn-sm', () => sendAdd(item)),
-                btn('Discard', 'btn btn-outline btn-sm', () => forget(item.id)));
+                aim('Discard', 'btn btn-outline btn-sm', () => forget(item.id)));
   } else if (!item._sync) {
     acts.append(btn('Edit', 'btn btn-ghost btn-sm ' + p + '-edit', () => { item._editing = true; render(); }),
-                btn(cut ? 'Undo' : 'Remove', 'btn btn-ghost btn-sm ' + (cut ? 'ci-undo' : 'fi-remove'),
+                aim(cut ? 'Undo' : 'Remove', 'btn btn-ghost btn-sm ' + (cut ? 'ci-undo' : 'fi-remove'),
                     () => change(item, cut ? '/anno-removed-undo' : '/anno-feedback-remove', {}, () => forget(item.id))));
   }
   top.append(el('span', p + '-src', item.srclabel || item.srckey || (cut ? 'source' : 'general')), acts);

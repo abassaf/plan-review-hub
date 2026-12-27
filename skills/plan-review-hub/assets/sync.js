@@ -191,7 +191,7 @@ const banner = () => {
     // a draft's, a record's or the editors' text
     ta.readOnly = true;
     ta.value = v ? [v.notes, ...Object.values(v.decisionNotes || {})].filter(x => x).join('\n') : d.t ?? [].concat(d).map(x => x[1]).join('\n');
-    live.after(fall = card(el('span', '', 'Unsent text, 1 of ' + gone.length), btn('Dismiss', 'btn btn-sm btn-outline',
+    live.after(fall = card(el('span', '', 'Unsent text, 1 of ' + gone.length), aim('Dismiss', 'btn btn-sm btn-outline',
       () => del(gone[0]) || (why.textContent = 'Not dismissed: ' + CANT)), el('small', '', d.q ?? d.s?.text), ta, why));
   }
 };
@@ -274,8 +274,8 @@ if (form) {
     fill(values()); lock(true);
     const pick = (other, then) => () => { lock(false); put('lost:' + stamp(), other); then(); say(''); };
     say(' err', 'Your browser put back the text this page had when you left it, not your unsent draft from ' + hm(dd.t) + '. ',
-      btn('Show my draft', 'btn btn-sm', pick(J({v: values()}), () => fill(dd.v))), ' ',
-      btn('Keep the text shown', 'btn btn-sm btn-outline', pick(r, keep)));
+      aim('Show my draft', 'btn btn-sm', pick(J({v: values()}), () => fill(dd.v))), ' ',
+      aim('Keep the text shown', 'btn btn-sm btn-outline', pick(r, keep)));
   };
   for (const t of ['keydown', 'pointerdown', 'beforeinput']) addEventListener(t, check, true);
   addEventListener('pageshow', () => { check(); early = 0; });
@@ -297,14 +297,14 @@ if (form) {
     // only the record the button was drawn for
     const drop = () => kept.get(D) === rec && del(D) ? (base = shown, lock(false), fill(JSON.parse(saved)), say('')) : receipt.append(' Not discarded: ' + CANT);
     if (JSON.stringify(d.v) === saved) del(D);
-    else if (base === shown) fill(d.v), say('', 'Unsent draft from ' + at + ' restored. ', btn('Discard draft', 'btn btn-sm btn-outline', drop));
+    else if (base === shown) fill(d.v), say('', 'Unsent draft from ' + at + ' restored. ', aim('Discard draft', 'btn btn-sm btn-outline', drop));
     else {
       lock(true);
       say(' err', 'You have an unsent draft from ' + at + ', written before the review shown here was saved. ',
-        btn('Show my draft', 'btn btn-sm', () => {
+        aim('Show my draft', 'btn btn-sm', () => {
           lock(false); fill(d.v, true); say('');
           form.querySelector('[type=submit]').textContent = 'Replace the saved review';
-        }), ' ', btn('Discard the draft from ' + at, 'btn btn-sm btn-outline', drop));
+        }), ' ', aim('Discard the draft from ' + at, 'btn btn-sm btn-outline', drop));
     }
   } catch {}
 }

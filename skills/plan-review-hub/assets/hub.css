@@ -300,7 +300,7 @@ pre.lines{padding:8px 0}
   .sheet-open{--cap:40dvh;overflow:hidden}
   .sheet-open main{visibility:hidden}
   .outline,.panel{border:0}
-  /* where the toasts leave too little room for .pb, the form scrolls as well */
+  /* the form scrolls as well where .pb does not fit */
   .panel form{overflow:auto}
   .pb{min-height:128px}
   /* 44 px targets; 16 px inputs, so iOS does not zoom */

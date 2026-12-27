@@ -312,6 +312,12 @@ class Tab:
         self.page.click(".fb-item:has-text('%s') .fi-edit" % text)
         self.fill(".anno-edit", new)
 
+    def drop(self, selector, **kw):
+        """Presses a button that drops text, once it has shown for long enough to be meant."""
+        self.page.wait_for_selector(selector, timeout=self.run.wait)
+        self.run.settle(600)
+        self.page.click(selector, **kw)
+
     def notes(self):
         return self.js("() => T.notes()")
 
@@ -631,7 +637,7 @@ def discard(run):
     tab.comment(PASSAGES[1], "To discard.")
     run.must("waiting-is-stored", lambda: tab.waiting("To discard.") and len(tab.stored(":q:")) == 1)
     cid = run.gate.seen[0]["cid"]
-    tab.page.click(".fb-item:has-text('To discard.') button:has-text('Discard')")
+    tab.drop(".fb-item:has-text('To discard.') button:has-text('Discard')")
     run.must("removed", lambda: not tab.note("To discard.") and not tab.stored(":q:"))
     tries = len(run.gate.sent(cid))
     run.gate.rest = "pass"
@@ -657,7 +663,7 @@ def discard_fails(run):
     run.must("waiting-is-stored", lambda: tab.waiting("Cannot discard.") and len(tab.stored(":q:")) == 1)
     entry = tab.stored(":q:")
     tab.js("() => { Storage.prototype.removeItem = () => { throw new DOMException('blocked'); }; }")
-    tab.page.click(".fb-item:has-text('Cannot discard.') button:has-text('Discard')")
+    tab.drop(".fb-item:has-text('Cannot discard.') button:has-text('Discard')")
     run.must("note-stays-with-the-reason", lambda: "Not discarded" in (tab.note("Cannot discard.") or {}).get("why", ""))
     tab.reload()
     run.must("there-after-reload", lambda: tab.waiting("Cannot discard.") and tab.stored(":q:") == entry)
@@ -683,7 +689,7 @@ def discard_unsure(run):
     run.must("says-not-saved-on-this-device", lambda: "Not saved on this device: keep this tab open" in tab.banner())
     cid = run.gate.seen[0]["cid"]
     tab.js(NO_REMOVAL)
-    tab.page.click(".fb-item:has-text('%s') button:has-text('Discard')" % text)
+    tab.drop(".fb-item:has-text('%s') button:has-text('Discard')" % text)
     run.must("discard-says-why", lambda: "Not discarded" in (tab.note(text) or {}).get("why", ""))
     tab.js(READABLE)
     run.must("the-add-is-in-storage", len(tab.stored(":q:")) == 1)
@@ -795,7 +801,7 @@ def tray_reach(run):
       return !b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
     }).map(b => b.textContent || b.ariaLabel)""")
     run.must("tray-buttons-clear-of-the-stack", covered == [])
-    tab.page.click(".fb-item:has-text('Under the banner?') button:has-text('Discard')", timeout=run.wait)
+    tab.drop(".fb-item:has-text('Under the banner?') button:has-text('Discard')", timeout=run.wait)
     run.must("discard-takes-its-click", lambda: not tab.note("Under the banner?"))
     run.must("no-script-error", not tab.errors)
 
@@ -967,7 +973,7 @@ def submit_409(run):
     tab.review()
     run.settle(300)
     run.must("the-choice-in-view", tab.js("() => [...document.querySelectorAll('#receipt button')].map(b => T.at(b).seen)") == [True, True])
-    tab.page.click("#receipt button:has-text('Show my draft')")
+    tab.drop("#receipt button:has-text('Show my draft')")
     run.must("draft-shown", tab.field("notes") == "My draft notes."
              and tab.js("() => document.querySelector('#fbform [type=submit]').textContent") == "Replace the saved review")
     run.review_by_another(second, "Their second review.")
@@ -978,7 +984,7 @@ def submit_409(run):
     run.must("draft-still-stored", len(tab.stored(":draft:")) == 1)
     tab.reload()
     tab.js("() => sheet('review')")
-    tab.page.click("#receipt button:has-text('Discard the draft')")
+    tab.drop("#receipt button:has-text('Discard the draft')")
     run.must("draft-removed", lambda: not tab.stored(":draft:") and tab.field("notes") == "Their second review."
              and not tab.js("() => document.querySelector('#notes').disabled"))
     # a draft begun now is written against the review shown now
@@ -991,66 +997,89 @@ def submit_409(run):
 
 
 def held_touch(run):
-    """A finger, or the mouse button, is down on Submit as the choice arrives: lifting it must not press what the
-    page put there. The keyboard still can."""
+    """The page draws a button that drops text under a finger: held since before it, back 60 ms after it lifts, or down
+    100 ms after the draw. None of these may press it; a tap once it has shown a while, a key, or a click with no press does."""
     run.online_add()
+    middle = """e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }"""
     for height, tab in screens(run):
-        tab.review("My draft notes.")
-        run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
-        run.review_by_another(tab.field("rev"), "Their review, %d." % height)
-        # Playwright's WebKit has no way to hold a touch
-        for hand in ("touch", "mouse") if run.browser == "chromium" else ("mouse",):
-            sync = run.gate_for(r"/assets/sync\.js")
-            sync.plan = ["hold"]
-            tab.page.reload(wait_until="commit")
-            run.must("sync-js-held", lambda: sync.held)
-            run.must("hub-js-ran", lambda: tab.js("() => typeof sheet === 'function' && !form.querySelector('[type=submit]').disabled"))
-            tab.review()
-            run.settle(300)
-            x, y = tab.js("() => { const r = form.querySelector('[type=submit]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }")
+        touch = None
+        if run.browser == "chromium":  # Playwright's WebKit has no way to hold a touch: there it is the mouse
+            touch = run.context.new_cdp_session(tab.page)
+            touch.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+
+        def down(x, y, hand):
             if hand == "touch":
-                touch = run.context.new_cdp_session(tab.page)
-                touch.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
                 touch.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
             else:
                 tab.page.mouse.move(x, y)
                 tab.page.mouse.down()
-            # no waits while it is down, or a slow run makes it a long press
-            tab.js("() => { window.clicks = 0; addEventListener('click', e => { clicks += e.isTrusted; }, true); }")
-            sync.release()
-            run.must("the-choice", lambda: "You have an unsent draft from" in tab.receipt())
+
+        def up(hand):
             if hand == "touch":
                 touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
             else:
                 tab.page.mouse.up()
-            run.settle(300)
-            # a long press sends no click, and would prove nothing
-            run.must("a-click-came-%s-%d" % (hand, height), tab.js("() => clicks") == 1)
-            run.must("draft-kept-%s-%d" % (hand, height), len(tab.stored(":draft:")) == 1 and "You have an unsent draft from" in tab.receipt())
-        tab.page.locator("#receipt button:has-text('Discard the draft')").press("Enter")
-        run.must("enter-discards-%d" % height, lambda: not tab.stored(":draft:") and "unsent draft" not in tab.receipt())
-        # an assistive tool may click with no press: one that ended elsewhere, or was cancelled, is not held against it
-        tab.review("My next draft.")
-        run.must("next-draft-stored", lambda: len(tab.stored(":draft:")) == 1)
-        run.review_by_another(tab.field("rev"), "Their next review, %d." % height)
-        tab.reload()
-        tab.review()
-        run.settle(300)
-        run.must("the-choice-again", "You have an unsent draft from" in tab.receipt())
-        tab.page.mouse.click(x, 60)
-        if run.browser == "chromium":
-            touch.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": 60}]})
-            touch.send("Input.dispatchTouchEvent", {"type": "touchCancel", "touchPoints": []})
-        run.settle(600)
-        run.must("still-the-choice", len(tab.stored(":draft:")) == 1)
-        tab.page.locator("#receipt button:has-text('Discard the draft')").evaluate(
-            "b => b.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1}))")
-        run.must("a-click-with-no-press-discards-%d" % height, lambda: not tab.stored(":draft:") and "unsent draft" not in tab.receipt())
-        # a press on what is inside a button is a press on the button
-        tab.js("""() => { window.hits = 0; const b = btn('', 'btn', () => hits++); b.append(el('b', '', 'Inside'));
-          document.querySelector('#receipt').append(b); }""")
-        tab.page.click("#receipt b", timeout=run.wait)
-        run.must("a-press-inside-the-button-counts", tab.js("() => hits") == 1)
+
+        # the review saved by another since the draft began, then the draft of the review shown
+        for label, says in (("Discard the draft", "You have an unsent draft from"), ("Discard draft", "Unsent draft from")):
+            tab.review("My draft for %s." % label)
+            run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
+            if label == "Discard the draft":
+                run.review_by_another(tab.field("rev"), "Their review, %d." % height)
+            button = tab.page.locator("#receipt button:has-text('%s')" % label)
+            kept = lambda: len(tab.stored(":draft:")) == 1 and says in tab.receipt()
+            for hand in ("touch", "mouse") if touch else ("mouse",):
+                for when in ("held", "again", "early"):
+                    where = "%s-%s-%s-%d" % (when, hand, label.replace(" ", "-").lower(), height)
+                    sync = run.gate_for(r"/assets/sync\.js")
+                    sync.plan = ["hold"]
+                    tab.page.reload(wait_until="commit")
+                    run.must("sync-js-held", lambda: sync.held)
+                    run.must("hub-js-ran", lambda: tab.js("() => typeof sheet === 'function' && !form.querySelector('[type=submit]').disabled"))
+                    tab.review()
+                    run.settle(300)
+                    tab.js("() => { window.clicks = 0; addEventListener('click', e => { clicks += e.isTrusted; }, true); }")
+                    # the page's clock stands still from here, so a slow run is no slower for the page
+                    run.context.clock.pause_at(tab.js("() => Date.now()") / 1000 + 1)
+                    if when != "early":
+                        down(*tab.page.locator("#fbform [type=submit]").evaluate(middle), hand)
+                    sync.release()
+                    run.must("the-choice", lambda: says in tab.receipt())
+                    if when != "early":
+                        up(hand)
+                        # a long press sends no click, and would prove nothing
+                        run.must("a-click-came-" + where, lambda: tab.js("() => clicks") == 1)
+                    if when != "held":
+                        run.context.clock.run_for(60 if when == "again" else 100)
+                        button.evaluate("b => b.scrollIntoView({block: 'nearest'})")
+                        down(*button.evaluate(middle), hand)
+                        up(hand)
+                        run.must("a-click-came-" + where, lambda: tab.js("() => clicks") == (1 if when == "early" else 2))
+                    run.must("draft-kept-" + where, kept())
+                    run.context.clock.run_for(700)
+                    run.context.clock.resume()
+            # shown for a while: a tap counts, and so does a key
+            if label == "Discard draft":
+                down(*button.evaluate(middle), hand)
+                up(hand)
+            else:
+                button.press("Enter")
+            run.must("then-discards-%s-%d" % (label.replace(" ", "-").lower(), height), lambda: not tab.stored(":draft:") and says not in tab.receipt())
+        # the same rule on a button of its own, by events no browser here sends by itself
+        tab.js("""() => { window.hits = 0; window.dropper = aim('Drop', 'btn', () => hits++); const near = el('i', '', 'near');
+          document.querySelector('#receipt').append(near, dropper);
+          window.fire = (e, type, detail) => e.dispatchEvent(new (type === 'click' ? MouseEvent : PointerEvent)(type, {bubbles: true, detail}));
+          window.near_miss = () => { fire(near, 'pointerdown'); fire(near, 'pointerup'); fire(dropper, 'click', 1); return hits; }; }""")
+        run.must("a-click-as-it-is-drawn-is-early", tab.js("() => { fire(dropper, 'click', 1); return hits; }") == 0)
+        run.must("a-key-is-never-early", tab.js("() => { fire(dropper, 'click', 0); return hits; }") == 1)
+        run.settle(700)
+        run.must("a-press-beside-the-button-counts", tab.js("near_miss") == 2)
+        run.settle(700)
+        run.must("a-click-with-no-press-counts", tab.js("() => { fire(dropper, 'click', 1); return hits; }") == 3)
+        tab.js("() => fire(document.body, 'pointerdown')")
+        run.must("a-press-that-never-ends-stops-nothing", tab.js("() => { fire(dropper, 'click', 1); return hits; }") == 4)
+        tab.js("() => { sheet(''); sheet('review'); }")
+        run.must("early-as-its-sheet-opens", tab.js("near_miss") == 4)
         run.must("no-script-error", not tab.errors)
 
 
@@ -1125,7 +1154,7 @@ def back_past_the_cache(run, tab, steps, plan="alpha", wait="load"):
 
 def choose(tab, label):
     tab.review()
-    tab.page.click("#receipt button:has-text('%s')" % label)
+    tab.drop("#receipt button:has-text('%s')" % label)
 
 
 def saved_review(run):
@@ -1445,14 +1474,14 @@ def editor_cancel(run):
     run.must("one-editor-left-in-the-slot", lambda: "First cancelled text." not in slot() and "Second cancelled text." in slot()
              and "Unsent text" not in tab.banner())
     # the last goes by Cancel: the slot cannot be removed
-    tab.page.click(item(two, ".anno-edit-cancel"))
+    tab.drop(item(two, ".anno-edit-cancel"))
     run.must("failed-cancel-shows", lambda: tab.editors() == [] and "Unsent text, 1 of 1" in tab.banner()
              and "[Second cancelled text.]" in tab.banner())
     run.must("failed-cancel-asks-before-leaving", tab.js("() => T.leaves()"))
-    tab.page.click(".toasts button:has-text('Dismiss')")
+    tab.drop(".toasts button:has-text('Dismiss')")
     run.must("dismiss-says-why", lambda: "Not dismissed" in tab.banner())
     tab.js(REMOVAL)
-    tab.page.click(".toasts button:has-text('Dismiss')")
+    tab.drop(".toasts button:has-text('Dismiss')")
     run.must("dismissed-once-it-can-be", lambda: "Unsent text" not in tab.banner() and not tab.stored(":ed:"))
     run.must("leave-does-not-ask", not tab.js("() => T.leaves()"))
     tab.reload()
@@ -1471,7 +1500,7 @@ def draft_revert(run):
     second = run.review_by_another(first, "Their review.")
     tab.reload()
     tab.review()
-    tab.page.click("#receipt button:has-text('Show my draft')")
+    tab.drop("#receipt button:has-text('Show my draft')")
     run.must("draft-shown", tab.field("notes") == "My draft notes.")
     tab.fill("#notes", "Their review.")
     tab.js("() => document.querySelector('#fbform input[name=verdict][value=approve]').click()")
@@ -1497,7 +1526,7 @@ def two_tab_drafts(run):
     run.must("each-its-own", one.field("notes") == "Draft one." and two.field("notes") == "Draft two."
              and "Unsent draft from" in one.receipt())
     two.js("() => sheet('review')")
-    two.page.click("#receipt button:has-text('Discard draft')")
+    two.drop("#receipt button:has-text('Discard draft')")
     run.must("discarded-in-second", lambda: two.field("notes") == "" and not two.stored(":draft:"))
     one.reload()
     run.must("first-keeps-its-draft", one.field("notes") == "Draft one.")
@@ -1557,7 +1586,7 @@ def popup_reset(run):
     tab.fill(".kp-comment", "For the first place.")
     tab.select("stays as written", 1)
     run.must("not-carried-to-the-same-words-elsewhere", lambda: tab.popup() == "" and "[For the first place.]" in tab.banner())
-    tab.page.click(".toasts button:has-text('Dismiss')")
+    tab.drop(".toasts button:has-text('Dismiss')")
     # Escape while the slot cannot be removed: the popup closes, and its text shows until it can be dismissed
     tab.fill(".kp-comment", "Cancel fails.")
     tab.js(NO_REMOVAL)
@@ -1565,10 +1594,10 @@ def popup_reset(run):
     run.must("failed-cancel-shows", lambda: tab.popup() is None and "Unsent text, 1 of 1" in tab.banner()
              and "[Cancel fails.]" in tab.banner())
     run.must("failed-cancel-asks-before-leaving", tab.js("() => T.leaves()"))
-    tab.page.click(".toasts button:has-text('Dismiss')")
+    tab.drop(".toasts button:has-text('Dismiss')")
     run.must("dismiss-says-why", lambda: "Not dismissed" in tab.banner())
     tab.js(REMOVAL)
-    tab.page.click(".toasts button:has-text('Dismiss')")
+    tab.drop(".toasts button:has-text('Dismiss')")
     run.must("dismissed-once-it-can-be", lambda: "Unsent text" not in tab.banner() and not tab.stored(":pop:"))
     run.must("no-script-error", not tab.errors)
 
@@ -1622,10 +1651,10 @@ def missing_target(run):
     run.must("leave-asks", tab.js("() => T.leaves()"))
     tab.reload()
     run.must("stored-until-dismiss", lambda: len(tab.stored(":lost:")) == 2 and "Unsent text, 1 of 2" in tab.banner())
-    tab.page.click(".toasts button:has-text('Dismiss')")
+    tab.drop(".toasts button:has-text('Dismiss')")
     run.must("the-other-shows", lambda: "Unsent text, 1 of 1" in tab.banner() and "[Editor orphan.]" in tab.banner()
              and len(tab.stored(":lost:")) == 1)
-    tab.page.click(".toasts button:has-text('Dismiss')")
+    tab.drop(".toasts button:has-text('Dismiss')")
     run.must("all-dismissed", lambda: "Unsent text" not in tab.banner() and not tab.stored(":lost:"))
     run.must("no-script-error", not tab.errors)
 

@@ -75,7 +75,7 @@
     });
     go.disabled = changed;
     const dismiss = btn('Close', 'btn btn-ghost', () => dialog.close());
-    const drop = btn('Remove', 'btn btn-ghost', () => { dialog.close(); remove(field, state, chip); });
+    const drop = aim('Remove', 'btn btn-ghost', () => { dialog.close(); remove(field, state, chip); });
     const actions = el('div', 'cite-dialog-actions');
     actions.append(go, drop, dismiss);
     dialog.replaceChildren(title, changed ? el('p', 'cite-changed', 'Text changed') : '', quote, actions);

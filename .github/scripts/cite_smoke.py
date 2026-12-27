@@ -290,6 +290,7 @@ def legacy(browser, name, hub, plans, fallback, width=1280):
     for tab in (old, page):
         tab.evaluate("() => sheet('cut-tray')")
         row = tab.locator(".fb-item").filter(has=tab.get_by_text("old", exact=True))
+        tab.wait_for_timeout(600)  # a press on Remove counts once it has shown for 500 ms
         with tab.expect_response(lambda r: r.url.endswith("/anno-feedback-remove") and r.ok):
             row.get_by_role("button", name="Remove").click()
         row.wait_for(state="detached")
