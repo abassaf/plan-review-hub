@@ -118,12 +118,20 @@ jobs:
           - part: outbox mutations
             run: python .github/scripts/outbox_smoke.py --mutations
           # The comparison's controls (#47): each mutant of head's renderer or card must fail the
-          # checks it targets, at every width in both browsers; its exit status says nothing.
+          # checks it targets, at every width in both browsers, and finish with status 2.
           - part: comparison mutants
             run: |
               mutants=$(python .github/scripts/browser_smoke.py --list-mutants)
               test -n "$mutants"
-              printf '%s\n' $mutants | xargs -P 2 -I M sh -c 'python .github/scripts/browser_smoke.py --mutant M > M.log || true'
+              printf '%s\n' $mutants | xargs -P 2 -I {} sh -c '
+                status=0
+                python .github/scripts/browser_smoke.py --mutant "$1" > "$1.log" || status=$?
+                if [ "$status" -ne 2 ]; then
+                  cat "$1.log"
+                  printf "Mutant %s exited with status %s (expected 2)\n" "$1" "$status" >&2
+                  exit 1
+                fi
+              ' sh {}
               for m in $mutants; do
                 cat "$m.log"
                 python .github/scripts/browser_smoke.py --check-mutant "$m" "$m.log"
