@@ -228,7 +228,11 @@ addEventListener('load', () => {
   let saved;
   try { saved = JSON.parse(sessionStorage.getItem(RELOAD)); sessionStorage.removeItem(RELOAD); } catch {}
   if (!saved || saved.path !== location.pathname) return;
-  saved.open.forEach(([title, open]) => sections().forEach(d => { if (d.firstElementChild.textContent === title) d.open = open; }));
+  const openByTitle = new Map(saved.open);
+  for (const d of sections()) {
+    const title = d.firstElementChild.textContent;
+    if (openByTitle.has(title)) d.open = openByTitle.get(title);
+  }
   // by the block at the top, as text may be added above it
   const place = () => {
     const a = saved.anchor, blocks = all(BLOCKS);
