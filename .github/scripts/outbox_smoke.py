@@ -1582,6 +1582,22 @@ def fallback_stack(run):
     run.must("no-script-error", not tab.errors)
 
 
+def submit_with_unsent_text(run):
+    tab = run.tab
+    tab.open()
+    tab.js("""() => sessionStorage.setItem('prh:' + HUB + ':2:lost:1',
+      JSON.stringify({v: {notes: 'Older notes', decisionNotes: {}}}))""")
+    tab.reload()
+    run.must("unsent-text-visible", lambda: "[Older notes]" in tab.banner())
+    tab.review("Current notes.")
+    tab.js("() => document.querySelector('#fbform input[name=verdict]').click()")
+    submit = tab.page.locator("#fbform button[type=submit]")
+    submit.click(timeout=run.wait)
+    run.must("review-saved", lambda: "✓ Saved" in tab.receipt())
+    run.must("unsent-text-kept", "[Older notes]" in tab.banner() and len(tab.stored(":lost:")) == 1)
+    run.must("no-script-error", not tab.errors)
+
+
 def receipt_edit(run):
     tab = run.tab
     run.online_add()
@@ -2041,7 +2057,7 @@ CHECKS = [
     ("draft-revert", draft_revert), ("two-tab-drafts", two_tab_drafts),
     ("reload-keeps", reload_keeps), ("popup-reset", popup_reset), ("editor-typing", editor_typing),
     ("editor-fix", editor_fix), ("missing-target", missing_target), ("fallback-stack", fallback_stack),
-    ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
+    ("submit-with-unsent-text", submit_with_unsent_text), ("receipt-edit", receipt_edit), ("stash-fails", stash_fails), ("no-storage", no_storage),
     ("signed-out", signed_out), ("retry-caret", retry_caret), ("redraw-caret", redraw_caret), ("backoff", backoff), ("empty-hub", empty_hub), ("other-hub", other_hub), ("pause-backlog", pause_backlog), ("pause-faults", pause_faults), ("old-keys", old_keys), ("bad-entry", bad_entry)]
 # with an empty sync.js, the one assertion of each check that must fail; hub.js's own editor fix has none,
 # nor has a page with no hub id, where sync.js does nothing
@@ -2053,6 +2069,7 @@ STUB = {
     "history": "memory-only-says-so", "submit-409": "draft-stored", "two-tab-drafts": "first-tab-draft-stored",
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
+    "submit-with-unsent-text": "unsent-text-visible",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",

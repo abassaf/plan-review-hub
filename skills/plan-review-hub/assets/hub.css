@@ -300,6 +300,10 @@ pre.lines{padding:8px 0}
   .sheet-open{overflow:hidden}
   .sheet-open main{visibility:hidden}
   .outline,.panel{border:0}
+  /* Leave room to scroll the form above the cards on short screens. */
+  body:has(.panel.open) .toasts{--toast-limit:calc((100dvh - var(--top) - var(--bar)) / 2)}
+  body:has(.toasts .toast:not([hidden])) .panel{overflow:auto}
+  body:has(.toasts .toast:not([hidden])) .panel form{min-height:min-content}
   /* 44 px targets; 16 px inputs, so iOS does not zoom */
   .btn,.filter,.search,.seg span{min-height:44px}
   .btn-icon,.seg span,.tick{min-width:44px}
