@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -92,6 +93,13 @@ class StubControl(unittest.TestCase):
                 done = subprocess.run([sys.executable, os.path.join(HERE, "outbox_smoke.py"), "--check-stub", log],
                                       capture_output=True)
             self.assertEqual(done.returncode, code, done.stdout)
+
+    def test_a_killed_process_fails_the_run(self):  # its negative code is below the other's 0
+        for codes, want in (((0, 0), 0), ((-9, 0), 1), ((0, -9), 1), ((1, 0), 1)):
+            runs = [mock.Mock(returncode=code, **{"communicate.return_value": ("", None)}) for code in codes]
+            with mock.patch.object(outbox_smoke.subprocess, "Popen", side_effect=runs), \
+                    mock.patch.object(sys, "argv", ["outbox_smoke.py"]):
+                self.assertEqual(outbox_smoke.main(), want, codes)
 
 
 class Mutations(unittest.TestCase):
