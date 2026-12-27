@@ -535,6 +535,7 @@ def main():
     nest = nest_hubs(work, mutant) if "--stub" not in sys.argv else []
     hubs += nest
     problems = []
+    wait = 1000 if "--stub" in sys.argv else 5000  # an empty page never gains its heading: do not wait long for it
     with sync_playwright() as p:
         for kind in (getattr(p, name) for name in BROWSERS):
             browser = kind.launch()
@@ -566,7 +567,7 @@ def main():
                 try:
                     response = page.goto(url, wait_until="load")
                     check = "heading"
-                    page.get_by_role("heading", level=1, name=heading).wait_for(timeout=5000)
+                    page.get_by_role("heading", level=1, name=heading).wait_for(timeout=wait)
                     if script:
                         check = "script"
                         page.wait_for_function(script, timeout=5000)
