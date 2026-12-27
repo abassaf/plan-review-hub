@@ -965,6 +965,8 @@ def submit_409(run):
              and tab.js("() => document.querySelector('#notes').disabled"))
     run.must("the-choice-asks-before-leaving", tab.js("() => T.leaves()"))
     tab.review()
+    run.settle(300)
+    run.must("the-choice-in-view", tab.js("() => [...document.querySelectorAll('#receipt button')].map(b => T.at(b).seen)") == [True, True])
     tab.page.click("#receipt button:has-text('Show my draft')")
     run.must("draft-shown", tab.field("notes") == "My draft notes."
              and tab.js("() => document.querySelector('#fbform [type=submit]').textContent") == "Replace the saved review")
@@ -1598,6 +1600,14 @@ def screens(run):
         yield height, run.tab
 
 
+def unsent_text(run):
+    """Shows an "Unsent text" card, for a review draft set aside earlier."""
+    run.tab.js("""() => sessionStorage.setItem('prh:' + HUB + ':2:lost:1',
+      JSON.stringify({v: {notes: 'Older notes', decisionNotes: {}}}))""")
+    run.tab.reload()
+    run.must("unsent-text-visible", lambda: "[Older notes]" in run.tab.banner())
+
+
 def write_notes(run, text):
     """Notes typed as by hand: a click, which brings the field into view, then the keys."""
     run.tab.review()
@@ -1608,10 +1618,13 @@ def write_notes(run, text):
 
 def submit_with_unsent_text(run):
     for height, tab in screens(run):
-        tab.js("""() => sessionStorage.setItem('prh:' + HUB + ':2:lost:1',
-          JSON.stringify({v: {notes: 'Older notes', decisionNotes: {}}}))""")
-        tab.reload()
-        run.must("unsent-text-visible", lambda: "[Older notes]" in tab.banner())
+        unsent_text(run)
+        run.gate.rest = "down" if height == 480 else "pass"
+        if height == 480:  # three cards, which would leave the form no room if they took all they ask for
+            tab.comment(PASSAGES[0], "Waiting.")
+            run.must("banner-too", lambda: "Offline · 1 change waiting" in tab.banner())
+            write_doc(run.root, "alpha", PASSAGES + ["A passage the agent added."])
+            tab.toast()
         write_notes(run, "Current notes, %d." % height)
         run.must("notes-in-view-%d" % height, tab.js("() => T.at(form.notes).seen"))
         tab.js("() => document.querySelector('#fbform input[name=verdict]').click()")
@@ -1627,6 +1640,8 @@ def toast_while_typing(run):
     notes = lambda: run.tab.js("() => ({...T.at(form.notes), focused: document.activeElement === form.notes})")
     for height, tab in screens(run):
         short = height == 480  # too short for the field to stay where it was
+        if height != 915:  # there, two cards would cover the field, and it would have to move
+            unsent_text(run)
         write_notes(run, "Typing at %d." % height)
         run.must("draft-stored", lambda: len(tab.stored(":draft:")) == 1)
         before = notes()
@@ -2129,7 +2144,7 @@ STUB = {
     "history": "memory-only-says-so", "submit-409": "draft-stored", "two-tab-drafts": "first-tab-draft-stored",
     "reload-keeps": "reload-form-draft", "popup-reset": "slot-written", "editor-typing": "typed-text-stored",
     "missing-target": "slots-written", "fallback-stack": "first-fallback", "receipt-edit": "receipt-goes-at-the-next-edit",
-    "submit-with-unsent-text": "unsent-text-visible", "toast-while-typing": "draft-stored",
+    "submit-with-unsent-text": "unsent-text-visible", "toast-while-typing": "unsent-text-visible",
     "stash-fails": "says-so-at-once", "no-storage": "runs-from-memory", "signed-out": "banner-signed-out",
     "retry-caret": "banner-signed-out", "redraw-caret": "add-waiting", "backoff": "banner-offline",
     "other-hub": "banner-other-hub", "pause-backlog": "two-waiting", "discard-unsure": "says-not-saved-on-this-device", "null-reply": "banner-could-not-save", "reply-fuzz": "banner-could-not-save",

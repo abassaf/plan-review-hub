@@ -142,7 +142,7 @@ const form = byId('fbform');
 let citeValues, citeSaved, citeLock;
 if (form && !form.notes.matches(':disabled')) {
   const receipt = byId('receipt'), button = form.querySelector('button[type=submit]'), label = button.textContent;
-  var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); };
+  var say = (cls, ...parts) => { receipt.className = 'receipt' + cls; receipt.replaceChildren(...parts); if (cls == ' err') receipt.scrollIntoView({block: 'nearest'}); };
   var values = () => {
     const v = {verdict: form.verdict.value || null, decisions: {},
                decisionNotes: {}, notes: form.notes.value, priority: form.priority.value, assignee: form.assignee.value};
@@ -201,6 +201,8 @@ if (form && !form.notes.matches(':disabled')) {
       return why;
     });
   };
+  // shipped disabled, so a native submit cannot run first
+  button.disabled = false;
   // toasts take their room from the form: a field in use that they would cover stays in view
   let tall = 0;
   new ResizeObserver(() => {
@@ -209,8 +211,6 @@ if (form && !form.notes.matches(':disabled')) {
     if (form.contains(f) && r.bottom > low && r.top < low + tall - h) f.scrollIntoView({block: 'nearest'});
     tall = h;
   }).observe(form);
-  // shipped disabled, so a native submit cannot run first
-  button.disabled = false;
 }
 
 // "This plan was updated", and a reload that keeps your place
