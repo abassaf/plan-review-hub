@@ -1639,20 +1639,21 @@ def toast_while_typing(run):
         run.must("not-moved-by-the-toast-%d" % height, short or abs(now["top"] - before["top"]) < 1)
         tab.page.keyboard.type(" More.")
         run.must("in-view-while-typing-%d" % height, notes()["seen"])
-        # the keyboard reaches Submit (WebKit's Tab, as Safari's, takes in no buttons)
-        for _ in range(3):
-            tab.page.keyboard.press("Tab")
-        if run.browser == "chromium":
-            run.must("tab-shows-submit-%d" % height, tab.js("""() => document.activeElement.type === 'submit'
-              && T.at(document.activeElement).seen"""))
-        tab.js("() => form.notes.focus()")
-        run.settle(100)
         before = notes()
         tab.page.click(".toast button:has-text('Later')", timeout=run.wait)
         run.settle(300)
         now = notes()
         run.must("in-view-once-dismissed-%d" % height, now["seen"])
         run.must("not-moved-by-the-dismissal-%d" % height, short or abs(now["top"] - before["top"]) < 1)
+        write_doc(run.root, "alpha", PASSAGES + ["Added again at %d." % height])
+        tab.toast()
+        tab.page.click("#notes", timeout=run.wait)
+        # the keyboard reaches Submit (WebKit's Tab, as Safari's, takes in no buttons)
+        for _ in range(3):
+            tab.page.keyboard.press("Tab")
+        if run.browser == "chromium":
+            run.must("tab-shows-submit-%d" % height, tab.js("""() => document.activeElement.type === 'submit'
+              && T.at(document.activeElement).seen"""))
         run.must("no-script-error", not tab.errors)
 
 

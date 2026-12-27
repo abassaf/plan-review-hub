@@ -204,7 +204,7 @@ if (form && !form.notes.matches(':disabled')) {
   // toasts take their room from the form: a field in use that they would cover stays in view
   let tall = 0;
   new ResizeObserver(() => {
-    const f = doc.activeElement, r = f.getBoundingClientRect(), h = form.clientHeight,
+    const f = doc.activeElement, r = f?.getBoundingClientRect(), h = form.clientHeight,
       low = Math.min(form.getBoundingClientRect().bottom, one('.pb').getBoundingClientRect().bottom);
     if (form.contains(f) && r.bottom > low && r.top < low + tall - h) f.scrollIntoView({block: 'nearest'});
     tall = h;
