@@ -94,6 +94,21 @@ class StubControl(unittest.TestCase):
                                       capture_output=True)
             self.assertEqual(done.returncode, code, done.stdout)
 
+    def test_both_shards_together_expect_the_full_control(self):
+        whole = self.expected + self.passes
+        for index in (0, 1):
+            names = {name for name, _ in outbox_smoke.CHECKS[index::2]}
+            lines = [line for line in whole if line.split()[3] in names]
+            with tempfile.TemporaryDirectory() as folder:
+                log = os.path.join(folder, "stub.log")
+                command = [sys.executable, os.path.join(HERE, "outbox_smoke.py"), "--check-stub", log,
+                           "--shard", "%d/2" % index]
+                for output, code in ((lines, 0), (lines[1:], 1), (whole, 1)):
+                    with open(log, "w", encoding="utf-8") as f:
+                        f.write("\n".join(output + DONE) + "\n")
+                    done = subprocess.run(command, capture_output=True)
+                    self.assertEqual(done.returncode, code, done.stdout)
+
     def test_a_killed_process_fails_the_run(self):  # its negative code is below the other's 0
         for codes, want in (((0, 0), 0), ((-9, 0), 1), ((0, -9), 1), ((1, 0), 1)):
             runs = [mock.Mock(returncode=code, **{"communicate.return_value": ("", None)}) for code in codes]
