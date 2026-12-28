@@ -194,13 +194,13 @@ def get_progress(strict=False):
     as none too, unless strict: then it raises UnreadableProgress, so a write never
     replaces entries it could not see."""
     path = os.path.join(state_dir(), "progress.json")
-    if not os.path.isfile(path):
-        return {}
     try:
         data = json.loads(read_text(path))  # agents write it too
         if not isinstance(data, dict):
             raise ValueError("not progress")
         return data
+    except FileNotFoundError:  # no isfile() first: it calls a file it cannot stat missing
+        return {}
     except Exception:
         if strict:
             raise UnreadableProgress() from None

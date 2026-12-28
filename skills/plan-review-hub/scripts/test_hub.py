@@ -5547,10 +5547,10 @@ class HttpSmoke(unittest.TestCase):
     def test_unreadable_progress_is_never_replaced(self):
         other = {"state": "in_progress", "done": ["marker step"]}
         broken = [json.dumps({"team/leaf": other})[:-9], "[]", "null", "", b"\xff\xfe{}"]
-        if os.geteuid() != 0:  # root reads a file whatever its mode
+        if hasattr(os, "geteuid") and os.geteuid() != 0:  # root reads a file whatever its mode
             broken.append(None)  # chmod 000
         path = os.path.join(self.state, "progress.json")
-        for content in broken:
+        for case, content in enumerate(broken):
             with self.subTest(content=content):
                 if content is None:
                     content = json.dumps({"team/leaf": other})
@@ -5566,7 +5566,7 @@ class HttpSmoke(unittest.TestCase):
                 else:
                     os.chmod(path, 0)
                     self.addCleanup(os.chmod, path, 0o600)
-                review = {"planId": "alpha", "verdict": "hold"}
+                review = {"planId": "alpha", "verdict": "hold", "notes": str(case)}
                 self.assertEqual(self.submit(review)[0], 200)
                 os.chmod(path, 0o600)
                 with open(path, "rb") as fh:
@@ -5577,9 +5577,17 @@ class HttpSmoke(unittest.TestCase):
                 self.assertIn(">Hold<", self.page("/"))
                 self.assertEqual(self.get("/plan/alpha")[0], 200)
                 os.chmod(path, 0o600)
+        failures = len(broken)
+        if os.name != "nt":  # a link to itself: even asking whether the file exists fails
+            os.remove(path)
+            os.symlink("progress.json", path)
+            self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold"})[0], 200)
+            self.assertTrue(os.path.islink(path))
+            os.remove(path)
+            failures += 1
         log = read(self.log)
         self.assertEqual(log.count("\n  [progress] could not read the saved progress; left as it was\n"),
-                         len(broken))  # the whole line: no path or plan name on it
+                         failures)  # the whole line: no path or plan name on it
         for private in ("Traceback", "Error", "progress.json", "marker"):
             self.assertNotIn(private, log)
         write(self.state, "progress.json", {"team/leaf": other})  # repaired: mirrored again
