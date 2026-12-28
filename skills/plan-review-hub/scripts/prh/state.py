@@ -185,14 +185,25 @@ def hub_id():
             return make()
 
 
-def get_progress():
+class UnreadableProgress(Exception):
+    """progress.json exists but cannot be read, parsed, or is not an object."""
+
+
+def get_progress(strict=False):
+    """The saved progress, {} when there is none. A file that cannot be read counts
+    as none too, unless strict: then it raises UnreadableProgress, so a write never
+    replaces entries it could not see."""
     path = os.path.join(state_dir(), "progress.json")
-    if not os.path.isfile(path):
-        return {}
     try:
         data = json.loads(read_text(path))  # agents write it too
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise ValueError("not progress")
+        return data
+    except FileNotFoundError:  # no isfile() first: it calls a file it cannot stat missing
+        return {}
     except Exception:
+        if strict:
+            raise UnreadableProgress() from None
         return {}
 
 
@@ -226,12 +237,18 @@ def apply_verdict_to_progress(plan_id, verdict):
     If implementation has already started (_IMPLEMENTATION_STATES), keep
     that state and only record the last verdict. Otherwise set state/label to the
     verdict (including when a prior not_started entry would have hidden the chip).
+
+    A progress file that cannot be read is left as it was; the review is still saved.
     """
     if not plan_id or not verdict:
         return
     label = _VERDICT_LABELS.get(verdict, str(verdict).replace("_", " ").title())
     with _progress_lock:
-        progress = get_progress()
+        try:
+            progress = get_progress(strict=True)
+        except UnreadableProgress:  # writing would drop every other plan's entry
+            print("  [progress] could not read the saved progress; left as it was")
+            return
         entry = dict(progress.get(plan_id) or {})
         current = entry.get("state")
         entry["verdict"] = verdict

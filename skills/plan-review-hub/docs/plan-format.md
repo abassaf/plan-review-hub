@@ -684,7 +684,9 @@ recorded.
 ```
 
 If `progress.json` does not exist, every plan is treated as "not started" until a verdict
-is submitted or an agent writes an entry.
+is submitted or an agent writes an entry. If it exists but cannot be read, or is not a
+JSON object, a submitted review is still saved and the file is left as it was; repair it,
+and the verdict is mirrored again at that plan's next submit.
 
 ---
 

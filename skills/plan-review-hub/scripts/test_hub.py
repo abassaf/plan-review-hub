@@ -5544,6 +5544,58 @@ class HttpSmoke(unittest.TestCase):
         for private in ("Traceback", "Error", "feedback/", ".json"):
             self.assertNotIn(private, log)
 
+    def test_unreadable_progress_is_never_replaced(self):
+        other = {"state": "in_progress", "done": ["marker step"]}
+        broken = [json.dumps({"team/leaf": other})[:-9], "[]", "null", "", b"\xff\xfe{}"]
+        if hasattr(os, "geteuid") and os.geteuid() != 0:  # root reads a file whatever its mode
+            broken.append(None)  # chmod 000
+        path = os.path.join(self.state, "progress.json")
+        for case, content in enumerate(broken):
+            with self.subTest(content=content):
+                if content is None:
+                    content = json.dumps({"team/leaf": other})
+                    write(self.state, "progress.json", content)
+                    mode = 0
+                else:
+                    mode = 0o600
+                    os.makedirs(self.state, exist_ok=True)
+                content = content if isinstance(content, bytes) else content.encode()
+                if mode:
+                    with open(path, "wb") as fh:
+                        fh.write(content)
+                else:
+                    os.chmod(path, 0)
+                    self.addCleanup(os.chmod, path, 0o600)
+                review = {"planId": "alpha", "verdict": "hold", "notes": str(case)}
+                self.assertEqual(self.submit(review)[0], 200)
+                os.chmod(path, 0o600)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), content)
+                if not mode:
+                    os.chmod(path, 0)
+                self.assertEqual(self.get_json("/feedback")["alpha"], review)
+                self.assertIn(">Hold<", self.page("/"))
+                self.assertEqual(self.get("/plan/alpha")[0], 200)
+                os.chmod(path, 0o600)
+        failures = len(broken)
+        if os.name != "nt":  # a link to itself: even asking whether the file exists fails
+            os.remove(path)
+            os.symlink("progress.json", path)
+            self.assertEqual(self.submit({"planId": "alpha", "verdict": "hold"})[0], 200)
+            self.assertTrue(os.path.islink(path))
+            os.remove(path)
+            failures += 1
+        log = read(self.log)
+        self.assertEqual(log.count("\n  [progress] could not read the saved progress; left as it was\n"),
+                         failures)  # the whole line: no path or plan name on it
+        for private in ("Traceback", "Error", "progress.json", "marker"):
+            self.assertNotIn(private, log)
+        write(self.state, "progress.json", {"team/leaf": other})  # repaired: mirrored again
+        self.assertEqual(self.submit({"planId": "alpha", "verdict": "approve"})[0], 200)
+        progress = json.loads(read(path))
+        self.assertEqual(progress["team/leaf"], other)
+        self.assertEqual(progress["alpha"]["verdict"], "approve")
+
     def test_an_annotation_that_cannot_be_written_is_not_saved(self):
         if os.geteuid() == 0:
             self.skipTest("root can write to a read-only folder")
