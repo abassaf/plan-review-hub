@@ -27,9 +27,12 @@ def _allowed_link(url):
 
 def _md_link_pattern(destination, image=False):
     opener, label = (r"!\[", r"[^\]]*") if image else (r"\[", r"[^\]]+")
-    # Every opener before the same first ']' has the same destination. If the
-    # earliest opener fails, consume that label run with neither group captured.
-    return re.compile(rf"{opener}({label})\]\(({destination})\)|{opener}[^\]]*")
+    # On failure keep the text unchanged (neither group captured). An unfinished
+    # destination has no closing ')' for any link inside it either. Skip through
+    # its last ']', leaving any later opener that could span a held item.
+    # Otherwise skip just the label, since every opener there shares its ']'.
+    return re.compile(rf"{opener}({label})\]\(({destination})\)|"
+                      rf"{opener}{label}\]\({destination}\]|{opener}[^\]]*")
 
 
 _MD_IMAGE = _md_link_pattern(r"[^)\0]*", image=True)
@@ -51,7 +54,7 @@ def inline_md(s, links=True):
     Pass links=False to collapse [text](url) to just the text — use inside <a> containers
     to avoid invalid nested anchors."""
     s = html.escape(s.replace("\0", ""))
-    if "[" not in s and "`" not in s and "*" not in s:
+    if ("[" not in s or "](" not in s) and "`" not in s and "*" not in s:
         return s  # nothing any rule below can match: most lines of prose
 
     # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
