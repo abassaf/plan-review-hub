@@ -743,6 +743,22 @@ class MarkdownGoldens(ProjectCase):
                 self.assertEqual(serve.inline_md(source), with_links)
                 self.assertEqual(serve.inline_md(source, links=False), without_links)
 
+    def test_unfinished_links_take_linear_time(self):
+        def fastest(source, links):
+            times = []
+            for _ in range(3):
+                start = time.process_time_ns()
+                serve.inline_md(source, links=links)
+                times.append(time.process_time_ns() - start)
+            return min(times)
+
+        for part, links in (("[x", True), ("[x](", True), ("[x](https://", True),
+                            ("![x](", True), ("[x](", False)):
+            with self.subTest(part=part, links=links):
+                small = part * (8000 if part == "[x" else 500)
+                # Four times the text takes about 16 times as long if each opener retries to the end.
+                self.assertLess(fastest(small * 4, links), 9 * fastest(small, links))
+
     def test_inline_link_matching_against_pinned_renderer(self):
         baseline = main_markdown().inline_md
         rng = random.Random(87)
@@ -752,7 +768,8 @@ class MarkdownGoldens(ProjectCase):
                      "**", "*", "`", "\0", "\n", "<x>", "é", "'", '"']
         cases = ["".join(rng.choices(fragments, k=rng.randint(1, 20))) for _ in range(5000)]
         cases += ["[x]([y](/z))", "[[x]()](#ok)", "[x](http://[y](/ok)",
-                  "[x](prefix![i](/i.png)[y](/ok)", "[x](prefix![i](/i.png))"]
+                  "[x](prefix![i](/i.png)[y](/ok)", "[x](prefix![i](/i.png))",
+                  "[x]([y]([before ![i](/i.png) after](/ok)", "[]([x]([y](https://a.test)"]
         for source in cases:
             for links in (True, False):
                 self.assertEqual(serve.inline_md(source, links=links), baseline(source, links=links),

@@ -27,9 +27,12 @@ def _allowed_link(url):
 
 def _md_link_pattern(destination, image=False):
     opener, label = (r"!\[", r"[^\]]*") if image else (r"\[", r"[^\]]+")
-    # Every opener before the same first ']' has the same destination. If the
-    # earliest opener fails, consume that label run with neither group captured.
-    return re.compile(rf"{opener}({label})\]\(({destination})\)|{opener}[^\]]*")
+    # On failure keep the text unchanged (neither group captured). An unfinished
+    # destination has no closing ')' for any link inside it either. Skip through
+    # its last ']', leaving any later opener that could span a held item.
+    # Otherwise skip just the label, since every opener there shares its ']'.
+    return re.compile(rf"{opener}({label})\]\(({destination})\)|"
+                      rf"{opener}{label}\]\({destination}\]|{opener}[^\]]*")
 
 
 _MD_IMAGE = _md_link_pattern(r"[^)\0]*", image=True)
@@ -71,8 +74,6 @@ def inline_md(s, links=True):
             held.append(m.group(0))
         return f"\0{len(held) - 1}\0"
 
-    s = _MD_IMAGE.sub(hold, s)
-
     # a link to any other scheme (javascript:, data:, file:...) stays literal text,
     # its label included, held aside before a rule could add markup to the label
     def hold_link(m):
@@ -82,10 +83,17 @@ def inline_md(s, links=True):
         held.append(raw[-1])
         return f"\0{len(held) - 1}\0"
 
-    s = _MD_LINK.sub(hold_link, s)
+    # Keep the formatting passes even for a plain checkbox, so it renders at
+    # the same quote depth as before on Python 3.9 (test_nesting).
+    maybe_link = "](" in s
+    if maybe_link:
+        s = _MD_IMAGE.sub(hold, s)
+        s = _MD_LINK.sub(hold_link, s)
     s = _MD_CODE.sub(r"<code>\1</code>", s)
     s = _MD_BOLD.sub(r"<strong>\1</strong>", s)
     s = _MD_ITALIC.sub(r"<em>\1</em>", s)
+    if not maybe_link:
+        return s
     # markdown links [text](url)
     if links:
         # Each anchor is held aside as it is made, so a later scan cannot read a new
