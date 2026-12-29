@@ -54,7 +54,7 @@ def inline_md(s, links=True):
     Pass links=False to collapse [text](url) to just the text — use inside <a> containers
     to avoid invalid nested anchors."""
     s = html.escape(s.replace("\0", ""))
-    if ("[" not in s or "](" not in s) and "`" not in s and "*" not in s:
+    if "[" not in s and "`" not in s and "*" not in s:
         return s  # nothing any rule below can match: most lines of prose
 
     # markdown images ![alt](src) — src restricted to safe schemes (root-relative,
@@ -74,8 +74,6 @@ def inline_md(s, links=True):
             held.append(m.group(0))
         return f"\0{len(held) - 1}\0"
 
-    s = _MD_IMAGE.sub(hold, s)
-
     # a link to any other scheme (javascript:, data:, file:...) stays literal text,
     # its label included, held aside before a rule could add markup to the label
     def hold_link(m):
@@ -85,10 +83,17 @@ def inline_md(s, links=True):
         held.append(raw[-1])
         return f"\0{len(held) - 1}\0"
 
-    s = _MD_LINK.sub(hold_link, s)
+    # Keep the formatting passes even for a plain checkbox, so it renders at
+    # the same quote depth as before on Python 3.9 (test_nesting).
+    maybe_link = "](" in s
+    if maybe_link:
+        s = _MD_IMAGE.sub(hold, s)
+        s = _MD_LINK.sub(hold_link, s)
     s = _MD_CODE.sub(r"<code>\1</code>", s)
     s = _MD_BOLD.sub(r"<strong>\1</strong>", s)
     s = _MD_ITALIC.sub(r"<em>\1</em>", s)
+    if not maybe_link:
+        return s
     # markdown links [text](url)
     if links:
         # Each anchor is held aside as it is made, so a later scan cannot read a new
